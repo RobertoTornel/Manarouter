@@ -4,9 +4,13 @@
 //! snapshot the relay reads. It is never on the request path.
 //!
 //! Startup order matters and is mirrored by `state::AppState::new`:
-//! load the configuration → resolve panel authentication (refusing a remotely-bound panel with
-//! no password) → open the vault and compile the initial snapshot → bind and serve → wait for
-//! a restart request, then exit cleanly so a supervisor can bring us back.
+//! load the configuration → resolve panel authentication → open the vault and compile the
+//! initial snapshot → bind and serve → wait for a restart request, then exit cleanly so a
+//! supervisor can bring us back.
+//!
+//! A configuration that will not parse or will not validate does **not** stop the process:
+//! it starts degraded instead, serves the error in the panel, and lets the operator fix the
+//! file in place. Refusing to start would leave no panel to fix it in.
 
 use manarouter_conductor::auth::PanelAuth;
 use manarouter_conductor::serve;
@@ -22,12 +26,25 @@ async fn main() -> anyhow::Result<()> {
         .init();
     tracing::info!("manarouter-conductor {}", env!("CARGO_PKG_VERSION"));
 
-    let mut config = mr_core::config::Config::load_default().map_err(|e| {
-        anyhow::anyhow!(
-            "could not load the configuration: {e}. Fix the file it names, or delete it to \
-             start from defaults."
-        )
-    })?;
+    // Free functions, not methods: the paths derive from $XDG_CONFIG_HOME, not from the loaded
+    // document, so they are read the same way `Config::load_default` reads them.
+    let config_path = mr_core::config::config_path();
+    let snapshot_path = mr_core::config::snapshot_path();
+    let database_path = mr_core::config::database_path();
+    let dirs = ServeDirs::discover();
+    let files = || StateFiles {
+        config_path: config_path.clone(),
+        snapshot_path: snapshot_path.clone(),
+        database_path: database_path.clone(),
+        dirs: dirs.clone(),
+    };
+
+    // A configuration that will not load is degraded, not fatal: the panel is the tool the
+    // operator uses to fix it, so it has to come up even when the file is broken.
+    let mut config = match mr_core::config::Config::load_default() {
+        Ok(c) => c,
+        Err(e) => return degraded_serve(files(), format!("could not load the configuration: {e}")).await,
+    };
 
     // A one-run override of the panel port, used by `mr serve --control-port`.
     //
@@ -56,40 +73,31 @@ async fn main() -> anyhow::Result<()> {
 
     // Authentication is resolved *before* anything is opened or bound: a panel that would be
     // exposed without a password must fail here, with the reason, rather than after the socket
-    // is already listening.
-    let auth = PanelAuth::resolve(
+    // is already listening. Refusing is degraded too — the error is shown in the panel rather
+    // than killing it.
+    let auth = match PanelAuth::resolve(
         &config.control.host,
         config.control.password_hash.clone(),
         config.control.allow_remote_without_password,
-    )
-    .map_err(|e| {
-        anyhow::anyhow!(
-            "refusing to start the control plane: {e} — control.host is {} (a non-loopback \
-             address) and control.password_hash is not set. Set a panel password, or bind \
-             control.host to 127.0.0.1.",
-            config.control.host
-        )
-    })?;
+    ) {
+        Ok(a) => a,
+        Err(e) => {
+            let msg = format!(
+                "refusing to start the control plane: {e} — control.host is {} (a non-loopback \
+                 address) and control.password_hash is not set. Set a panel password, or bind \
+                 control.host to 127.0.0.1.",
+                config.control.host
+            );
+            return degraded_serve(files(), msg).await;
+        }
+    };
 
-    // Free functions, not methods: the paths derive from $XDG_CONFIG_HOME, not from the loaded
-    // document, so they are read the same way `Config::load_default` reads them.
-    let config_path = mr_core::config::config_path();
-    let snapshot_path = mr_core::config::snapshot_path();
     let running_relay_port = config.relay.port;
 
-    let state = AppState::new(
-        config,
-        StateFiles {
-            config_path,
-            snapshot_path,
-            database_path: mr_core::config::database_path(),
-            dirs: ServeDirs::discover(),
-        },
-        auth,
-        running_relay_port,
-        0, // the control port is stored once the listener exists (serve.rs)
-    )
-    .map_err(|e| anyhow::anyhow!("the control plane could not start: {e}"))?;
+    let state = match AppState::new(config, files(), auth, running_relay_port, 0) {
+        Ok(s) => s,
+        Err(e) => return degraded_serve(files(), format!("the control plane could not start: {e}")).await,
+    };
 
     serve::serve(state.clone())
         .await
@@ -97,6 +105,15 @@ async fn main() -> anyhow::Result<()> {
 
     // Only reachable through the restart endpoint's graceful shutdown: exit cleanly so a
     // supervisor (systemd `Restart=`, docker `--restart`, an init script) starts us again.
+    tracing::info!("restart requested; exiting cleanly for the supervisor to restart the process");
+    Ok(())
+}
+
+/// Build degraded state, serve it, and exit cleanly after a restart request.
+async fn degraded_serve(files: StateFiles, message: String) -> anyhow::Result<()> {
+    tracing::error!(error = %message, "starting degraded: serving configuration error");
+    let state = AppState::degraded(message, files);
+    serve::serve(state).await.map_err(|e| anyhow::anyhow!("{e}"))?;
     tracing::info!("restart requested; exiting cleanly for the supervisor to restart the process");
     Ok(())
 }

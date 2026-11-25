@@ -511,9 +511,7 @@ pub fn order_steps_with(
     let available: Vec<bool> = (0..n)
         .map(
             |i| match providers.get(combo.steps[i].provider_index as usize) {
-                Some(p) => {
-                    step_has_usable_account_if(p, health, now_ms, &combo.steps[i], spend_ok)
-                }
+                Some(p) => step_has_usable_account_if(p, health, now_ms, &combo.steps[i], spend_ok),
                 None => false,
             },
         )

@@ -33,9 +33,12 @@
 //!   otherwise sends the pinned version. A wrong pin is a rejected request, so the pin is checked
 //!   against the shape the server accepts before it is used (see [`cursor::is_client_version`]).
 //! - **Tool execution.** The server can ask the client to run `read_file`, `grep`, a shell command
-//!   and so on. This transport answers the obligations a text-only client genuinely has (the
-//!   request context and the KV blob) and reports anything else as an error instead of guessing,
-//!   because a wrong `exec` result is worse than a failed turn.
+//!   and so on. This transport answers the obligations a client genuinely has (the request context,
+//!   the KV blob) and, for `mcp_args`, answers `McpResult`'s `tool_not_found` arm: the tools
+//!   declared on the run request come from the calling client, the calls are surfaced to it as
+//!   OpenAI `tool_calls`, and the caller's real result returns on the next turn. Executing here too
+//!   would run the tool twice, so the request is declined rather than guessed at. A variant with no
+//!   schema at all is still reported as an error by field number.
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -465,7 +468,10 @@ pub async fn run(
         prepared.run.model.clone(),
         format!("chatcmpl-{}", hex(&random_bytes::<12>())),
         created,
-    );
+    )
+    // The run request already declared these; the turn's mid-flight `request_context` ask is
+    // answered from the same list, so the two cannot disagree about what the client offered.
+    .with_tools(prepared.run.tools.clone());
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(16);
     let (verdict_tx, verdict_rx) = tokio::sync::oneshot::channel::<Verdict>();
     let ttfb = started.elapsed();

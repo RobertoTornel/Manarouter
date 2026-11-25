@@ -1099,7 +1099,7 @@ export async function renderModels(mount, ctx) {
           levelsDerived ? ' (derived; nothing is declared on this entry)' : '',
           '.', unsendableNote, strayDefaultNote, ' Runs at ', effectiveDefault || defaultLevelLabel,
           ' when the name carries no level. Input modalities: ',
-          modalitiesDerived ? 'automatic (derived by server)' : configuredModalities.join(', '),
+          modalitiesDerived ? 'all on by default (nothing declared)' : configuredModalities.join(', '),
           '. Saving writes the checked list explicitly.')),
       h('span', { class: 'field-label' }, 'Supported reasoning levels'),
       h('div', { class: 'model-meta-options' }, ...dialectLevels.map((level) => {

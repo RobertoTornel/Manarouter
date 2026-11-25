@@ -116,8 +116,7 @@ The full request path, step by step, is in [architecture](01-architecture.md).
 
 Status here means "present in this tree", not "shipped". The schema, the snapshot format, both dialect
 layers, the provider catalogue, the data plane, the control plane and the panel are in place and
-tested. The exceptions are named in the table above — the three winner-fail modes that are not yet
-wired, and the two stubbed CLI bodies. [`23-implementation-status.md`](23-implementation-status.md) holds the audited list.
+tested. The exceptions are named in the table above — the two stubbed CLI bodies. [`23-implementation-status.md`](23-implementation-status.md) holds the audited list.
 
 ---
 

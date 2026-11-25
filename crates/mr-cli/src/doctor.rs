@@ -113,28 +113,53 @@ fn inspect(
 ) -> DoctorReport {
     let (config_check, config) = match Config::load(config_path) {
         Ok(config) => {
-            let issues = config.validate();
-            if issues.is_empty() {
+            // A provider with no credential yet is a normal, survivable configuration state. The
+            // relay and the write path already distinguish those advisories from fatal problems;
+            // doctor must use the same classification instead of turning every advisory into a
+            // failed installation.
+            let (advisories, problems): (Vec<String>, Vec<String>) = config
+                .validate()
+                .into_iter()
+                .partition(|problem| mr_core::config::is_advisory(problem));
+
+            if problems.is_empty() {
                 let present = config_path.is_file();
-                let state = if present { "ok" } else { "warn" };
-                let summary = if present {
-                    "configuration parsed and validation passed".to_owned()
+                if advisories.is_empty() {
+                    let state = if present { "ok" } else { "warn" };
+                    let summary = if present {
+                        "configuration parsed and validation passed".to_owned()
+                    } else {
+                        "configuration file is absent; using first-run defaults".to_owned()
+                    };
+                    (
+                        Check::new("configuration", state, summary)
+                            .detail(config_path.display().to_string()),
+                        Some(config),
+                    )
                 } else {
-                    "configuration file is absent; using first-run defaults".to_owned()
-                };
-                (
-                    Check::new("configuration", state, summary)
-                        .detail(config_path.display().to_string()),
-                    Some(config),
-                )
+                    (
+                        Check::new(
+                            "configuration",
+                            "warn",
+                            "configuration validation passed with advisories",
+                        )
+                        .detail(advisories.join("; ")),
+                        Some(config),
+                    )
+                }
             } else {
+                let mut detail = problems.join("; ");
+                if !advisories.is_empty() {
+                    detail.push_str("; advisories: ");
+                    detail.push_str(&advisories.join("; "));
+                }
                 (
                     Check::new(
                         "configuration",
                         "fail",
                         "configuration validation reported problems",
                     )
-                    .detail(issues.join("; ")),
+                    .detail(detail),
                     Some(config),
                 )
             }
@@ -469,6 +494,52 @@ mod tests {
         assert!(check.summary.contains("metadata"));
         let detail = check.detail.unwrap();
         assert!(detail.contains("restore the matching key"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn advisory_only_configuration_is_a_warning_not_a_failure() {
+        let root = temp_dir("doctor-advisory-config");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = Config::default();
+        config.providers.push(mr_core::model::Provider::new(
+            "doctor-advisory-provider",
+            mr_core::dialect::Dialect::OpenAi,
+            "http://127.0.0.1:9000/v1",
+        ));
+        let path = root.join("config.json");
+        config.save(&path).unwrap();
+
+        let report = inspect(&path, &root, &root.join("routes.snapshot"), &root);
+        assert_eq!(report.config.status, "warn");
+        assert_eq!(report.status, "warn");
+        assert!(!report.has_failures());
+        assert!(
+            report
+                .config
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("has no accounts")),
+            "the advisory must still be visible to the operator"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fatal_configuration_problem_remains_a_failure() {
+        let root = temp_dir("doctor-fatal-config");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = Config::default();
+        config.relay.host = "127.0.0.1".to_owned();
+        config.control.host = "127.0.0.1".to_owned();
+        config.control.port = config.relay.port;
+        let path = root.join("config.json");
+        config.save(&path).unwrap();
+
+        let report = inspect(&path, &root, &root.join("routes.snapshot"), &root);
+        assert_eq!(report.config.status, "fail");
+        assert_eq!(report.status, "fail");
+        assert!(report.has_failures());
         let _ = std::fs::remove_dir_all(root);
     }
 

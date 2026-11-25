@@ -6,23 +6,42 @@ REPO_URL="${MANAROUTER_REPO_URL:-https://github.com/RobertoTornel/Manarouter.git
 INSTALL_DIR="${MANAROUTER_INSTALL_DIR:-${HOME:?HOME must be set}/.local/share/manarouter/source}"
 BIN_DIR="${MANAROUTER_BIN_DIR:-${HOME:?HOME must be set}/.local/bin}"
 INSTALL_USER_SERVICES="${MANAROUTER_SYSTEMD_USER:-0}"
+INSTALL_TAILNET="${MANAROUTER_TAILNET:-0}"
 
 usage() {
   cat <<'USAGE'
-Usage: installer.sh [--systemd-user] [--no-start] [--from-checkout]
+Usage: installer.sh [--systemd-user] [--tailnet] [--no-start]
 
-  --systemd-user  Install and enable separate conductor/relay systemd user units.
-  --no-start      Install/reload units but do not enable or start them.
-  --from-checkout Build from the script's directory instead of cloning/updating the install checkout.
+  --systemd-user          Install and enable separate conductor/relay systemd user units.
+  --tailnet               Bind relay and panel to 0.0.0.0 only after public-bind auth checks,
+                          install Tailscale Serve HTTPS routes for the relay and panel, and
+                          accept only loopback or 100.64.0.0/10 control callers.
+  --no-start              Install/reload units but do not enable or start them.
+  --from-checkout         Build from the script's directory instead of cloning/updating the install checkout.
+  --relay-host ADDRESS    Bind the relay to ADDRESS (default 0.0.0.0 when --tailnet is used).
+  --control-host ADDRESS  Bind the panel to ADDRESS (default 0.0.0.0 when --tailnet is used).
+  --tailscale-name NAME   Tailscale hostname for Serve rules (default: this machine's name).
+  --preserve-config       Do not edit an existing config's relay/control bind hosts.
+  --no-systemd-user       Compatibility spelling for older callers; ignored.
 
-Environment overrides: MANAROUTER_INSTALL_DIR, MANAROUTER_BIN_DIR,
-MANAROUTER_REPO_URL, MANAROUTER_SYSTEMD_USER=1.
+Environment overrides: MANAROUTER_INSTALL_DIR, MANAROUTER_BIN_DIR, MANAROUTER_REPO_URL,
+MANAROUTER_SYSTEMD_USER=1, MANAROUTER_TAILNET=1.
 USAGE
 }
 START_USER_SERVICES=1
+RELAY_HOST=""
+CONTROL_HOST=""
+TAILSCALE_NAME=""
+PRESERVE_CONFIG=0
 for arg in "$@"; do
   case "$arg" in
     --systemd-user) INSTALL_USER_SERVICES=1 ;;
+    --tailnet) INSTALL_TAILNET=1 ;;
+    --no-systemd-user) : ;;
+    --preserve-config) PRESERVE_CONFIG=1 ;;
+    --relay-host) shift; RELAY_HOST="${1:-}" ;;
+    --control-host) shift; CONTROL_HOST="${1:-}" ;;
+    --tailscale-name) shift; TAILSCALE_NAME="${1:-}" ;;
     --no-start) START_USER_SERVICES=0 ;;
     --from-checkout) INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
     --help|-h) usage; exit 0 ;;
@@ -78,6 +97,47 @@ case ":$PATH:" in
      printf '  export PATH="%s:$PATH"\n' "$BIN_DIR" ;;
 esac
 log "Quick help: $BIN_DIR/mr --help"
+
+if [[ "$INSTALL_TAILNET" != "0" ]]; then
+  if [[ -z "$RELAY_HOST" ]]; then RELAY_HOST="0.0.0.0"; fi
+  if [[ -z "$CONTROL_HOST" ]]; then CONTROL_HOST="0.0.0.0"; fi
+  CONFIG_DIR="${MANAROUTER_CONFIG_DIR:-$HOME/.config/manarouter}"
+  CONFIG_FILE="$CONFIG_DIR/config.json"
+  if [[ "$PRESERVE_CONFIG" == "0" && -f "$CONFIG_FILE" ]]; then
+    python3 - "$CONFIG_FILE" "$RELAY_HOST" "$CONTROL_HOST" <<'PY'
+import json, os, sys
+path, relay_host, control_host = sys.argv[1], sys.argv[2], sys.argv[3]
+cfg = json.load(open(path))
+relay = cfg.setdefault('relay', {})
+control = cfg.setdefault('control', {})
+relay['host'] = relay_host
+control['host'] = control_host
+tmp = path + '.tmp'
+with open(tmp, 'w') as f:
+    json.dump(cfg, f, indent=2)
+    f.write('\n')
+os.replace(tmp, path)
+PY
+    log "Updated bind hosts in $CONFIG_FILE (relay.host=$RELAY_HOST; control.host=$CONTROL_HOST)"
+  elif [[ "$PRESERVE_CONFIG" != "0" ]]; then
+    log "Preserved existing config bind hosts (--preserve-config)."
+  else
+    log "No config exists yet; the defaults stay loopback. Create a client key, then rerun with --tailnet."
+  fi
+
+  command -v tailscale >/dev/null 2>&1 || die "tailscale is required with --tailnet. Install and run tailscale up first, then rerun installer.sh."
+  TS_NAME="${TAILSCALE_NAME:-$(hostname -s 2>/dev/null || hostname)}"
+  TS_DNS="$(tailscale status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("Self",{}).get("DNSName","").rstrip("."))' 2>/dev/null || true)"
+  if [[ -z "$TS_DNS" ]]; then TS_DNS="${TS_NAME}.nutria-ordinal.ts.net"; fi
+  TS_FQDN="$TS_DNS"
+
+  # Port forms that exist on current tailscaled: `--http=<port>` publishes an HTTP route on the
+  # tailnet DNS name; bare `--bg 443` publishes the relay over HTTPS at the apex.
+  tailscale serve --bg --http=20900 http://127.0.0.1:20900 >/dev/null 2>&1 || true
+  tailscale serve --bg --http=20901 http://127.0.0.1:20901 >/dev/null 2>&1 || true
+  tailscale serve --bg http://127.0.0.1:20900 >/dev/null 2>&1 || true
+  log "Tailscale Serve: https://$TS_FQDN/ -> http://127.0.0.1:20900; http://$TS_FQDN:20900/ -> http://127.0.0.1:20900; http://$TS_FQDN:20901/ -> http://127.0.0.1:20901"
+fi
 
 if [[ "$INSTALL_USER_SERVICES" == "1" ]]; then
   if [[ "$BIN_DIR" == *" "* || "$HOME" == *" "* ]]; then
@@ -144,6 +204,8 @@ EOF
   chmod 0644 "$UNIT_DIR/manarouter-conductor.service" "$UNIT_DIR/manarouter-relay.service"
   systemctl --user daemon-reload
   if [[ "$START_USER_SERVICES" == "1" ]]; then
+    # Stop any instance still running so the fresh bind cannot collide with a stale process.
+    systemctl --user stop manarouter-conductor.service manarouter-relay.service 2>/dev/null || true
     systemctl --user enable manarouter-conductor.service manarouter-relay.service
     systemctl --user restart manarouter-conductor.service manarouter-relay.service || systemctl --user start manarouter-conductor.service manarouter-relay.service
     log "Enabled and started Manarouter systemd user services (web panel + API relay)."

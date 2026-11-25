@@ -230,6 +230,20 @@ pub async fn run(cmd: ServeCmd, ctx: &Ctx) -> Result<(), CliError> {
         .map(|p| vec![(CONTROL_PORT_ENV, p.to_string())])
         .unwrap_or_default();
 
+    // Both ports are probed *before* anything is spawned, for the same reason the binaries are
+    // resolved before anything is spawned. A pre-existing listener — the systemd units the installer
+    // writes, or Tailscale Serve forwarding these very ports — would otherwise kill each spawned
+    // child with `Address already in use`, and the operator would read `relay exited with status 2`
+    // as a broken router instead of "one is already running". The probe names the command that
+    // owns the conflict and how to resolve it. A probe datagram is written to the bound listener
+    // (it is a health endpoint, not a request endpoint) and the socket is dropped immediately.
+    let cfg = ctx.load()?;
+    let (relay_port, control_port) = (
+        cmd.relay_port.unwrap_or(cfg.relay.port),
+        cmd.control_port.unwrap_or(cfg.control.port),
+    );
+    services_already_running(relay_port, control_port)?;
+
     if !ctx.json {
         say(format!(
             "relay      : {}  ({} — {})",
@@ -308,6 +322,54 @@ pub async fn run(cmd: ServeCmd, ctx: &Ctx) -> Result<(), CliError> {
             }
         }
     }
+}
+
+/// Whether anything is already accepting connections on `port` on the loopback addresses the
+/// services bind.
+///
+/// A **blocking** `std` connect with a short timeout, not an async one: an in-progress loopback
+/// connect completes on a later reactor tick, so a single inlined poll cannot distinguish "nothing"
+/// is listening" from "not ready yet", and the CLI deliberately carries no futures-util just for
+/// this. Called twice at most, before anything is spawned; the bounded timeout keeps a hole
+/// (e.g. a firewall accepting and dropping SYN) from hanging startup.
+fn a_service_is_listening_on(port: u16) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+    [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+    ]
+    .iter()
+    .any(|addr| TcpStream::connect_timeout(addr, PROBE_TIMEOUT).is_ok())
+}
+
+/// Refuse to double-start the services when their ports already answer.
+///
+/// The failure this replaces was the worst kind: *after* the spawn, so the operator saw a child's
+/// `Address already in use` panic and an unrelated exit code, with nothing naming the actual cause.
+/// Probing first turns that into a message that says what is running and what to do about it.
+fn services_already_running(relay_port: u16, control_port: u16) -> Result<(), CliError> {
+    let relay_busy = a_service_is_listening_on(relay_port);
+    let control_busy = a_service_is_listening_on(control_port);
+    if !relay_busy && !control_busy {
+        return Ok(());
+    }
+    let which = match (relay_busy, control_busy) {
+        (true, true) => format!(
+            "both the relay port ({relay_port}) and the control port ({control_port}) are already answering"
+        ),
+        (true, false) => format!("the relay port ({relay_port}) is already answering"),
+        (false, true) => format!("the control port ({control_port}) is already answering"),
+        (false, false) => unreachable!("checked above"),
+    };
+    Err(CliError::failure(format!(
+        "{which}. Manarouter is already running. `mr serve` is the foreground form and must not \
+         share the machine's ports with the persistent installation; use \
+         `systemctl --user stop manarouter-relay manarouter-conductor` first if a foreground \
+         session is really what you want, or check the panel at http://127.0.0.1:{control_port}."
+    )))
 }
 
 fn port_label(port: Option<u16>, setting: &str) -> String {
@@ -397,5 +459,24 @@ mod tests {
     fn the_port_label_says_where_the_value_came_from() {
         assert_eq!(port_label(Some(20900), "relay.port"), "port 20900");
         assert_eq!(port_label(None, "relay.port"), "relay.port from config");
+    }
+
+    #[test]
+    fn a_port_that_accepts_a_connection_counts_as_listening() {
+        // Bind a real loopback listener; the probe must find it. This is the exact situation the
+        // pre-flight check exists for: the installer's systemd units already own the ports.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        assert!(a_service_is_listening_on(port));
+    }
+
+    #[test]
+    fn a_port_with_no_listener_is_not_listening() {
+        // Bind, note the OS-assigned port, and deliberately drop the listener before probing: the
+        // socket is released, so nothing is answering there any more.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        assert!(!a_service_is_listening_on(port));
     }
 }
