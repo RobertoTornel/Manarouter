@@ -674,9 +674,11 @@ impl RelayState {
     ///
     /// Every section here is one an operator expects a reload to pick up. Client keys live in the
     /// same file as the routing table, so refreshing only the table would leave a revoked key
-    /// working until restart. Cooldown lengths are policy rather than routing state and so are not
-    /// part of the snapshot — but leaving them behind would make `quota` the one section of
-    /// config.json that silently needs a restart.
+    /// working until restart. Cooldown lengths, retry policy and the debug-log flag are policy
+    /// rather than routing state and so are not part of the snapshot — but leaving any of them
+    /// behind would make that section of config.json silently need a restart (the debug flag was
+    /// exactly that: flipped in the panel, no log lines, and the only advised remedy was
+    /// restarting the service).
     fn install_reloaded(&self, config: &Config, snapshot: RoutingSnapshot) {
         self.keys.store(Arc::new(key_ring(config)));
         self.keys_declared.store(
@@ -685,6 +687,10 @@ impl RelayState {
         );
         self.quota_config
             .store(std::sync::Arc::new(config.quota.clone()));
+        self.rate_limit_retry
+            .store(std::sync::Arc::new(config.rate_limit_retry.clone()));
+        self.debug_log_messages
+            .store(std::sync::Arc::new(config.debug_log_messages));
         self.install(snapshot);
     }
 
@@ -896,6 +902,26 @@ mod tests {
         let after = s.quota_config();
         assert_eq!(after.default_cooldown_secs, 7);
         assert_eq!(after.auth_failure_cooldown_secs, 11);
+    }
+
+    #[test]
+    fn a_reload_replaces_the_retry_policy_and_the_debug_log_flag() {
+        // The regression this guards is the one suffered in practice: `debugLogMessages` was
+        // flipped, the journal stayed silent, and the only remedy anyone could name was
+        // restarting the service — despite both fields being documented as hot. A reload now
+        // installs them like every other policy flag.
+        let s = state_with(Vec::new());
+        assert!(!s.debug_log_messages());
+        let baseline = s.rate_limit_retry_config().clone();
+
+        let mut config = Config::default();
+        config.debug_log_messages = true;
+        config.rate_limit_retry.max_wait_ms = baseline.max_wait_ms + 3_000;
+        s.install_reloaded(&config, RoutingSnapshot::default());
+
+        assert!(s.debug_log_messages());
+        let after = s.rate_limit_retry_config();
+        assert_eq!(after.max_wait_ms, baseline.max_wait_ms + 3_000);
     }
 
     #[test]

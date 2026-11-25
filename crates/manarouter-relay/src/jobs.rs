@@ -214,7 +214,7 @@ impl JobLane {
     }
 
     /// Accept a job: persist it, launch the driver, and return the view.
-    pub async fn submit(self: &Arc<Self>, spec: JobSpec) -> Result<Value, Refusal> {
+    pub(crate) async fn submit(self: &Arc<Self>, spec: JobSpec) -> Result<Value, Refusal> {
         validate_submission(&spec)?;
         let id = mr_core::ids::new_id();
         let rec = JobRecord {
@@ -239,13 +239,13 @@ impl JobLane {
     }
 
     /// The view of one job.
-    pub fn view(&self, id: &str) -> Result<Value, Refusal> {
+    pub(crate) fn view(&self, id: &str) -> Result<Value, Refusal> {
         Ok(self.load(id)?.view())
     }
 
     /// Cancel a queued or running job. The local state is authoritative; a backend terminate is
     /// best effort so a stuck remote does not leave the lane lying about the job's state.
-    pub async fn cancel(&self, id: &str) -> Result<Value, Refusal> {
+    pub(crate) async fn cancel(&self, id: &str) -> Result<Value, Refusal> {
         let mut rec = self.load(id)?;
         match rec.status {
             JobStatus::Queued | JobStatus::Running => {}
@@ -333,7 +333,11 @@ impl JobLane {
     }
 
     /// Read one artifact file. Names must be plain file names; traversal is refused.
-    pub fn artifact_bytes(&self, id: &str, name: &str) -> Result<(Vec<u8>, &'static str), Refusal> {
+    pub(crate) fn artifact_bytes(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<(Vec<u8>, &'static str), Refusal> {
         if name.is_empty()
             || name.chars().any(|c| c == '/' || c == '\\')
             || name == "."
