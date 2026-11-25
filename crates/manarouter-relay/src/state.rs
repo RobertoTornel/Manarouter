@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use mr_core::config::Config;
+use mr_core::dialect::InputModality;
 use mr_core::ids::ComboId;
 use mr_core::snapshot::{RoutingSnapshot, StepPlan};
 use sha2::{Digest, Sha256};
@@ -390,6 +391,47 @@ impl KeyEntry {
     }
 }
 
+/// Modalities that demonstrably failed on a model, learned at runtime from upstream refusals.
+///
+/// A modality starts *on* for every model (the snapshot compiles undeclared models to all-on,
+/// because most providers never report modalities at all). When the upstream refuses a request
+/// carrying one — a 400-class answer to bytes that included an image — the modality is failed
+/// for this model: later requests treat it exactly like an operator restriction (skip, fall back,
+/// or fail cleanly) instead of re-asking a question already answered. Keyed by provider id and
+/// upstream model id, because a combo step's identity is the pair the upstream saw.
+#[derive(Debug, Default)]
+pub struct ModalityFailures {
+    failed: Mutex<HashMap<(String, String), u32>>,
+}
+
+impl ModalityFailures {
+    /// Record `modality` as failed for this provider/model.
+    pub fn learn(&self, provider: &str, model: &str, modality: InputModality) {
+        let bit = 1u32 << modality.as_u8();
+        *self
+            .failed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry((provider.to_owned(), model.to_owned()))
+            .or_default() |= bit;
+    }
+
+    /// Whether this provider/model is known to have failed `modality`.
+    pub fn failed(&self, provider: &str, model: &str, modality: InputModality) -> bool {
+        self.mask(provider, model) & (1 << modality.as_u8()) != 0
+    }
+
+    /// The learned-failure bitmask for this provider/model.
+    pub fn mask(&self, provider: &str, model: &str) -> u32 {
+        self.failed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&(provider.to_owned(), model.to_owned()))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
 /// Everything a request needs, loaded once.
 pub struct RelayState {
     /// The routing table and counters, hot-swappable.
@@ -430,11 +472,35 @@ pub struct RelayState {
     ///
     /// Swapped whole on reload so a hand edit applies without a restart.
     debug_log_messages: ArcSwap<bool>,
+    /// Modalities that demonstrably failed on a model, learned from upstream rejections.
+    ///
+    /// Runtime evidence, not configuration: every modality starts on, and the first upstream
+    /// refusal of a request carrying one marks it failed for that model until the relay
+    /// restarts. Kept here rather than in the compiled snapshot because it is per-process and
+    /// changes without a reload.
+    modality_failures: ModalityFailures,
+    /// Startup config error, when the router started degraded instead of exiting.
+    ///
+    /// `None` is healthy. `Some(message)` means the process is serving the error instead of
+    /// routing: every route answers 503 with that message until the config is fixed and
+    /// the process restarts. Kept in an `ArcSwap` so a future hot-fix path can clear it
+    /// without restarting.
+    startup_error: ArcSwap<Option<String>>,
 }
 
 impl RelayState {
     /// Build the state from a configuration and its compiled snapshot.
     pub fn new(config: &Config, snapshot: RoutingSnapshot, upstream: Upstream) -> Self {
+        Self::with_startup_error(config, snapshot, upstream, None)
+    }
+
+    /// Build the state, optionally in degraded mode with a startup error message.
+    ///
+    /// Degraded mode is how the relay survives a bad configuration: instead of exiting,
+    /// it starts, binds its listener, and answers every request with the startup error
+    /// so the operator can see what to fix. The message is the human-readable reason the
+    /// configuration was rejected.
+    pub fn with_startup_error(config: &Config, snapshot: RoutingSnapshot, upstream: Upstream, startup_error: Option<String>) -> Self {
         let keys = key_ring(config);
         Self {
             table: ArcSwap::from_pointee(RouteTable::new(snapshot)),
@@ -446,7 +512,17 @@ impl RelayState {
             quota_config: ArcSwap::from_pointee(config.quota.clone()),
             rate_limit_retry: ArcSwap::from_pointee(config.rate_limit_retry.clone()),
             debug_log_messages: ArcSwap::from_pointee(config.debug_log_messages),
+            modality_failures: ModalityFailures::default(),
+            startup_error: ArcSwap::from_pointee(startup_error),
         }
+    }
+
+    /// The startup error, if the relay started degraded (see `with_startup_error`).
+    ///
+    /// `None` means healthy routing. `Some(message)` means every request must answer
+    /// 503 with that message until the process restarts with a fixed configuration.
+    pub fn startup_error(&self) -> Option<String> {
+        (*self.startup_error.load_full()).clone()
     }
 
     /// The configured quota cooldown settings.
@@ -467,6 +543,21 @@ impl RelayState {
     /// Whether debug logging of admitted request payloads is enabled (`debugLogMessages`).
     pub fn debug_log_messages(&self) -> bool {
         *self.debug_log_messages.load_full()
+    }
+
+    /// Record that `modality` demonstrably failed on this provider/model.
+    pub fn learn_modality_failure(&self, provider: &str, model: &str, modality: InputModality) {
+        self.modality_failures.learn(provider, model, modality);
+    }
+
+    /// Whether this provider/model is known to have failed `modality` upstream.
+    pub fn modality_failed(&self, provider: &str, model: &str, modality: InputModality) -> bool {
+        self.modality_failures.failed(provider, model, modality)
+    }
+
+    /// The learned-failure bitmask for this provider/model, over [`InputModality`]'s discriminant.
+    pub fn learned_modality_mask(&self, provider: &str, model: &str) -> u32 {
+        self.modality_failures.mask(provider, model)
     }
 
     /// Load the snapshot and configuration from disk.
@@ -778,6 +869,8 @@ mod tests {
                 mr_core::config::RateLimitRetryConfig::default(),
             ),
             debug_log_messages: ArcSwap::from_pointee(false),
+            modality_failures: ModalityFailures::default(),
+            startup_error: ArcSwap::from_pointee(None),
         }
     }
 
@@ -947,6 +1040,34 @@ mod tests {
             "another model's first request is still a first request"
         );
         assert_eq!(table.advance_account_rr(first), 1);
+    }
+
+    #[test]
+    fn a_learned_modality_failure_is_scoped_to_the_model_that_failed_it() {
+        let failures = ModalityFailures::default();
+        assert!(!failures.failed("p1", "m1", InputModality::Image));
+
+        failures.learn("p1", "m1", InputModality::Image);
+
+        assert!(failures.failed("p1", "m1", InputModality::Image));
+        assert!(!failures.failed("p1", "m1", InputModality::Audio));
+        assert!(!failures.failed("p1", "m2", InputModality::Image));
+        assert!(!failures.failed("p2", "m1", InputModality::Image));
+    }
+
+    #[test]
+    fn learned_failures_accumulate_as_a_mask() {
+        let failures = ModalityFailures::default();
+        failures.learn("p1", "m1", InputModality::Image);
+        failures.learn("p1", "m1", InputModality::Video);
+        failures.learn("p1", "m1", InputModality::Image);
+        let mask = failures.mask("p1", "m1");
+        assert_eq!(
+            mask,
+            (1 << InputModality::Image.as_u8()) | (1 << InputModality::Video.as_u8()),
+            "re-learning the same modality is idempotent and others accumulate"
+        );
+        assert_eq!(failures.mask("p1", "unknown"), 0);
     }
 
     #[test]

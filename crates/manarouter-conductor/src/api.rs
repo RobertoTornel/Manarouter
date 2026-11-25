@@ -1154,6 +1154,13 @@ async fn prepare_config(
 // ---------------------------------------------------------------------------
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
+    if let Some(error) = state.startup_error() {
+        return Json(json!({
+            "status": "degraded",
+            "config_error": error,
+            "hint": "This panel started with a configuration error instead of exiting, so you can see what to fix. Edit config.json, then restart the control plane (POST /api/restart or restart the service).",
+        }));
+    }
     let config = state.current_config().await;
     let snapshot = state.snapshot.current();
     let accounts: usize = config.providers.iter().map(|p| p.accounts.len()).sum();
@@ -1172,6 +1179,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
             "accounts": accounts,
         },
         "password_set": config.control.password_hash.is_some(),
+        "status": "ok",
     }))
 }
 

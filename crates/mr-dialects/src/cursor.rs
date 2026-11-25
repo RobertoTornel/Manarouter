@@ -22,14 +22,26 @@
 //! * Sockets, TLS, HTTP/2 and the credential — **not** here. `manarouter-relay::cursor_transport`
 //!   owns the exchange behind a trait, and `mr-core` owns the token.
 //!
+//! # Tool calling
+//!
+//! Cursor's agent loop owns tool execution, so its tool list travels in the *agent* frame, not in a
+//! Chat-Completions `tools` array: `AgentRunRequest.mcp_tools` (field 4) declares the tools and the
+//! `request_context` exec message asks the client to restate them (`RequestContext.tools`, field
+//! 7). This port fills both from the client's `tools`, and surfaces the calls the server makes as
+//! ordinary OpenAI `tool_calls` deltas finished with `finish_reason: "tool_calls"`. The next turn
+//! carries the `tool` role message back, which `flatten` renders for the agent loop to continue.
+//!
+//! That split is why the `mcp_args` exec request (field 11) is *declined* rather than executed: the
+//! caller owns tool execution on this route, and the server's request is answered with `McpResult`'s
+//! own `tool_not_found` arm (field 5), echoed with the requested name. Running the tool here as well
+//! would execute it twice and feed the agent a result the caller never produced. Every other exec
+//! obligation a text-only client has is answered; a variant this port has no schema for still
+//! surfaces as [`CursorError::UnanswerableExec`] with its field number, never as a silent stall.
+//!
 //! # What this port deliberately does not carry
 //!
 //! The verified schema has no place for these, and inventing one would be worse than refusing:
 //!
-//! * **Tool calling.** `mcp_tools` is sent present-but-empty, exactly as the reference minimal port
-//!   does. A client request carrying `tools` is refused with an actionable error instead of being
-//!   silently run without them: the model would answer as if the tools did not exist, and the
-//!   caller would never learn why.
 //! * **Images and other non-text content parts.** `SelectedContext.selected_images` exists but its
 //!   shape is not in the verified subset, so a multimodal request is refused rather than flattened
 //!   into a prompt that drops the picture.
@@ -565,6 +577,21 @@ pub mod pb {
 // Request assembly
 // ---------------------------------------------------------------------------------------------
 
+/// One tool the client declared, in the shape the Cursor agent frame carries.
+///
+/// Cursor's own `McpToolDefinition` has both a structured schema and a JSON string; this port fills
+/// the string (field 6) because the client supplies one and leaves `provider_identifier`/`tool_name`
+/// empty — those name a server the Cursor CLI has already dialled, which a proxy has not.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToolDef {
+    /// The function name.
+    pub name: String,
+    /// The function description, when the client sent one.
+    pub description: String,
+    /// The JSON-schema text exactly as the client sent it.
+    pub schema: String,
+}
+
 /// A run request ready to be framed onto the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedRun {
@@ -576,6 +603,8 @@ pub struct PreparedRun {
     pub message_id: String,
     /// The flattened prompt actually sent.
     pub text: String,
+    /// The tools the request declared, in the form the mid-turn `request_context` ask expects.
+    pub tools: Vec<ToolDef>,
     /// The framed client message (Connect header included).
     ///
     /// The shape the request stream of a bidi call would have carried. Kept because it documents the
@@ -595,6 +624,8 @@ pub struct PreparedRun {
 struct Conversation {
     system: Option<String>,
     text: String,
+    /// The tools the request declared, already reduced to their wire form.
+    tools: Vec<ToolDef>,
 }
 
 /// Build the run frame from an OpenAI Chat Completions body.
@@ -628,6 +659,7 @@ pub fn prepare_run(
         conversation_id,
         message_id: message_id.to_owned(),
         text: conversation.text,
+        tools: conversation.tools,
         frame: encode_frame(&payload),
         payload,
     })
@@ -642,25 +674,261 @@ fn wire_model(model: &str) -> String {
     }
 }
 
+/// Encode one `McpToolDefinition`.
+///
+/// Cursor's schema has both a structured schema and a JSON string; this port fills the string
+/// (field 6) because the client supplies one, and leaves `provider_identifier`/`tool_name` empty
+/// — those name an MCP server the Cursor CLI has already dialled, which a proxy has not.
+fn tool_definition(tool: &ToolDef) -> Vec<u8> {
+    let mut out = Vec::new();
+    pb::put_str(&mut out, 1, &tool.name);
+    if !tool.description.is_empty() {
+        pb::put_str(&mut out, 2, &tool.description);
+    }
+    pb::put_str(&mut out, 6, &tool.schema);
+    out
+}
+
+/// Encode the `McpTools` wrapper of `AgentRunRequest.mcp_tools` (field 4): repeated definitions
+/// in field 1.
+fn mcp_tools(tools: &[ToolDef]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for tool in tools {
+        pb::put_bytes(&mut out, 1, &tool_definition(tool));
+    }
+    out
+}
+
 /// Why a request could not be flattened.
 enum FlattenError {
-    Unsupported(String),
     Malformed(String),
 }
 
-/// Both refusals reach the operator as a message.
+/// Decode a `google.protobuf.Value` into JSON.
+///
+/// `McpArgs.args` is a `map<string, google.protobuf.Value>`, so an argument value can be any JSON
+/// shape and arrives as the protobuf well-known type rather than as text. The oneof is read by field
+/// number; an unset kind (a present-but-empty `Value`) is `null`, which is what the well-known type
+/// means by it.
+fn proto_value(buf: &[u8]) -> Value {
+    let mut reader = pb::Reader::new(buf);
+    while let Ok(Some((field, value))) = reader.next_field() {
+        match (field, value) {
+            // NullValue. The enum is all zeroes, so the varint itself carries nothing to read.
+            (1, _) => return Value::Null,
+            // number_value is a `double`, which is wire type 1.
+            (2, pb::Value::Fixed64(raw)) => {
+                let Ok(bytes) = <[u8; 8]>::try_from(raw) else {
+                    continue;
+                };
+                return serde_json::Number::from_f64(f64::from_le_bytes(bytes))
+                    .map_or(Value::Null, Value::Number);
+            }
+            (3, pb::Value::Bytes(bytes)) => {
+                return Value::String(String::from_utf8_lossy(bytes).into_owned())
+            }
+            (4, pb::Value::Varint(value)) => return Value::Bool(value != 0),
+            (5, pb::Value::Bytes(bytes)) => return proto_struct(bytes),
+            (6, pb::Value::Bytes(bytes)) => return proto_list_value(bytes),
+            _ => {}
+        }
+    }
+    Value::Null
+}
+
+/// Decode a `google.protobuf.Struct` into a JSON object.
+///
+/// `Struct.fields` is a map, so it is a repeated entry message on the wire: field 1 is the key and
+/// field 2 is the value. A later duplicate key wins, which is the last-writer rule protobuf map
+/// decoding uses.
+fn proto_struct(buf: &[u8]) -> Value {
+    let mut object = serde_json::Map::new();
+    let mut reader = pb::Reader::new(buf);
+    while let Ok(Some((field, value))) = reader.next_field() {
+        if field != 1 {
+            continue;
+        }
+        let Some(entry) = value.bytes() else {
+            continue;
+        };
+        let mut key = String::new();
+        let mut item = Value::Null;
+        let mut entry_reader = pb::Reader::new(entry);
+        while let Ok(Some((field, value))) = entry_reader.next_field() {
+            match field {
+                1 => {
+                    if let Some(text) = value.str() {
+                        key = text.to_owned();
+                    }
+                }
+                2 => {
+                    if let Some(bytes) = value.bytes() {
+                        item = proto_value(bytes);
+                    }
+                }
+                _ => {}
+            }
+        }
+        object.insert(key, item);
+    }
+    Value::Object(object)
+}
+
+/// Decode a `google.protobuf.ListValue` into a JSON array.
+fn proto_list_value(buf: &[u8]) -> Value {
+    let mut items = Vec::new();
+    let mut reader = pb::Reader::new(buf);
+    while let Ok(Some((field, value))) = reader.next_field() {
+        if field != 1 {
+            continue;
+        }
+        if let Some(bytes) = value.bytes() {
+            items.push(proto_value(bytes));
+        }
+    }
+    Value::Array(items)
+}
+
+/// The argument object of an MCP tool call, as the JSON text OpenAI tool calls carry.
+///
+/// `McpArgs.args` is a `map<string, google.protobuf.Value>`, so it arrives as repeated entry
+/// messages — field 1 the key, field 2 the encoded `Value` — rather than as JSON text. Reading it
+/// as text would leave mangled bytes in `arguments`, which the client would then fail to parse;
+/// decoding the well-known type and re-serialising is what keeps the arguments usable.
+fn mcp_arguments(entry: &[u8]) -> String {
+    let mut map = serde_json::Map::new();
+    let mut key: Option<String> = None;
+    let mut reader = pb::Reader::new(entry);
+    while let Ok(Some((field, value))) = reader.next_field() {
+        match field {
+            1 => key = value.str().map(str::to_owned),
+            2 => {
+                if let (Some(key), Some(bytes)) = (key.take(), value.bytes()) {
+                    map.insert(key, proto_value(bytes));
+                }
+            }
+            _ => {}
+        }
+    }
+    Value::Object(map).to_string()
+}
+
+/// The name, id and arguments of an MCP tool call, when the tool call carries one.
+///
+/// A `ToolCall` names its arm by field number. Only the MCP arm (field 15) is one this transport
+/// can render faithfully: the others — shell, edit, read, and so on — are Cursor's own agent tools,
+/// whose argument messages this port has no schema for, and inventing arguments for a tool the
+/// client never declared would be worse than staying quiet about it.
+fn mcp_call(tool_call: &[u8]) -> Option<(String, String, String)> {
+    let mut reader = pb::Reader::new(tool_call);
+    while let Ok(Some((field, value))) = reader.next_field() {
+        if field != 15 {
+            continue;
+        }
+        let pb::Value::Bytes(mcp_tool_call) = value else {
+            continue;
+        };
+        // McpToolCall { 1: args (McpArgs) }
+        let mut name = String::new();
+        let mut arguments = None;
+        let mut id = String::new();
+        let mut inner = pb::Reader::new(mcp_tool_call);
+        while let Ok(Some((field, value))) = inner.next_field() {
+            let pb::Value::Bytes(bytes) = value else {
+                continue;
+            };
+            if field != 1 {
+                continue;
+            }
+            // McpArgs { 1: name, 2: args (map<string, google.protobuf.Value>),
+            // 3: tool_call_id }
+            let mut args = pb::Reader::new(bytes);
+            while let Ok(Some((field, value))) = args.next_field() {
+                match field {
+                    1 => {
+                        if let Some(text) = value.str() {
+                            name = text.to_owned();
+                        }
+                    }
+                    2 => {
+                        if let Some(entry) = value.bytes() {
+                            arguments = Some(mcp_arguments(entry));
+                        }
+                    }
+                    3 => {
+                        if let Some(text) = value.str() {
+                            id = text.to_owned();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if name.is_empty() {
+            return None;
+        }
+        let arguments = arguments.unwrap_or_else(|| "{}".to_owned());
+        return Some((name, id, arguments));
+    }
+    None
+}
+
+/// The declared tools, in the order the client sent them.
+///
+/// One `ToolDef` per OpenAI `{"type":"function","function":{...}}` entry. Anything else — a
+/// non-function tool, an entry with no usable name, a duplicate of a name already taken — is
+/// skipped rather than refused: a request that also carries a tool this port cannot describe still
+/// has a prompt to run, and refusing the whole turn over the shape of one tool would be worse than
+/// running it without that tool.
+fn parse_tools(value: &Value) -> Vec<ToolDef> {
+    let Some(entries) = value.get("tools").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut tools = Vec::new();
+    for entry in entries {
+        if entry.get("type").and_then(Value::as_str) != Some("function") {
+            continue;
+        }
+        let Some(function) = entry.get("function") else {
+            continue;
+        };
+        let Some(name) = function.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if name.is_empty() || !seen.insert(name) {
+            continue;
+        }
+        let description = function
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let schema = match function.get("parameters") {
+            Some(Value::String(schema)) => schema.clone(),
+            Some(parameters) => parameters.to_string(),
+            None => "{}".to_owned(),
+        };
+        tools.push(ToolDef {
+            name: name.to_owned(),
+            description,
+            schema,
+        });
+    }
+    tools
+}
+
+/// The refusal reaches the operator as a message.
 ///
 /// `TranslateError::Unsupported` carries only a dialect pairing, which would leave a caller holding
-/// "unsupported" and no idea what to remove; the detail is what makes the refusal actionable, and
+/// "unsupported" and no idea what is wrong; the detail is what makes the refusal actionable, and
 /// `MalformedRequest` is the variant that preserves it.
 fn flatten_error(e: FlattenError) -> TranslateError {
     match e {
-        FlattenError::Unsupported(detail) | FlattenError::Malformed(detail) => {
-            TranslateError::MalformedRequest {
-                dialect: "openai",
-                detail,
-            }
-        }
+        FlattenError::Malformed(detail) => TranslateError::MalformedRequest {
+            dialect: "openai",
+            detail,
+        },
     }
 }
 
@@ -670,15 +938,7 @@ fn flatten(value: &Value) -> Result<Conversation, FlattenError> {
         .and_then(Value::as_array)
         .ok_or_else(|| FlattenError::Malformed("`messages` must be an array".to_owned()))?;
 
-    if let Some(tools) = value.get("tools").and_then(Value::as_array) {
-        if !tools.is_empty() {
-            return Err(FlattenError::Unsupported(
-                "the Cursor transport does not implement tool calling yet; remove `tools` from the \
-                 request or route this model to a provider that does"
-                    .to_owned(),
-            ));
-        }
-    }
+    let tools = parse_tools(value);
 
     let mut system: Vec<String> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
@@ -691,9 +951,6 @@ fn flatten(value: &Value) -> Result<Conversation, FlattenError> {
             .get("role")
             .and_then(Value::as_str)
             .ok_or_else(|| FlattenError::Malformed("every message needs a `role`".to_owned()))?;
-        if !matches!(role, "system" | "developer") {
-            turns += 1;
-        }
         match role {
             "system" | "developer" => {
                 let text = content_text(message)?;
@@ -702,12 +959,14 @@ fn flatten(value: &Value) -> Result<Conversation, FlattenError> {
                 }
             }
             "user" => {
+                turns += 1;
                 user_messages += 1;
                 let text = content_text(message)?;
                 user_texts.push(text.clone());
                 lines.push(format!("User: {text}"));
             }
             "assistant" => {
+                turns += 1;
                 let text = content_text(message)?;
                 if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
@@ -719,6 +978,7 @@ fn flatten(value: &Value) -> Result<Conversation, FlattenError> {
                 }
             }
             "tool" => {
+                turns += 1;
                 let id = message
                     .get("tool_call_id")
                     .and_then(Value::as_str)
@@ -726,6 +986,7 @@ fn flatten(value: &Value) -> Result<Conversation, FlattenError> {
                 lines.push(format!("Tool result ({id}): {}", content_text(message)?));
             }
             "function" => {
+                turns += 1;
                 let name = message
                     .get("name")
                     .and_then(Value::as_str)
@@ -769,7 +1030,11 @@ fn flatten(value: &Value) -> Result<Conversation, FlattenError> {
         Some(system) => format!("{system}\n\n{text}"),
         None => text,
     };
-    Ok(Conversation { system, text })
+    Ok(Conversation {
+        system,
+        text,
+        tools,
+    })
 }
 
 fn format_tool_call(call: &Value) -> String {
@@ -805,7 +1070,7 @@ fn content_text(message: &Value) -> Result<String, FlattenError> {
                         }
                     }
                     other => {
-                        return Err(FlattenError::Unsupported(format!(
+                        return Err(FlattenError::Malformed(format!(
                             "the Cursor transport is text-only and cannot carry a `{other}` content \
                              part; remove it or route this model to a multimodal provider"
                         )));
@@ -933,9 +1198,10 @@ fn run_request(
     pb::put_str(&mut details, 4, model);
     pb::put_bytes(&mut out, 3, &details);
 
-    // 4: mcp_tools — present and empty. Omitting the message entirely is not the same thing: the
-    // server reads "no tool list was sent" as a client that did not implement tools.
-    pb::put_bytes(&mut out, 4, &[]);
+    // 4: mcp_tools — the client's declared tools, wrapped in `McpTools`. A present-but-empty
+    // wrapper is how the reference client says "no tools"; omitting the message entirely reads as
+    // "this client does not implement tools".
+    pb::put_bytes(&mut out, 4, &mcp_tools(&conversation.tools));
 
     // 5: conversation_id
     pb::put_str(&mut out, 5, conversation_id);
@@ -1254,6 +1520,16 @@ pub struct StreamState {
     answered_queries: HashSet<u64>,
     last_text_at_ms: Option<u64>,
     tool_activity: bool,
+    /// The name of each MCP tool call, keyed by the id the client will answer on.
+    tool_names: HashMap<String, String>,
+    /// Maps a Cursor call id to the `index` an OpenAI client needs on each `tool_calls` delta.
+    tool_index: HashMap<String, u64>,
+    /// The next index to hand out.
+    next_tool_index: u64,
+    /// The call ids whose name has already travelled, so later fragments stay arguments-only.
+    claimed_tool_calls: HashSet<String>,
+    /// The tools the client declared, restated on a `request_context` ask.
+    tools: Vec<ToolDef>,
     composer: bool,
 }
 
@@ -1277,8 +1553,22 @@ impl StreamState {
             answered_queries: HashSet::new(),
             last_text_at_ms: None,
             tool_activity: false,
+            tool_names: HashMap::new(),
+            tool_index: HashMap::new(),
+            next_tool_index: 0,
+            claimed_tool_calls: HashSet::new(),
+            tools: Vec::new(),
             composer,
         }
+    }
+
+    /// Attach the tools the client declared.
+    ///
+    /// The turn's run request already carried them; this is what lets the mid-turn
+    /// `request_context` ask be answered with the same list.
+    pub fn with_tools(mut self, tools: Vec<ToolDef>) -> Self {
+        self.tools = tools;
+        self
     }
 
     /// Whether any answer text has been rendered yet.
@@ -1491,16 +1781,33 @@ impl StreamState {
                 // 13: heartbeat — ignored, but its presence is what makes a wall-clock timeout the
                 // right choice instead of an idle one.
                 (13, _) => {}
+                // 2: tool_call_started — the model has committed to a call. The id is allocated
+                // and the name remembered; the arguments follow on later deltas.
+                (2, pb::Value::Bytes(update)) => self.on_tool_call(update, false, effects)?,
+                // 3: tool_call_completed — the call is complete. This is where a call whose
+                // arguments never arrived as deltas is surfaced whole, so that a client that sent
+                // `tools` is not left with a stop reason and no call to answer.
+                (3, pb::Value::Bytes(update)) => self.on_tool_call(update, true, effects)?,
+                // 7: partial_tool_call — the whole call so far plus the newest argument fragment.
+                // This is the only arm that carries `args_text_delta`, so it is where MCP arguments
+                // are actually surfaced.
+                (7, pb::Value::Bytes(update)) => self.on_partial_tool_call(update, effects)?,
+                // 15: tool_call_delta — a delta for one of Cursor's own agent tools. `ToolCallDelta`
+                // has arms only for shell, task, edit and replace_env: the arguments live in
+                // messages this port has no schema for. Nothing is emitted, and the tool-call
+                // finish is not claimed, because no OpenAI tool call could be named faithfully.
+                (15, _) => {}
                 // 14: turn_ended — the authoritative terminal signal, with usage.
                 (14, pb::Value::Bytes(ended)) => {
                     self.usage = Some(parse_turn_usage(ended)?);
-                    effects.sse.extend(self.finish("stop"));
+                    let reason = self.stop_reason();
+                    effects.sse.extend(self.finish(reason));
                     effects.ended = true;
                     self.ended = true;
                     self.end_reason = Some(EndReason::TurnEnded);
                 }
-                // Unknown interaction fields (partial tool calls and future additions) are ignored:
-                // the turn continues, and the authoritative end will still arrive.
+                // Unknown interaction fields (future additions) are ignored: the turn continues,
+                // and the authoritative end will still arrive.
                 _ => {}
             }
         }
@@ -1511,6 +1818,7 @@ impl StreamState {
         let mut id = 0u64;
         let mut exec_id = String::new();
         let mut request_context: Option<&[u8]> = None;
+        let mut mcp_args: Option<&[u8]> = None;
         let mut mcp_state: Option<&[u8]> = None;
         let mut unknown: Option<u32> = None;
 
@@ -1522,10 +1830,12 @@ impl StreamState {
                     exec_id = std::str::from_utf8(v).unwrap_or_default().to_owned();
                 }
                 (10, pb::Value::Bytes(v)) => request_context = Some(v),
+                (11, pb::Value::Bytes(v)) => mcp_args = Some(v),
                 (36, pb::Value::Bytes(v)) => mcp_state = Some(v),
-                // Any other variant is a tool execution request. A text-only transport has no
-                // result to give it, and silence stalls the turn: report it by field number so the
-                // operator sees exactly which request could not be answered.
+                // Any other variant is a tool execution request this port has no schema for.
+                // Silence stalls the turn and inventing an answer would be worse than refusing:
+                // report it by field number so the operator sees exactly which request could not
+                // be answered.
                 (other, _) if other != 1 && other != 15 => unknown = Some(other),
                 _ => {}
             }
@@ -1538,15 +1848,60 @@ impl StreamState {
         if request_context.is_some() {
             let key = format!("{id}:{exec_id}:10");
             if self.answered_exec.insert(key) {
-                // RequestContextResult{success: {request_context: {}}} — an empty tool list, which
-                // is the correct answer for a transport that offers no tools.
-                let success = vec![0x0a, 0x00];
+                // RequestContextResult{success: {request_context: {tools: [...]}}}. The server asks
+                // the client to restate the tools the run request declared, and treats the answer as
+                // its own source: an empty one runs the turn as if the client had no tools.
+                // `RequestContext.tools` (field 7) is a repeated *unwrapped* `McpToolDefinition`,
+                // unlike the wrapper in `AgentRunRequest.mcp_tools`.
+                let mut context = Vec::new();
+                for tool in &self.tools {
+                    pb::put_bytes(&mut context, 7, &tool_definition(tool));
+                }
+                let mut success = Vec::new();
+                pb::put_bytes(&mut success, 1, &context);
                 let mut result = Vec::new();
                 pb::put_bytes(&mut result, 1, &success);
                 let mut exec = Vec::new();
                 pb::put_uint(&mut exec, 1, id);
                 pb::put_str(&mut exec, 15, &exec_id);
                 pb::put_bytes(&mut exec, 10, &result);
+                effects.outbound.push(client_message(2, &exec));
+            }
+        }
+
+        if let Some(args) = mcp_args {
+            let key = format!("{id}:{exec_id}:11");
+            if self.answered_exec.insert(key) {
+                // The server's agent loop asked this transport to *execute* a tool. It cannot,
+                // and refusing is the honest answer rather than pretending a result: the tools
+                // declared on the run request came from the calling client, the calls the server
+                // makes are surfaced to that client as ordinary OpenAI `tool_calls`, and the
+                // caller's real result comes back on the next turn as a `tool` role message that
+                // `flatten` renders into the agent's prompt. Executing here as well would run the
+                // caller's tool twice and hand the account a result the caller never produced.
+                //
+                // `ExecClientMessage.mcp_result` (field 11) carries `McpResult`, whose
+                // `tool_not_found` arm (field 5, `McpToolNotFound`) is the schema's own answer for
+                // a requested tool the client cannot run. `name` is required and is echoed from
+                // `McpArgs.name` (field 1); `available_tools` is left empty because this port has
+                // no client-side tool catalogue to suggest alternatives from.
+                let mut reader = pb::Reader::new(args);
+                let mut name = String::new();
+                while let Some((field, value)) = reader.next_field()? {
+                    if field == 1 {
+                        if let pb::Value::Bytes(raw) = value {
+                            name = std::str::from_utf8(raw).unwrap_or_default().to_owned();
+                        }
+                    }
+                }
+                let mut not_found = Vec::new();
+                pb::put_str(&mut not_found, 1, &name);
+                let mut result = Vec::new();
+                pb::put_bytes(&mut result, 5, &not_found);
+                let mut exec = Vec::new();
+                pb::put_uint(&mut exec, 1, id);
+                pb::put_str(&mut exec, 15, &exec_id);
+                pb::put_bytes(&mut exec, 11, &result);
                 effects.outbound.push(client_message(2, &exec));
             }
         }
@@ -1690,6 +2045,152 @@ impl StreamState {
 
     fn content_chunk(&self, text: &str) -> Vec<u8> {
         self.chunk(serde_json::json!({"content": text}), None)
+    }
+
+    /// A `tool_call_started` (field 2) or `tool_call_completed` (field 3) update.
+    ///
+    /// Both carry a call id, the `ToolCall` itself and the model call it belongs to. Only the MCP
+    /// arm can be handed to an OpenAI client faithfully: the other arms name Cursor's own agent
+    /// tools, which the client never declared.
+    ///
+    /// A call whose arguments streamed as `partial_tool_call` deltas has already been surfaced, so
+    /// nothing is emitted for it here. A call that reached this point without ever streaming is
+    /// surfaced whole on completion, using the argument text the `McpArgs` message carries.
+    fn on_tool_call(
+        &mut self,
+        body: &[u8],
+        completed: bool,
+        effects: &mut Effects,
+    ) -> Result<(), CursorError> {
+        let mut call_id = String::new();
+        let mut call = None;
+        let mut reader = pb::Reader::new(body);
+        while let Some((field, value)) = reader.next_field()? {
+            match (field, value) {
+                (1, pb::Value::Bytes(v)) => {
+                    call_id = String::from_utf8_lossy(v).into_owned();
+                }
+                (2, pb::Value::Bytes(v)) => call = Some(v),
+                _ => {}
+            }
+        }
+        if call_id.is_empty() {
+            return Ok(());
+        }
+        let named = call.and_then(mcp_call);
+        if let Some((name, _, _)) = &named {
+            self.tool_names.insert(call_id.clone(), name.clone());
+        }
+        if !completed || named.is_none() || self.tool_index.contains_key(&call_id) {
+            // Not complete yet, not a call this port can name, or already streamed fragment by
+            // fragment. Either way there is nothing new to say.
+            return Ok(());
+        }
+        let (name, _, arguments) = named.expect("checked above");
+        self.emit_tool_call(&call_id, &name, &arguments, true, effects);
+        Ok(())
+    }
+
+    /// A `partial_tool_call` (field 7) update: the call so far plus the newest arguments fragment.
+    fn on_partial_tool_call(
+        &mut self,
+        body: &[u8],
+        effects: &mut Effects,
+    ) -> Result<(), CursorError> {
+        let mut call_id = String::new();
+        let mut call = None;
+        let mut delta = String::new();
+        let mut reader = pb::Reader::new(body);
+        while let Some((field, value)) = reader.next_field()? {
+            match (field, value) {
+                (1, pb::Value::Bytes(v)) => {
+                    call_id = String::from_utf8_lossy(v).into_owned();
+                }
+                (2, pb::Value::Bytes(v)) => call = Some(v),
+                (3, pb::Value::Bytes(v)) => {
+                    delta = String::from_utf8_lossy(v).into_owned();
+                }
+                _ => {}
+            }
+        }
+        if call_id.is_empty() || delta.is_empty() {
+            return Ok(());
+        }
+        let named = call.and_then(mcp_call);
+        if let Some((name, _, _)) = &named {
+            // The wrapper carries the id it knows; the update's own id is the one the client would
+            // answer on, so it wins when the two disagree.
+            self.tool_names.insert(call_id.clone(), name.clone());
+        }
+        if named.is_none() && !self.tool_index.contains_key(&call_id) {
+            // A non-MCP tool call: its arguments are for a tool the client never declared, so there
+            // is no OpenAI tool call to stream.
+            return Ok(());
+        }
+        let name = self.tool_names.get(&call_id).cloned().unwrap_or_default();
+        self.emit_tool_call(&call_id, &name, &delta, true, effects);
+        Ok(())
+    }
+
+    /// The `index` this call id is known by, allocating one if the call is new.
+    fn tool_index(&mut self, call_id: &str) -> u64 {
+        if let Some(index) = self.tool_index.get(call_id) {
+            return *index;
+        }
+        let index = self.next_tool_index;
+        self.next_tool_index += 1;
+        self.tool_index.insert(call_id.to_owned(), index);
+        index
+    }
+
+    /// A `tool_calls` delta: the OpenAI shape a client that sent `tools` is waiting for.
+    fn tool_call_chunk(&self, index: u64, id: &str, name: &str, arguments: &str) -> Vec<u8> {
+        self.chunk(
+            serde_json::json!({
+                "tool_calls": [{
+                    "index": index,
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": arguments },
+                }]
+            }),
+            None,
+        )
+    }
+
+    /// Why the turn stopped, for the finish chunk.
+    ///
+    /// A turn that produced a tool call ends with `tool_calls`, which is the reason an OpenAI client
+    /// keys on to answer the call; everything else reads as an ordinary stop.
+    fn stop_reason(&self) -> &'static str {
+        if self.tool_activity {
+            "tool_calls"
+        } else {
+            "stop"
+        }
+    }
+
+    /// Render an OpenAI `tool_calls` delta for one call.
+    ///
+    /// OpenAI streams arguments in pieces and gives the name only on the first piece, so a call that
+    /// has already been seen keeps an empty function name on later deltas; a client merges the
+    /// pieces by `index`.
+    fn emit_tool_call(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        include_name: bool,
+        effects: &mut Effects,
+    ) {
+        let index = self.tool_index(call_id);
+        self.ensure_role(effects);
+        self.tool_activity = true;
+        let first = self.claimed_tool_calls.insert(call_id.to_owned());
+        let name = if first && include_name { name } else { "" };
+        effects
+            .sse
+            .extend(self.tool_call_chunk(index, call_id, name, arguments));
     }
 
     fn reasoning_chunk(&self, text: &str) -> Vec<u8> {
@@ -2285,6 +2786,7 @@ mod tests {
         let conversation = Conversation {
             system: None,
             text: "hi".to_owned(),
+            tools: Vec::new(),
         };
         let payload = run_request("m", &conversation, "c", "i");
         assert_eq!(
@@ -2318,6 +2820,7 @@ mod tests {
         let conversation = Conversation {
             system: Some("be brief".to_owned()),
             text: "be brief\n\nhi".to_owned(),
+            tools: Vec::new(),
         };
         let payload = run_request("m", &conversation, "c", "i");
         let state = pb::message(&payload, 1).unwrap().unwrap();
@@ -2454,12 +2957,28 @@ mod tests {
     }
 
     #[test]
-    fn tools_are_refused_with_a_message_naming_the_way_out() {
-        let body = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}]}"#;
-        let err = prepare_run(&ctx("m", None), body, "msg").unwrap_err();
-        let text = err.to_string();
-        assert!(text.contains("tool calling"), "{text}");
-        assert!(text.contains("remove `tools`"), "{text}");
+    fn declared_tools_reach_the_wire_and_the_request_context_answer() {
+        let body = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object"}}}]}"#;
+        let run = prepare_run(&ctx("m", None), body, "msg").unwrap();
+        assert_eq!(run.tools.len(), 1);
+        assert_eq!(run.tools[0].name, "f");
+        let payload = pb::message(&run.payload, 1).unwrap().unwrap();
+        let wrapper = pb::message(payload, 4).unwrap().unwrap();
+        let def = pb::message(wrapper, 1).unwrap().unwrap();
+        assert_eq!(pb::message(def, 1).unwrap().unwrap(), b"f");
+        assert_eq!(pb::message(def, 2).unwrap().unwrap(), b"d");
+        assert_eq!(
+            pb::message(def, 6).unwrap().unwrap(),
+            br#"{"type":"object"}"#
+        );
+    }
+
+    #[test]
+    fn a_non_function_tool_is_skipped_rather_than_named() {
+        let body = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"web_search"},{"type":"function","function":{"name":""}},{"type":"function","function":{"name":"f"}},{"type":"function","function":{"name":"f"}}]}"#;
+        let run = prepare_run(&ctx("m", None), body, "msg").unwrap();
+        let names: Vec<&str> = run.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["f"], "only named functions, deduplicated");
     }
 
     #[test]
@@ -2888,6 +3407,78 @@ mod tests {
         // The server retries these; a second identical request must not be answered twice.
         let again = state.on_frame(&frame, 11).unwrap();
         assert!(again.outbound.is_empty());
+    }
+
+    #[test]
+    fn a_request_context_answer_restates_the_declared_tools_unwrapped() {
+        let mut args = Vec::new();
+        pb::put_bytes(&mut args, 1, &[]);
+        let mut exec = Vec::new();
+        pb::put_uint(&mut exec, 1, 7);
+        pb::put_str(&mut exec, 15, "e1");
+        pb::put_bytes(&mut exec, 10, &args);
+        let frame = server_message(2, &exec);
+
+        let mut state = state().with_tools(vec![ToolDef {
+            name: "f".to_owned(),
+            description: "d".to_owned(),
+            schema: "{}".to_owned(),
+        }]);
+        let effects = state.on_frame(&frame, 10).unwrap();
+        let message = effects.outbound[0].as_slice();
+        let exec = pb::message(message, 2).unwrap().unwrap();
+        let result = pb::message(exec, 10).unwrap().unwrap();
+        let success = pb::message(result, 1).unwrap().unwrap();
+        let context = pb::message(success, 1).unwrap().unwrap();
+        // `RequestContext.tools` (field 7) is a repeated *unwrapped* definition, unlike the
+        // wrapper `AgentRunRequest.mcp_tools` puts around its own.
+        let def = pb::message(context, 7).unwrap().unwrap();
+        assert_eq!(pb::message(def, 1).unwrap().unwrap(), b"f");
+    }
+
+    #[test]
+    fn a_tool_execution_request_is_declined_as_tool_not_found_once() {
+        // The server's agent loop asks the client to run a tool. This transport does not execute
+        // tools: it answers the schema's own `tool_not_found`, echoing the requested name, so the
+        // server stops waiting instead of stalling until its watchdog fires.
+        let mut request = Vec::new();
+        pb::put_str(&mut request, 1, "read_file");
+        let mut exec = Vec::new();
+        pb::put_uint(&mut exec, 1, 9);
+        pb::put_str(&mut exec, 15, "e9");
+        pb::put_bytes(&mut exec, 11, &request);
+        let frame = server_message(2, &exec);
+
+        let mut state = state();
+        let effects = state.on_frame(&frame, 10).unwrap();
+        assert_eq!(effects.outbound.len(), 1);
+        let message = effects.outbound[0].as_slice();
+        let exec = pb::message(message, 2).unwrap().unwrap();
+        assert_eq!(varint_field(exec, 1), Some(9));
+        assert_eq!(pb::message(exec, 15).unwrap().unwrap(), b"e9");
+        let result = pb::message(exec, 11).unwrap().unwrap();
+        let not_found = pb::message(result, 5).unwrap().unwrap();
+        assert_eq!(pb::message(not_found, 1).unwrap().unwrap(), b"read_file");
+        assert!(
+            pb::message(not_found, 2).unwrap().is_none(),
+            "no invented alternatives"
+        );
+
+        // Answered once, like the request-context and KV obligations.
+        let again = state.on_frame(&frame, 11).unwrap();
+        assert!(again.outbound.is_empty());
+    }
+
+    #[test]
+    fn an_mcp_args_exec_is_not_reported_as_unanswerable() {
+        let mut request = Vec::new();
+        pb::put_str(&mut request, 1, "shell");
+        let mut exec = Vec::new();
+        pb::put_uint(&mut exec, 1, 1);
+        pb::put_str(&mut exec, 15, "e1");
+        pb::put_bytes(&mut exec, 11, &request);
+        let mut state = state();
+        assert!(state.on_frame(&server_message(2, &exec), 10).is_ok());
     }
 
     #[test]

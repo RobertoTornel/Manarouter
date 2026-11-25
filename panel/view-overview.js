@@ -101,14 +101,18 @@ export async function renderOverview(mount, ctx) {
 
   function renderConductor(health) {
     conductorCard.replaceChildren();
-    const isHealthy = Boolean(health);
+    const configError = health?.config_error ?? null;
+    const isDegraded = Boolean(configError);
+    const isHealthy = Boolean(health) && !isDegraded;
     const headRow = h('div', { class: 'infra-head' },
       h('div', { class: 'infra-title-wrap' },
-        h('span', { class: 'dot ' + (isHealthy ? 'dot-green' : 'dot-red'), 'aria-hidden': 'true' }),
+        h('span', { class: 'dot ' + (isHealthy ? 'dot-green' : isDegraded ? 'dot-amber' : 'dot-red'), 'aria-hidden': 'true' }),
         h('h2', {}, 'Conductor // Control Plane')),
       isHealthy
         ? chip('HEALTHY // OPERATIONAL', 'chip-green')
-        : chip('DOWN // UNREACHABLE', 'chip-red'));
+        : isDegraded
+          ? chip('CONFIGURATION ERROR', 'chip-amber')
+          : chip('DOWN // UNREACHABLE', 'chip-red'));
 
     const ctrlPort = ctx.state.ports?.control?.port ?? 20901;
     const ctrlHost = ctx.state.ports?.control?.host ?? '0.0.0.0';
@@ -142,6 +146,12 @@ export async function renderOverview(mount, ctx) {
     );
 
     conductorCard.append(headRow, kv);
+    if (isDegraded) {
+      conductorCard.append(h('div', { class: 'form-errors', role: 'alert' },
+        h('strong', {}, 'Configuration error — panel started degraded. '),
+        h('span', {}, configError),
+        h('div', { class: 'kv-note' }, health?.hint ?? 'Fix config.json, then restart the control plane.')));
+    }
   }
 
   function renderRelay() {

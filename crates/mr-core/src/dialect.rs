@@ -149,20 +149,13 @@ pub enum Dialect {
     /// copies out of it. That is also why this is not in [`Dialect::is_passthrough_to`]: a request
     /// needs a different body and a different set of headers.
     ClaudeCli = 11,
-    /// Mistral Vibe: the OpenAI-compatible surface at `api.mistral.ai/v1`, authenticated with the
-    /// bearer the Vibe desktop login (Ory PKCE at `auth.mistral.ai`) mints.
-    ///
-    /// The body is OpenAI-shaped and is forwarded byte-for-byte from an OpenAI client; the dialect
-    /// exists because the credential is OAuth-only and the surface is Mistral's own.
-    MistralVibe = 12,
     /// Mistral Vibe API: Mistral's public platform surface at `api.mistral.ai/v1`, authenticated
     /// with a standard bearer API key.
     ///
-    /// This is the same wire dialect as Mistral Vibe's consumer gateway — OpenAI-shaped bodies,
-    /// forwarded byte-for-byte — so the only differences are the credential (an API key instead
-    /// of an OAuth token) and the endpoint (the public `/v1/*` paths). The dialect exists so a
-    /// provider can name this surface explicitly and get the standard versioned paths and bearer
-    /// auth without the Vibe login flow.
+    /// The bodies are OpenAI-shaped and forwarded byte-for-byte, so it is technically
+    /// [`Dialect::OpenAi`]-compatible; it keeps its own value because the standard versioned
+    /// `/v1/*` paths and bearer auth are then applied without any of the Vibe client's own
+    /// fingerprint, and because a provider row can name this platform surface explicitly.
     MistralVibeApi = 13,
 }
 
@@ -189,7 +182,6 @@ impl Dialect {
             9 => Self::Cursor,
             10 => Self::Zcode,
             11 => Self::ClaudeCli,
-            12 => Self::MistralVibe,
             13 => Self::MistralVibeApi,
             _ => return None,
         })
@@ -218,7 +210,6 @@ impl Dialect {
             Self::Cursor => "cursor",
             Self::Zcode => "zcode",
             Self::ClaudeCli => "claude-cli",
-            Self::MistralVibe => "mistral-vibe",
             Self::MistralVibeApi => "mistral-vibe-api",
         }
     }
@@ -268,10 +259,7 @@ impl Dialect {
             // copying from `cursor-agent --version` is most likely to write.
             "cursor" | "cursor-agent" | "cursoragent" => Self::Cursor,
             "zcode" | "z-code" | "zcode-plan" => Self::Zcode,
-            "mistral-vibe" | "vibe" | "mistralvibe" => Self::MistralVibe,
-            "mistral-vibe-api" | "vibe-api" | "mistralapi" | "mistral-api" => {
-                Self::MistralVibeApi
-            }
+            "mistral-vibe-api" | "vibe-api" | "mistralapi" | "mistral-api" => Self::MistralVibeApi,
             _ => return None,
         })
     }
@@ -287,7 +275,6 @@ impl Dialect {
             (self, other),
             (Self::OpenAi, Self::OpenAi)
                 | (Self::OpenAi, Self::MistralVibeApi)
-                | (Self::MistralVibe, Self::MistralVibe)
                 | (Self::MistralVibeApi, Self::MistralVibeApi)
                 | (Self::Anthropic, Self::Anthropic)
         )
@@ -302,14 +289,11 @@ impl Dialect {
     /// the relay's own OpenAI-SSE rendering is always the source of the client's bytes.
     #[inline]
     pub const fn force_stream(self) -> bool {
-        matches!(
-            self,
-            Self::Codex | Self::Antigravity | Self::Cursor | Self::MistralVibe
-        )
+        matches!(self, Self::Codex | Self::Antigravity | Self::Cursor)
     }
 
     /// Every dialect, in snapshot order. Useful for exhaustive tests.
-    pub const ALL: [Dialect; 14] = [
+    pub const ALL: [Dialect; 13] = [
         Self::OpenAi,
         Self::Anthropic,
         Self::Google,
@@ -322,7 +306,6 @@ impl Dialect {
         Self::Cursor,
         Self::Zcode,
         Self::ClaudeCli,
-        Self::MistralVibe,
         Self::MistralVibeApi,
     ];
 
@@ -347,7 +330,6 @@ impl Dialect {
     pub const fn expressible_reasoning_levels(self) -> &'static [ReasoningLevel] {
         match self {
             Self::OpenAi
-            | Self::MistralVibe
             | Self::MistralVibeApi
             | Self::Copilot
             | Self::CommandCodeGo
@@ -1586,7 +1568,8 @@ mod tests {
         // Unknown values must be rejected rather than silently mapping onto a dialect, because a
         // misread snapshot byte would otherwise route traffic to an unrelated provider. The value
         // after the last dialect is the one a new variant would take, so this line moves with the
-        // enum: `MistralVibeApi` is 13, and 14 is still unassigned.
+        // enum: 12 is a retired gap (`mistral-vibe` was removed), `MistralVibeApi` is 13, and 14
+        // is still unassigned.
         assert_eq!(Dialect::from_u8(14), None);
         assert_eq!(Dialect::from_u8(255), None);
     }
@@ -1599,7 +1582,6 @@ mod tests {
                     (a, b),
                     (Dialect::OpenAi, Dialect::OpenAi)
                         | (Dialect::OpenAi, Dialect::MistralVibeApi)
-                        | (Dialect::MistralVibe, Dialect::MistralVibe)
                         | (Dialect::MistralVibeApi, Dialect::MistralVibeApi)
                         | (Dialect::Anthropic, Dialect::Anthropic)
                 );
@@ -1892,7 +1874,6 @@ mod tests {
             (Dialect::Cursor, "cursor"),
             (Dialect::Zcode, "zcode"),
             (Dialect::ClaudeCli, "claude-cli"),
-            (Dialect::MistralVibe, "mistral-vibe"),
             (Dialect::MistralVibeApi, "mistral-vibe-api"),
         ];
         assert_eq!(expected.len(), Dialect::ALL.len());
