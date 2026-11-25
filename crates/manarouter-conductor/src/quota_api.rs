@@ -398,7 +398,10 @@ pub fn spawn_quota_refresher(state: AppState) {
                         );
                     }
                     Err(err) => {
-                        tracing::warn!("automatic quota sweep failed; will retry on the next interval");
+                        tracing::warn!(
+                            error = %err,
+                            "automatic quota sweep failed; will retry on the next interval"
+                        );
                     }
                 }
             }

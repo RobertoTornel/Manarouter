@@ -346,12 +346,25 @@ async fn api_not_found() -> Response {
 /// The response shape for every failure: `{"error": {"code", "message", "details": [...]}}`,
 /// exactly what `panel/api.js` parses. `details` carries the full list of validation problems —
 /// the panel renders every entry, so partial information would become a partial UI.
+/// Derived so `tracing::warn!(error = ?err, …)` and `std::error::Error` both work; the response
+/// body keeps its dedicated envelope ([`error_body`]).
+#[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     code: String,
     message: String,
     details: Vec<Value>,
 }
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // One line, envelope-shaped, so a log of a refused background call reads like the
+        // response a client would have received.
+        write!(f, "{} {}: {}", self.status.as_u16(), self.code, self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
@@ -2197,12 +2210,30 @@ async fn update_provider(
     provider_body.insert("id".to_owned(), Value::String(id.clone()));
 
     let current = state.current_config().await;
-    if !current.providers.iter().any(|p| p.id.as_str() == id) {
-        return Err(ApiError::not_found(format!("no provider with id {id}")));
+    let stored = current
+        .providers
+        .iter()
+        .find(|p| p.id.as_str() == id)
+        .ok_or_else(|| ApiError::not_found(format!("no provider with id {id}")))?;
+
+    // The body is a partial edit of the provider the path names, not a re-serialization of it:
+    // a rename-only PUT used to die on the first required field absent from the body
+    // ("missing field `dialect`"), because the body alone was deserialized. Overlaying the body
+    // on the stored provider gives PATCH semantics — a stated field wins, an unstated one keeps
+    // its stored value, an explicit `null` clears an optional one — while a full body (the
+    // provider's own GET view) overlays onto itself and is unchanged. Field-level heals stay
+    // downstream: `heal_provider_headers` un-redacts a clobbered header map, and the account
+    // cascade below diffs the merged account list against the stored one.
+    let mut stored_value = serde_json::to_value(stored)
+        .map_err(|e| ApiError::internal(format!("the stored provider could not be read: {e}")))?;
+    if let Value::Object(stored_map) = &mut stored_value {
+        for (key, value) in provider_body {
+            stored_map.insert(key, value);
+        }
     }
+    let mut provider_value = stored_value;
 
     let mut tx = VaultTx::default();
-    let mut provider_value = Value::Object(provider_body);
     let prepared = match prepare_provider(&state, &mut tx, &mut provider_value, &current).await {
         Ok(provider) => provider,
         Err(err) => {
@@ -3679,6 +3710,74 @@ mod tests {
         provider.accounts.push(Account::new("test account"));
         config.providers.push(provider);
         config
+    }
+
+    /// A PUT carrying only the renamed field must not be refused for the fields it did not
+    /// carry. This is the bug as the operator met it: the panel's rename sent `{label}` alone,
+    /// the handler deserialized the body *alone*, and serde answered "missing field `dialect`"
+    /// — a field the edit never touched. The body is a partial edit of the stored provider, so
+    /// it is overlaid onto the stored one before deserialization.
+    #[tokio::test]
+    async fn a_partial_provider_put_keeps_the_fields_it_does_not_carry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (state, _config_path) = state_in(dir.path());
+        state.commit(config_with_provider("Original")).await.expect("seed");
+
+        let body = json!({"label": "Renamed"});
+        let response = router(state.clone())
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::PUT)
+                    .uri("/api/providers/example")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("router responded");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.expect("body").to_bytes();
+        let view: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the rename-only PUT must save, got {status}: {view}"
+        );
+
+        let stored = state.current_config().await;
+        let provider = stored
+            .providers
+            .iter()
+            .find(|p| p.id.as_str() == "example")
+            .expect("the provider is still there");
+        assert_eq!(provider.label.as_deref(), Some("Renamed"));
+        assert_eq!(provider.dialect, Dialect::OpenAi, "untouched fields survive");
+        assert_eq!(
+            provider.base_url, "https://api.example.test/v1",
+            "untouched fields survive"
+        );
+        assert_eq!(provider.accounts.len(), 1, "accounts survive a rename");
+    }
+
+    /// An unknown provider id is still reported, not silently fabricated by the merge.
+    #[tokio::test]
+    async fn a_put_to_a_missing_provider_is_still_not_found() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (state, _config_path) = state_in(dir.path());
+
+        let body = json!({"label": "Ghost"});
+        let response = router(state.clone())
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::PUT)
+                    .uri("/api/providers/nope")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("router responded");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     /// The wiring, not just the method.

@@ -1276,10 +1276,16 @@ impl Config {
         // allow and deny lists, so calling it inside the loop made validating N aliases cost
         // N full rebuilds of the model list on every panel save and every startup.
         let reachable_ids = self.reachable_model_ids();
+        // A step model is also addressable qualified — `provider/model`, the spelling the combo
+        // steps themselves use. Without this set the validator reported a perfectly routable
+        // alias target as broken (observed: an alias to `claude-code/claude-haiku-5-5` was
+        // refused while the relay served that exact name).
+        let qualified_ids = self.reachable_models();
         for a in &self.aliases {
             if !combo_addr.contains(&a.to.as_str())
                 && !provider_ids.iter().any(|p| p.as_str() == a.to.as_str())
                 && !reachable_ids.iter().any(|m| m == &a.to)
+                && !qualified_ids.iter().any(|m| m == &a.to)
             {
                 problems.push(format!(
                     "alias {} points at {}, which is neither a combo, a provider, nor a model",
@@ -2368,6 +2374,14 @@ mod tests {
         cfg.aliases.push(Alias {
             from: "c".into(),
             to: "m".into(),
+            generated: false,
+        });
+        // The same step model spelled the way the combo steps spell it — qualified. This was
+        // rejected once ("neither a combo, a provider, nor a model") while the relay served the
+        // exact name, which forced the workaround of a one-step combo per prefixed id.
+        cfg.aliases.push(Alias {
+            from: "d".into(),
+            to: "p1/m".into(),
             generated: false,
         });
         assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
