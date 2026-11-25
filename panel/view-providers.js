@@ -237,6 +237,53 @@ const DEFAULT_CAPABILITIES = [
   'realtime', 'vector-stores', 'containers', 'fine-tuning', 'evals', 'search',
 ];
 
+// Capabilities each dialect can actually serve, in CAPABILITIES order, keyed by the dialect's
+// wire spelling. This mirrors `dialect_capability_mismatches` in crates/mr-core/src/model.rs:
+// the Anthropic Messages family (anthropic, claude-cli, zcode) and codex serve exactly the
+// prompt-in/tokens-out text capabilities; command-code-go also claims the three audio/image
+// upstreams the backend leaves open; modal-vllm serves only chat-shaped routes; the Google,
+// Antigravity, Copilot and Cursor rows drop the eleven OpenAI-only endpoint families. The Rust
+// test `the_panel_ticks_only_the_capabilities_each_dialect_serves` re-derives every row from
+// that function rather than trusting this copy, so a new Capability or a changed match arm must
+// update both sides in the same commit.
+const DIALECT_CAPABILITIES = {
+  'open-ai': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'audio-translation', 'images-edits', 'images-variations', 'moderations', 'video', 'realtime', 'vector-stores', 'containers', 'fine-tuning', 'evals', 'search', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'mistral-vibe-api': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'audio-translation', 'images-edits', 'images-variations', 'moderations', 'video', 'realtime', 'vector-stores', 'containers', 'fine-tuning', 'evals', 'search', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'anthropic': ['chat', 'responses', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'claude-cli': ['chat', 'responses', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'zcode': ['chat', 'responses', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'codex': ['chat', 'responses', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'command-code-go': ['chat', 'responses', 'models', 'messages', 'tool-calling', 'reasoning', 'vision', 'audio-transcription', 'audio-speech', 'images-generations'],
+  'modal-vllm': ['chat', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'google': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'google-ai-studio': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'antigravity': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'copilot': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'cursor': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+};
+
+/// Capabilities in `ids` the dialect has no endpoint for, in the stable CAPABILITIES order.
+/// Unknown dialect spellings fall back to serving everything: the save is the server's ruled
+/// refusal, and an uneditable form would be worse.
+function unsupportedCapabilities(dialectWire, ids) {
+  const served = DIALECT_CAPABILITIES[dialectWire];
+  if (!served) return [];
+  const available = new Set(served);
+  return capabilityIds(ids).filter((id) => !available.has(id));
+}
+
+/// Untick what the current dialect cannot serve, leaving a form that can save. The boxes map is
+/// a parameter because this helper lives at module scope while the checkboxes are born inside the
+/// editor drawer; it runs on dialect change and never ticks anything back on.
+function syncCapabilitiesToDialect(dialectWire, capabilityBoxes) {
+  const served = DIALECT_CAPABILITIES[dialectWire];
+  if (!served) return;
+  const available = new Set(served);
+  for (const [id, input] of capabilityBoxes) {
+    if (input.checked && !available.has(id)) input.checked = false;
+  }
+}
+
 /// Filter a Set/array of wire ids through the table's order, dropping ids this panel does not
 /// know. Stable order keeps saves diff-clean. Dropping rather than throwing is deliberate: a
 /// stale panel must not send a spelling this binary's server cannot deserialise, and one stale
@@ -3389,9 +3436,13 @@ export async function renderProviders(mount, ctx) {
     // On edit, tick exactly what the server sent; on create — and when an older provider arrives
     // without the key, or with the empty array a hand-edited config can carry — mirror the
     // server's `default_capabilities()` instead of showing an unsaveable empty form.
+    // On create, the server default restricted to what the chosen dialect can serve: seeding
+    // checkboxes the backend refuses at save (audio on an Anthropic dialect) just spends the
+    // operator's time unticking them. An edited provider keeps its own ticks verbatim; the
+    // save-time check below names any debt it carries.
     const initialCapabilities = isEdit && Array.isArray(p.capabilities) && p.capabilities.length > 0
       ? new Set(p.capabilities)
-      : new Set(DEFAULT_CAPABILITIES);
+      : new Set(DIALECT_CAPABILITIES[dialectIn.value] ?? DEFAULT_CAPABILITIES);
     const capabilityBoxes = new Map();
     // `field` is the class applyFieldErrors anchors to, so its message can be pinned directly
     // under this fieldset. `toggle` is the checkbox counterpart of `field()`: the hint sits on
@@ -3465,6 +3516,9 @@ export async function renderProviders(mount, ctx) {
     baseUrl.addEventListener('input', () => { baseUrlDirty = true; });
     const baseUrlSuggestion = h('p', { class: 'hint' });
     dialectIn.addEventListener('change', () => {
+      // Restraint follows the dialect: a checkbox the backend would refuse at save is ticked
+      // capability debt, so a switch prunes what the new dialect has no endpoint for.
+      syncCapabilitiesToDialect(dialectIn.value, capabilityBoxes);
       // One-way implication, in both create and edit: a dialect with a single supported login
       // sets that kind and platform. Moving to a dialect that accepts an API key leaves the auth
       // as it stands, because `oauth` is still a valid choice there and rewriting it would throw
@@ -3530,6 +3584,18 @@ export async function renderProviders(mount, ctx) {
           details: [{
             field: 'capabilities',
             message: 'A provider with no capabilities can serve nothing. Tick at least one.',
+          }],
+        });
+        return;
+      }
+      // The conductor's rule, mirrored so the reason lands under the checkboxes instead of one
+      // toast among a wall of per-endpoint save errors the operator has never seen a label for.
+      const unsupported = unsupportedCapabilities(dialectIn.value, selectedCapabilities);
+      if (unsupported.length > 0) {
+        applyFieldErrors(form, {
+          details: [{
+            field: 'capabilities',
+            message: `The ${dialectIn.value} dialect has no endpoint for: ${unsupported.join(', ')}.`,
           }],
         });
         return;

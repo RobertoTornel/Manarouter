@@ -47,17 +47,19 @@ pub struct ModelEntry {
     pub capabilities: Vec<Capability>,
     /// Input types this model accepts, when the operator has declared them.
     ///
-    /// Empty is the normal case and means *derive*: the compiler seeds it from the bundled
-    /// capability table (`catalog/model_meta.json`) and falls back to text-only. An explicit list
-    /// is how an operator corrects the seed, and hand-entered metadata always wins over discovered
-    /// metadata — the same rule [`ModelEntry::source`] documents.
+    /// Empty is the normal case and means *every modality is on*: the compiler enables all of
+    /// them and lets the upstream's own answer decide. An explicit list is the only way to turn
+    /// a modality off — the relay then reroutes that input to `routing.defaults.<modality>` or
+    /// fails with `modality_fallback_unavailable`. Hand-entered metadata always wins over
+    /// discovered metadata — the same rule [`ModelEntry::source`] documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_modalities: Vec<InputModality>,
     /// Reasoning tiers this model offers, when the operator has declared them.
     ///
-    /// Empty means *derive*, in the same way and from the same table as [`Self::input_modalities`]:
-    /// the bundled table first, then the dialect's default set when the provider advertises
-    /// reasoning. Ascending order is not required — it is normalised when compiled.
+    /// Empty means *derive*: the bundled table first, then the dialect's default set when the
+    /// provider advertises reasoning. Ascending order is not required — it is normalised when
+    /// compiled. (Unlike [`Self::input_modalities`], an empty reasoning list still derives; an
+    /// empty modality list means every modality is on.)
     ///
     /// The canonical vocabulary lives in [`crate::dialect::ReasoningLevel`], including the
     /// deliberate `minimal` tier, so migrated OmniRoute tier data maps faithfully.
@@ -1115,7 +1117,7 @@ impl Provider {
         match self.dialect {
             // OpenAI is the reference surface: every capability in this build, Search included, is
             // one of its routes, so there is nothing it can claim that it cannot serve.
-            Dialect::OpenAi | Dialect::MistralVibe | Dialect::MistralVibeApi => {}
+            Dialect::OpenAi | Dialect::MistralVibeApi => {}
             // ZCode's plan surface is the same Messages endpoint and nothing else, so the same
             // complaints apply. Its count-tokens route is answered locally rather than proxied, so
             // `messages` covers a client that counts through it.
@@ -1502,8 +1504,7 @@ pub struct Combo {
     ///
     /// The race itself runs: the relay dispatches every participant at once and commits the
     /// highest-priority participant that answers inside the eligibility window. Winner recovery
-    /// (`on_winner_fail`) and the mid-stream switch are not implemented, because the winner is
-    /// committed before its body streams.
+    /// (`on_winner_fail`) and the mid-stream switch are implemented at `crate::recovery`.
     #[serde(default)]
     pub hedge: HedgeSpec,
     /// Inactivity window in seconds for combo-wide sticky-success selection. Used only when
@@ -2410,7 +2411,6 @@ mod tests {
         ];
         let rejected: Vec<(Dialect, Vec<Capability>)> = vec![
             (Dialect::OpenAi, Vec::new()),
-            (Dialect::MistralVibe, Vec::new()),
             (Dialect::MistralVibeApi, Vec::new()),
             (Dialect::Anthropic, with_new(&text_and_audio_free)),
             (Dialect::Zcode, with_new(&text_and_audio_free)),
@@ -2456,6 +2456,85 @@ mod tests {
                     } else {
                         "accepted"
                     }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_panel_ticks_only_the_capabilities_each_dialect_serves() {
+        // Cross-language guard over the capability checkboxes, the twin of
+        // `the_panel_offers_only_dialects_this_binary_deserialises`. The panel seeds ticks for
+        // new providers and prunes them on dialect change from DIALECT_CAPABILITIES in
+        // panel/view-providers.js; a row ticking a capability the match in
+        // `dialect_capability_mismatches` refuses turns every create of that dialect into the
+        // save-time refusal wall the panel exists to prevent. The table is re-derived from this
+        // side, so a new Capability or a changed match arm must move both files in one commit.
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../panel/view-providers.js");
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            return; // the panel is not part of a published crate checkout; nothing to pin
+        };
+        let opener = "const DIALECT_CAPABILITIES = {";
+        let start = source.find(opener).expect("panel declares DIALECT_CAPABILITIES") + opener.len();
+        let end = start + source[start..].find("\n};").expect("DIALECT_CAPABILITIES closes");
+        let table = &source[start..end];
+        let clean = |token: &str| -> String {
+            token
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']' || c == '\'' || c == ',')
+                .trim()
+                .to_string()
+        };
+        let mut rows: Vec<(Dialect, Vec<Capability>)> = Vec::new();
+        for row in table.lines() {
+            let row = row.trim();
+            if row.is_empty() || row.starts_with("//") {
+                continue;
+            }
+            let Some((spelling, caps)) = row.split_once(':') else {
+                continue;
+            };
+            let spelling = clean(spelling);
+            let dialect: Dialect =
+                serde_json::from_str(&format!("\"{spelling}\""))
+                    .unwrap_or_else(|e| {
+                        panic!("DIALECT_CAPABILITIES key `{spelling}` is not a config dialect: {e}")
+                    });
+            let served: Vec<Capability> = caps
+                .split(',')
+                .map(clean)
+                .filter(|id| !id.is_empty())
+                .map(|id| {
+                    serde_json::from_str::<Capability>(&format!("\"{id}\"")).unwrap_or_else(|e| {
+                        panic!("capability `{id}` for {spelling} is not deserialisable: {e}")
+                    })
+                })
+                .collect();
+            rows.push((dialect, served));
+        }
+
+        assert_eq!(
+            rows.len(),
+            Dialect::ALL.len(),
+            "every dialect needs exactly one DIALECT_CAPABILITIES row"
+        );
+        for dialect in Dialect::ALL {
+            let (_, served) = rows
+                .iter()
+                .find(|(row, _)| *row == dialect)
+                .unwrap_or_else(|| panic!("{dialect:?} has no DIALECT_CAPABILITIES row"));
+            for capability in Capability::ALL {
+                let mut provider = Provider::new("audit", dialect, "https://example.invalid/v1");
+                provider.capabilities = vec![capability];
+                let rejected = !provider.dialect_capability_mismatches().is_empty();
+                let ticked = served.contains(&capability);
+                assert_eq!(
+                    rejected,
+                    !ticked,
+                    "{dialect:?} + {capability:?}: the panel {} it while the backend {}",
+                    if ticked { "ticks" } else { "omits" },
+                    if rejected { "rejects it" } else { "accepts it" },
                 );
             }
         }

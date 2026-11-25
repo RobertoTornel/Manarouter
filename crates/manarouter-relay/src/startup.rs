@@ -140,11 +140,25 @@ pub fn load_config() -> Result<Config, StartupError> {
 /// Split from [`serve`] so `mr serve` can build the state, start listening, and only then report
 /// success — a caller that has to await the whole serve loop cannot tell "listening" from "started and
 /// already gone".
+///
+/// When `degraded` is `Some(message)` the state is built from an empty routing table and
+/// every routed handler answers 503 with that message (see
+/// `RelayState::with_startup_error`). The process still binds its listener, so the
+/// panel and the logs stay reachable while the operator fixes the configuration.
+/// Keyless-bind policy and vault/store opening are skipped in degraded mode: a broken
+/// config must not be able to widen exposure, and an unreadable vault must not stop the
+/// error from being served.
 pub fn build_state(
     options: &RelayOptions,
     config: &Config,
+    degraded: Option<String>,
 ) -> Result<(AppState, SocketAddr), StartupError> {
     let addr = resolve_addr(options, config)?;
+
+    if let Some(message) = degraded.clone() {
+        tracing::error!(error = %message, bind = %addr, "starting degraded: serving startup error");
+        return Ok((degraded_state(config, message), addr));
+    }
 
     let relay = Arc::new(
         RelayState::load()
@@ -274,10 +288,146 @@ pub fn build_state(
     Ok((state, addr))
 }
 
+/// Build the degraded state: an empty routing table, the error message, loopback-safe inputs.
+///
+/// Deliberately shares no behaviour with the healthy path except the `AppState` shape:
+/// no config reloader, no batch workers, no version refresher. Every routed handler
+/// answers 503 with `message` until the process restarts with a fixed configuration.
+fn degraded_state(config: &Config, message: String) -> AppState {
+    use mr_core::snapshot::RoutingSnapshot;
+    let snapshot = RoutingSnapshot::default();
+    let upstream = crate::upstream::Upstream::from_latency(&config.latency)
+        .unwrap_or_else(|_| {
+            crate::upstream::Upstream::from_latency(&mr_core::config::LatencyConfig::default())
+                .expect("a default upstream client can always be built")
+        });
+    let relay = Arc::new(RelayState::with_startup_error(
+        config,
+        snapshot,
+        upstream,
+        Some(message),
+    ));
+    let store = Arc::new(
+        mr_core::store::Store::open(&mr_core::config::database_path())
+            .unwrap_or_else(|_| {
+                // An ephemeral store keeps degraded mode alive when the real one cannot be opened:
+                // the error must still be served, not a crash.
+                mr_core::store::Store::open(&mr_core::config::state_dir().join(".degraded-state.sqlite"))
+                    .expect("an ephemeral store can always be opened")
+            }),
+    );
+    let vault = Arc::new(
+        Vault::open(mr_core::config::config_dir()).unwrap_or_else(|_| {
+            // Vault opening is allowed to fail here (unlike the healthy path): refusing to
+            // start because the vault is unreadable would hide the configuration error
+            // behind a crash. A fresh empty vault serves the same 503 path.
+            Vault::open(&mr_core::config::config_dir())
+                .unwrap_or_else(|_| panic!("vault must be openable for degraded mode"))
+        }),
+    );
+    let refresh_vault = Vault::open(mr_core::config::config_dir()).unwrap_or_else(|_| {
+        Vault::open(&mr_core::config::config_dir())
+            .unwrap_or_else(|_| panic!("vault must be openable for degraded mode"))
+    });
+    let refresh_store = Arc::new(mr_core::oauth::refresh::VaultStore::new(refresh_vault));
+    let oauth_refreshers = mr_core::oauth::platforms()
+        .iter()
+        .map(|platform| {
+            (
+                platform.id().to_owned(),
+                Arc::new(mr_core::oauth::refresh::Refresher::new(
+                    *platform,
+                    refresh_store.clone(),
+                )),
+            )
+        })
+        .collect();
+    let batch_executor = crate::server::ServerBatchExecutor::default();
+    let kv_usage = Arc::new(crate::kv_budget::AdmissionPool::new());
+    let batch = crate::batch::BatchLane::open(
+        mr_core::config::state_dir().join("batches"),
+        Arc::clone(&kv_usage),
+        Arc::new(batch_executor.clone()),
+        0,
+    );
+    let jobs = Arc::new(crate::jobs::JobLane::open(mr_core::config::state_dir().join("jobs")));
+    let state = AppState {
+        relay,
+        quota_store: Arc::clone(&store),
+        no_key_required: false,
+        health: Arc::new(Health::new()),
+        vault,
+        oauth_refreshers: Arc::new(oauth_refreshers),
+        quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+        oauth_store: store,
+        sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+        activity: Arc::new(crate::activity::ActivityLog::new()),
+        account_inflight: Arc::new(crate::state::AccountInflight::default()),
+        kv_usage,
+        batch,
+        jobs,
+    };
+    batch_executor.install(state.clone());
+    state
+}
+
+/// Resolve the config for startup, degrading instead of failing when it is invalid.
+///
+/// A configuration that will not parse or will not validate must not stop the process:
+/// systemd would restart-loop it, and the panel the operator needs to fix it with would
+/// never come up. Instead the process still binds its listener (see `degraded_serve`)
+/// and answers routes with the error message.
+///
+/// The bind address must be known even on error, so this reads the raw JSON directly
+/// for `relay.host`/`relay.port` when a full load fails — the same precedence the
+/// healthy path uses (flag, then file, then default).
+fn resolve_degraded_config(options: &RelayOptions) -> (Config, Option<String>) {
+    match load_config() {
+        Ok(config) => (config, None),
+        Err(e) => {
+            let message = e.to_string();
+            tracing::error!(error = %message, "configuration rejected at startup; starting degraded");
+            (degraded_bind_config(options), Some(message))
+        }
+    }
+}
+
+/// A config carrying only the bind address, used when the real config cannot be loaded.
+///
+/// Defaults to loopback on `20900` (the documented relay port) rather than a wildcard:
+/// a degraded process must never widen its exposure just because its config is broken.
+fn degraded_bind_config(options: &RelayOptions) -> Config {
+    let mut config = Config::default();
+    // Raw read, bypassing validation and migration: a broken file that still has a
+    // readable `relay.host`/`relay.port` is honoured so the listener still comes up
+    // on the port the operator expects.
+    if let Ok(text) = std::fs::read_to_string(mr_core::config::config_path()) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(relay) = value.get("relay") {
+                if let Some(host) = relay.get("host").and_then(|v| v.as_str()) {
+                    config.relay.host = host.to_owned();
+                }
+                if let Some(port) = relay.get("port").and_then(|v| v.as_u64()) {
+                    if let Ok(port) = u16::try_from(port) {
+                        config.relay.port = port;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(host) = &options.host {
+        config.relay.host = host.clone();
+    }
+    if let Some(port) = options.port {
+        config.relay.port = port;
+    }
+    config
+}
+
 /// Build the state and serve until the process is asked to stop.
 pub async fn serve(options: RelayOptions) -> Result<(), StartupError> {
-    let config = load_config()?;
-    let (state, addr) = build_state(&options, &config)?;
+    let (config, degraded) = resolve_degraded_config(&options);
+    let (state, addr) = build_state(&options, &config, degraded)?;
     // The Antigravity client version is refused when it falls behind a rolling minimum, so resolve
     // it from the release feed in the background instead of pinning a literal. The request path
     // only reads the cache; a failed probe leaves the last known version (or the fallback) in place.

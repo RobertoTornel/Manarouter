@@ -78,9 +78,11 @@ curl http://127.0.0.1:20900/v1/chat/completions \
 
 ## What the router refuses, and why
 
-- **Client tools.** A Cursor turn may ask this client to execute a tool. That protocol is not
-  implemented, so a request carrying tools is refused with an error naming the field rather than
-  being sent and stalling mid-turn.
+- **Server-executed tools.** Client tools are declared on the run frame and server tool calls
+  surface as ordinary OpenAI `tool_calls`; the turn may end with the caller expected to run that
+  tool. The server's own request that this client *execute* a tool is declined with the schema's
+  `tool_not_found` answer rather than invented — the client owns the tool and its result comes
+  back on a later turn.
 - **Images and other non-text content.** The frame this router builds carries text.
 - **A proxy on the provider.** The stream is HTTP/2 bidirectional; a proxied one is not
   implemented, so the turn is refused instead of quietly going direct around your egress policy.

@@ -68,9 +68,8 @@ there is **no** `--winner-metric` and no `--on-winner-fail` flag, so those value
 `config.json`. The race itself runs: every participant is dispatched at once, and the
 highest-priority participant that answers inside the window wins — not the fastest one. A winner
 that dies mid-stream is recovered from a participant that already passed the race, under the combo's
-`midstream_policy`; only the `pick-highest-passed` winner-fail mode is implemented, and the other
-three are accepted configuration that the relay logs a warning about. See
-[the hedged race](07-hedged-race.md) §5.
+`midstream_policy`; all four winner-fail modes are implemented (see
+[the hedged race](07-hedged-race.md) §5).
 
 **Costs quota.** All three legs consume quota; a loser cancelled before its first byte costs little,
 but a loser that had begun generating is billed. See

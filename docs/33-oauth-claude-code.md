@@ -334,6 +334,86 @@ Not verified, and stated so the reader can weigh it:
 
 ---
 
+## 10. Re-verified against the shipped 2.1.331 CLI (2026-11-25)
+
+The native binary (`~/.local/share/claude/versions/2.1.331`, installed by
+`https://claude.ai/install.sh` → `downloads.claude.ai/claude-code-releases/bootstrap.sh`) was
+string-scanned and cross-checked against this platform. Constants that hold, unchanged:
+
+- `client_id` `9d1c250a-…` appears verbatim in the binary — the identity above is still its own.
+- `oauth-2025-04-20` and `claude-code-20250219` both ship; the pinned beta pair is still the CLI's
+  minimum.
+- The manual flow is the one this platform implements: the binary prompts `Paste code here >`, posts
+  the exchange as JSON with `state` and `redirect_uri` repeated, and treats refresh tokens as
+  rotating.
+
+Drift observed in 2.x, none of it breaking this login:
+
+- The binary's constant block names `https://platform.claude.com/v1/oauth/token` as its token URL and
+  `platform.claude.com/oauth/code/callback` as the manual redirect page; the claude.ai authorize
+  entry also appears as `claude.com/cai/oauth/authorize`. The hosts are alias origins of one token
+  service: on 2026-11-25 the pinned `api.anthropic.com/v1/oauth/token` answered an anonymous,
+  deliberately invalid grant with OAuth semantics (`400 invalid_grant`), so this constant remains
+  correct as pinned. If a future exchange ever fails with a redirect-style refusal, move with the CLI
+  ( [`published.rs`](../crates/mr-core/src/published.rs) and the catalogue template change together).
+- `https://claude.ai/oauth/claude-code-client-metadata` (RFC 8414-style client metadata) now
+  publishes `redirect_uris` including loopback (`http://localhost/callback`); the CLI's manual mode
+  does not use it, so the paste design stands.
+- Scope drift: 2.x requests `user:profile user:inference user:sessions:claude_code user:mcp_servers
+  user:file_upload` (plus `org:create_api_key` only when minting a console key). The narrower request
+  above still validates; it grants what the relay needs and nothing more.
+- The CLI's inference path is `/v1/messages?beta=true`; this relay sends `/v1/messages` without the
+  query and is accepted. A refusal that names the beta surface is the signal to add it.
+- The gateway doc instructs verbatim forwarding of `anthropic-beta` (the set changes per release).
+  The pinned pair stays the default; a provider-level `--header` extends it when a release needs it.
+
+Pointing the real CLI at the relay (operator recipe): `ANTHROPIC_BASE_URL=http://127.0.0.1:20900`
+plus `ANTHROPIC_AUTH_TOKEN=<client key>` — the env credential outranks any `/login` state and arrives
+as `Authorization: Bearer`, which the client-key surface accepts (and `x-api-key` too, so
+`ANTHROPIC_API_KEY` works equally). Model names are Anthropic's `claude-*`; expose them directly or
+through a combo.
+
+---
+
+## The wire contract of the CLI against a custom `ANTHROPIC_BASE_URL`
+
+Captured byte-exact against 2.1.331 with a raw socket listener on the relay port (2026-11-25),
+reproduced and served end to end the same day.
+
+1. **A gateway probe precedes every session.** The CLI (`User-Agent: Bun/1.4.6`) sends
+   `HEAD /api/hello` against the configured base URL and refuses to send any message traffic until
+   it answers 200. A relay without the route shows the failure as a silent client-side abort —
+   `api_ms: 0` and a misleading "model may not exist" — not as an upstream error. The relay
+   answers `HEAD` and any method with `200` and an empty JSON body.
+2. **The message call** is `POST /v1/messages?beta=true` with `Authorization: Bearer <client key>`,
+   `User-Agent: claude-cli/2.1.331 (external, sdk-cli)`, the `X-Stainless-*` retry/telemetry
+   headers, and a body whose `model` is the **bare** id (`claude-haiku-5-5`, not a provider-prefixed
+   name). ADDRESS it through a combo named exactly like the bare id, not direct
+   `provider/model` — a same-dialect passthrough would otherwise carry the prefixed name verbatim
+   to Anthropic, which answers it with a 404 naming a nonexistent public model.
+3. **The body is built for the claude.ai gateway, whose Messages schema is wider than the public
+   API's.** Two extensions are refused by `api.anthropic.com` with hard 400s when a subscription
+   OAuth account is the upstream:
+   * `thinking: {type: "adaptive", budget_tokens: …}` — the adaptive shape carries no budget on
+     the public schema;
+   * `output_config` **inside a message** — the public schema does not name a per-message block
+     (the top-level block is the API's effort seat and is accepted).
+
+   The relay therefore runs a sanitize pass over every claude-cli attempt (translated or verbatim).
+4. **Adaptive-only models steer by effort, not budget.** The 5.5 generation, opus 4.7+, and fable
+   removed manual extended thinking ( ported from OmniRoute's model specs): the only accepted
+   spelling on them is `thinking: {type: "adaptive"}` beside `output_config.effort`, and a compiled
+   `enabled`-budget fragment landing on one is the hard 400 above. A reasoning tier pinned on the
+   route (`-low` … `-max`) is written as `output_config.effort` (minimal floors at low, ultra
+   ceilings at max); a client-stated effort is never overwritten; models outside the adaptive-only
+   set keep the manual `enabled` budget and are forwarded byte-stable.
+
+Known rough edge: the CLI's auxiliary calls (topic detection and similar sidecars) carry further
+gateway extensions — `context_management` was observed on 2026-11-25 — which fail with a 400 and
+are retried/fail over like any upstream refusal; the main inference path does not send them.
+
+---
+
 ## See also
 
 - [The OAuth overview](10-oauth-overview.md) — the shared session, PKCE, refresh and repair machinery,

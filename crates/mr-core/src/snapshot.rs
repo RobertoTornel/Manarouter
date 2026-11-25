@@ -1986,7 +1986,7 @@ fn plan_step(
     default_reasoning_level: ReasoningLevel,
 ) -> StepPlan {
     let levels = effective_levels(model, provider);
-    let modalities = effective_modalities(model, provider);
+    let modalities = effective_modalities(model);
     // The default has to be a level the model actually offers, or the snapshot would carry a step
     // whose own default it does not support — and the decoder rejects exactly that, because it
     // would be a step that emits a fragment the model never agreed to.
@@ -2067,7 +2067,15 @@ fn effective_levels(model: &ModelEntry, provider: &ProviderPlan) -> u32 {
 ///
 /// Text is always accepted: a model that could not take text is not a chat model, and the
 /// rewritten-on-unsupported-input path depends on there being one type that always works.
-fn effective_modalities(model: &ModelEntry, provider: &ProviderPlan) -> u32 {
+///
+/// When the operator has declared nothing, **every** modality is on. Most providers never
+/// report `input_modalities` at all, and deriving text-only (or text+image from a `Vision`
+/// capability) turned that missing report into a refusal the upstream never issued. The
+/// request is sent and the upstream's own answer is the verdict: if it rejects the image,
+/// that failure — not a router guess — is what says the model does not support it. An
+/// explicit declaration is the only thing that turns a modality off, and it is what the
+/// modality-fallback rewrite keys off.
+fn effective_modalities(model: &ModelEntry) -> u32 {
     let declared = |modalities: &[InputModality]| {
         modalities
             .iter()
@@ -2078,17 +2086,9 @@ fn effective_modalities(model: &ModelEntry, provider: &ProviderPlan) -> u32 {
     if !model.input_modalities.is_empty() {
         return declared(&model.input_modalities);
     }
-    if let Some(meta) = crate::catalog::catalog().model_meta(provider.id.as_str(), &model.id) {
-        if !meta.modalities.is_empty() {
-            return declared(meta.modalities);
-        }
-    }
-    // The provider's own `Vision` capability is the weakest evidence there is, and it is still
-    // better than nothing: it is the operator saying "this provider takes images".
-    if provider.capabilities.contains(&Capability::Vision) {
-        return declared(&[InputModality::Text, InputModality::Image]);
-    }
-    declared(&[InputModality::Text])
+    InputModality::ALL
+        .iter()
+        .fold(0u32, |mask, modality| mask | (1u32 << modality.as_u8()))
 }
 
 /// The per-level reasoning fragment for a step, indexed by level rank.
@@ -2208,7 +2208,6 @@ fn dialect_reasoning_fragment(
         // answers for it before this table is reached, and reading the effort spelling the other
         // dialects use is a truer summary of "no field on the wire" than inventing a shape.
         Dialect::OpenAi
-        | Dialect::MistralVibe
         | Dialect::MistralVibeApi
         | Dialect::Copilot
         | Dialect::CommandCodeGo
@@ -2278,11 +2277,8 @@ fn effort_spelling(dialect: Dialect, level: ReasoningLevel) -> &'static str {
     match dialect {
         // `xhigh` is the ceiling for the OpenAI-shaped providers, so the two tiers above it land
         // there rather than being passed through.
-        Dialect::OpenAi
-        | Dialect::MistralVibe
-        | Dialect::Copilot
-        | Dialect::CommandCodeGo
-        | Dialect::Codex => match level {
+        Dialect::OpenAi | Dialect::Copilot | Dialect::CommandCodeGo | Dialect::Codex => match level
+        {
             ReasoningLevel::Minimal => "minimal",
             ReasoningLevel::Low => "low",
             ReasoningLevel::Medium => "medium",
@@ -5504,6 +5500,35 @@ mod tests {
             assert_eq!(level, ReasoningLevel::High.rank(), "{requested}");
             assert!(!substituted, "{requested}");
         }
+    }
+
+    #[test]
+    fn an_undeclared_model_accepts_every_modality_by_default() {
+        // Providers that never report modalities used to compile to text-only, so an image
+        // request was refused before the upstream ever saw it. The default is now all on: the
+        // request is tried and the upstream's own answer decides.
+        let snapshot = compile_one(vec![model("m1")], Vec::new());
+        let step = &snapshot.providers()[0].steps[0];
+        for modality in InputModality::ALL {
+            assert!(
+                step.accepts_modality(modality),
+                "{modality:?} must be on by default for an undeclared model"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_modality_declaration_still_restricts() {
+        // The operator's list is the only thing that turns a modality off — the relay then
+        // reroutes or fails with `modality_fallback_unavailable` for that input.
+        let mut m = model("m1");
+        m.input_modalities = vec![InputModality::Text];
+        let snapshot = compile_one(vec![m], Vec::new());
+        let step = &snapshot.providers()[0].steps[0];
+        assert!(step.accepts_modality(InputModality::Text));
+        assert!(!step.accepts_modality(InputModality::Image));
+        assert!(!step.accepts_modality(InputModality::Audio));
+        assert!(!step.accepts_modality(InputModality::Video));
     }
 
     #[test]

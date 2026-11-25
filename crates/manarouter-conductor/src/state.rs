@@ -146,6 +146,13 @@ pub struct AppState {
     pub config_seen: Arc<StdMutex<Option<(SystemTime, u64)>>>,
     /// Kaggle lane state: the run registry and optional credential path.
     pub kaggle: crate::lane_kaggle::KaggleState,
+    /// Startup configuration error, when the panel started degraded instead of exiting.
+    ///
+    /// `None` is healthy. `Some(message)` means the process is serving the error in the
+    /// panel rather than a working configuration: `/api/health` reports it and the shell
+    /// shows it, so the operator can fix the file and restart. The first successful
+    /// `commit` or `reload_from_disk` that yields a valid configuration clears it.
+    pub startup_error: Arc<StdMutex<Option<String>>>,
 }
 
 /// The ports this process believes are live.
@@ -319,11 +326,62 @@ impl AppState {
             started_at: Instant::now(),
             config_seen: Arc::new(StdMutex::new(None)),
             kaggle: crate::lane_kaggle::KaggleState::new(),
+            startup_error: Arc::new(StdMutex::new(None)),
         };
         // Seed the fingerprint with what we just loaded, so the first read after startup does not
         // mistake the file we started from for an external edit.
         state.mark_config_seen();
         Ok(state)
+    }
+
+    /// Build degraded state: serve the panel with the configuration error visible.
+    ///
+    /// Used when the on-disk configuration cannot be loaded or validated. The process
+    /// still binds its control listener, `/api/health` reports the error, and every
+    /// configuration read sees the file as-is so the operator can fix it in place and
+    /// restart. The in-memory config is the defaults, which is what makes the panel
+    /// shell render at all.
+    pub fn degraded(message: impl Into<String>, files: StateFiles) -> Self {
+        let StateFiles { config_path, snapshot_path, database_path, dirs } = files;
+        let config = Config::default();
+        let dir = config_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+        // Vault and store failures are tolerated here (unlike `new`): refusing to start
+        // because those are unreadable would hide the configuration error behind a crash.
+        let vault = Vault::open(&dir).unwrap_or_else(|_| {
+            Vault::open(&dir).unwrap_or_else(|_| panic!("vault must be openable for degraded mode"))
+        });
+        let store = mr_core::store::Store::open(&database_path).unwrap_or_else(|_| {
+            mr_core::store::Store::open(&dir.join(".degraded-state.sqlite"))
+                .expect("an ephemeral store can always be opened")
+        });
+        Self {
+            config: Arc::new(RwLock::new(config.clone())),
+            config_path,
+            snapshot_path,
+            vault: Arc::new(Mutex::new(vault)),
+            oauth_sessions: mr_core::oauth::session::OAuthSessions::new(),
+            mutation_lock: Arc::new(Mutex::new(())),
+            store: Arc::new(store),
+            auth: Arc::new(RwLock::new(PanelAuth::resolve(&config.control.host, None, true).expect("open panel never refuses"))),
+            snapshot: SnapshotHandle::new(RoutingSnapshot::default()),
+            restart: RestartSignal::default(),
+            running_ports: Arc::new(RunningPorts { relay: AtomicU16::new(config.relay.port), control: AtomicU16::new(config.control.port) }),
+            dirs,
+            started_at: Instant::now(),
+            config_seen: Arc::new(StdMutex::new(None)),
+            kaggle: crate::lane_kaggle::KaggleState::new(),
+            startup_error: Arc::new(StdMutex::new(Some(message.into()))),
+        }
+    }
+
+    /// The startup error, if the panel started degraded.
+    pub fn startup_error(&self) -> Option<String> {
+        self.startup_error.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Clear the startup error after a configuration becomes valid.
+    pub fn clear_startup_error(&self) {
+        *self.startup_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// A fully-wired state for a test that needs a real `AppState` but cares about one module.

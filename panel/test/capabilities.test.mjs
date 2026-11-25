@@ -138,15 +138,30 @@ test('capabilityIds keeps table order and drops unknown ids', () => {
   assert.deepEqual([...idsFor(['models', 'teleport', 'chat'])], ['chat', 'models']);
 });
 
-test('the provider form saves capabilities and defaults to everything', () => {
+test('the provider form saves capabilities and seeds the dialect\'s served set', () => {
   assert.match(source, /checkbox\.input\.setAttribute\('data-capability', capability\.id\)/);
   assert.match(source, /payload\.capabilities = selectedCapabilities;/);
   assert.match(source, /const DEFAULT_CAPABILITIES = \[\n  'chat', 'responses'/);
   assert.match(source, /\'evals', 'search',\n\]/);
   assert.match(
     source,
-    /isEdit && Array\.isArray\(p\.capabilities\) && p\.capabilities\.length > 0\s*\? new Set\(p\.capabilities\)\s*: new Set\(DEFAULT_CAPABILITIES\)/,
-    'edit should tick exactly the server array, while create and an absent/empty array default to every capability',
+    /isEdit && Array\.isArray\(p\.capabilities\) && p\.capabilities\.length > 0\s*\? new Set\(p\.capabilities\)\s*: new Set\(DIALECT_CAPABILITIES\[dialectIn\.value\] \?\? DEFAULT_CAPABILITIES\)/,
+    'edit should tick exactly the server array, while create seeds the chosen dialect\'s served capabilities — the old full default ticked endpoints the backend refuses for the Messages and codex dialects',
+  );
+  assert.match(
+    source,
+    /function syncCapabilitiesToDialect\(dialectWire, capabilityBoxes\)/,
+    'the helper lives at module scope, so the checkbox map must be a parameter — a free-variable reference only explodes when the operator moves the dialect dropdown',
+  );
+  assert.match(
+    source,
+    /syncCapabilitiesToDialect\(dialectIn\.value, capabilityBoxes\)/,
+    'switching dialects should prune ticks the new dialect has no endpoint for',
+  );
+  assert.match(
+    source,
+    /unsupportedCapabilities\(dialectIn\.value, selectedCapabilities\)/,
+    'save should refuse dialect-impossible ticks with the reason pinned under the field',
   );
 });
 

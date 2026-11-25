@@ -41,7 +41,6 @@ pub mod google;
 pub mod openai;
 pub mod responses;
 pub mod sse;
-pub mod vibe;
 pub mod zcode;
 
 /// Per-process storage for the Gemini thought signatures a client cannot carry itself.
@@ -275,12 +274,6 @@ pub fn translate_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Option<T
         // socket opened, even though the transport would have accepted the body unchanged.
         (Dialect::OpenAi, Dialect::Cursor) => Ok(None),
 
-        // Mistral Vibe: the LeChat consumer surface. An OpenAI client's chat body is translated
-        // into the `create` envelope; there is no Anthropic-shaped HTTP completion surface (the
-        // app's Anthropic-style code surface is not the inference target), so an Anthropic client
-        // is refused rather than silently mangled.
-        (Dialect::OpenAi, Dialect::MistralVibe) => vibe::from_pivot_request(ctx, body).map(Some),
-
         (from, to) => Err(TranslateError::Unsupported {
             from: from.as_str(),
             to: to.as_str(),
@@ -332,12 +325,10 @@ pub fn translate_response_body(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<By
         (Dialect::OpenAi, Dialect::Codex) | (Dialect::Anthropic, Dialect::Codex) => {
             responses::to_pivot_response(ctx, body)
         }
-        (Dialect::OpenAi, Dialect::MistralVibe) => vibe::to_pivot_response(ctx, body),
         // The OpenAI-wire passthroughs: Mistral's platform answers `content` as an array of
         // typed parts, which a string-reading client sees as no text at all. Array content is
         // nonstandard on every OpenAI-wire upstream, so normalizing it is meaning-preserving.
-        (Dialect::OpenAi, Dialect::OpenAi)
-        | (Dialect::OpenAi, Dialect::MistralVibeApi) => {
+        (Dialect::OpenAi, Dialect::OpenAi) | (Dialect::OpenAi, Dialect::MistralVibeApi) => {
             Ok(normalize_openai_content(body).unwrap_or_else(|| Bytes::copy_from_slice(body)))
         }
         _ if ctx.is_passthrough() => Ok(Bytes::copy_from_slice(body)),
@@ -348,7 +339,6 @@ pub fn translate_response_body(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<By
         }),
     }
 }
-
 
 /// Join the text parts of Mistral's array `content` and park the thinking parts.
 ///
@@ -471,10 +461,6 @@ pub fn translate_sse_data(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<Stri
                 .and_then(|normalized| String::from_utf8(normalized.to_vec()).ok())
                 .unwrap_or_else(|| data.to_owned())])
         }
-        // Mistral Vibe's frames are length-prefixed JSONL and are driven through
-        // `vibe::Translator` directly by the relay (see server.rs), not through this generic SSE
-        // entry, so there is deliberately no arm here: the fallback below reports the pairing as
-        // unsupported if a non-relay caller ever reaches it.
         _ if ctx.is_passthrough() => Ok(vec![data.to_owned()]),
         (from, to) => Err(TranslateError::Unsupported {
             from: from.as_str(),
@@ -858,10 +844,14 @@ mod tests {
     #[test]
     fn a_mistral_content_array_becomes_the_contract_string() {
         let body = r#"{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"thinking hard"}],"closed":true},{"type":"text","text":"4"}]}}]}"#;
-        let normalized = normalize_openai_content(body.as_bytes()).expect("array content normalized");
+        let normalized =
+            normalize_openai_content(body.as_bytes()).expect("array content normalized");
         let value: serde_json::Value = serde_json::from_slice(&normalized).unwrap();
         let message = &value["choices"][0]["message"];
-        assert_eq!(message["content"], "4", "text parts joined into the contract string");
+        assert_eq!(
+            message["content"], "4",
+            "text parts joined into the contract string"
+        );
         assert_eq!(
             message["reasoning_content"], "thinking hard",
             "thinking parts survive as reasoning_content"
@@ -874,9 +864,15 @@ mod tests {
         assert_eq!(value["choices"][0]["delta"]["content"], "4");
 
         // A body without `choices` rides through untouched.
-        assert_eq!(normalize_openai_content(br#"{"error":{"message":"no"}}"#), None);
+        assert_eq!(
+            normalize_openai_content(br#"{"error":{"message":"no"}}"#),
+            None
+        );
         // A string-content body needs no normalization.
-        assert_eq!(normalize_openai_content(br#"{"choices":[{"message":{"content":"4"}}]}"#), None);
+        assert_eq!(
+            normalize_openai_content(br#"{"choices":[{"message":{"content":"4"}}]}"#),
+            None
+        );
     }
 
     /// The streaming passthrough arm normalizes Mistral's array deltas too: a string-reading
@@ -887,14 +883,23 @@ mod tests {
         let frame = r#"{"choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"We"}],"closed":true}]}}]}"#;
         let out = translate_sse_data(&ctx, frame).unwrap();
         assert_eq!(out.len(), 1);
-        let value: serde_json::Value = serde_json::from_str(out[0].trim_start_matches("data: ")).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(out[0].trim_start_matches("data: ")).unwrap();
         let delta = &value["choices"][0]["delta"];
-        assert_eq!(delta["content"], "", "the thinking chunk contributes no client text");
-        assert_eq!(delta["reasoning_content"], "We", "the thinking survives as reasoning_content");
+        assert_eq!(
+            delta["content"], "",
+            "the thinking chunk contributes no client text"
+        );
+        assert_eq!(
+            delta["reasoning_content"], "We",
+            "the thinking survives as reasoning_content"
+        );
 
-        let text_frame = r#"{"choices":[{"index":0,"delta":{"content":[{"type":"text","text":"4"}]}}]}"#;
+        let text_frame =
+            r#"{"choices":[{"index":0,"delta":{"content":[{"type":"text","text":"4"}]}}]}"#;
         let out = translate_sse_data(&ctx, text_frame).unwrap();
-        let value: serde_json::Value = serde_json::from_str(out[0].trim_start_matches("data: ")).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(out[0].trim_start_matches("data: ")).unwrap();
         assert_eq!(value["choices"][0]["delta"]["content"], "4");
 
         // Keep-alives and non-chunk payloads ride through untouched.

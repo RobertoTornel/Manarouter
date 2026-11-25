@@ -396,6 +396,12 @@ function updateHealthPill() {
     pill.setAttribute('aria-label', 'Control plane unreachable — open overview');
     return;
   }
+  if (state.health.config_error) {
+    dot.className = 'dot dot-amber';
+    text.textContent = 'configuration error — open overview';
+    pill.setAttribute('aria-label', `Control plane degraded: ${state.health.config_error} — open overview`);
+    return;
+  }
   dot.className = 'dot dot-green';
   // The version lives once, on the Overview; the top bar only answers "is the control plane up,
   // and for how long". Repeating the version in three places was noise, not reassurance.

@@ -103,10 +103,10 @@ For the syntax and behavior of reasoning suffixes such as `PROVIDER/MODEL-high`,
 
 If you send an API request to the panel listener, its `/v1/*` response identifies that it is the panel port and points you to the relay port. Change your API base URL; do not troubleshoot it as a model error.
 
-## Not yet implemented
+## Implemented, with limits
 
 - **Client-key token caps are approximate:** the per-key rolling token cap *is* enforced, but the request that crosses the cap is still served, because the completion size is not knowable before the model has answered. The request after it is refused with HTTP 429. A token cap is therefore a soft ceiling, not a hard one.
 - **Client-key model/route restrictions:** the model and route allow-list fields are still not enforced on API requests. Do not use these fields as access controls. The request-count budget (`--limit-requests`) *is* enforced.
-- **Automatic modality fallback:** the relay detects an unsupported input modality and retries the whole request against the configured `routing.defaults` entry for that modality, with that model's own provider, account, credential and upstream URL. The budget is one fallback: if the default cannot carry the modality, or names no known model, the request fails with HTTP 501 (`modality_fallback_unavailable`). A default makes a request work only when it names a model that really accepts the modality; see [Images, audio, and video](07-images-audio-video.md).
+- **Automatic modality fallback:** every modality is on by default — a model that declares no `input_modalities` is tried anyway, and an upstream rejection is what fails the modality, and that failure is remembered (the model stops advertising the modality, later requests skip or fall back, and the error names the model and modality). When the operator has restricted a model, the relay detects an unsupported input modality and retries the whole request against the configured `routing.defaults` entry for that modality, with that model's own provider, account, credential and upstream URL. The budget is one fallback: if the default cannot carry the modality, or names no known model, the request fails with HTTP 501 (`modality_fallback_unavailable`). A default makes a request work only when it names a model that really accepts the modality; see [Images, audio, and video](07-images-audio-video.md).
 
 For more request and response details, consult the [API reference](../18-api-reference.md). For command syntax, see the [CLI reference](12-cli-reference.md).

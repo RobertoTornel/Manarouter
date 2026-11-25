@@ -20,7 +20,7 @@ Video is not a generally supported cross-provider feature. Use a provider and mo
 
 ### Automatic modality fallback
 
-When a request carries a modality the selected route cannot accept — an image sent to a text-only model, for example — the relay looks for a `routing.defaults` entry for that modality and retries the **whole request** against it: the default is resolved against the same routing snapshot, and the retry uses that model's own provider, account, credential, upstream URL and dialect. The original route is not asked to serve a model it does not have.
+Every modality is on by default: a model that declares no `input_modalities` is tried anyway, and if the provider rejects the image, that failure is the answer. The rejection is remembered for the life of the relay process: the next such request skips that model (or uses a configured default), the model list stops advertising the modality, and the error names the model and modality. When a request carries a modality the selected route cannot accept — an image sent to a model the operator has restricted to text, for example — the relay looks for a `routing.defaults` entry for that modality and retries the **whole request** against it: the default is resolved against the same routing snapshot, and the retry uses that model's own provider, account, credential, upstream URL and dialect. The original route is not asked to serve a model it does not have.
 
 The rules are narrow on purpose:
 
@@ -28,7 +28,7 @@ The rules are narrow on purpose:
 - A default that names no known model fails the same way, with a message saying so, instead of routing to something the operator did not name.
 - A request is never split: one request goes to one model. No model splitting occurs for a request containing multiple media types.
 
-If no default is configured for the modality, the request fails with HTTP 501 as before. Setting a default makes an unsupported request work *only* when that default names a model that really accepts the modality.
+If no default is configured for the modality, the request fails with HTTP 501 as before. Setting a default makes an unsupported request work *only* when that default names a model that really accepts the modality. Undeclared models accept every modality, so declaring a model text-only is what makes this path trigger.
 
 ### A part type the relay cannot classify
 

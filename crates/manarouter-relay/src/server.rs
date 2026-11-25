@@ -167,6 +167,7 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/hello", any(gateway_hello))
         .route("/v1/chat/completions", any(dispatch_openai))
         .route("/v1/responses", any(dispatch_openai))
         .route("/v1/embeddings", any(dispatch_openai))
@@ -250,6 +251,19 @@ pub fn router(state: AppState) -> Router {
 /// check that reports the *provider's* health, and when that provider is down the router looks down
 /// while it is working perfectly.
 async fn healthz() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [("content-type", "application/json")],
+        r#"{"status":"ok"}"#,
+    )
+}
+
+/// Claude Code's gateway probe. Pointed at a custom base URL, the shipped CLI first sends
+/// `HEAD /api/hello` and refuses to issue any message request until it answers 200 — the same
+/// reachability check its own claude.ai origin passes. Without this route the CLI aborts
+/// client-side with a misleading "model may not exist" error and the relay never logs anything.
+/// The probe carries no credential and expects no body.
+async fn gateway_hello() -> impl IntoResponse {
     (
         StatusCode::OK,
         [("content-type", "application/json")],
@@ -435,6 +449,14 @@ async fn dispatch_openai(
     headers: HeaderMap,
     body: AxumBody,
 ) -> Response {
+    if let Some(message) = degraded_message(&app) {
+        let presented = presented_key(&headers);
+        let auth = authenticate_request(&app.relay, app.no_key_required, presented.as_deref());
+        if !auth.is_allowed() {
+            return auth_error(&auth, Dialect::OpenAi);
+        }
+        return startup_error_response(&message);
+    }
     dispatch(app, Dialect::OpenAi, method, uri, headers, body).await
 }
 
@@ -446,6 +468,14 @@ async fn dispatch_anthropic(
     headers: HeaderMap,
     body: AxumBody,
 ) -> Response {
+    if let Some(message) = degraded_message(&app) {
+        let presented = presented_key(&headers);
+        let auth = authenticate_request(&app.relay, app.no_key_required, presented.as_deref());
+        if !auth.is_allowed() {
+            return auth_error(&auth, Dialect::Anthropic);
+        }
+        return startup_error_response(&message);
+    }
     dispatch(app, Dialect::Anthropic, method, uri, headers, body).await
 }
 
@@ -640,6 +670,9 @@ async fn list_models(State(app): State<AppState>, headers: HeaderMap) -> Respons
     let auth = authenticate_request(&app.relay, app.no_key_required, presented.as_deref());
     if !auth.is_allowed() {
         return auth_error(&auth, Dialect::OpenAi);
+    }
+    if let Some(message) = degraded_message(&app) {
+        return startup_error_response(&message);
     }
 
     let table = app.relay.table();
@@ -1857,6 +1890,17 @@ fn merge_reasoning(
     };
     let mut changed = false;
     for (key, value) in fragment {
+        // A \`thinking: {type: "adaptive"}\` block already on the body is the client's own
+        // statement of how reasoning is steered. The API that shape is built for refuses a budget
+        // beside \`adaptive\`, so splicing the step's \`enabled\` fragment into it would both corrupt
+        // the client's intent and hand the request a 400. Left untouched on every dialect.
+        if key == "thinking" {
+            if let Some(serde_json::Value::Object(existing)) = object.get(key) {
+                if existing.get("type").and_then(serde_json::Value::as_str) == Some("adaptive") {
+                    continue;
+                }
+            }
+        }
         match object.get_mut(key) {
             Some(serde_json::Value::Object(existing)) if value.is_object() => {
                 changed |= merge_reasoning(existing, value);
@@ -4240,6 +4284,51 @@ async fn attempt_step(
                 };
             }
         }
+        // Claude Code's adaptive-only models (the v5.5 family) refuse the manual budget the
+        // compiled fragment carries and steer through `output_config.effort` instead. The pass
+        // runs on the final body — after translation and fragment merge — so it also covers the
+        // verbatim same-dialect fast path, where no translation (and no sanity) ran at all. The
+        // resolved tier, not the raw suffix, is what lands on the wire.
+        if step.dialect == Dialect::ClaudeCli {
+            // The claude.ai-origin body extensions are taken back off on every attempt: a
+            // translated body was already sanitized (the pass is idempotent), but the verbatim
+            // same-dialect fast path never ran a translation, so this is the only place a real
+            // CLI body — per-message `output_config`, an adaptive block with a stale budget —
+            // gets made schema-clean for the public API.
+            match mr_dialects::claudecli::sanitize_cli_extensions(&outgoing) {
+                Ok(body) => outgoing = body,
+                Err(message) => {
+                    return Attempt::Fatal {
+                        response: error_response(
+                            StatusCode::BAD_REQUEST,
+                            client_dialect,
+                            "invalid_request_error",
+                            &message.to_string(),
+                        ),
+                    };
+                }
+            }
+            let tier = level_override
+                .or_else(|| mr_core::dialect::ReasoningLevel::from_u8(step.level))
+                .map(|level| level.as_str().to_owned());
+            match mr_dialects::claudecli::steer_adaptive_effort(
+                &outgoing,
+                &step.model,
+                tier.as_deref(),
+            ) {
+                Ok(body) => outgoing = body,
+                Err(message) => {
+                    return Attempt::Fatal {
+                        response: error_response(
+                            StatusCode::BAD_REQUEST,
+                            client_dialect,
+                            "invalid_request_error",
+                            &message.to_string(),
+                        ),
+                    };
+                }
+            }
+        }
     }
 
     // A body that is not JSON has no top-level `model` to rewrite and no content array to inspect.
@@ -5652,6 +5741,24 @@ pub(crate) fn presented_key(headers: &HeaderMap) -> Option<String> {
     }
 }
 
+/// Degraded-mode response, when the relay started with a rejected configuration.
+///
+/// Every route answers 503 with the startup error so the operator sees *why* routing is off
+/// instead of an empty model list that looks like a working-but-idle router.
+pub(crate) fn startup_error_response(message: &str) -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        Dialect::OpenAi,
+        "configuration_error",
+        message,
+    )
+}
+
+/// Whether the relay is in degraded mode and what it should answer with.
+pub(crate) fn degraded_message(app: &AppState) -> Option<String> {
+    app.relay.startup_error()
+}
+
 /// Authenticate through the relay, allowing only genuinely absent credentials through open mode.
 /// Any presented credential — including an invalid one — is always checked and rejected normally.
 pub(crate) fn authenticate_request(
@@ -5961,7 +6068,7 @@ fn mentions_a_spent_account(message: &str) -> bool {
 /// back when a person pays. The list is English and provider-neutral on purpose — it is the small
 /// set of sentences that mean "no money", and it names no vendor, no model and no error code.
 fn names_a_spent_balance(message: &str) -> bool {
-    const PHRASES: [&str; 22] = [
+    const PHRASES: [&str; 23] = [
         "insufficient credit",
         "insufficient balance",
         "insufficient funds",
@@ -5975,6 +6082,7 @@ fn names_a_spent_balance(message: &str) -> bool {
         "exhausted balance",
         "balance exhausted",
         "balance is exhausted",
+        "budget exhausted",
         "no balance",
         "zero balance",
         "out of balance",
@@ -10926,6 +11034,20 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     }
 
     #[test]
+    fn a_vibe_budget_exhausted_refusal_parks_the_account_for_an_hour() {
+        // Captured live from Mistral's Vibe API (Nov 2026), mid-conversation: two spent accounts,
+        // re-probed a minute apart on every request the conversation served, because the body
+        // names money as "budget exhausted" — Mistral's own word, carried by no phrase this reader
+        // knew. The status alone already cooled the account, but only for the configured default;
+        // a spent budget recovers when someone tops it up, which is the one-hour statement.
+        let body = br#"{"object":"error","message":"Vibe budget exhausted.","type":"billing_vibe_budget_exhausted","param":null,"code":"2304","raw_status_code":402}"#;
+        let refusal = exhausted_by_body(body).expect("a spent budget");
+        assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
+        assert_eq!(refusal.scope, None, "the budget belongs to the account");
+        assert_eq!(refusal.wait_ms, Some(SPENT_BALANCE_PARK_MS));
+    }
+
+    #[test]
     fn a_plan_that_excludes_the_model_cools_only_that_model() {
         // Captured from a free account that had spent its monthly allowance for the Pro models. The
         // same credential still serves the Lite models, so parking it whole would remove capacity
@@ -11178,6 +11300,10 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             "/v1/vector_stores/{id}/search",
             "/v1/search",
             // Jobs.
+            "/v1/jobs",
+            "/v1/jobs/{id}",
+            "/v1/jobs/{id}/cancel",
+            "/v1/jobs/{id}/artifacts/{name}",
             "/v1/fine_tuning/jobs",
             "/v1/fine_tuning/jobs/{*rest}",
             "/v1/containers",
@@ -11189,7 +11315,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         ];
         // Every documented family is in the list exactly once, so a path added to the router and
         // forgotten here is caught by the count rather than by a reader noticing.
-        assert_eq!(documented.len(), 51);
+        assert_eq!(documented.len(), 55);
         let mut unique = documented.to_vec();
         unique.sort_unstable();
         unique.dedup();
