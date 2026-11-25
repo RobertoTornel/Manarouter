@@ -623,6 +623,20 @@ a secret that window is the difference between a defence and a gesture.
 
 ---
 
+## 13. What a reload picks up, and when
+
+A polling reloader fingerprints `config.json` every 2 seconds (`mtime` + length, so an edit that
+lands inside one timestamp tick is still seen) and, on a change, revalidates, recompiles the
+snapshot and installs it atomically. A file that does not compile is logged and **not** applied: the
+previous routing table keeps serving, so a typo degrades to stale routing, never to an outage or a
+restart loop.
+
+Hot on reload: providers, accounts, combos, aliases, client keys, cooldown and quota policy,
+`rateLimitRetry`, and `debugLogMessages`. Next-restart only: the listener addresses (`relay.port`,
+`control.port`) and TLS materials — rebinding a socket under live connections would drop them.
+
+---
+
 ## See also
 
 - `docs/02-quickstart.md` — a working configuration in five minutes

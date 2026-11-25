@@ -154,6 +154,14 @@ fn text_block(text: &str) -> Value {
 ///   public schema does not name (observed as `messages.1.output_config: Extra inputs are not
 ///   permitted`). Dropped; the **top-level** `output_config` stays, because the public schema
 ///   accepts it and it is where effort steering lives.
+/// * `context_management` — the CLI's mid-turn compaction control, rejected the same way
+///   (`context_management: Extra inputs are not permitted`, observed on the CLI's auxiliary
+///   calls). Dropped: the public schema does not name it, and the CLI behaves without it as it
+///   does against the public API directly.
+/// * `context_management` — the CLI's context-compaction control block, observed as hard-400'd
+///   alongside the others (`context_management: Extra inputs are not permitted`) on the CLI's
+///   auxiliary calls. Dropped: the public schema does not name it, and the CLI degrades to its
+///   default (never compacting mid-turn) exactly as it does against the public API directly.
 ///
 /// The pass is idempotent and touches nothing else, so a body rebuilt on a retry is byte-stable
 /// apart from key order.
@@ -201,6 +209,7 @@ pub fn sanitize_cli_extensions_at(body: &[u8], level: Option<&str>) -> Result<By
             }
         }
     }
+    object.remove("context_management");
     if let Some(Value::Array(messages)) = object.get_mut("messages") {
         for message in messages.iter_mut() {
             if let Value::Object(message) = message {
@@ -499,6 +508,18 @@ mod tests {
         assert_eq!(out["messages"][0].get("output_config"), None);
         assert_eq!(out["messages"][1].get("output_config"), None);
         assert_eq!(out["messages"][0]["content"], "a");
+    }
+
+    #[test]
+    fn a_context_management_block_is_dropped() {
+        // Observed as `context_management: Extra inputs are not permitted` on 2026-11-25, on the
+        // CLI's topic-detection sidecar call against a subscription account.
+        let out = sanitize(json!({
+            "model": "claude-haiku-5-5",
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+            "messages": []
+        }));
+        assert_eq!(out.get("context_management"), None);
     }
 
     #[test]
