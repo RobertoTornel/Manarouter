@@ -3037,12 +3037,24 @@ async fn dispatch_routed(
                         absorbing = true;
                     }
                     // Every account of this step is cooling down — the same condition as above, just
-                    // learned from the health map instead of from a fresh refusal.
+                    // learned from the health map instead of from a fresh refusal. The log is not
+                    // cosmetic: a skip produced no upstream trace at all, so an operator watching
+                    // the journal would see two minutes of silence between one step's refusal and
+                    // the next step's attempt — the exact window the 2026-11-26 good-subagent
+                    // compaction diagnosis stalled on. Name the step and the live parks so the
+                    // silence reads as a wait, not as a lost request.
                     Attempt::Skip {
                         cause: SkipCause::NoUsableAccount,
                         ..
                     } => {
                         absorbing = true;
+                        let parks = park_census(&app.health, now_ms);
+                        tracing::info!(
+                            provider = %step.provider_id,
+                            model = %step.model,
+                            parks = %parks.join(", "),
+                            "step has no usable account right now; holding before the retry probe"
+                        );
                     }
                     _ => break 'patience,
                 }
