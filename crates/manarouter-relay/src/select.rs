@@ -1006,9 +1006,8 @@ pub fn cooldown_until(
     // request window forever. So a repeated short stated wait grows like an unstated one - the
     // growth applies only while refusals keep repeating, and only to waits too short to be a real
     // window boundary (a genuine "resets in 13h" statement is never 10 seconds long).
-    let stated = stated.filter(|ms| {
-        !(previous_failures > 0 && *ms <= REPEATED_SHORT_STATED_WAIT_MS)
-    });
+    let stated =
+        stated.filter(|ms| !(previous_failures > 0 && *ms <= REPEATED_SHORT_STATED_WAIT_MS));
     let growth = match reason {
         CooldownReason::ColdStart => 1,
         _ if stated.is_some() => 1,
@@ -1463,7 +1462,10 @@ mod tests {
         let first = cooldown_until(CooldownReason::QuotaExhausted, 0, Some(10_000), &config) - now;
         let second = cooldown_until(CooldownReason::QuotaExhausted, 1, Some(10_000), &config) - now;
         let fourth = cooldown_until(CooldownReason::QuotaExhausted, 3, Some(10_000), &config) - now;
-        assert!(first <= 10_000 + 50, "the first statement is honoured verbatim");
+        assert!(
+            first <= 10_000 + 50,
+            "the first statement is honoured verbatim"
+        );
         assert!(
             second > 10_000,
             "a repeated short wait is a re-issued guess and must grow"

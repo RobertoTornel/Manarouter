@@ -342,9 +342,17 @@ impl AppState {
     /// restart. The in-memory config is the defaults, which is what makes the panel
     /// shell render at all.
     pub fn degraded(message: impl Into<String>, files: StateFiles) -> Self {
-        let StateFiles { config_path, snapshot_path, database_path, dirs } = files;
+        let StateFiles {
+            config_path,
+            snapshot_path,
+            database_path,
+            dirs,
+        } = files;
         let config = Config::default();
-        let dir = config_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+        let dir = config_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
         // Vault and store failures are tolerated here (unlike `new`): refusing to start
         // because those are unreadable would hide the configuration error behind a crash.
         let vault = Vault::open(&dir).unwrap_or_else(|_| {
@@ -362,10 +370,16 @@ impl AppState {
             oauth_sessions: mr_core::oauth::session::OAuthSessions::new(),
             mutation_lock: Arc::new(Mutex::new(())),
             store: Arc::new(store),
-            auth: Arc::new(RwLock::new(PanelAuth::resolve(&config.control.host, None, true).expect("open panel never refuses"))),
+            auth: Arc::new(RwLock::new(
+                PanelAuth::resolve(&config.control.host, None, true)
+                    .expect("open panel never refuses"),
+            )),
             snapshot: SnapshotHandle::new(RoutingSnapshot::default()),
             restart: RestartSignal::default(),
-            running_ports: Arc::new(RunningPorts { relay: AtomicU16::new(config.relay.port), control: AtomicU16::new(config.control.port) }),
+            running_ports: Arc::new(RunningPorts {
+                relay: AtomicU16::new(config.relay.port),
+                control: AtomicU16::new(config.control.port),
+            }),
             dirs,
             started_at: Instant::now(),
             config_seen: Arc::new(StdMutex::new(None)),
@@ -376,7 +390,10 @@ impl AppState {
 
     /// The startup error, if the panel started degraded.
     pub fn startup_error(&self) -> Option<String> {
-        self.startup_error.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.startup_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Clear the startup error after a configuration becomes valid.

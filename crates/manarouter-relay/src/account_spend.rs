@@ -219,7 +219,11 @@ pub fn model_spent_until(
             (Some(used), Some(remaining)) => Some(used + remaining),
             _ => None,
         };
-        let remaining = match (detail_remaining, detail_used, detail_total.or(window_total).or(window_sum)) {
+        let remaining = match (
+            detail_remaining,
+            detail_used,
+            detail_total.or(window_total).or(window_sum),
+        ) {
             (Some(left), _, _) => Some(left),
             (None, Some(used), Some(total)) => Some(total - used),
             _ => None,
@@ -557,44 +561,43 @@ mod tests {
         assert!(view.contains_key("a"));
     }
 
+    #[cfg(test)]
+    mod probe_tests {
+        use super::*;
+        use mr_core::ids::{AccountId, Millis};
 
-#[cfg(test)]
-mod probe_tests {
-    use super::*;
-    use mr_core::ids::{AccountId, Millis};
-
-    #[test]
-    fn probe_record_then_exhaust() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
-        let prior = mr_core::store::AccountSpendRecord::new(
-            "first",
-            AccountId::from_raw("spent".to_owned()),
-            Millis::now(),
-        );
-        store.record_account_spend(&prior).unwrap();
-        let account = AccountPlan {
-            id: AccountId::from_raw("spent".to_owned()),
-            label: None,
-            secret_ref: None,
-            oauth_ref: None,
-            priority: 0,
-            weight: 0,
-            max_concurrent: 0,
-            models_allow: Vec::new(),
-            models_deny: Vec::new(),
-            proxy: None,
-            placeholders: Default::default(),
-            credit_cents: None,
-            quota: vec![mr_core::model::QuotaWindow::requests_per(3600, 1)],
-        };
-        let now = Millis::now().as_millis() as u64;
-        println!("exhaustion: {:?}", exhaustion_for(&store, &account, now));
-        assert!(
-            exhaustion_for(&store, &account, now).is_some(),
-            "one dial must fill a 1-request window"
-        );
+        #[test]
+        fn probe_record_then_exhaust() {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            let prior = mr_core::store::AccountSpendRecord::new(
+                "first",
+                AccountId::from_raw("spent".to_owned()),
+                Millis::now(),
+            );
+            store.record_account_spend(&prior).unwrap();
+            let account = AccountPlan {
+                id: AccountId::from_raw("spent".to_owned()),
+                label: None,
+                secret_ref: None,
+                oauth_ref: None,
+                priority: 0,
+                weight: 0,
+                max_concurrent: 0,
+                models_allow: Vec::new(),
+                models_deny: Vec::new(),
+                proxy: None,
+                placeholders: Default::default(),
+                credit_cents: None,
+                quota: vec![mr_core::model::QuotaWindow::requests_per(3600, 1)],
+            };
+            let now = Millis::now().as_millis() as u64;
+            println!("exhaustion: {:?}", exhaustion_for(&store, &account, now));
+            assert!(
+                exhaustion_for(&store, &account, now).is_some(),
+                "one dial must fill a 1-request window"
+            );
+        }
     }
-}
 
     #[test]
     fn a_spent_model_bucket_in_the_provider_report_parks_that_model() {
@@ -609,16 +612,34 @@ mod probe_tests {
             ]}]}"#,
         );
         assert_eq!(
-            model_spent_until(app.quota_store(), "p", &app.account, "claude-opus-4-6-thinking", app.now()),
+            model_spent_until(
+                app.quota_store(),
+                "p",
+                &app.account,
+                "claude-opus-4-6-thinking",
+                app.now()
+            ),
             Some(9_999_999_999_999)
         );
         assert_eq!(
-            model_spent_until(app.quota_store(), "p", &app.account, "antigravity/claude-opus-4-6-thinking", app.now()),
+            model_spent_until(
+                app.quota_store(),
+                "p",
+                &app.account,
+                "antigravity/claude-opus-4-6-thinking",
+                app.now()
+            ),
             Some(9_999_999_999_999),
             "a provider prefix on the step's model must not dodge the match"
         );
         assert_eq!(
-            model_spent_until(app.quota_store(), "p", &app.account, "gemini-3.5-flash-lite", app.now()),
+            model_spent_until(
+                app.quota_store(),
+                "p",
+                &app.account,
+                "gemini-3.5-flash-lite",
+                app.now()
+            ),
             None,
             "a sibling model with allowance is not parked by the spent one"
         );
@@ -653,7 +674,13 @@ mod probe_tests {
             r#"{"windows":[{"family":"1w","used":1000.0,"total":1000.0,"remaining":0.0,"reset_at":9999999999999,"unlimited":false,"fraction_reported":true},{"family":"5h","used":10.0,"total":1000.0,"remaining":990.0,"reset_at":9999999999999,"unlimited":false,"fraction_reported":true}]}"#,
         );
         assert_eq!(
-            model_spent_until(app2.quota_store(), "p", &app2.account, "any-model", app.now()),
+            model_spent_until(
+                app2.quota_store(),
+                "p",
+                &app2.account,
+                "any-model",
+                app.now()
+            ),
             None,
             "with two windows the spent one cannot speak for a model the other may serve"
         );

@@ -340,8 +340,13 @@ async fn refresh_all_accounts(state: &AppState) -> ApiResult<Vec<Value>> {
         .providers
         .iter()
         .flat_map(|p| {
-            p.accounts.iter()
-                .filter(|a| a.enabled && account_has_credential(a) && reports_quota(p, a, &config.quota_probe))
+            p.accounts
+                .iter()
+                .filter(|a| {
+                    a.enabled
+                        && account_has_credential(a)
+                        && reports_quota(p, a, &config.quota_probe)
+                })
                 .map(move |a| (p.clone(), a.clone()))
         })
         .collect();
@@ -392,10 +397,7 @@ pub fn spawn_quota_refresher(state: AppState) {
             if state.current_config().await.quota.enabled {
                 match refresh_all_accounts(&state).await {
                     Ok(rows) => {
-                        tracing::info!(
-                            accounts = rows.len(),
-                            "automatic quota sweep complete"
-                        );
+                        tracing::info!(accounts = rows.len(), "automatic quota sweep complete");
                     }
                     Err(err) => {
                         tracing::warn!(

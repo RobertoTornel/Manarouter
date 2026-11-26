@@ -276,9 +276,18 @@ async fn mint(http: &Http, github_token: &str) -> Result<TokenSet> {
                 ("Accept", "application/json"),
                 // The same captured identity the quota probe presents: GitHub REST refuses
                 // UA-less requests before auth is even considered.
-                ("User-Agent", crate::quota::github::GITHUB_COPILOT_USER_AGENT),
-                ("Editor-Version", crate::quota::github::GITHUB_COPILOT_EDITOR_VERSION),
-                ("Editor-Plugin-Version", crate::quota::github::GITHUB_COPILOT_PLUGIN_VERSION),
+                (
+                    "User-Agent",
+                    crate::quota::github::GITHUB_COPILOT_USER_AGENT,
+                ),
+                (
+                    "Editor-Version",
+                    crate::quota::github::GITHUB_COPILOT_EDITOR_VERSION,
+                ),
+                (
+                    "Editor-Plugin-Version",
+                    crate::quota::github::GITHUB_COPILOT_PLUGIN_VERSION,
+                ),
             ],
         )
         .await?;
@@ -853,7 +862,8 @@ mod tests {
         assert_eq!(Copilot.refresh_lead(), Duration::from_secs(300));
         assert_eq!(DEFAULT_API_HOST, "https://api.githubcopilot.com");
         assert_eq!(
-            MINT_API_VERSION, crate::quota::github::GITHUB_API_VERSION,
+            MINT_API_VERSION,
+            crate::quota::github::GITHUB_API_VERSION,
             "§3.3 mint version reuses the supported GitHub REST API version"
         );
         // authorization_url / exchange_code stay honest errors: neither exists here.

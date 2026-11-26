@@ -3546,6 +3546,7 @@ fn capability_from_tag(tag: u8) -> Result<Capability> {
         19 => Capability::FineTuning,
         20 => Capability::Evals,
         21 => Capability::Search,
+        22 => Capability::Ocr,
         _ => {
             return Err(Error::Snapshot(format!(
                 "snapshot contains unknown capability tag {tag}"

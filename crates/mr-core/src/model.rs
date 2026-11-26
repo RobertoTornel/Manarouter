@@ -1222,7 +1222,8 @@ fn is_text_capability(capability: Capability) -> bool {
         | Capability::Containers
         | Capability::FineTuning
         | Capability::Evals
-        | Capability::Search => false,
+        | Capability::Search
+        | Capability::Ocr => false,
     }
 }
 
@@ -1234,7 +1235,8 @@ fn is_text_capability(capability: Capability) -> bool {
 /// capability cannot silently become "accepted by every dialect": it has to be classified here.
 fn is_openai_only_capability(capability: Capability) -> bool {
     match capability {
-        Capability::AudioTranslation
+        Capability::Ocr
+        | Capability::AudioTranslation
         | Capability::ImagesEdits
         | Capability::ImagesVariations
         | Capability::Moderations
@@ -2388,6 +2390,7 @@ mod tests {
         // combinations this build promises to serve, and the test should state that promise on its
         // own. `Capability::ALL` and `Dialect::ALL` keep the walk exhaustive in both directions.
         let new_capabilities = [
+            Capability::Ocr,
             Capability::AudioTranslation,
             Capability::ImagesEdits,
             Capability::ImagesVariations,
@@ -2476,8 +2479,14 @@ mod tests {
             return; // the panel is not part of a published crate checkout; nothing to pin
         };
         let opener = "const DIALECT_CAPABILITIES = {";
-        let start = source.find(opener).expect("panel declares DIALECT_CAPABILITIES") + opener.len();
-        let end = start + source[start..].find("\n};").expect("DIALECT_CAPABILITIES closes");
+        let start = source
+            .find(opener)
+            .expect("panel declares DIALECT_CAPABILITIES")
+            + opener.len();
+        let end = start
+            + source[start..]
+                .find("\n};")
+                .expect("DIALECT_CAPABILITIES closes");
         let table = &source[start..end];
         let clean = |token: &str| -> String {
             token
@@ -2497,10 +2506,9 @@ mod tests {
             };
             let spelling = clean(spelling);
             let dialect: Dialect =
-                serde_json::from_str(&format!("\"{spelling}\""))
-                    .unwrap_or_else(|e| {
-                        panic!("DIALECT_CAPABILITIES key `{spelling}` is not a config dialect: {e}")
-                    });
+                serde_json::from_str(&format!("\"{spelling}\"")).unwrap_or_else(|e| {
+                    panic!("DIALECT_CAPABILITIES key `{spelling}` is not a config dialect: {e}")
+                });
             let served: Vec<Capability> = caps
                 .split(',')
                 .map(clean)
