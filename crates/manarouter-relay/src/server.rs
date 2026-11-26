@@ -4115,6 +4115,45 @@ async fn attempt_step(
     // 429 would only cost the request a round trip to learn what the ledger already knows.
     let candidates =
         crate::account_spend::filter_spent_candidates(candidates, &app.quota_store, now_ms);
+    // The provider's own quota report can also have the answer: a per-model window it says is
+    // empty with a future reset parks the (account, model) route without paying the upstream
+    // round trip. Swapping to the model-keyed cooldown shape keeps every reader in agreement —
+    // order_steps, step_can_serve and this filter all consult the same map.
+    let candidates = candidates
+        .into_iter()
+        .filter(|account| {
+            match crate::account_spend::model_spent_until(
+                &app.quota_store,
+                step.provider_id.as_str(),
+                account,
+                &step.model,
+                now_ms,
+            ) {
+                Some(reset_at_ms) => {
+                    app.health.cool_down(
+                        &select::cooldown_key(
+                            mr_core::model::CooldownScope::Model,
+                            step.provider_id.as_str(),
+                            account.id.as_str(),
+                            &step.model,
+                            select::CooldownReason::QuotaExhausted,
+                        ),
+                        reset_at_ms,
+                        select::CooldownReason::QuotaExhausted,
+                    );
+                    tracing::info!(
+                        provider = %step.provider_id,
+                        account = %account.id,
+                        model = %step.model,
+                        reset_at_ms,
+                        "account skipped: the provider's own quota report has this model spent"
+                    );
+                    false
+                }
+                None => true,
+            }
+        })
+        .collect::<Vec<_>>();
     if candidates.is_empty() {
         if is_sticky_step {
             if let Some(combo) = combo {
@@ -4943,6 +4982,23 @@ async fn attempt_step(
                 .is_some_and(|bytes| names_an_unavailable_model(bytes));
             if model_unavailable {
                 reason = select::CooldownReason::QuotaExhausted;
+            }
+            // Google's Cloud Code answers a model it cannot route with 404 NOT_FOUND.
+            // The account's own catalog listed the model, the URL is the one the login
+            // onboarded, and the credential is alive - the model simply has no serving path
+            // in this project (preview and suite-only models, like gemini-4-hydrogen).
+            // As a bare InvalidRequest that refusal carries no cooldown, so every request
+            // re-paid the round trip and the combo failover grew one noisy step. It is a
+            // statement about the model on this route: park the model for a day, fail over
+            // now, and let the first catalog refresh that actually serves it end the park.
+            let unroutable_model = response.status == StatusCode::NOT_FOUND
+                && response
+                    .body
+                    .first_frame_bytes()
+                    .is_some_and(|bytes| is_google_not_found(bytes));
+            if unroutable_model {
+                reason = select::CooldownReason::QuotaExhausted;
+                named_wait = Some(UNROUTABLE_MODEL_PARK_MS);
             }
             // Google/Vertex-style RESOURCE_EXHAUSTED: fail over to the next account, and when
             // every account of the provider is exhausted, advance to the next combo step. It is
@@ -5928,6 +5984,19 @@ fn capacity_refusal(body: &[u8]) -> Option<u64> {
 /// `resource_exhausted`, and a relay reading the code would park a healthy account for a model it was
 /// never going to be allowed to use. The marker is owned by the relay — its transport puts it there,
 /// having read the upstream's structured switch-model button — so this is not prose matching.
+/// Whether a 404 refusal body is Google's structured 'NOT_FOUND': Cloud Code's way of
+/// saying this model has no serving path here.
+fn is_google_not_found(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            let error = value.get("error")?;
+            let status = error.get("status").and_then(serde_json::Value::as_str)?;
+            (status == "NOT_FOUND").then_some(())
+        })
+        .is_some()
+}
+
 fn names_an_unavailable_model(body: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
@@ -6005,6 +6074,11 @@ struct BodyRefusal {
 /// that a locked account stops poisoning requests and short enough that a top-up is noticed the same
 /// afternoon.
 const SPENT_BALANCE_PARK_MS: u64 = 3_600_000;
+
+/// How long a model its own provider 404s is parked. A day, not an hour: a model that vanished
+/// from the serving path does not come back on a quota schedule, and re-probing costs every
+/// request a round trip. A catalog refresh that shows it served again ends the hold early.
+const UNROUTABLE_MODEL_PARK_MS: u64 = 86_400_000;
 
 /// The sentence a refusal carries, whichever envelope it arrived in.
 ///
@@ -7615,6 +7689,14 @@ fn step_can_serve(app: &AppState, table: &RouteTable, step: &StepPlan, now_ms: u
     };
     select::step_has_usable_account_if(provider, &health, now_ms, step, |account| {
         crate::account_spend::exhaustion_for(&app.quota_store, account, now_ms).is_none()
+            && crate::account_spend::model_spent_until(
+                &app.quota_store,
+                provider.id.as_str(),
+                account,
+                &step.model,
+                now_ms,
+            )
+            .is_none()
     })
 }
 
@@ -11194,6 +11276,21 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             "the plan limits this model, not the credential"
         );
         assert_eq!(refusal.wait_ms, Some(SPENT_BALANCE_PARK_MS));
+    }
+
+    #[test]
+    fn a_google_not_found_404_parks_the_model_for_a_day() {
+        // gemini-4-hydrogen on the re-added pro account, 2026-11-26: the account's catalog
+        // lists the model, the credential is alive, and every inference 404s with
+        // NOT_FOUND. As an InvalidRequest it carried no cooldown, so every request paid the
+        // round trip; the model-scoped day park ends only when a catalog refresh shows the
+        // model actually serving.
+        let body = br#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
+        assert!(is_google_not_found(body));
+        assert!(!is_google_not_found(
+            br#"{"error":{"code":404,"message":"no such conversation","status":"FAILED_PRECONDITION"}}"#,
+        ));
+        assert!(!is_google_not_found(br#"{"error":{"message":"plain text"}}"#));
     }
 
     #[test]
