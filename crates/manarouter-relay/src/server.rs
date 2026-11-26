@@ -4959,7 +4959,7 @@ async fn attempt_step(
             let excerpt = response
                 .body
                 .first_frame_bytes()
-                .map(|bytes| String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).into_owned())
+                .map(|bytes| String::from_utf8_lossy(&bytes[..bytes.len().min(2000)]).into_owned())
                 .unwrap_or_default();
             tracing::warn!(
                 model = model_name,
