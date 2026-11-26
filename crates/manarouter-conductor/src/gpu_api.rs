@@ -3199,12 +3199,17 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
                 .map(str::trim)
                 .filter(|workspace| !workspace.is_empty())
             else {
+                // The id in the message must be the *account's* id, not the request's legacy
+                // `account_id` field: a deployment selected through the `accounts` list leaves
+                // that field empty, and the empty backticks sent the operator hunting for an
+                // account nobody could name. Same question, answered with the right name.
                 return Err(ApiError::bad(
                     "invalid_body",
                     format!(
-                        "rental account `{account_id}` has no recorded workspace, so the endpoint \
+                        "rental account `{}` has no recorded workspace, so the endpoint \
                          URL cannot be derived; record the workspace on the account, or send the \
-                         `base_url` that `modal deploy` prints"
+                         `base_url` that `modal deploy` prints",
+                        account.id
                     ),
                 ));
             };
@@ -5469,6 +5474,31 @@ mod tests {
         assert!(
             message.contains("no recorded workspace"),
             "the refusal must say why: {message}"
+        );
+        // The refusal names the *account*: a legacy field left empty by an `accounts`-list
+        // selection once produced `` with nothing between the backticks, an error nobody could
+        // act on.
+        assert!(
+            message.contains("rental account `mana-modal`"),
+            "the refusal must name the account, not the possibly-empty legacy field: {message}"
+        );
+
+        // The repair path exists on the account itself: recording the workspace through
+        // `update-account` unblocks every later deployment, no base_url workaround needed.
+        apply_body(
+            &state,
+            json!({
+                "action": "update-account",
+                "account": {"id": "mana-modal", "workspace": "mana"},
+            }),
+        )
+        .await
+        .expect("record the workspace the operator read off `modal dashboard`");
+        let config = state.current_config().await;
+        assert_eq!(
+            rental_accounts(&config)[0].workspace.as_deref(),
+            Some("mana"),
+            "the workspace is stored on the account"
         );
 
         // The account is otherwise usable: an explicit URL is accepted.
