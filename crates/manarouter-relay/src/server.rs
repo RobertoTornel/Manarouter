@@ -6238,6 +6238,12 @@ const SPENT_BALANCE_PARK_MS: u64 = 3_600_000;
 /// from the serving path does not come back on a quota schedule, and re-probing costs every
 /// request a round trip. A catalog refresh that shows it served again ends the hold early.
 const UNROUTABLE_MODEL_PARK_MS: u64 = 86_400_000;
+/// A concurrency refusal clears the moment one in-flight request finishes: the account's
+/// slot count, not a clock. The sibling accounts share the provider's limit only when the
+/// provider counts them together, and the load-aware picker already prefers the least-busy
+/// account, so the right move is fail over now and re-try this account within a second or two -
+/// never the stated (or configured) minute a time-based throttle would earn.
+const CONCURRENCY_RETRY_MS: u64 = 1_500;
 
 /// The sentence a refusal carries, whichever envelope it arrived in.
 ///
@@ -6340,7 +6346,7 @@ fn exhausted_by_body(body: &[u8]) -> Option<BodyRefusal> {
     // with a generic code, which reads as "the request is malformed" and is not cooled down, so a
     // spent account is re-probed on every single request. The wording is the only signal there is.
     let spent_account = mentions_a_spent_account(message);
-    if !exhausted && spoken.is_none() && !spent_account {
+    if !exhausted && spoken.is_none() && !spent_account && !is_concurrency_refusal(message) {
         return None;
     }
     let wait_ms = announced
@@ -6350,6 +6356,16 @@ fn exhausted_by_body(body: &[u8]) -> Option<BodyRefusal> {
     // Retry after 12s" — must stay RateLimited: it is not a spent window. Parking it as quota
     // changes its lifecycle (longer default park, different panel wording). Only genuine
     // exhaustion/spend/plan refusals become QuotaExhausted.
+    // A concurrency refusal is a slot count, not a clock: fail over to a sibling now (the
+    // load-aware picker already prefers the least-busy account) and let this account back
+    // within a second or two, instead of holding the request for a throttle minute.
+    if is_concurrency_refusal(message) {
+        return Some(BodyRefusal {
+            reason: select::CooldownReason::RateLimited,
+            wait_ms: Some(CONCURRENCY_RETRY_MS),
+            scope: Some(mr_core::model::CooldownScope::Account),
+        });
+    }
     if resource_exhausted
         || (!exhausted
             && !spent_account
@@ -6374,6 +6390,22 @@ fn exhausted_by_body(body: &[u8]) -> Option<BodyRefusal> {
 }
 
 /// Whether a refusal message reads as an ordinary throttle rather than a spent window.
+/// Whether a refusal says the account's CONCURRENT-REQUEST slots are full, rather than a window
+/// being spent. Phrases are provider-neutral on purpose; the noun is what matters - a
+/// concurrency limit is a slot count that frees itself, not a quota a clock refills.
+fn is_concurrency_refusal(message: &str) -> bool {
+    const PHRASES: [&str; 6] = [
+        "concurrency",
+        "concurrent request",
+        "concurrent_requests",
+        "requests in flight",
+        "in-flight request",
+        "parallel request",
+    ];
+    let lower = message.to_ascii_lowercase();
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
 fn is_rate_limit_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     ["rate limit", "too many requests", "throttl"]
@@ -11463,6 +11495,40 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         ));
         assert!(!is_google_not_found(
             br#"{"error":{"message":"plain text"}}"#
+        ));
+    }
+
+    #[test]
+    fn a_concurrency_refusal_fails_over_fast_instead_of_sitting_out_a_throttle_minute() {
+        // An upstream that counts the account's concurrent slots answers 429 the moment the
+        // slots are full, and frees them the moment one request finishes. The default park
+        // (the stated or configured minute) held healthy accounts out of rotation while the
+        // real fix - the load-aware picker sending the next request to a sibling - was
+        // already in place. The refusal must classify as a short per-account cycle.
+        let body = br#"{"error":{"message":"Concurrency limit exceeded: 429 Too Many Requests","type":"requests"}}"#;
+        let refusal = exhausted_by_body(body).expect("a concurrency refusal");
+        assert_eq!(refusal.reason, select::CooldownReason::RateLimited);
+        assert_eq!(refusal.wait_ms, Some(CONCURRENCY_RETRY_MS));
+        assert_eq!(
+            refusal.scope,
+            Some(mr_core::model::CooldownScope::Account),
+            "the limit is per credential, so the park is per account"
+        );
+        // Wording variants the wild has shown:
+        assert!(is_concurrency_refusal(
+            "Too many concurrent requests, please try again."
+        ));
+        assert!(is_concurrency_refusal(
+            "Maximum concurrent_requests per account is 4."
+        ));
+        assert!(is_concurrency_refusal(
+            "You have 5 requests in flight; lower it."
+        ));
+        assert!(!is_concurrency_refusal(
+            "Rate limit exceeded. Retry after 12s."
+        ));
+        assert!(!is_concurrency_refusal(
+            "Your quota is exhausted for the month."
         ));
     }
 
