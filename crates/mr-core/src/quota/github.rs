@@ -47,7 +47,7 @@ pub const USAGE_URL: &str = "https://api.github.com/copilot_internal/user";
 /// `providerHeaderProfiles.ts`). **Captured, not derived**: the endpoint is undocumented and the
 /// date is part of the client fingerprint. It is deliberately *not* the catalogue's inference-time
 /// `2025-04-01` — that header belongs to `api.githubcopilot.com`, a different host.
-pub const GITHUB_API_VERSION: &str = "2026-08-01";
+pub const GITHUB_API_VERSION: &str = "2026-03-10";
 
 /// The Copilot client version the probe impersonates. **Captured and version-gated**.
 pub const GITHUB_COPILOT_VERSION: &str = "1.0.88";
