@@ -5257,7 +5257,11 @@ async fn attempt_step(
                     advance_step: true,
                 };
             }
-            let effective_scope = if modal_cold_start || model_unavailable {
+            let effective_scope = if modal_cold_start || model_unavailable || unroutable_model {
+                // A model with no serving path on this account must not park the ACCOUNT: the
+                // account keeps serving every other model, and parking it whole would take
+                // working capacity away to punish one model that never will. Scope the park to
+                // the model, exactly like a plan that does not include it.
                 mr_core::model::CooldownScope::Model
             } else if reason == select::CooldownReason::RateLimited {
                 // A 429/cooldown is per credential: park this account so sibling accounts of the
@@ -11447,7 +11451,11 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         // lists the model, the credential is alive, and every inference 404s with
         // NOT_FOUND. As an InvalidRequest it carried no cooldown, so every request paid the
         // round trip; the model-scoped day park ends only when a catalog refresh shows the
-        // model actually serving.
+        // model actually serving. The scope is the point: the first cut set the day park but
+        // left `effective_scope` on the provider default (account), so each sibling account
+        // re-discovered the 404 itself and every account of the provider ended up parked for
+        // a day on a model none of them can ever serve - the account cooldown took working
+        // capacity away while the model kept failing over. The park must be model-scoped,
         let body = br#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
         assert!(is_google_not_found(body));
         assert!(!is_google_not_found(
