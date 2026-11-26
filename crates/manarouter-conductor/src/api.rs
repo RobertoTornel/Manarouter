@@ -360,7 +360,13 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // One line, envelope-shaped, so a log of a refused background call reads like the
         // response a client would have received.
-        write!(f, "{} {}: {}", self.status.as_u16(), self.code, self.message)
+        write!(
+            f,
+            "{} {}: {}",
+            self.status.as_u16(),
+            self.code,
+            self.message
+        )
     }
 }
 
@@ -2440,10 +2446,18 @@ async fn update_account(
 fn spawn_account_quota_refresh(state: AppState, provider_id: String, account_id: String) {
     tokio::spawn(async move {
         let config = state.current_config().await;
-        let Some(provider) = config.providers.iter().find(|p| p.id.as_str() == provider_id) else {
+        let Some(provider) = config
+            .providers
+            .iter()
+            .find(|p| p.id.as_str() == provider_id)
+        else {
             return;
         };
-        let Some(account) = provider.accounts.iter().find(|a| a.id.as_str() == account_id) else {
+        let Some(account) = provider
+            .accounts
+            .iter()
+            .find(|a| a.id.as_str() == account_id)
+        else {
             return;
         };
         if !account.enabled || !crate::quota_api::account_has_credential(account) {
@@ -3721,7 +3735,10 @@ mod tests {
     async fn a_partial_provider_put_keeps_the_fields_it_does_not_carry() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (state, _config_path) = state_in(dir.path());
-        state.commit(config_with_provider("Original")).await.expect("seed");
+        state
+            .commit(config_with_provider("Original"))
+            .await
+            .expect("seed");
 
         let body = json!({"label": "Renamed"});
         let response = router(state.clone())
@@ -3736,7 +3753,12 @@ mod tests {
             .await
             .expect("router responded");
         let status = response.status();
-        let bytes = response.into_body().collect().await.expect("body").to_bytes();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
         let view: Value = serde_json::from_slice(&bytes).expect("json body");
         assert_eq!(
             status,
@@ -3751,7 +3773,11 @@ mod tests {
             .find(|p| p.id.as_str() == "example")
             .expect("the provider is still there");
         assert_eq!(provider.label.as_deref(), Some("Renamed"));
-        assert_eq!(provider.dialect, Dialect::OpenAi, "untouched fields survive");
+        assert_eq!(
+            provider.dialect,
+            Dialect::OpenAi,
+            "untouched fields survive"
+        );
         assert_eq!(
             provider.base_url, "https://api.example.test/v1",
             "untouched fields survive"

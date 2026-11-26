@@ -43,7 +43,9 @@ async fn main() -> anyhow::Result<()> {
     // operator uses to fix it, so it has to come up even when the file is broken.
     let mut config = match mr_core::config::Config::load_default() {
         Ok(c) => c,
-        Err(e) => return degraded_serve(files(), format!("could not load the configuration: {e}")).await,
+        Err(e) => {
+            return degraded_serve(files(), format!("could not load the configuration: {e}")).await
+        }
     };
 
     // A one-run override of the panel port, used by `mr serve --control-port`.
@@ -96,7 +98,9 @@ async fn main() -> anyhow::Result<()> {
 
     let state = match AppState::new(config, files(), auth, running_relay_port, 0) {
         Ok(s) => s,
-        Err(e) => return degraded_serve(files(), format!("the control plane could not start: {e}")).await,
+        Err(e) => {
+            return degraded_serve(files(), format!("the control plane could not start: {e}")).await
+        }
     };
 
     serve::serve(state.clone())
@@ -113,7 +117,9 @@ async fn main() -> anyhow::Result<()> {
 async fn degraded_serve(files: StateFiles, message: String) -> anyhow::Result<()> {
     tracing::error!(error = %message, "starting degraded: serving configuration error");
     let state = AppState::degraded(message, files);
-    serve::serve(state).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    serve::serve(state)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     tracing::info!("restart requested; exiting cleanly for the supervisor to restart the process");
     Ok(())
 }

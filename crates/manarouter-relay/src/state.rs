@@ -360,9 +360,10 @@ impl KeyEntry {
     /// cannot drift about *which check exists*, only about the struct it lives on.
     pub fn permits(&self, model: &str, route: mr_core::dialect::RouteKind) -> bool {
         let model_ok = self.allow_models.is_empty()
-            || self.allow_models.iter().any(|m| {
-                m == "*" || m == model || mr_core::model::glob_match(m, model)
-            });
+            || self
+                .allow_models
+                .iter()
+                .any(|m| m == "*" || m == model || mr_core::model::glob_match(m, model));
         if !model_ok {
             return false;
         }
@@ -500,7 +501,12 @@ impl RelayState {
     /// it starts, binds its listener, and answers every request with the startup error
     /// so the operator can see what to fix. The message is the human-readable reason the
     /// configuration was rejected.
-    pub fn with_startup_error(config: &Config, snapshot: RoutingSnapshot, upstream: Upstream, startup_error: Option<String>) -> Self {
+    pub fn with_startup_error(
+        config: &Config,
+        snapshot: RoutingSnapshot,
+        upstream: Upstream,
+        startup_error: Option<String>,
+    ) -> Self {
         let keys = key_ring(config);
         Self {
             table: ArcSwap::from_pointee(RouteTable::new(snapshot)),

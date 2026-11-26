@@ -247,8 +247,8 @@ const DEFAULT_CAPABILITIES = [
 // that function rather than trusting this copy, so a new Capability or a changed match arm must
 // update both sides in the same commit.
 const DIALECT_CAPABILITIES = {
-  'open-ai': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'audio-translation', 'images-edits', 'images-variations', 'moderations', 'video', 'realtime', 'vector-stores', 'containers', 'fine-tuning', 'evals', 'search', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
-  'mistral-vibe-api': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'audio-translation', 'images-edits', 'images-variations', 'moderations', 'video', 'realtime', 'vector-stores', 'containers', 'fine-tuning', 'evals', 'search', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'open-ai': ['chat', 'responses', 'embeddings', 'ocr', 'audio-transcription', 'audio-speech', 'images-generations', 'audio-translation', 'images-edits', 'images-variations', 'moderations', 'video', 'realtime', 'vector-stores', 'containers', 'fine-tuning', 'evals', 'search', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
+  'mistral-vibe-api': ['chat', 'responses', 'embeddings', 'ocr', 'audio-transcription', 'audio-speech', 'images-generations', 'audio-translation', 'images-edits', 'images-variations', 'moderations', 'video', 'realtime', 'vector-stores', 'containers', 'fine-tuning', 'evals', 'search', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
   'anthropic': ['chat', 'responses', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
   'claude-cli': ['chat', 'responses', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
   'zcode': ['chat', 'responses', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],

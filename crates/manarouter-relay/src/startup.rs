@@ -242,7 +242,9 @@ pub fn build_state(
         0,
     );
 
-    let jobs = Arc::new(crate::jobs::JobLane::open(mr_core::config::state_dir().join("jobs")));
+    let jobs = Arc::new(crate::jobs::JobLane::open(
+        mr_core::config::state_dir().join("jobs"),
+    ));
     // Driver tasks died with the previous process: any non-terminal record on disk is now work
     // nothing advances. Marking them failed is honest; their logs still explain how far they got.
     let orphaned = jobs.reap_orphans();
@@ -296,11 +298,10 @@ pub fn build_state(
 fn degraded_state(config: &Config, message: String) -> AppState {
     use mr_core::snapshot::RoutingSnapshot;
     let snapshot = RoutingSnapshot::default();
-    let upstream = crate::upstream::Upstream::from_latency(&config.latency)
-        .unwrap_or_else(|_| {
-            crate::upstream::Upstream::from_latency(&mr_core::config::LatencyConfig::default())
-                .expect("a default upstream client can always be built")
-        });
+    let upstream = crate::upstream::Upstream::from_latency(&config.latency).unwrap_or_else(|_| {
+        crate::upstream::Upstream::from_latency(&mr_core::config::LatencyConfig::default())
+            .expect("a default upstream client can always be built")
+    });
     let relay = Arc::new(RelayState::with_startup_error(
         config,
         snapshot,
@@ -308,13 +309,14 @@ fn degraded_state(config: &Config, message: String) -> AppState {
         Some(message),
     ));
     let store = Arc::new(
-        mr_core::store::Store::open(&mr_core::config::database_path())
-            .unwrap_or_else(|_| {
-                // An ephemeral store keeps degraded mode alive when the real one cannot be opened:
-                // the error must still be served, not a crash.
-                mr_core::store::Store::open(&mr_core::config::state_dir().join(".degraded-state.sqlite"))
-                    .expect("an ephemeral store can always be opened")
-            }),
+        mr_core::store::Store::open(&mr_core::config::database_path()).unwrap_or_else(|_| {
+            // An ephemeral store keeps degraded mode alive when the real one cannot be opened:
+            // the error must still be served, not a crash.
+            mr_core::store::Store::open(
+                &mr_core::config::state_dir().join(".degraded-state.sqlite"),
+            )
+            .expect("an ephemeral store can always be opened")
+        }),
     );
     let vault = Arc::new(
         Vault::open(mr_core::config::config_dir()).unwrap_or_else(|_| {
@@ -350,7 +352,9 @@ fn degraded_state(config: &Config, message: String) -> AppState {
         Arc::new(batch_executor.clone()),
         0,
     );
-    let jobs = Arc::new(crate::jobs::JobLane::open(mr_core::config::state_dir().join("jobs")));
+    let jobs = Arc::new(crate::jobs::JobLane::open(
+        mr_core::config::state_dir().join("jobs"),
+    ));
     let state = AppState {
         relay,
         quota_store: Arc::clone(&store),
