@@ -54,10 +54,12 @@ const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 /// §3.3: the mint endpoint pins its **own** API-version header. The catalogue's
 /// `x-github-api-version: 2025-04-01` is a different header on a different host (inference
 /// vs. minting); the two must not be "helpfully" unified. Versions are date-shaped
-/// (`YYYY-MM-DD`) and GitHub withdraws old ones; live probing at the Copilot REST host showed
-/// `2024-12-15` withdrawn in favor of the `2026-08-01` captured by the working quota probe, so
-/// the token flow reuses that constant. This shared constant also covers the account-identity
-/// lookup, which line 448's call in this module needs now that the old pin breaks.
+/// (`YYYY-MM-DD`) and GitHub rejects a version it does not publish - but only on
+/// AUTHENTICATED requests, so an unauthenticated probe cannot certify a capture. The
+/// `2026-08-01` pin ("captured by the working quota probe") never existed, and it broke the
+/// copilot login's very first authenticated mint with HTTP 400. The constant is shared with
+/// the quota reader and the account-identity lookup, and it must be one of GitHub's
+/// published versions (see docs.github.com/en/rest/about-the-rest-api/api-versions).
 const MINT_API_VERSION: &str = crate::quota::github::GITHUB_API_VERSION;
 
 /// §3.1: the device-code request body — exactly these two fields. The paired secret that
