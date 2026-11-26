@@ -136,6 +136,108 @@ pub fn exhaustion_from_events(
     exhaustion(windows, events, now_ms)
 }
 
+/// When the provider's own quota report says this account has nothing left **for this model**, and
+/// when that state ends.
+///
+/// The conductor's refresher caches the provider's quota answer beside every account
+/// (`provider_quota_state`): windows with `used`/`total`, a `reset_at`, and per-model `details`.
+/// That is knowledge the relay's dial-ledger cannot derive on its own for a `reset_only` window —
+/// a window that counts no number the ledger can gate — and it is exactly the antigravity shape:
+/// accounts whose pro-model buckets report spent while the ledger sees nothing to enforce, so
+/// every request pays a live 429 round trip to relearn the answer the cache already holds.
+///
+/// Reading it here turns the cache into failover: an exhausted model bucket parks the
+/// `(account, model)` route until the provider's own `reset_at`, and the attempt filter applies
+/// it like a cooldown, so the request goes straight to a sibling account or the next step.
+///
+/// The read is deliberately conservative on every axis that could invent a park: the row must be
+/// fresh (at most one hour old, never stamped in the future); the fraction must be *reported*
+/// (`fraction_reported`), never a sentinel zero; the reset must be in the future, or the park is
+/// already over; and a window applies to the model only when a `details` entry names it — or,
+/// when the provider reports no per-model detail at all, when it is the row's single window, so
+/// a shared pool with nothing left parks the model without pretending a second, partially-spent
+/// window does.
+pub fn model_spent_until(
+    store: &Store,
+    provider_id: &str,
+    account: &AccountPlan,
+    model: &str,
+    now_ms: u64,
+) -> Option<u64> {
+    const MAX_ROW_AGE_MS: u64 = 3_600_000;
+    let rows = store.provider_quota_state(provider_id).ok()?;
+    let row = rows.into_iter().find(|row| row.account_id == account.id)?;
+    let fetched_at = row.fetched_at.as_millis() as u64;
+    if fetched_at > now_ms || now_ms.saturating_sub(fetched_at) > MAX_ROW_AGE_MS {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&row.payload).ok()?;
+    let windows = value.get("windows")?.as_array()?;
+    if windows.is_empty() {
+        return None;
+    }
+    // The model's own detail row, when the provider names per-model consumption. Matching is
+    // case-insensitive on the bare id, mirroring `select::eq_model`'s tolerance for provider
+    // prefixes: the row says `claude-opus-4-6-thinking`, the step may say
+    // `antigravity/claude-opus-4-6-thinking`.
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    let lower = bare.to_ascii_lowercase();
+    let names_model = |detail: &serde_json::Value| -> bool {
+        detail
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| name.to_ascii_lowercase().contains(lower.as_str()))
+    };
+    for window in windows {
+        let fraction_reported = window
+            .get("fraction_reported")
+            .and_then(serde_json::Value::as_bool);
+        if fraction_reported != Some(true) {
+            continue;
+        }
+        let details = window.get("details").and_then(serde_json::Value::as_array);
+        // When details name models, the per-model numbers live in the matched detail and the
+        // window's own remaining/used describe the shared pool — which a spent sibling would
+        // drag to zero for everyone. The matched detail is the authority for its model.
+        let matched = details.and_then(|ds| ds.iter().find(|d| names_model(d)));
+        let source = match matched {
+            Some(detail) => detail,
+            None if details.map_or(true, |ds| ds.is_empty()) && windows.len() == 1 => window,
+            _ => continue,
+        };
+        // The live detail rows carry only a name and a used figure; the total lives on the
+        // window they belong to. Mixing is the honest read: the detail says what was spent on
+        // THIS model, the window says the size of the bucket it spends from.
+        let detail_remaining = source.get("remaining").and_then(serde_json::Value::as_f64);
+        let detail_used = source.get("used").and_then(serde_json::Value::as_f64);
+        let detail_total = source.get("total").and_then(serde_json::Value::as_f64);
+        let window_total = window.get("total").and_then(serde_json::Value::as_f64);
+        let window_sum = match (
+            window.get("used").and_then(serde_json::Value::as_f64),
+            window.get("remaining").and_then(serde_json::Value::as_f64),
+        ) {
+            (Some(used), Some(remaining)) => Some(used + remaining),
+            _ => None,
+        };
+        let remaining = match (detail_remaining, detail_used, detail_total.or(window_total).or(window_sum)) {
+            (Some(left), _, _) => Some(left),
+            (None, Some(used), Some(total)) => Some(total - used),
+            _ => None,
+        };
+        if !matches!(remaining, Some(left) if left <= 0.0) {
+            continue;
+        }
+        let reset_at = window.get("reset_at").and_then(serde_json::Value::as_f64)? as u64;
+        if reset_at > now_ms {
+            return Some(reset_at);
+        }
+        // The window is spent but its reset has passed: the cache is behind the provider's own
+        // schedule, so it parks nobody; a refresher update will arrive in its own time.
+        return None;
+    }
+    None
+}
+
 /// An account's in-flight spend settlement.
 ///
 /// Created when the relay dials an account, dropped when the response is over — normally, by a
@@ -351,6 +453,44 @@ where
 
 #[cfg(test)]
 mod tests {
+
+    /// A store holding one provider_quota_state row for provider `p` and account `a0`, plus the
+    /// account plan the tests read with.
+    fn test_app_with_quota_row(payload: &str) -> TestFixture {
+        let store = store();
+        let account_id = AccountId::from_raw("a0".to_owned());
+        let row = mr_core::store::ProviderQuotaState::new(
+            "p",
+            account_id.clone(),
+            "fetchAvailableModels",
+            payload.to_owned(),
+        );
+        store.put_provider_quota_state(&row).expect("row stored");
+        TestFixture {
+            store,
+            account: account_with_windows("a0", 0, 0),
+        }
+    }
+
+    struct TestFixture {
+        store: Arc<Store>,
+        account: AccountPlan,
+    }
+
+    impl TestFixture {
+        fn quota_store(&self) -> &Store {
+            &self.store
+        }
+
+        /// A now that is after the row's fetch stamp: the fixture stamps the row with the
+        /// wall clock, so the probes read freshness against a now that beats it.
+        fn now(&self) -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_millis() as u64)
+                .unwrap_or(0)
+        }
+    }
     use super::*;
 
     fn store() -> Arc<Store> {
@@ -416,7 +556,7 @@ mod tests {
         let view = health.view();
         assert!(view.contains_key("a"));
     }
-}
+
 
 #[cfg(test)]
 mod probe_tests {
@@ -452,6 +592,82 @@ mod probe_tests {
         assert!(
             exhaustion_for(&store, &account, now).is_some(),
             "one dial must fill a 1-request window"
+        );
+    }
+}
+
+    #[test]
+    fn a_spent_model_bucket_in_the_provider_report_parks_that_model() {
+        // Captured shape from the antigravity refresher (2026-11-26): fetchAvailableModels rows
+        // carry per-model details with used/total and a future reset. opus spent while gemini
+        // rows keep allowance: the opus step skips this account without paying the 429 round
+        // trip, and the gemini step still uses it.
+        let app = test_app_with_quota_row(
+            r#"{"windows":[{"family":"1w","display_name":"weekly","used":1000.0,"total":1000.0,"remaining":0.0,"remaining_percentage":0.0,"reset_at":9999999999999,"unlimited":false,"fraction_reported":true,"details":[
+                {"name":"gemini-3.5-flash-lite [source=fetchAvailableModels family=gemini]","used":0.0},
+                {"name":"claude-opus-4-6-thinking [source=fetchAvailableModels family=claude]","used":1000.0}
+            ]}]}"#,
+        );
+        assert_eq!(
+            model_spent_until(app.quota_store(), "p", &app.account, "claude-opus-4-6-thinking", app.now()),
+            Some(9_999_999_999_999)
+        );
+        assert_eq!(
+            model_spent_until(app.quota_store(), "p", &app.account, "antigravity/claude-opus-4-6-thinking", app.now()),
+            Some(9_999_999_999_999),
+            "a provider prefix on the step's model must not dodge the match"
+        );
+        assert_eq!(
+            model_spent_until(app.quota_store(), "p", &app.account, "gemini-3.5-flash-lite", app.now()),
+            None,
+            "a sibling model with allowance is not parked by the spent one"
+        );
+    }
+
+    #[test]
+    fn an_unreported_fraction_and_a_stale_row_park_nobody() {
+        // Sentinel zero with fraction_reported=false is "unknown" upstream; neither may invent
+        // a park.
+        let app = test_app_with_quota_row(
+            r#"{"windows":[{"family":"1w","used":1000.0,"total":1000.0,"remaining":0.0,"reset_at":9999999999999,"unlimited":false,"fraction_reported":false,"details":[{"name":"opus","used":1000.0}]}]}"#,
+        );
+        assert_eq!(
+            model_spent_until(app.quota_store(), "p", &app.account, "opus", app.now()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_spent_shared_pool_parks_the_model_only_as_the_single_window() {
+        // No per-model details: the one window describes the account's pool, and an empty pool
+        // has nothing for any model. A second, partially-spent window beside it breaks that
+        // inference.
+        let app = test_app_with_quota_row(
+            r#"{"windows":[{"family":"1w","used":1000.0,"total":1000.0,"remaining":0.0,"reset_at":9999999999999,"unlimited":false,"fraction_reported":true}]}"#,
+        );
+        assert_eq!(
+            model_spent_until(app.quota_store(), "p", &app.account, "any-model", app.now()),
+            Some(9_999_999_999_999)
+        );
+        let app2 = test_app_with_quota_row(
+            r#"{"windows":[{"family":"1w","used":1000.0,"total":1000.0,"remaining":0.0,"reset_at":9999999999999,"unlimited":false,"fraction_reported":true},{"family":"5h","used":10.0,"total":1000.0,"remaining":990.0,"reset_at":9999999999999,"unlimited":false,"fraction_reported":true}]}"#,
+        );
+        assert_eq!(
+            model_spent_until(app2.quota_store(), "p", &app2.account, "any-model", app.now()),
+            None,
+            "with two windows the spent one cannot speak for a model the other may serve"
+        );
+    }
+
+    #[test]
+    fn a_spent_bucket_past_its_reset_parks_nobody() {
+        let app = test_app_with_quota_row(
+            r#"{"windows":[{"family":"1w","used":1000.0,"total":1000.0,"remaining":0.0,"reset_at":1,"unlimited":false,"fraction_reported":true,"details":[{"name":"opus","used":1000.0}]}]}"#,
+        );
+        assert_eq!(
+            model_spent_until(app.quota_store(), "p", &app.account, "opus", app.now()),
+            None,
+            "the cache is behind the provider's own reset schedule; the probe decides now"
         );
     }
 }

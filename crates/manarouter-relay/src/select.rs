@@ -961,6 +961,11 @@ pub fn hedge_decide(
 /// the shortest window that outlasts the common boot without spending most of that ceiling asleep.
 pub const COLD_START_COOLDOWN_MS: u64 = 90_000;
 
+/// A stated wait this short, repeated on refusals, is a re-issued guess rather than a
+/// recovery instant, and grows like unstated backoff (see `cooldown_until`). One statement is
+/// still honoured verbatim; growth begins with the second consecutive refusal.
+pub const REPEATED_SHORT_STATED_WAIT_MS: u64 = 10_000;
+
 pub fn cooldown_until(
     reason: CooldownReason,
     previous_failures: u32,
@@ -993,6 +998,17 @@ pub fn cooldown_until(
     // instant is an answer, not a guess: multiplying it turns a provider's "resets in 13h" into two
     // days of a healthy account sitting idle, which is precisely the opposite of what the statement
     // is for. If the provider breaks its own promise, the next refusal is free to cool it again.
+    //
+    // A third case only looks like the exemption and is really the first one wearing a mask: a
+    // provider that states a SHORT wait every refusal (antigravity's pro buckets answer a bare
+    // `retry in 10s` on every throttled call, 2026-11-26) is not stating a recovery instant, it is
+    // re-issuing a guess. Honouring the same 10s verbatim probes the spent account on every
+    // request window forever. So a repeated short stated wait grows like an unstated one - the
+    // growth applies only while refusals keep repeating, and only to waits too short to be a real
+    // window boundary (a genuine "resets in 13h" statement is never 10 seconds long).
+    let stated = stated.filter(|ms| {
+        !(previous_failures > 0 && *ms <= REPEATED_SHORT_STATED_WAIT_MS)
+    });
     let growth = match reason {
         CooldownReason::ColdStart => 1,
         _ if stated.is_some() => 1,
@@ -1429,6 +1445,39 @@ mod tests {
         assert!(
             until <= now + 5_000 + 50,
             "the measurement wins over the guess"
+        );
+    }
+
+    #[test]
+    fn a_repeated_short_stated_wait_grows_like_backoff() {
+        // Antigravity's pro buckets state `retry in 10s` on every throttled call. Honoured
+        // verbatim on every refusal, the account re-probes every request window forever; the
+        // second consecutive refusal must start growing the wait, while the first stays
+        // verbatim and a long stated window (resets-in-13h) never grows.
+        let config = mr_core::config::QuotaConfig {
+            default_cooldown_secs: 60,
+            live_signals_win: true,
+            ..Default::default()
+        };
+        let now = now_millis().max(0) as u64;
+        let first = cooldown_until(CooldownReason::QuotaExhausted, 0, Some(10_000), &config) - now;
+        let second = cooldown_until(CooldownReason::QuotaExhausted, 1, Some(10_000), &config) - now;
+        let fourth = cooldown_until(CooldownReason::QuotaExhausted, 3, Some(10_000), &config) - now;
+        assert!(first <= 10_000 + 50, "the first statement is honoured verbatim");
+        assert!(
+            second > 10_000,
+            "a repeated short wait is a re-issued guess and must grow"
+        );
+        assert!(
+            fourth > second,
+            "growth continues while the refusals keep repeating"
+        );
+        let long = 13 * 3_600_000u64;
+        let long_second =
+            cooldown_until(CooldownReason::QuotaExhausted, 1, Some(long), &config) - now;
+        assert!(
+            long_second <= long + 50,
+            "a genuine window statement never grows, at any failure count"
         );
     }
 
