@@ -3179,7 +3179,8 @@ async fn dispatch_routed(
             .earliest_reset()
             .filter(|until| *until > now_ms)
             .map(|until| until.saturating_sub(now_ms) / 1000);
-        let message = skipped_steps_message(&skip_causes, wait_secs);
+        let parks = park_census(&app.health, now_ms);
+        let message = skipped_steps_message(&skip_causes, wait_secs, &parks);
         let mut response = error_response(
             StatusCode::TOO_MANY_REQUESTS,
             client_dialect,
@@ -3373,7 +3374,8 @@ async fn dispatch_routed(
                 .earliest_reset()
                 .filter(|until| *until > now_ms)
                 .map(|until| until.saturating_sub(now_ms) / 1000);
-            let message = skipped_steps_message(&skip_causes, wait_secs);
+            let parks = park_census(&app.health, now_ms);
+            let message = skipped_steps_message(&skip_causes, wait_secs, &parks);
             let mut response = error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 client_dialect,
@@ -3488,8 +3490,15 @@ impl SkipCause {
 ///
 /// `wait_secs` is the earliest known recovery, and is only apposite when an account is actually
 /// cooling down: a missing provider or an unbuildable URL does not recover with time, so appending a
-/// wait to it would promise something the relay cannot know.
-fn skipped_steps_message(causes: &[SkipCause], wait_secs: Option<u64>) -> String {
+/// wait to it would promise something the relay cannot know. `parks` is the live cooldown census,
+/// rendered as a per-reason account count so the operator can see *what kind* of wall this is (a
+/// 34-minute stated provider window reads differently from eleven 15-minute auth parks) instead of
+/// one opaque number.
+fn skipped_steps_message(
+    causes: &[SkipCause],
+    wait_secs: Option<u64>,
+    parks: &[String],
+) -> String {
     let mut seen: Vec<SkipCause> = Vec::new();
     for cause in causes {
         if !seen.contains(cause) {
@@ -3500,16 +3509,46 @@ fn skipped_steps_message(causes: &[SkipCause], wait_secs: Option<u64>) -> String
         return "every step for this model was skipped".to_owned();
     }
     let clauses: Vec<&str> = seen.iter().map(|c| c.clause()).collect();
+    let mut message = format!("nothing served this model: {}", clauses.join("; "));
+    if !parks.is_empty() {
+        message.push_str(&format!(" ({})", parks.join(", ")));
+    }
     if let Some(secs) = wait_secs.filter(|s| *s > 0) {
         if seen.contains(&SkipCause::NoUsableAccount) {
-            return format!(
-                "nothing served this model: {}; the earliest account recovery is in {}",
-                clauses.join("; "),
+            message.push_str(&format!(
+                "; the earliest account recovery is in {}",
                 humanize_wait(secs)
-            );
+            ));
         }
     }
-    format!("nothing served this model: {}", clauses.join("; "))
+    message
+}
+
+/// The live park census a terminal message names: how many cooldowns are up, per reason, sorted
+/// by count descending. Non-self-healing parks (auth) carry a "needs attention" marker, because
+/// waiting does not fix them and the operator must see that difference.
+fn park_census(health: &select::Health, now_ms: u64) -> Vec<String> {
+    let mut counts: std::collections::BTreeMap<(&'static str, bool), usize> = Default::default();
+    for cooldown in health.view().values().filter(|c| c.until_ms > now_ms) {
+        let entry = (cooldown.reason.as_str(), cooldown.reason.self_healing());
+        *counts.entry(entry).or_default() += 1;
+    }
+    let mut rows: Vec<(usize, String)> = counts
+        .into_iter()
+        .map(|((label, healing), count)| {
+            let text = if healing {
+                format!("{count} account{} {label}", if count == 1 { "" } else { "s" })
+            } else {
+                format!(
+                    "{count} account{} {label} (needs attention, waiting does not fix it)",
+                    if count == 1 { "" } else { "s" }
+                )
+            };
+            (count, text)
+        })
+        .collect();
+    rows.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
+    rows.into_iter().map(|(_, text)| text).collect()
 }
 
 /// A stable per-step key for the account round-robin counter.
@@ -4946,18 +4985,42 @@ async fn attempt_step(
                 // (they are classified elsewhere) — only a rejection of the request itself lands
                 // here. Detection runs on the body actually sent, so translated requests count too.
                 {
-                    for modality in &carried_modalities {
-                        app.relay.learn_modality_failure(
-                            step.provider_id.as_str(),
-                            &step.model,
-                            *modality,
-                        );
+                    // A bounded media count is not evidence that the modality itself is absent:
+                    // a model that accepts eight images still accepts the ninth malformed shape
+                    // as an image, and a single oversized screenshot must not mark its whole
+                    // image surface unsupported. Fail this attempt and advance; the refusal
+                    // below then carries the provider's count explanation instead of an
+                    // invented modality one. Other image-capable requests will re-enter the
+                    // learned-failure byte if the upstream really denies the modality.
+                    let response_body = rebuilt
+                        .body
+                        .first_frame_bytes()
+                        .map(|bytes| bytes.to_vec())
+                        .unwrap_or_default();
+                    let is_count_limit = carried_modalities.len() == 1
+                        && matches!(carried_modalities.first(), Some(InputModality::Image))
+                        && refusal_is_media_count_limit(&response_body);
+                    if is_count_limit {
                         tracing::info!(
+                            provider = %step.provider_id,
+                            model = %step.model,
+                            modality = "image",
+                            "media count limit; not marking the modality unsupported"
+                        );
+                    } else {
+                        for modality in &carried_modalities {
+                            app.relay.learn_modality_failure(
+                                step.provider_id.as_str(),
+                                &step.model,
+                                *modality,
+                            );
+                            tracing::info!(
                                 provider = %step.provider_id,
                                 model = %step.model,
                                 modality = %modality.as_str(),
-                            "input modality failed upstream; marking it unsupported for this model"
-                        );
+                                "input modality failed upstream; marking it unsupported for this model"
+                            );
+                        }
                     }
                 }
                 return Attempt::Failed {
@@ -5862,6 +5925,40 @@ fn names_an_unavailable_model(body: &[u8]) -> bool {
         == Some("model_unavailable")
 }
 
+/// Whether this refusal names a per-request capacity bound rather than denying the modality.
+///
+/// The bound itself may be healthy. Three independent Mistral lines proved `#`, so
+/// the model accepts images and this request simply named too many of them. A relay that turns
+/// this into evidence of no vision creates the authority to mark a supported modality unsupported
+/// on one oversized request and then masks every future modality check behind a misleading
+/// local message. A current physical bound can differ by deployment and model, so syntactically
+/// accept any current bound.
+fn refusal_is_media_count_limit(body: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    // Mistral and compliant gateways use a structured error object.
+    let message = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .as_ref()
+        .map(refusal_text)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    contains_media_count_limit_phrase(&message)
+        || contains_media_count_limit_phrase(&lower)
+}
+
+fn contains_media_count_limit_phrase(text: &str) -> bool {
+    matches!(
+        text,
+        _ if text.contains("total number of images exceeds the maximum allowed")
+            || text.contains("image count exceeds")
+            || text.contains("too many images")
+            || text.contains("maximum number of images")
+            || text.contains("image limit")
+            || text.contains("number of images exceeds")
+            || text.contains("images exceed the maximum")
+    )
+}
+
 /// Whether a refusal body is Google/Vertex-style `RESOURCE_EXHAUSTED`.
 ///
 /// This is the reset-aware failover signal: the account has exhausted its *current* window, which
@@ -6104,14 +6201,18 @@ fn names_a_spent_balance(message: &str) -> bool {
 /// halves are required — a plan word and a limit word — because "your plan has been upgraded" and
 /// "this model is not included" are different statements, and only the pair means what it says here.
 fn names_a_plan_limit(message: &str) -> bool {
-    const PLAN: [&str; 5] = [
+    const PLAN: [&str; 6] = [
         "free plan",
         "free tier",
         "your plan",
         "your current plan",
         "your subscription",
+        // Mistral's platform answers a model the tier lacks with `tier_not_allowed` and the
+        // sentence "This model is not available in your subscription tier" (code 1910). The word
+        // "tier" alone carries the plan meaning here, and the sentence names no upgrade path.
+        "subscription tier",
     ];
-    const LIMIT: [&str; 7] = [
+    const LIMIT: [&str; 8] = [
         "upgrade to",
         "upgrade for",
         "upgrade your",
@@ -6119,6 +6220,8 @@ fn names_a_plan_limit(message: &str) -> bool {
         "not included in",
         "is not included",
         "isn't included",
+        // The tier sentence's limit phrasing: the model is simply not offered at this tier.
+        "not available in",
     ];
     let lower = message.to_ascii_lowercase();
     PLAN.iter().any(|phrase| lower.contains(phrase))
@@ -10801,6 +10904,21 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert_eq!(retry_after_ms(&HeaderMap::new()), None);
     }
     #[test]
+    fn a_media_count_limit_is_not_treated_as_a_modality_denial() {
+        // The exact Mistral invalid-argument body seen 2026-11-25: an over-eight-image request.
+        // It plainly proves the model accepts images; the request had too many. The next retry
+        // made a local `does not accept images` error because the request-scoped refusal had
+        // marked `image` unsupported and the router then hid that fact.
+        let count_limit = br#"{"object":"error","message":"Total number of images exceeds the maximum allowed of 8.","type":"invalid_request_invalid_args","param":null,"code":"3051","raw_status_code":400}"#;
+        assert!(refusal_is_media_count_limit(count_limit));
+
+        // A denial has prompt shape "does not accept" and must still be learned — classifying
+        // count phrases must not swallow a genuine modality refusal.
+        let denial = br#"{"error":{"message":"This model does not accept image input."}}"#;
+        assert!(!refusal_is_media_count_limit(denial));
+    }
+
+    #[test]
     fn a_codex_usage_limit_is_a_spent_window_and_its_reset_is_honoured() {
         // The exact body Codex returns, captured from a free account whose window was spent. Before
         // this, the 429 was classified as a throttle: the account came back after a minute only to
@@ -11062,6 +11180,24 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             "the plan limits this model, not the credential"
         );
         assert_eq!(refusal.wait_ms, Some(SPENT_BALANCE_PARK_MS));
+    }
+
+    #[test]
+    fn a_vibe_tier_refusal_is_a_model_plan_limit_not_a_dead_credential() {
+        // The exact Mistral body captured 2026-11-26 01:41/01:55: `zai-glm-5-3-flash` answered 403
+        // `tier_not_allowed` on FREE-tier accounts. As a bare 403 it was classified AuthFailed — a
+        // 15-minute non-self-healing park of the whole account, and the cooldown-cascade that
+        // ended a good-subagent request with `no_usable_accounts` while two vibe accounts still
+        // had allowance (for the models their tier *does* serve). The sentence is a plan
+        // statement: this model, this tier, other models fine.
+        let body = br#"{"object":"error","message":"This model is not available in your subscription tier","type":"tier_not_allowed","param":null,"code":"1910","raw_status_code":403}"#;
+        let refusal = exhausted_by_body(body).expect("a tier plan limit");
+        assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
+        assert_eq!(
+            refusal.scope,
+            Some(mr_core::model::CooldownScope::Model),
+            "the tier excludes this model only; the credential is alive"
+        );
     }
 
     #[test]
@@ -16582,7 +16718,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     /// operator to look at health state that is not the problem.
     #[test]
     fn every_skip_cause_is_named_in_the_terminal_refusal() {
-        let cooldown = skipped_steps_message(&[SkipCause::NoUsableAccount], Some(9));
+        let cooldown = skipped_steps_message(&[SkipCause::NoUsableAccount], Some(9), &[]);
         assert!(
             cooldown.contains("no account for this model is usable"),
             "{cooldown}"
@@ -16592,7 +16728,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             "{cooldown}"
         );
 
-        let stale = skipped_steps_message(&[SkipCause::ProviderMissing], Some(9));
+        let stale = skipped_steps_message(&[SkipCause::ProviderMissing], Some(9), &[]);
         assert!(stale.contains("no longer holds a provider"), "{stale}");
         assert!(stale.contains("reload the snapshot"), "{stale}");
         assert!(
@@ -16600,10 +16736,10 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             "a provider that is not in the snapshot does not recover with time: {stale}"
         );
 
-        let url = skipped_steps_message(&[SkipCause::UnbuildableUrl], None);
+        let url = skipped_steps_message(&[SkipCause::UnbuildableUrl], None, &[]);
         assert!(url.contains("absolute URL"), "{url}");
 
-        let modality = skipped_steps_message(&[SkipCause::UnsupportedModality], Some(30));
+        let modality = skipped_steps_message(&[SkipCause::UnsupportedModality], Some(30), &[]);
         assert!(modality.contains("input modality"), "{modality}");
         assert!(!modality.contains("recovery is in"), "{modality}");
     }
@@ -16618,6 +16754,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
                 SkipCause::NoUsableAccount,
             ],
             None,
+            &[],
         );
         assert_eq!(
             message
@@ -16636,9 +16773,27 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     /// A request with no recorded cause still gets a sentence rather than an empty message.
     #[test]
     fn an_empty_cause_list_still_explains_itself() {
-        let message = skipped_steps_message(&[], None);
+        let message = skipped_steps_message(&[], None, &[]);
         assert!(message.contains("skipped"), "{message}");
         assert!(!message.is_empty());
+    }
+
+    /// The park census renders into the refusal: a mix of self-healing parks and auth parks is
+    /// named per kind, and an auth park says waiting will not fix it. This is the sentence the
+    /// 2026-11-26 good-subagent cascade needed: the client saw only a bare recovery wait, while
+    /// the real state was two vibe accounts parked 15m on a *tier refusal misread as auth* plus
+    /// a codex window parked 34m on its stated reset.
+    #[test]
+    fn the_park_census_names_kinds_and_flags_the_unhealing() {
+        let parks = vec![
+            "2 accounts auth-failed (needs attention, waiting does not fix it)".to_owned(),
+            "1 account quota-exhausted".to_owned(),
+        ];
+        let message = skipped_steps_message(&[SkipCause::NoUsableAccount], Some(2063), &parks);
+        assert!(message.contains("needs attention"), "{message}");
+        assert!(message.contains("2 accounts auth-failed"), "{message}");
+        assert!(message.contains("1 account quota-exhausted"), "{message}");
+        assert!(message.contains("34m 23s"), "{message}");
     }
 
     /// The message counts both causes, because one step can mix them.
