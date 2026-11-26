@@ -4964,6 +4964,7 @@ async fn attempt_step(
             tracing::warn!(
                 model = model_name,
                 provider = %step.provider_id,
+                account = %account.id,
                 status = response.status.as_u16(),
                 reason = ?reason,
                 model_unavailable,
@@ -5148,6 +5149,7 @@ async fn attempt_step(
             tracing::warn!(
                 model = model_name,
                 provider = %step.provider_id,
+                account = %account.id,
                 error = %e,
                 "upstream failed"
             );
