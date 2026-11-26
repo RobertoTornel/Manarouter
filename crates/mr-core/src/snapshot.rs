@@ -4205,6 +4205,45 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_copilot_provider_with_an_oauth_account_compiles() {
+        // Adding a Copilot account must not be able to kill the router: the snapshot the
+        // conductor compiles and the relay installs has to accept the copilot dialect with an
+        // OAuth credential and no secret_ref.
+        let mut account = Account::new("copilot-test");
+        account.identity = Some("octocat@example.com".into());
+        account.oauth_ref = Some(crate::OAuthCredentialId::from_raw(
+            "0199cf7e-1000-7000-8000-000000000002",
+        ));
+        let mut provider = Provider::new(
+            "copilot",
+            Dialect::Copilot,
+            "https://api.githubcopilot.com".to_owned(),
+        );
+        provider.auth = crate::dialect::AuthKind::OAuth {
+            platform: "github-copilot".into(),
+        };
+        provider.capabilities = vec![Capability::Chat, Capability::Models];
+        provider.accounts = vec![account];
+        let config = Config {
+            providers: vec![provider],
+            ..Default::default()
+        };
+        let snapshot = RoutingSnapshot::compile(&config).expect("copilot config compiles");
+        let plan = snapshot
+            .providers()
+            .iter()
+            .find(|p| p.id.as_str() == "copilot")
+            .expect("copilot provider present in the compiled table");
+        // Steps come from the provider's model list, which is empty until the first sync; the
+        // claim under test is that the provider and its OAuth account SURVIVE the compile (they
+        // are what a models sync and a routed request are keyed by), not that they invent
+        // models.
+        assert!(plan.steps.is_empty());
+        assert_eq!(plan.accounts.len(), 1);
+        assert!(plan.accounts[0].oauth_ref.is_some());
+        assert_eq!(plan.dialect, Dialect::Copilot);
+    }
     fn every_capability_tag_round_trips() {
         // The encoder writes `*capability as u8`; `capability_from_tag` is the only decoder. A
         // capability appended without a tag arm would encode fine and then fail to load, which is
