@@ -36,7 +36,6 @@ pub struct MistralApi;
 impl MistralApi {
     /// Registry id, matching oauth_platform on the mistral-vibe-api catalogue entry.
     pub const ID: &'static str = "mistral-vibe-api";
-
 }
 
 const CREATE_PROCESS_PATH: &str = "/vibe/sign-in";
@@ -49,7 +48,9 @@ fn parse_json_object(body: &str, context: &str) -> Result<Value> {
     let value: Value = serde_json::from_str(body)
         .map_err(|e| oauth_error(format!("Mistral {context} response is not JSON: {e}")))?;
     if !value.is_object() {
-        return Err(oauth_error(format!("Mistral {context} response is not an object")));
+        return Err(oauth_error(format!(
+            "Mistral {context} response is not an object"
+        )));
     }
     Ok(value)
 }
@@ -64,10 +65,14 @@ fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 fn validated_url(raw: &str, base: &str, context: &str) -> Result<String> {
     let value = raw.trim();
     if value.is_empty() || value.chars().any(char::is_whitespace) {
-        return Err(oauth_error(format!("Mistral browser sign-in returned an invalid {context} URL")));
+        return Err(oauth_error(format!(
+            "Mistral browser sign-in returned an invalid {context} URL"
+        )));
     }
     if !value.starts_with(base) {
-        return Err(oauth_error(format!("Mistral browser sign-in returned a {context} URL outside the expected origin")));
+        return Err(oauth_error(format!(
+            "Mistral browser sign-in returned a {context} URL outside the expected origin"
+        )));
     }
     Ok(value.to_owned())
 }
@@ -80,7 +85,9 @@ fn validated_url(raw: &str, base: &str, context: &str) -> Result<String> {
 fn api_key_token_set(api_key: &str) -> Result<TokenSet> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
-        return Err(oauth_error("Mistral browser sign-in exchange returned no API key"));
+        return Err(oauth_error(
+            "Mistral browser sign-in exchange returned no API key",
+        ));
     }
     let mut tokens = TokenSet::new(api_key);
     // The extracted key does not expire: pin expiry far in the future so the refresher
@@ -88,7 +95,9 @@ fn api_key_token_set(api_key: &str) -> Result<TokenSet> {
     // request with no refresh token to renew it).
     tokens.expires_at = Millis(i64::MAX / 4);
     tokens.token_type = "Bearer".to_owned();
-    tokens.extra.insert("api_key".into(), Value::String(api_key.into()));
+    tokens
+        .extra
+        .insert("api_key".into(), Value::String(api_key.into()));
     Ok(tokens)
 }
 
@@ -147,7 +156,10 @@ async fn create_browser_sign_in(pkce: &Pkce) -> Result<(String, String, String)>
     });
     let reply = http
         .post_json(
-            &format!("{}{CREATE_PROCESS_PATH}", mistral::BROWSER_AUTH_API_BASE_URL),
+            &format!(
+                "{}{CREATE_PROCESS_PATH}",
+                mistral::BROWSER_AUTH_API_BASE_URL
+            ),
             &[],
             body.to_string(),
         )
@@ -187,12 +199,20 @@ async fn exchange_sign_in(
     });
     let reply = http
         .post_json(
-            &format!("{}/vibe/sign-in/{}/exchange", mistral::BROWSER_AUTH_API_BASE_URL, flow::url_encode(process_id)),
+            &format!(
+                "{}/vibe/sign-in/{}/exchange",
+                mistral::BROWSER_AUTH_API_BASE_URL,
+                flow::url_encode(process_id)
+            ),
             &[],
             body.to_string(),
         )
         .await
-        .map_err(|e| oauth_error(format!("Mistral browser sign-in exchange request failed: {e}")))?;
+        .map_err(|e| {
+            oauth_error(format!(
+                "Mistral browser sign-in exchange request failed: {e}"
+            ))
+        })?;
     if reply.status >= 400 {
         return Err(oauth_failure(
             crate::oauth::refresh::FailureClass::Permanent,
@@ -246,12 +266,19 @@ impl OAuthPlatform for MistralApi {
     }
 
     fn authorization_url(&self, _state: &str, _pkce: Option<&Pkce>, _port: u16) -> Result<String> {
-        Err(oauth_error(            "Mistral Vibe API signs in on Mistral's own page; there is no loopback redirect",
+        Err(oauth_error(
+            "Mistral Vibe API signs in on Mistral's own page; there is no loopback redirect",
         ))
     }
 
-    async fn exchange_code(&self, _code: &str, _pkce: Option<&Pkce>, _port: u16) -> Result<TokenSet> {
-        Err(oauth_error(            "Mistral Vibe API signs in on Mistral's own page; there is no authorization code",
+    async fn exchange_code(
+        &self,
+        _code: &str,
+        _pkce: Option<&Pkce>,
+        _port: u16,
+    ) -> Result<TokenSet> {
+        Err(oauth_error(
+            "Mistral Vibe API signs in on Mistral's own page; there is no authorization code",
         ))
     }
     async fn screen_login_start(&self) -> Result<ScreenLogin> {
@@ -265,15 +292,16 @@ impl OAuthPlatform for MistralApi {
     }
 
     async fn screen_login_poll(&self, login: &ScreenLogin) -> Result<DevicePoll> {
-        let (verifier, poll_url) = login
-            .ticket()
-            .split_once('\u{1E}')
-            .ok_or_else(|| oauth_error("Mistral browser sign-in ticket is missing its poll endpoint"))?;
+        let (verifier, poll_url) = login.ticket().split_once('\u{1E}').ok_or_else(|| {
+            oauth_error("Mistral browser sign-in ticket is missing its poll endpoint")
+        })?;
         let http = ImpersonatingHttp::new()?;
         let reply = http
             .get(poll_url, &[("Accept", "application/json")])
             .await
-            .map_err(|e| oauth_error(format!("Mistral browser sign-in poll request failed: {e}")))?;
+            .map_err(|e| {
+                oauth_error(format!("Mistral browser sign-in poll request failed: {e}"))
+            })?;
 
         if reply.status == 410 {
             return Ok(DevicePoll::ExpiredToken);
@@ -303,9 +331,12 @@ impl OAuthPlatform for MistralApi {
                     .map(str::to_owned)
                     .unwrap_or_else(|| "Mistral browser sign-in failed.".to_owned()),
             )),
-            _ => Err(oauth_error("Mistral browser sign-in returned an unknown state.")),
+            _ => Err(oauth_error(
+                "Mistral browser sign-in returned an unknown state.",
+            )),
         }
-    }    async fn refresh(&self, _refresh_token: &str) -> Result<TokenSet> {
+    }
+    async fn refresh(&self, _refresh_token: &str) -> Result<TokenSet> {
         Err(oauth_failure(
             crate::oauth::refresh::FailureClass::Permanent,
             "mistral-vibe-api",
@@ -334,11 +365,8 @@ impl OAuthPlatform for MistralApi {
 
     fn apply_credential(&self, tokens: &TokenSet) -> Vec<(HeaderName, HeaderValue)> {
         vec![
-            header(
-                "authorization",
-                &format!("Bearer {}", tokens.access_token),
-            )
-            .expect("static header name"),
+            header("authorization", &format!("Bearer {}", tokens.access_token))
+                .expect("static header name"),
         ]
     }
 
@@ -363,7 +391,10 @@ mod tests {
             MistralApi.fingerprint_headers(),
             &[("user-agent", mistral::USER_AGENT)]
         );
-        assert_eq!(mistral::USER_AGENT, "mistral-client-python/Mistral-Vibe/3.1.4");
+        assert_eq!(
+            mistral::USER_AGENT,
+            "mistral-client-python/Mistral-Vibe/3.1.4"
+        );
     }
 
     #[test]
@@ -418,7 +449,17 @@ mod tests {
 
     #[test]
     fn a_sign_in_url_outside_the_expected_origin_is_rejected() {
-        assert!(validated_url("https://evil.example/x", "https://console.mistral.ai", "sign-in").is_err());
-        assert!(validated_url("https://console.mistral.ai/sign-in", "https://console.mistral.ai", "sign-in").is_ok());
+        assert!(validated_url(
+            "https://evil.example/x",
+            "https://console.mistral.ai",
+            "sign-in"
+        )
+        .is_err());
+        assert!(validated_url(
+            "https://console.mistral.ai/sign-in",
+            "https://console.mistral.ai",
+            "sign-in"
+        )
+        .is_ok());
     }
 }

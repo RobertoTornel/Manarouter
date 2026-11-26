@@ -172,6 +172,38 @@ fn refusal_message(parsed: &Value) -> Option<&str> {
 /// `length` means the allowance ran out (a reasoning model can spend all of it thinking), `stop`
 /// means the model genuinely answered with nothing.
 fn tested_answer(parsed: &Value) -> ApiResult<Value> {
+    // The probe's own summaries: an audio-speech probe answers with a JSON report (the bytes
+    // themselves would be a clip nobody asked for), and an embeddings answer is a vector list.
+    if parsed.get("probe") == Some(&Value::String("audio-speech".into())) {
+        if let Some(count) = parsed.get("voices").and_then(Value::as_u64) {
+            return Ok(Value::String(format!(
+                "speech route serves: {count} voices on the roster"
+            )));
+        }
+        let bytes = parsed.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let media = parsed
+            .get("content_type")
+            .and_then(Value::as_str)
+            .unwrap_or("audio");
+        return Ok(Value::String(format!(
+            "audio served: {bytes} bytes of {media}"
+        )));
+    }
+    if parsed.get("object") == Some(&Value::String("list".into())) {
+        let dims = parsed
+            .get("data")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("embedding"))
+            .and_then(Value::as_array)
+            .map(|vector| vector.len())
+            .unwrap_or(0);
+        if dims > 0 {
+            return Ok(Value::String(format!(
+                "embedding served: {dims} dimensions"
+            )));
+        }
+    }
     // A Responses-shaped answer, which is what a responses-only provider (Codex) returns: the probe
     // speaks the provider's own surface, so the answer arrives in that surface's shape. `output_text`
     // is the flattened text the API itself provides; the `output` walk is its fallback.

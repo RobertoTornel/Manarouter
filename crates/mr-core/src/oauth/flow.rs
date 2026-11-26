@@ -441,7 +441,14 @@ impl OAuthHttp for ImpersonatingHttp {
         headers: &[(&str, &str)],
         body: String,
     ) -> Result<HttpReply> {
-        self.send(Method::POST, url, Some("application/json"), Some(body), headers).await
+        self.send(
+            Method::POST,
+            url,
+            Some("application/json"),
+            Some(body),
+            headers,
+        )
+        .await
     }
     async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply> {
         self.send(Method::GET, url, None, None, headers).await

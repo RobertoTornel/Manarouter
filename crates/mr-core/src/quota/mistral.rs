@@ -42,10 +42,10 @@ use serde_json::Value;
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
+use crate::published::mistral;
 use crate::quota::http::QuotaRequest;
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher, QUOTA_ENDPOINT_KEY};
 use crate::quota::types::UsageQuota;
-use crate::published::mistral;
 
 /// Fetcher id, also stamped onto the `source` field of what it returns.
 pub const ID: &str = "mistral-vibe-api";
@@ -176,20 +176,29 @@ struct Reading {
 /// * a **percent** shape (`usage_percent`/`percent_used`, what Vibe's dashboard reports),
 /// * a **bucketed** shape (`rate_limits`/`windows`: named buckets with percent or reset data).
 fn reading_from(body: &Value) -> Option<Reading> {
-    let root = body.get("data").filter(|data| data.is_object()).unwrap_or(body);
+    let root = body
+        .get("data")
+        .filter(|data| data.is_object())
+        .unwrap_or(body);
 
     // A percentage the upstream stated itself wins over derived arithmetic; sentinels of a missing
     // fraction (`-1") are ignored rather than clamped into a lie.
-    let reported_percent = field_number(root, &[
-        "usage_percent",
-        "percent_used",
-        "used_percent",
-        "usage_percentage",
-        "percent",
-    ])
+    let reported_percent = field_number(
+        root,
+        &[
+            "usage_percent",
+            "percent_used",
+            "used_percent",
+            "usage_percentage",
+            "percent",
+        ],
+    )
     .filter(|percent| *percent >= 0.0 && *percent <= 100.0);
 
-    let used = field_number(root, &["used", "used_tokens", "usage", "total_used", "spend"]);
+    let used = field_number(
+        root,
+        &["used", "used_tokens", "usage", "total_used", "spend"],
+    );
     let total = field_number(root, &["total", "limit", "total_granted", "quota"]);
     let remaining = field_number(root, &["remaining", "remaining_credits", "balance"]);
 
@@ -227,10 +236,15 @@ fn reading_from(body: &Value) -> Option<Reading> {
         .cloned()
         .unwrap_or(Value::Null);
 
-    let display_name = field_string(root, &["plan_name", "plan_type", "plan", "tier"])
-        .map(str::to_owned);
+    let display_name =
+        field_string(root, &["plan_name", "plan_type", "plan", "tier"]).map(str::to_owned);
 
-    if used.is_none() && total.is_none() && remaining.is_none() && reported_percent.is_none() && windows.is_empty() {
+    if used.is_none()
+        && total.is_none()
+        && remaining.is_none()
+        && reported_percent.is_none()
+        && windows.is_empty()
+    {
         return None;
     }
     Some(Reading {
@@ -253,9 +267,8 @@ fn reading_from(body: &Value) -> Option<Reading> {
 /// as one.
 fn quota_from(reading: &Reading) -> Option<UsageQuota> {
     if let Some(percent) = reading.reported_percent {
-        let mut quota =
-            UsageQuota::from_usage(percent.clamp(0.0, 100.0), 100.0, &reading.reset)
-                .with_source(ID);
+        let mut quota = UsageQuota::from_usage(percent.clamp(0.0, 100.0), 100.0, &reading.reset)
+            .with_source(ID);
         if let Some(name) = &reading.display_name {
             quota = quota.with_display_name(name.clone());
         }
@@ -281,8 +294,8 @@ fn quota_from(reading: &Reading) -> Option<UsageQuota> {
         }
         (Some(used), None, Some(remaining)) => {
             // Spend plus balance is the cap the upstream implied but never wrote.
-            let mut quota = UsageQuota::from_usage(used, used + remaining, &reading.reset)
-                .with_source(ID);
+            let mut quota =
+                UsageQuota::from_usage(used, used + remaining, &reading.reset).with_source(ID);
             if let Some(name) = &reading.display_name {
                 quota = quota.with_display_name(name.clone());
             }
@@ -328,8 +341,7 @@ fn credential(ctx: &QuotaFetchContext) -> Result<&str> {
         .filter(|credential| !credential.is_empty())
         .ok_or_else(|| {
             Error::Config(
-                "mistral-vibe-api quota: the account has no platform API key to present"
-                    .to_owned(),
+                "mistral-vibe-api quota: the account has no platform API key to present".to_owned(),
             )
         })
 }
@@ -390,11 +402,7 @@ impl QuotaFetcher for Mistral {
         // the walk to the generic candidates continues. A 401 on the *authorized* vendor surface
         // is different: it says the credential is dead, and saying so beats a walk of strangers.
         let subscription = self
-            .try_vendor_path(
-                ctx,
-                credential,
-                &format!("{API_ORIGIN}{SUBSCRIPTION_PATH}"),
-            )
+            .try_vendor_path(ctx, credential, &format!("{API_ORIGIN}{SUBSCRIPTION_PATH}"))
             .await;
         if matches!(&subscription, Err(error) if is_credential_error(error)) {
             return Err(Error::Config(
@@ -405,7 +413,10 @@ impl QuotaFetcher for Mistral {
         let budget = self
             .try_vendor_path(ctx, credential, &format!("{API_ORIGIN}{BUDGET_PATH}"))
             .await;
-        if let Some(quota) = combine_vendor(subscription.ok().flatten().as_ref(), budget.ok().flatten().as_ref()) {
+        if let Some(quota) = combine_vendor(
+            subscription.ok().flatten().as_ref(),
+            budget.ok().flatten().as_ref(),
+        ) {
             return Ok(quota);
         }
 
@@ -602,7 +613,8 @@ mod tests {
     use crate::quota::http::{QuotaHttp, QuotaRequest, QuotaResponse};
 
     /// A capture-shaped percent payload, the shape Vibe's own dashboard reports.
-    const PERCENT_BODY: &str = r#"{"usage_percent": 42.5, "plan_name": "Vibe Free", "reset_at": 1796000000}"#;
+    const PERCENT_BODY: &str =
+        r#"{"usage_percent": 42.5, "plan_name": "Vibe Free", "reset_at": 1796000000}"#;
 
     /// The Mistral error envelope the request path answers when the walk hits a non-endpoint:
     /// a 404 carries JSON that is not a quota at all.
@@ -633,7 +645,10 @@ mod tests {
         }
 
         fn urls(&self) -> Vec<String> {
-            self.seen().iter().map(|request| request.url.clone()).collect()
+            self.seen()
+                .iter()
+                .map(|request| request.url.clone())
+                .collect()
         }
     }
 
@@ -676,7 +691,11 @@ mod tests {
         assert!(quota.fraction_reported);
         assert_eq!(quota.source.as_deref(), Some(ID));
         assert_eq!(quota.display_name.as_deref(), Some("Vibe Free"));
-        assert_eq!(quota.reset_at, Some(1_796_000_000_000), "seconds parsed to millis");
+        assert_eq!(
+            quota.reset_at,
+            Some(1_796_000_000_000),
+            "seconds parsed to millis"
+        );
     }
 
     #[test]
@@ -753,14 +772,22 @@ mod tests {
         assert_eq!(urls[0], format!("{API_ORIGIN}{SUBSCRIPTION_PATH}"));
         assert_eq!(urls[1], format!("{API_ORIGIN}{BUDGET_PATH}"));
         let request = &http.seen()[0];
-        let auth = request.headers.iter()
+        let auth = request
+            .headers
+            .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
             .map(|(_, value)| value.as_str());
         assert_eq!(auth, Some("Bearer vibe-platform-key"));
-        let agent = request.headers.iter()
+        let agent = request
+            .headers
+            .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
             .map(|(_, value)| value.as_str());
-        assert_eq!(agent, Some(mistral::USER_AGENT), "quota reads carry the Vibe identity");
+        assert_eq!(
+            agent,
+            Some(mistral::USER_AGENT),
+            "quota reads carry the Vibe identity"
+        );
     }
 
     #[tokio::test]
@@ -805,14 +832,22 @@ mod tests {
             .expect("the generic candidate carries the answer");
         assert_eq!(quota.used, 42.5);
         let urls = http.urls();
-        assert_eq!(urls.len(), 3, "vendor reads plus the one override candidate");
+        assert_eq!(
+            urls.len(),
+            3,
+            "vendor reads plus the one override candidate"
+        );
     }
 
     #[tokio::test]
     async fn a_401_on_the_vendor_surface_is_a_credential_error_not_a_walk() {
         // A dead key must be named as a dead key: the fallback tier would answer 401 on every
         // path, but the vendor 401 is the platform saying the credential is wrong.
-        let http = Arc::new(FakeHttp::default().queue(SUBSCRIPTION_PATH, 401, r#"{ "detail": "Unauthorized" }"#));
+        let http = Arc::new(FakeHttp::default().queue(
+            SUBSCRIPTION_PATH,
+            401,
+            r#"{ "detail": "Unauthorized" }"#,
+        ));
         let error = Mistral::new()
             .fetch(&context(Arc::clone(&http)))
             .await
@@ -824,10 +859,7 @@ mod tests {
     #[tokio::test]
     async fn the_account_path_override_replaces_the_builtin_walk() {
         let mut extra = BTreeMap::new();
-        extra.insert(
-            PROBE_PATHS_KEY.to_owned(),
-            json!(["/vibe/usage"]),
-        );
+        extra.insert(PROBE_PATHS_KEY.to_owned(), json!(["/vibe/usage"]));
         let http = Arc::new(FakeHttp::default().queue("/vibe/usage", 200, PERCENT_BODY));
         let ctx = context(Arc::clone(&http)).with_account(QuotaAccount {
             extra,
@@ -861,10 +893,17 @@ mod tests {
             extra,
             ..QuotaAccount::new()
         });
-        let quota = Mistral::new().fetch(&ctx).await.expect("the declared endpoint answers");
+        let quota = Mistral::new()
+            .fetch(&ctx)
+            .await
+            .expect("the declared endpoint answers");
         assert_eq!(quota.used, 42.5);
         let urls = http.urls();
-        assert_eq!(urls, vec!["https://example.test/my/usage"], "the walk is skipped");
+        assert_eq!(
+            urls,
+            vec!["https://example.test/my/usage"],
+            "the walk is skipped"
+        );
     }
 
     #[tokio::test]
@@ -875,7 +914,10 @@ mod tests {
             .await
             .expect_err("nothing claimed the account");
         // The walk's last answer is surfaced, so the panel names a status rather than a blank.
-        assert!(matches!(error, Error::InvalidState(_)) || matches!(error, Error::NotFound(_)), "got {error:?}");
+        assert!(
+            matches!(error, Error::InvalidState(_)) || matches!(error, Error::NotFound(_)),
+            "got {error:?}"
+        );
         let quota_rows = http.urls();
         assert_eq!(
             quota_rows.len(),
@@ -888,7 +930,10 @@ mod tests {
     async fn fetch_without_a_credential_is_a_config_error() {
         let http = Arc::new(FakeHttp::default());
         let ctx = QuotaFetchContext::new(ID, Dialect::MistralVibeApi, http);
-        let error = Mistral::new().fetch(&ctx).await.expect_err("no key must fail");
+        let error = Mistral::new()
+            .fetch(&ctx)
+            .await
+            .expect_err("no key must fail");
         assert!(matches!(error, Error::Config(_)), "got {error:?}");
     }
 
@@ -916,7 +961,12 @@ mod tests {
             Some("https://api.mistral.ai/v1"),
             &account,
         );
-        assert_eq!(claimed.as_deref().map(crate::quota::registry::QuotaFetcher::id), Some(ID));
+        assert_eq!(
+            claimed
+                .as_deref()
+                .map(crate::quota::registry::QuotaFetcher::id),
+            Some(ID)
+        );
         // A differently-named connection on the vendor's host is still claimed.
         let claimed = registry.lookup(
             Dialect::OpenAi,
@@ -924,6 +974,11 @@ mod tests {
             Some("https://api.mistral.ai/v1"),
             &account,
         );
-        assert_eq!(claimed.as_deref().map(crate::quota::registry::QuotaFetcher::id), Some(ID));
+        assert_eq!(
+            claimed
+                .as_deref()
+                .map(crate::quota::registry::QuotaFetcher::id),
+            Some(ID)
+        );
     }
 }

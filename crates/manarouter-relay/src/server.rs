@@ -178,6 +178,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/images/edits", any(dispatch_openai))
         .route("/v1/images/variations", any(dispatch_openai))
         .route("/v1/moderations", any(dispatch_openai))
+        .route("/v1/ocr", any(dispatch_openai))
+        .route("/v1/audio/voices", any(audio_voices))
         // Videos: the create names its model in the body and goes through the ordinary path; the
         // two reads name the render by id in the path, so they are addressed by capability.
         .route("/v1/videos", any(dispatch_openai))
@@ -342,6 +344,28 @@ fn probe_route(app: &AppState, model: &str) -> &'static str {
     }
 }
 
+/// Whether a model id names a route a chat-shaped probe cannot exercise.
+///
+/// `mistral-embed` answers embeddings, `voxtral-mini-tts-latest` answers speech, and a chat
+/// probe against either is a guaranteed 400 the panel then reports as a broken provider. The
+/// probe reads the id because the synced catalog records no per-model kind: the suffix is the
+/// only spelling the route has.
+fn probe_route_for_model(model: &str) -> Option<&'static str> {
+    let bare = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    if bare.contains("embed") {
+        return Some("/v1/embeddings");
+    }
+    let tts = bare.contains("-tts") || bare.contains("tts-") || bare.ends_with("tts");
+    if tts {
+        return Some("/v1/audio/speech");
+    }
+    None
+}
+
 /// `POST /control/probe` — run one real request for the control plane.
 ///
 /// The panel's "test model" and the combo health check used to speak the OpenAI shape themselves,
@@ -372,11 +396,63 @@ async fn control_probe(
         .prompt
         .filter(|prompt| !prompt.trim().is_empty())
         .unwrap_or_else(|| "Reply with the single word OK.".to_owned());
-    let path = probe_route(&app, &body.model);
-    let payload = if path == "/v1/responses" {
-        probe_responses_payload(&body.model, &prompt)
-    } else {
-        probe_payload(&body.model, &prompt)
+    // The model's own shape decides before the provider's declared surfaces: an embed or tts id
+    // on a chat-declaring provider would otherwise be probed as chat and report a broken
+    // provider that is perfectly healthy on its own route.
+    // Media-bound routes cannot be probed without the media. An OCR model needs a document
+    // (uploading one is an operator decision, not a health check) and a transcription model
+    // needs audio. Refusing here with the reason beats dialing: a chat-shaped probe against
+    // either is a guaranteed upstream refusal the panel would read as a broken provider.
+    let bare_model = body
+        .model
+        .rsplit('/')
+        .next()
+        .unwrap_or(&body.model)
+        .to_ascii_lowercase();
+    if bare_model.contains("ocr") {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({
+                "probe": "ocr",
+                "ok": false,
+                "code": "probe_needs_media",
+                "message": "this model serves POST /v1/ocr and needs a document to read; the probe cannot invent one. Send a real request with a document_url to test it.",
+            }),
+        );
+    }
+    if bare_model.contains("voxtral") && !bare_model.contains("tts") {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({
+                "probe": "audio-transcription",
+                "ok": false,
+                "code": "probe_needs_media",
+                "message": "this model transcribes audio; the probe carries none. Send a real multipart request to /v1/audio/transcriptions with a file to test it.",
+            }),
+        );
+    }
+    // A tts synthesis names a MANAGED voice: the roster is account state the probe cannot
+    // assume (every name it could invent is a guaranteed invalid_voice), and a ref_audio clone
+    // is a mutation. The honest probe result says what a real request needs.
+    if probe_route_for_model(&body.model) == Some("/v1/audio/speech") {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({
+                "probe": "audio-speech",
+                "ok": false,
+                "code": "probe_needs_voice",
+                "message": "this model serves POST /v1/audio/speech and requires a voice_id (a cloned voice from your account) or ref_audio; the probe owns neither. Send a real request with a voice_id to test it.",
+            }),
+        );
+    }
+    let path = probe_route_for_model(&body.model).unwrap_or_else(|| probe_route(&app, &body.model));
+    let payload = match path {
+        "/v1/responses" => probe_responses_payload(&body.model, &prompt),
+        "/v1/embeddings" => serde_json::json!({
+            "model": body.model,
+            "input": prompt,
+        }),
+        _ => probe_payload(&body.model, &prompt),
     };
     let Ok(bytes) = serde_json::to_vec(&payload) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -386,7 +462,7 @@ async fn control_probe(
     };
     let mut headers = HeaderMap::new();
     headers.insert("content-type", HeaderValue::from_static("application/json"));
-    dispatch_routed(
+    let response = dispatch_routed(
         DispatchRequest {
             app,
             client_dialect: Dialect::OpenAi,
@@ -400,7 +476,40 @@ async fn control_probe(
         0,
         None,
     )
-    .await
+    .await;
+    // A speech probe answers audio bytes, and the control plane reads JSON. Buffer the (tiny)
+    // audio and report its size and type instead of handing the panel a binary it cannot parse:
+    // the probe's question is 'does this route serve', not 'play this clip'.
+    if path == "/v1/audio/speech" && response.status().is_success() {
+        let (parts, body) = response.into_parts();
+        let bytes = match axum::body::to_bytes(body, 32 * 1024 * 1024).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    [("content-type", "application/json")],
+                    r#"{"error":{"code":"probe_read","message":"the audio answer could not be read"}}"#,
+                )
+                    .into_response();
+            }
+        };
+        let media = parts
+            .headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        return json_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "probe": "audio-speech",
+                "ok": true,
+                "content_type": media,
+                "bytes": bytes.len(),
+            }),
+        );
+    }
+    response
 }
 
 /// `GET /control/activity` — the relay's own view of what its combos are doing.
@@ -1671,6 +1780,47 @@ async fn realtime_session(
 /// not run containers itself, so the only honest answer without such a provider is that the endpoint
 /// is not supported here. With one, the request is forwarded like any other capability-addressed
 /// route.
+/// `ANY /v1/audio/voices` - the speech provider's voice roster, by capability.
+///
+/// The roster names no model in a body field (it is a GET), so it is routed by the
+/// capability-addressed path like the management surfaces: the first configured provider that
+/// declares `audio-speech` owns it, `?provider=` overrides, and the bytes are proxied as they
+/// arrived. The panel's tts probe reads this route to prove the speech route serves without
+/// rendering a clip nobody asked for.
+async fn audio_voices(
+    State(app): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: AxumBody,
+) -> Response {
+    let declares = app
+        .relay
+        .table()
+        .snapshot
+        .providers()
+        .iter()
+        .any(|provider| provider.capabilities.contains(&Capability::AudioSpeech));
+    if !declares {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            Dialect::OpenAi,
+            "unsupported_endpoint",
+            "the route audio.voices requires the audio-speech capability, and no step's provider declares it",
+        );
+    }
+    forward_to_capability(
+        app,
+        Capability::AudioSpeech,
+        method,
+        uri,
+        headers,
+        body,
+        passthrough_body,
+    )
+    .await
+}
+
 async fn containers(
     State(app): State<AppState>,
     method: Method,
@@ -1768,7 +1918,20 @@ fn apply_reasoning_level(
     step: &StepPlan,
     translated: bool,
     level_override: Option<mr_core::dialect::ReasoningLevel>,
+    route: RouteKind,
 ) -> Result<Option<Vec<u8>>, String> {
+    // A reasoning fragment is a chat-completion parameter (effort, thinking budget,
+    // generationConfig). Merged into an embeddings or audio body it is an `extra_forbidden`
+    // refusal - Mistral answered a perfectly good `mistral-embed` call with 422 because the
+    // body carried `reasoning_effort: high`. Non-chat routes send no fragment: the model rename
+    // still applies (the resolved name is the upstream's), nothing else is added.
+    let chat_family = matches!(
+        route,
+        RouteKind::ChatCompletions
+            | RouteKind::Responses
+            | RouteKind::Messages
+            | RouteKind::CountTokens
+    );
     let rename_model = !translated;
     // A combo step runs at the tier the combo's name asked for when there is one, and otherwise at
     // the level the step was compiled with. A level the model does not offer falls back to that
@@ -1819,7 +1982,7 @@ fn apply_reasoning_level(
         }
     }
 
-    if let Some(fragment) = fragment {
+    if let (true, Some(fragment)) = (chat_family, fragment) {
         let mut fragment: serde_json::Value = serde_json::from_str(fragment)
             .map_err(|_| "the compiled reasoning fragment is not valid JSON".to_string())?;
         // The compiled budget is already fitted to the model's own ceiling. This fits it to the
@@ -2532,9 +2695,7 @@ async fn dispatch_routed(
                 StatusCode::FORBIDDEN,
                 client_dialect,
                 "key_scope_refused",
-                &format!(
-                    "this client key is not permitted to call {model_name} on this route"
-                ),
+                &format!("this client key is not permitted to call {model_name} on this route"),
             );
         }
     }
@@ -2971,14 +3132,10 @@ async fn dispatch_routed(
                             Attempt::Skip {
                                 cause: SkipCause::NoUsableAccount,
                                 ..
-                            } => app
-                                .health
-                                .view()
-                                .values()
-                                .any(|c| {
-                                    c.reason == select::CooldownReason::QuotaExhausted
-                                        && c.until_ms > now_ms
-                                }),
+                            } => app.health.view().values().any(|c| {
+                                c.reason == select::CooldownReason::QuotaExhausted
+                                    && c.until_ms > now_ms
+                            }),
                             _ => false,
                         };
                         if quota {
@@ -3506,11 +3663,7 @@ impl SkipCause {
 /// rendered as a per-reason account count so the operator can see *what kind* of wall this is (a
 /// 34-minute stated provider window reads differently from eleven 15-minute auth parks) instead of
 /// one opaque number.
-fn skipped_steps_message(
-    causes: &[SkipCause],
-    wait_secs: Option<u64>,
-    parks: &[String],
-) -> String {
+fn skipped_steps_message(causes: &[SkipCause], wait_secs: Option<u64>, parks: &[String]) -> String {
     let mut seen: Vec<SkipCause> = Vec::new();
     for cause in causes {
         if !seen.contains(cause) {
@@ -3549,7 +3702,10 @@ fn park_census(health: &select::Health, now_ms: u64) -> Vec<String> {
         .into_iter()
         .map(|((label, healing), count)| {
             let text = if healing {
-                format!("{count} account{} {label}", if count == 1 { "" } else { "s" })
+                format!(
+                    "{count} account{} {label}",
+                    if count == 1 { "" } else { "s" }
+                )
             } else {
                 format!(
                     "{count} account{} {label} (needs attention, waiting does not fix it)",
@@ -4360,7 +4516,7 @@ async fn attempt_step(
     // which is exactly why the rewrite is a merge rather than a re-encode, and why it retargets
     // the `model` field in the same pass.
     if inspect_json {
-        match apply_reasoning_level(&outgoing, step, translated_body, level_override) {
+        match apply_reasoning_level(&outgoing, step, translated_body, level_override, route) {
             Ok(Some(body)) => outgoing = body.into(),
             Ok(None) => {}
             Err(message) => {
@@ -6025,8 +6181,7 @@ fn refusal_is_media_count_limit(body: &[u8]) -> bool {
         .map(refusal_text)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    contains_media_count_limit_phrase(&message)
-        || contains_media_count_limit_phrase(&lower)
+    contains_media_count_limit_phrase(&message) || contains_media_count_limit_phrase(&lower)
 }
 
 fn contains_media_count_limit_phrase(text: &str) -> bool {
@@ -6892,6 +7047,8 @@ fn default_path(dialect: Dialect, route: RouteKind) -> &'static str {
             RouteKind::RealtimeClientSecrets => "/v1/realtime/client_secrets",
             RouteKind::RealtimeCalls => "/v1/realtime/calls",
             RouteKind::Search => "/v1/search",
+            RouteKind::Ocr => "/v1/ocr",
+            RouteKind::VoiceList => "/v1/audio/voices",
             // An Anthropic client is translated, so the translator names the path. These are the
             // fallback for a request that was not translated.
             RouteKind::Messages | RouteKind::CountTokens => "/v1/chat/completions",
@@ -7181,6 +7338,8 @@ fn route_kind_for(path: &str) -> RouteKind {
         "/v1/realtime/client_secrets" => return RouteKind::RealtimeClientSecrets,
         "/v1/realtime/calls" => return RouteKind::RealtimeCalls,
         "/v1/search" => return RouteKind::Search,
+        "/v1/ocr" => return RouteKind::Ocr,
+        "/v1/audio/voices" => return RouteKind::VoiceList,
         _ => {}
     }
 
@@ -8464,7 +8623,7 @@ mod tests {
 
         let body =
             br#"{"model":"m","max_tokens":8000,"messages":[{"role":"user","content":"hi"}]}"#;
-        let rewritten = apply_reasoning_level(body, &step, false, None)
+        let rewritten = apply_reasoning_level(body, &step, false, None, RouteKind::ChatCompletions)
             .unwrap()
             .expect("the fragment has to be rewritten, so the body changes");
         let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
@@ -8477,7 +8636,7 @@ mod tests {
         // upstream would refuse.
         let tiny = br#"{"model":"m","max_tokens":2000}"#;
         assert!(
-            apply_reasoning_level(tiny, &step, false, None)
+            apply_reasoning_level(tiny, &step, false, None, RouteKind::ChatCompletions)
                 .unwrap()
                 .is_none(),
             "a clamp to nothing must leave the body byte-for-byte alone"
@@ -8505,9 +8664,10 @@ mod tests {
             .providers()[0]
                 .steps[0]
                 .clone();
-            let rewritten = apply_reasoning_level(body, &step, false, None)
-                .unwrap()
-                .expect("a level was compiled, so the body has to change");
+            let rewritten =
+                apply_reasoning_level(body, &step, false, None, RouteKind::ChatCompletions)
+                    .unwrap()
+                    .expect("a level was compiled, so the body has to change");
             let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
             (step, value)
         };
@@ -10210,6 +10370,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             ),
             (RouteKind::RealtimeCalls, "/v1/realtime/calls"),
             (RouteKind::Search, "/v1/search"),
+            (RouteKind::Ocr, "/v1/ocr"),
+            (RouteKind::VoiceList, "/v1/audio/voices"),
             // An Anthropic client is translated, so the translator names the path; the default
             // is only the fallback.
             (RouteKind::Messages, "/v1/chat/completions"),
@@ -10362,7 +10524,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         // template that pins *some other agent's* User-Agent cannot make a Mistral request look
         // like anything but Vibe itself (the platform gates on the CLI marker).
         let mut p = provider_plan();
-        p.headers.insert("user-agent".to_owned(), "some-other-agent/1.0".to_owned());
+        p.headers
+            .insert("user-agent".to_owned(), "some-other-agent/1.0".to_owned());
         let head = scan_request_head(br#"{"model":"m"}"#);
         let out = upstream_headers(
             &p,
@@ -11290,7 +11453,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert!(!is_google_not_found(
             br#"{"error":{"code":404,"message":"no such conversation","status":"FAILED_PRECONDITION"}}"#,
         ));
-        assert!(!is_google_not_found(br#"{"error":{"message":"plain text"}}"#));
+        assert!(!is_google_not_found(
+            br#"{"error":{"message":"plain text"}}"#
+        ));
     }
 
     #[test]

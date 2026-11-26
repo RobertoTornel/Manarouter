@@ -492,6 +492,8 @@ pub enum Capability {
     /// OpenAI-only as a proxied route in this build: no other dialect here has a search surface, so
     /// declaring it on one is a configuration error rather than a guess the validator lets through.
     Search = 21,
+    /// `POST /v1/ocr` — document understanding (Mistral's own surface).
+    Ocr = 22,
 }
 
 impl Capability {
@@ -507,6 +509,7 @@ impl Capability {
             Self::Chat => "chat",
             Self::Responses => "responses",
             Self::Embeddings => "embeddings",
+            Self::Ocr => "ocr",
             Self::AudioTranscription => "audio.transcription",
             Self::AudioSpeech => "audio.speech",
             Self::ImagesGenerations => "images.generations",
@@ -526,6 +529,7 @@ impl Capability {
             Self::FineTuning => "fine-tuning",
             Self::Evals => "evals",
             Self::Search => "search",
+            Self::Ocr => "ocr",
         }
     }
 
@@ -557,6 +561,7 @@ impl Capability {
             "vector-stores" | "vector.stores" | "vector-store" => Self::VectorStores,
             "containers" | "container" => Self::Containers,
             "fine-tuning" | "fine.tuning" | "finetuning" => Self::FineTuning,
+            "ocr" => Self::Ocr,
             "evals" | "eval" | "evaluations" => Self::Evals,
             "search" | "web-search" => Self::Search,
             _ => return None,
@@ -578,7 +583,7 @@ impl Capability {
             Self::Responses => &[RouteKind::Responses],
             Self::Embeddings => &[RouteKind::Embeddings],
             Self::AudioTranscription => &[RouteKind::AudioTranscription],
-            Self::AudioSpeech => &[RouteKind::AudioSpeech],
+            Self::AudioSpeech => &[RouteKind::AudioSpeech, RouteKind::VoiceList],
             Self::ImagesGenerations => &[RouteKind::ImagesGenerations],
             Self::Models => &[RouteKind::Models],
             Self::Messages => &[RouteKind::Messages, RouteKind::CountTokens],
@@ -595,6 +600,7 @@ impl Capability {
             Self::ToolCalling | Self::Reasoning | Self::Vision => &[],
             Self::VectorStores | Self::Containers | Self::FineTuning | Self::Evals => &[],
             Self::Search => &[RouteKind::Search],
+            Self::Ocr => &[RouteKind::Ocr],
         }
     }
 
@@ -615,7 +621,7 @@ impl Capability {
     /// The snapshot stores a capability as its discriminant cast to `u8`, so this array is also
     /// the tag order. Tests walk it instead of a hand-written list, which is what makes a new
     /// variant impossible to add without the tag decoder and the dialect matrix seeing it.
-    pub const ALL: [Capability; 22] = [
+    pub const ALL: [Capability; 23] = [
         Self::Chat,
         Self::Responses,
         Self::Embeddings,
@@ -638,6 +644,7 @@ impl Capability {
         Self::FineTuning,
         Self::Evals,
         Self::Search,
+        Self::Ocr,
     ];
 }
 
@@ -687,6 +694,19 @@ pub enum RouteKind {
     RealtimeCalls = 17,
     /// `POST /v1/search`
     Search = 18,
+    /// `POST /v1/ocr`
+    ///
+    /// Mistral's document-understanding surface: a JSON body naming a model and a document
+    /// source (url, document id, or raw base64), answered with per-page markdown. It is a
+    /// sibling of embeddings rather than of chat: no message list, no streaming, and a body
+    /// the chat translator must never touch (its pages would read as `extra_forbidden`).
+    Ocr = 19,
+    /// `GET /v1/audio/voices`
+    ///
+    /// The speech provider's voice roster. A speech check reads this instead of synthesizing
+    /// audio: it proves the route, the credential and the account's entitlement without
+    /// rendering a clip, and a voice the caller must name is the caller's own choice.
+    VoiceList = 20,
 }
 
 impl RouteKind {
@@ -697,6 +717,8 @@ impl RouteKind {
             Self::ChatCompletions
             | Self::Responses
             | Self::Embeddings
+            | Self::Ocr
+            | Self::VoiceList
             | Self::AudioTranscription
             | Self::AudioSpeech
             | Self::ImagesGenerations
@@ -727,6 +749,8 @@ impl RouteKind {
             Self::ChatCompletions => Capability::Chat,
             Self::Responses => Capability::Responses,
             Self::Embeddings => Capability::Embeddings,
+            Self::Ocr => Capability::Ocr,
+            Self::VoiceList => Capability::AudioSpeech,
             Self::AudioTranscription => Capability::AudioTranscription,
             Self::AudioSpeech => Capability::AudioSpeech,
             Self::ImagesGenerations => Capability::ImagesGenerations,
@@ -790,6 +814,8 @@ impl RouteKind {
             Self::ChatCompletions => "chat.completions",
             Self::Responses => "responses",
             Self::Embeddings => "embeddings",
+            Self::Ocr => "ocr",
+            Self::VoiceList => "audio.voices",
             Self::AudioTranscription => "audio.transcriptions",
             Self::AudioSpeech => "audio.speech",
             Self::ImagesGenerations => "images.generations",
@@ -820,6 +846,8 @@ impl RouteKind {
             Self::ChatCompletions => "chat-completions",
             Self::Responses => "responses",
             Self::Embeddings => "embeddings",
+            Self::Ocr => "ocr",
+            Self::VoiceList => "voice-list",
             Self::AudioTranscription => "audio-transcription",
             Self::AudioSpeech => "audio-speech",
             Self::ImagesGenerations => "images-generations",
@@ -840,7 +868,7 @@ impl RouteKind {
     }
 
     /// Every route, for exhaustive tests and the panel's routing table.
-    pub const ALL: [RouteKind; 19] = [
+    pub const ALL: [RouteKind; 21] = [
         Self::ChatCompletions,
         Self::Responses,
         Self::Embeddings,
@@ -860,6 +888,8 @@ impl RouteKind {
         Self::RealtimeClientSecrets,
         Self::RealtimeCalls,
         Self::Search,
+        Self::Ocr,
+        Self::VoiceList,
     ];
 }
 
@@ -2087,8 +2117,10 @@ mod tests {
             (RouteKind::RealtimeClientSecrets, "realtime-client-secrets"),
             (RouteKind::RealtimeCalls, "realtime-calls"),
             (RouteKind::Search, "search"),
+            (RouteKind::Ocr, "ocr"),
+            (RouteKind::VoiceList, "voice-list"),
         ];
-        assert_eq!(RouteKind::ALL.len(), 19);
+        assert_eq!(RouteKind::ALL.len(), 21);
         assert_eq!(
             expected.len(),
             RouteKind::ALL.len(),
@@ -2104,7 +2136,7 @@ mod tests {
         // `ALL` is the exhaustive list, so this covers every variant rather than the handful a
         // hand-written test would name. A tag renumbering or a parser drift shows up here for the
         // variant that caused it.
-        assert_eq!(Capability::ALL.len(), 22);
+        assert_eq!(Capability::ALL.len(), 23);
         for capability in Capability::ALL {
             assert_eq!(
                 Capability::parse(capability.as_str()),
