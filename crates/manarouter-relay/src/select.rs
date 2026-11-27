@@ -485,7 +485,7 @@ pub fn order_steps(
     counter: u64,
     now_ms: u64,
 ) -> Vec<usize> {
-    order_steps_with(combo, providers, health, counter, now_ms, &|_| true)
+    order_steps_with(combo, providers, health, counter, now_ms, &|_, _| true)
 }
 
 /// [`order_steps`] with the caller's declared-quota verdict per account.
@@ -501,7 +501,10 @@ pub fn order_steps_with(
     health: &HashMap<String, Cooldown>,
     counter: u64,
     now_ms: u64,
-    spend_ok: &dyn Fn(&AccountPlan) -> bool,
+    // Step-aware availability: the spend verdict can depend on the step's model (provider quota
+    // reports are per-model), so the predicate sees the step and the account, mirroring
+    // `server::step_can_serve`.
+    spend_ok: &dyn Fn(&StepPlan, &AccountPlan) -> bool,
 ) -> Vec<usize> {
     let n = combo.steps.len();
     // Proxy eligibility belongs here: once proxy selection is available, combine it with account
@@ -511,7 +514,10 @@ pub fn order_steps_with(
     let available: Vec<bool> = (0..n)
         .map(
             |i| match providers.get(combo.steps[i].provider_index as usize) {
-                Some(p) => step_has_usable_account_if(p, health, now_ms, &combo.steps[i], spend_ok),
+                Some(p) => {
+                    let step = &combo.steps[i];
+                    step_has_usable_account_if(p, health, now_ms, step, |account| spend_ok(step, account))
+                }
                 None => false,
             },
         )
@@ -554,12 +560,14 @@ fn step_earliest_reset(
     let Some(provider) = providers.get(step.provider_index as usize) else {
         return u64::MAX;
     };
-    // Accounts that forbid this model are not candidates for it, so their cooldowns say nothing
-    // about when the step can serve it.
+    // Accounts that forbid this model, or that the step does not select, are not candidates for
+    // it, so their cooldowns say nothing about when the step can serve it. Including a
+    // selected-out cooling account would let its reset decide where the unavailable tail puts
+    // the step — agreement with `step_has_usable_account_if`, which honors the same selection.
     provider
         .accounts
         .iter()
-        .filter(|a| account_allows_model(a, &step.model))
+        .filter(|a| step_allows_account(step, a) && account_allows_model(a, &step.model))
         .filter_map(|a| {
             route_reset_instant(provider.id.as_str(), a.id.as_str(), &step.model, health)
         })
@@ -1550,6 +1558,21 @@ mod tests {
             provider("p1", vec![account("a1")]),
         ];
         assert_eq!(order_steps(&c, &ps, &healthy(), 0, 0), vec![1, 0]);
+    }
+
+    #[test]
+    fn a_step_whose_model_is_report_spent_is_ordered_unavailable() {
+        // The provider quota report names per-model spend; a step whose model is spent must be
+        // ordered unavailable even when the ledger verdict alone would leave it available. This
+        // keeps ordering in agreement with what an attempt will accept (provider-report parks).
+        let c = combo(ComboStrategy::Priority, vec![step(0, "a"), step(0, "b")]);
+        let ps = vec![provider("p0", vec![account("a0")])];
+        let seen: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        let order = order_steps_with(&c, &ps, &healthy(), 0, 0, &|step, _account| {
+            seen.borrow_mut().push(step.model.clone());
+            step.model != "a"
+        });
+        assert_eq!(order, vec![1, 0], "the spent-model step is demoted behind the healthy one; seen={:?}", seen.borrow());
     }
 
     #[test]
