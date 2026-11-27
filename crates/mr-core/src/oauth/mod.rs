@@ -80,6 +80,72 @@ pub(crate) fn oauth_error(detail: impl fmt::Display) -> Error {
     Error::InvalidState(format!("oauth: {detail}"))
 }
 
+/// The marker a login error carries when the provider wants the **account holder** to clear a
+/// check of its own before the sign-in can finish.
+///
+/// Google Cloud Code answers `VALIDATION_REQUIRED` with a page URL; without structure, that URL
+/// survives only as text inside a flattened error string, and the panel — which renders errors
+/// as text — cannot offer the one click that unblocks the login. The marker follows the
+/// `oauth[permanent]` precedent: a bracketed class at the head of an `InvalidState` message,
+/// decoded by a reader that needs the structured part. The URL travels inside the message so a
+/// log still shows where to go when the structured path is not taken.
+///
+/// The URL is clipped at the same 200-character ceiling the callback pages use, so a hostile
+/// upstream cannot flood the panel through this channel.
+pub(crate) fn oauth_verification_error(detail: impl fmt::Display, url: &str) -> Error {
+    const MAX_URL_CHARS: usize = 200;
+    let url: String = url.trim().chars().take(MAX_URL_CHARS).collect();
+    let head = url
+        .split([';', ' '])
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    if head.is_empty() {
+        return oauth_error(detail);
+    }
+    Error::InvalidState(format!(
+        "oauth[verification-required;{head}] {detail}; verification page: {url}"
+    ))
+}
+
+/// The verification page a login refusal asks the human to open, when it names one.
+///
+/// Decodes the [`oauth_verification_error`] marker; everything unmarked — including every
+/// plain `oauth:` error — is `None`. The URL is returned only when it is a plausible
+/// `http(s)://` page: a marker without one degrades to a plain refusal, never to a link the
+/// panel would render with a scheme it did not check.
+pub fn login_verification_url(error: &Error) -> Option<String> {
+    let Error::InvalidState(message) = error else {
+        return None;
+    };
+    login_verification_url_from_text(message)
+}
+
+/// The verification page inside an error's *flattened text*, when the marker survived into it.
+///
+/// The conductor never holds the original [`Error`]: session failures cross the API boundary as
+/// strings (see `session::safe_error`), so the conductor-facing decoder works on text. A message
+/// under the flatten ceiling passes through whole and keeps the marker at its head; an oversized
+/// one keeps the head too, which is where the marker lives. Matching anywhere in the string is
+/// deliberate — it costs one scan and keeps this working over any future wrapper that prepends
+/// context, while the `]`-terminated URL plus scheme check keeps a match unambiguous.
+pub fn login_verification_url_from_text(message: &str) -> Option<String> {
+    const MARKER: &str = "oauth[verification-required;";
+    let rest = message
+        .strip_prefix(MARKER)
+        .or_else(|| message.find(MARKER).and_then(|at| message.get(at + MARKER.len()..)))?;
+    let (url, _) = rest.split_once(']')?;
+    let url = url.trim();
+    (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_owned())
+}
+
+/// Whether an error means the provider is waiting on an account-holder verification.
+///
+/// The panel branches on this to show the verification page instead of a dead-end toast.
+pub fn login_needs_verification(error: &Error) -> bool {
+    login_verification_url(error).is_some()
+}
+
 /// Build one `(name, value)` header pair, returning `None` instead of panicking when a value is
 /// not valid HTTP header text.
 ///
@@ -1235,5 +1301,92 @@ mod tests {
     fn oauth_error_names_the_subsystem() {
         let err = oauth_error("something broke");
         assert!(err.to_string().contains("oauth: something broke"));
+    }
+
+    /// The verification marker round-trips: the URL the constructor stamped is the URL the
+    /// decoder returns, and the message still reads as a complete sentence for the log.
+    #[test]
+    fn verification_marker_round_trips_the_url() {
+        let err = oauth_verification_error(
+            "Cloud Code refused this account",
+            "https://accounts.google.com/signin/continue?verify=1",
+        );
+        let shown = err.to_string();
+        assert!(shown.contains("oauth[verification-required;"), "{shown}");
+        assert!(shown.contains("verification page: "), "{shown}");
+        assert!(shown.contains("Cloud Code refused this account"), "{shown}");
+        assert_eq!(
+            login_verification_url(&err).as_deref(),
+            Some("https://accounts.google.com/signin/continue?verify=1")
+        );
+        assert!(login_needs_verification(&err));
+    }
+
+    /// A hostile or malformed URL cannot smuggle itself through the marker: the head is taken
+    /// up to the first separator, and the decoder only returns URLs it can hand to a browser.
+    #[test]
+    fn verification_marker_takes_the_url_head_and_drops_unbrowsable_schemes() {
+        // A semicolon or space ends the URL in the bracket; the head is what decodes.
+        let err = oauth_verification_error("refused", "https://x.test/a;b https://y.test/c");
+        assert_eq!(login_verification_url(&err).as_deref(), Some("https://x.test/a"));
+
+        // A URL with no scheme is not a page a browser can open: degrade to a plain error.
+        let plain = oauth_verification_error("refused", "not-a-url");
+        assert_eq!(login_verification_url(&plain), None);
+        assert!(!login_needs_verification(&plain));
+        // The message still carries the human part.
+        assert!(plain.to_string().contains("refused"), "{}", plain);
+
+        // An empty URL has nothing to point at: plain error, not a marker with an empty link.
+        let empty = oauth_verification_error("refused", "   ");
+        assert_eq!(login_verification_url(&empty), None);
+        assert!(!empty.to_string().contains("verification-required"), "{}", empty);
+    }
+
+    /// The 200-character ceiling: a flood cannot ride the structured channel into the panel.
+    #[test]
+    fn verification_marker_clips_a_flooded_url() {
+        let flood = format!("https://x.test/{}", "a".repeat(5000));
+        let err = oauth_verification_error("refused", &flood);
+        let url = login_verification_url(&err).expect("still decodes, clipped");
+        assert_eq!(url.chars().count(), 200);
+    }
+
+    /// The conductor sees the flattened string, not the `Error`, so the text decoder must
+    /// find a marker that survived at the head — including when a wrapper prepends context.
+    #[test]
+    fn verification_marker_is_decoded_from_flattened_text() {
+        let err = oauth_verification_error("refused", "https://accounts.test/v?x=1");
+        // With context prepended in front, as a wrapper would.
+        let wrapped = format!("invalid state: {err}");
+        assert_eq!(
+            login_verification_url_from_text(&wrapped).as_deref(),
+            Some("https://accounts.test/v?x=1")
+        );
+        // Plain text has no marker and no link.
+        assert_eq!(login_verification_url_from_text("oauth: plain refusal"), None);
+        assert_eq!(login_verification_url_from_text(""), None);
+        // A marker whose bracketed URL never closes has nothing to return.
+        assert_eq!(
+            login_verification_url_from_text("oauth[verification-required;https://x.test"),
+            None
+        );
+    }
+
+    /// Everything unmarked decodes to nothing — the guarantee that plain errors never grow a
+    /// link the flow did not intend.
+    #[test]
+    fn unmarked_errors_have_no_verification_url() {
+        let plain = oauth_error("no structure here");
+        assert_eq!(login_verification_url(&plain), None);
+
+        let classified = crate::oauth::refresh::oauth_failure(
+            crate::oauth::refresh::FailureClass::Permanent,
+            "antigravity",
+            "refresh refused",
+        );
+        assert_eq!(login_verification_url(&classified), None);
+
+        assert_eq!(login_verification_url(&Error::Store("db gone".into())), None);
     }
 }

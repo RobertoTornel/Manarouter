@@ -334,13 +334,60 @@ export function copyFrom(read, { label = 'Copy', title = null, className = 'btn 
  * Render an ApiError as a red block: the human message, then EVERY validation problem in
  * `details` as a list. The backend deliberately returns all problems at once — collapsing them
  * into one line would throw away the feature. All text lands via textContent.
+ *
+ * When the error names an account-holder verification (`oauth_verification_required`, carrying
+ * a `verification_url` in its details), the block leads with a clickable link to that page and
+ * the instruction — the one failure the operator can clear themselves in a browser, which used
+ * to survive only as text inside the message.
  */
 export function errorBlock(err) {
   const box = h('div', { class: 'form-errors', role: 'alert' });
+  const verification = verificationLink(err);
+  if (verification) {
+    box.append(
+      h('div', { class: 'verification-cta' },
+        h('a', {
+          class: 'btn btn-sm btn-primary',
+          href: verification.url,
+          target: '_blank', rel: 'noopener noreferrer',
+        }, 'Open the verification page'),
+        h('span', {}, verification.message),
+      ),
+    );
+  }
   box.append(h('strong', {}, err?.message || 'The request failed.'));
   const items = err?.details ?? [];
   if (items.length) box.append(detailsList(items));
   return box;
+}
+
+/**
+ * The verification page an OAuth error asks the human to open, if it names one.
+ *
+ * Reads the conductor's `oauth_verification_required` detail (`{ code, message,
+ * verification_url }`). The URL is re-checked against http(s) here rather than trusted: the
+ * href is bound to `target="_blank"` in the panel's own origin, and the same scheme guard
+ * already protects every other server-supplied link this panel renders.
+ */
+export function verificationLink(err) {
+  for (const item of err?.details ?? []) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.code !== 'oauth_verification_required') continue;
+    const raw = item.verification_url ?? item.verificationUrl;
+    const url = httpUrl(raw);
+    if (url) return { url, message: item.message ?? '' };
+  }
+  return null;
+}
+
+/** http(s) URLs only — see the module-head note on server-supplied links. */
+function httpUrl(value) {
+  try {
+    const url = new URL(String(value));
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
+  } catch {
+    return null;
+  }
 }
 
 /** <ul> of validation problems. Server-supplied strings go through text nodes only. */
