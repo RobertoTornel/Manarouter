@@ -58,7 +58,7 @@ use hyper_util::client::legacy::Client as LegacyClient;
 use hyper_util::rt::TokioExecutor;
 use mr_core::config::Config;
 use mr_core::oauth::{
-    platform as oauth_platform,
+    login_verification_url_from_text, platform as oauth_platform,
     session::{BindingError, PollResult},
 };
 use mr_core::secret::{
@@ -1731,6 +1731,30 @@ async fn oauth_paste_start(
 /// Answer a session-binding failure with the status the panel behaves correctly on: a session that
 /// is gone is final, one that is busy is retried, and a mismatched binding is a request that can
 /// never succeed but is not the caller's fault to fix.
+/// Map a failed OAuth session step onto the API error envelope.
+///
+/// The message is the flattened `safe_error` text of the underlying `mr_core` error, so any
+/// structure it carried has to be recovered from that text. When it names an account-holder
+/// verification (`oauth[verification-required;…]`, stamped by the antigravity tier refusal),
+/// the response gains a dedicated code and the verification page URL in `details` — the panel
+/// turns that into a clickable link instead of a dead-end toast. Everything else keeps the
+/// plain `oauth_error` gateway shape.
+fn oauth_flow_error(message: String) -> ApiError {
+    match login_verification_url_from_text(&message) {
+        Some(url) => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "oauth_verification_required",
+            message,
+        )
+        .with_details(vec![json!({
+            "code": "oauth_verification_required",
+            "message": "Google requires this account to be verified before the sign-in can finish: open the verification page for this Google account, complete the check, then retry the login.",
+            "verification_url": url,
+        })]),
+        None => ApiError::bad_gateway(message),
+    }
+}
+
 fn binding_error(why: BindingError) -> ApiError {
     match why {
         BindingError::Gone => ApiError::not_found("OAuth session not found or expired"),
@@ -1870,7 +1894,7 @@ async fn oauth_complete(
                 reason = %message,
                 "OAuth sign-in did not complete"
             );
-            ApiError::bad_gateway(message)
+            oauth_flow_error(message)
         })?;
     let provider = configured.clone();
     drop(config);
@@ -1935,7 +1959,7 @@ async fn oauth_poll(
                 .await
         }
     };
-    match polled.map_err(ApiError::bad_gateway)? {
+    match polled.map_err(oauth_flow_error)? {
         PollResult::Pending {
             retry_after_seconds,
         } => Ok(Json(
@@ -3692,6 +3716,27 @@ mod tests {
     use mr_core::dialect::Dialect;
     use mr_core::model::{Account, Provider};
     use tower::ServiceExt;
+
+    /// A flattened VALIDATION_REQUIRED refusal maps to the dedicated code with the
+    /// verification page in details - the structured channel the panel link is rendered
+    /// from. A message without the marker keeps the plain oauth_error shape, unchanged.
+    #[test]
+    fn a_verification_refusal_maps_to_code_and_details_and_a_plain_one_does_not() {
+        let marked = oauth_flow_error(
+            String::from(
+                "invalid state: oauth[verification-required;https://accounts.google.com/signin/continue?verify=opus] Cloud Code refused this account before onboarding with VALIDATION_REQUIRED; verification page: https://accounts.google.com/signin/continue?verify=opus",
+            ),
+        );
+        assert_eq!(marked.code, "oauth_verification_required");
+        assert_eq!(marked.status, StatusCode::BAD_GATEWAY);
+        let detail = marked.details.first().expect("the URL detail must travel");
+        assert_eq!(detail["verification_url"], "https://accounts.google.com/signin/continue?verify=opus");
+        assert_eq!(detail["code"], "oauth_verification_required");
+        assert!(detail["message"].as_str().expect("detail message").contains("retry the login"));
+        let plain = oauth_flow_error("device authorization expired; start again".to_owned());
+        assert_eq!(plain.code, "oauth_error");
+        assert!(plain.details.is_empty(), "no detail without the marker");
+    }
 
     /// State on a private temp directory: no test may touch the real installation.
     fn state_in(dir: &std::path::Path) -> (AppState, std::path::PathBuf) {
