@@ -2782,8 +2782,16 @@ async fn dispatch_routed(
                 &health,
                 counter,
                 now_ms,
-                &|account| {
-                    crate::account_spend::exhaustion_for(&app.quota_store, account, None, now_ms)
+                &|step, account| {
+                    crate::account_spend::exhaustion_for(&app.quota_store, account, Some(&step.model), now_ms)
+                        .is_none()
+                        && crate::account_spend::model_spent_until(
+                            &app.quota_store,
+                            step.provider_id.as_str(),
+                            account,
+                            &step.model,
+                            now_ms,
+                        )
                         .is_none()
                 },
             );
@@ -3491,7 +3499,7 @@ async fn dispatch_routed(
                     .snapshot
                     .providers()
                     .get(step.provider_index as usize)
-                    .map(|provider| provider.accounts.len().min(8))
+                    .map(|provider| provider.accounts.len().min(64))
                     .unwrap_or(0);
                 let mut tried: Vec<mr_core::ids::AccountId> = Vec::new();
                 let mut last_resort = attempt_step(&attempt_ctx, step, false, true, &tried).await;
@@ -4159,7 +4167,7 @@ async fn attempt_step_across_accounts(
         .snapshot
         .providers()
         .get(step.provider_index as usize)
-        .map(|provider| provider.accounts.len().saturating_sub(1).min(8))
+        .map(|provider| provider.accounts.len().saturating_sub(1).min(64))
         .unwrap_or(0);
     let mut retries_left = account_retries;
     let mut tried_accounts = Vec::with_capacity(account_retries + 1);
@@ -6364,7 +6372,7 @@ fn contains_media_count_limit_phrase(text: &str) -> bool {
 /// waiting on *this* provider will resolve.
 fn refusal_is_resource_exhausted(body: &[u8]) -> bool {
     let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
-    lower.contains("resource_exhausted")
+    lower.contains("resource_exhausted") || lower.contains("resource has been exhausted")
 }
 
 /// What a refusal body says about the account, beyond the status code.
