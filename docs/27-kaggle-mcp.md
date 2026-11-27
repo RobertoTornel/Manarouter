@@ -112,13 +112,14 @@ accelerator or the plan changes — and wrong in the direction that burns quota.
 
 ## 5. Why this matters here
 
-The Kaggle lane currently reports `kaggle_cli_present: false` and `credential_configured: false` on
-this host (see [26-gpu-lanes.md](26-gpu-lanes.md) §3, and the sweep recorded in its §11): driving
-Kaggle was assumed to need the `kaggle` CLI, which is not installed. MCP removes that assumption — it
-is plain HTTPS, one token, no binary, and it exposes exactly the session verbs a lane needs (create,
-status, cancel) together with the accelerator budget and its refresh instant. Whether to move the lane
-onto it is a product decision, and this document is the research for it: **nothing in the lane has
-been changed to use MCP.**
+**Update (2026-11-27): the lane has moved.** The CLI lane is gone and the conductor now speaks this
+MCP API directly — `lane_kaggle.rs` posts JSON-RPC to `https://www.kaggle.com/mcp` (browser UA,
+`Accept: application/json, text/event-stream`, arguments nested under `request`), submits fine-tune
+jobs with `save_notebook`, polls with `get_notebook_session_status`, cancels with
+`cancel_notebook_session`, and reads `get_accelerator_quota` live on `GET …/kaggle/quota`. The
+credential is the account's `KGAT_…` token from the vault. The route map is
+[26-gpu-lanes.md](26-gpu-lanes.md) §3; the request builders and parsers below are the wire
+contract that lane now implements.
 
 ## 6. A community pattern for vLLM on Kaggle, reviewed
 

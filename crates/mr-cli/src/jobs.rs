@@ -89,52 +89,52 @@ pub enum JobsCmd {
 /// Run a jobs subcommand.
 pub async fn run(cmd: JobsCmd, ctx: &Ctx) -> Result<(), CliError> {
     match cmd {
-            JobsCmd::Submit {
-                backend,
-                image,
-                command,
-                env,
-                gpu,
+        JobsCmd::Submit {
+            backend,
+            image,
+            command,
+            env,
+            gpu,
+            gpu_count,
+            disk_gb,
+            max_seconds,
+            body,
+        } => {
+            let payload = build_body(
+                backend.as_str(),
+                image.as_str(),
+                &command,
+                &env,
+                gpu.as_deref(),
                 gpu_count,
                 disk_gb,
                 max_seconds,
-                body,
-            } => {
-                let payload = build_body(
-                    backend.as_str(),
-                    image.as_str(),
-                    &command,
-                    &env,
-                    gpu.as_deref(),
-                    gpu_count,
-                    disk_gb,
-                    max_seconds,
-                    body.as_deref(),
-                )?;
-                let view = request(ctx, "POST", "/v1/jobs", Some(&payload)).await?;
-                report(ctx, &view);
-                Ok(())
+                body.as_deref(),
+            )?;
+            let view = request(ctx, "POST", "/v1/jobs", Some(&payload)).await?;
+            report(ctx, &view);
+            Ok(())
+        }
+        JobsCmd::List { limit, after } => {
+            let mut path = format!("/v1/jobs?limit={limit}");
+            if let Some(after) = after {
+                path.push_str(&format!("&after={}", net::url_encode(after.as_str())));
             }
-            JobsCmd::List { limit, after } => {
-                let mut path = format!("/v1/jobs?limit={limit}");
-                if let Some(after) = after {
-                    path.push_str(&format!("&after={}", net::url_encode(after.as_str())));
-                }
-                let view = request(ctx, "GET", &path, None).await?;
-                report(ctx, &view);
-                Ok(())
-            }
-            JobsCmd::Show { id } => {
-                let view = request(ctx, "GET", &format!("/v1/jobs/{id}"), None).await?;
-                report(ctx, &view);
-                Ok(())
-            }
-            JobsCmd::Cancel { id } => {
-                let view = request(ctx, "POST", &format!("/v1/jobs/{id}/cancel"), None).await?;
-                report(ctx, &view);
-                Ok(())
-            }
-            JobsCmd::Wait { id, timeout } => wait(ctx, id.as_str(), timeout.as_str()).await,
+            let view = request(ctx, "GET", &path, None).await?;
+            report(ctx, &view);
+            Ok(())
+        }
+        JobsCmd::Show { id } => {
+            let view = request(ctx, "GET", &format!("/v1/jobs/{id}"), None).await?;
+            report(ctx, &view);
+            Ok(())
+        }
+        JobsCmd::Cancel { id } => {
+            let view = request(ctx, "POST", &format!("/v1/jobs/{id}/cancel"), None).await?;
+            report(ctx, &view);
+            Ok(())
+        }
+        JobsCmd::Wait { id, timeout } => wait(ctx, id.as_str(), timeout.as_str()).await,
     }
 }
 
@@ -142,6 +142,7 @@ pub async fn run(cmd: JobsCmd, ctx: &Ctx) -> Result<(), CliError> {
 ///
 /// `--command "python render.py"` (one quoted flag) splits on whitespace the way a shell would
 /// have; explicit repeats stay verbatim, so a path with spaces survives via repeated flags.
+#[allow(clippy::too_many_arguments)] // the flags mirror `mr jobs submit` one-to-one
 fn build_body(
     backend: &str,
     image: &str,
@@ -294,7 +295,10 @@ async fn request(
             "relay answered HTTP {} for {path}",
             reply.status.as_u16()
         ));
-        let text: String = crate::output::redact_text(&reply.body).chars().take(300).collect();
+        let text: String = crate::output::redact_text(&reply.body)
+            .chars()
+            .take(300)
+            .collect();
         if !text.trim().is_empty() {
             e = e.with_detail(text);
         }
@@ -368,8 +372,18 @@ mod tests {
 
     #[test]
     fn env_without_equals_is_a_usage_error() {
-        let err = build_body("demo", "img", &[], &["BROKEN".to_owned()], None, 1, 16, 60, None)
-            .expect_err("NAME=VALUE is required");
+        let err = build_body(
+            "demo",
+            "img",
+            &[],
+            &["BROKEN".to_owned()],
+            None,
+            1,
+            16,
+            60,
+            None,
+        )
+        .expect_err("NAME=VALUE is required");
         assert_eq!(err.exit, Exit::Usage);
     }
 
@@ -378,16 +392,36 @@ mod tests {
         // A well-formed file is handed to the relay verbatim.
         let path = std::env::temp_dir().join(format!("mr-jobs-body-{}.json", std::process::id()));
         std::fs::write(&path, r#"{"backend":"demo","image":"i"}"#).unwrap();
-        let body = build_body("demo", "img", &[], &[], None, 1, 16, 60, Some(path.to_str().unwrap()))
-            .unwrap();
+        let body = build_body(
+            "demo",
+            "img",
+            &[],
+            &[],
+            None,
+            1,
+            16,
+            60,
+            Some(path.to_str().unwrap()),
+        )
+        .unwrap();
         let value: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(value["backend"], json!("demo"));
         std::fs::remove_file(&path).ok();
         // A malformed file is a usage error, not a submission.
         let bad = std::env::temp_dir().join(format!("mr-jobs-bad-{}.json", std::process::id()));
         std::fs::write(&bad, "not json").unwrap();
-        let err = build_body("demo", "img", &[], &[], None, 1, 16, 60, Some(bad.to_str().unwrap()))
-            .expect_err("invalid JSON refuses");
+        let err = build_body(
+            "demo",
+            "img",
+            &[],
+            &[],
+            None,
+            1,
+            16,
+            60,
+            Some(bad.to_str().unwrap()),
+        )
+        .expect_err("invalid JSON refuses");
         assert_eq!(err.exit, Exit::Usage);
         std::fs::remove_file(&bad).ok();
     }

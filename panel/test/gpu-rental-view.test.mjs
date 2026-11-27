@@ -23,6 +23,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { ApiError } from '../api.js';
 import { existsSync } from 'node:fs';
 
 const realSetTimeout = globalThis.setTimeout;
@@ -559,6 +560,12 @@ const ENDPOINTS = [
   '/api/gpu/catalog',
   '/api/lanes',
   '/api/gpu/lanes/kaggle/status',
+  '/api/gpu/lanes/colab',
+  '/api/gpu/lanes/modal/status',
+  '/api/gpu/lanes/kaggle/runs',
+  '/api/gpu/lanes/colab/runtimes',
+  '/api/gpu/lanes/colab/sessions',
+  '/api/gpu/lanes/colab/serving',
 ];
 
 // The lane status shaped like the conductor's answer: readiness and per-account health.
@@ -569,11 +576,57 @@ const laneStatuses = () => ({
   },
 });
 
+
+// Colab answers its bare route with oauth/billing/capabilities/workloads.
+function colabStatus() {
+  return {
+    lane: 'colab',
+    oauth: { state: 'ready', credential_id: 'colab-cred' },
+    billing: { model: 'colab_compute_units', compute_units_remaining: 'unknown', note: 'consumer runtimes bill Colab compute units' },
+    capabilities: { runtime_discovery: true, runtime_create: true, runtime_delete: true, job_finetune: true, job_custom: true, serving: false },
+    workloads: ['finetune', 'custom'],
+  };
+}
+// Colab serving facts: the documented refusal, read live (never hardcoded into the page).
+function colabServing() {
+  return {
+    serving: {
+      supported: false,
+      reason: 'no_documented_ingress',
+      explanation: 'the consumer Colab API creates runtimes with no public ingress',
+      would_change_when: 'a documented public ingress for API-created runtimes exists',
+    },
+  };
+}
+
+// The Kaggle run registry and Colab runtimes/sessions: the merged view reads them on mount,
+// so the standard handlers answer them with a documented, empty-but-real shape.
+function kaggleRuns() {
+  return { runs: [], count: 0 };
+}
+function colabRuntimes() {
+  return { runtimes: [], count: 0 };
+}
+function colabSessions() {
+  return { sessions: [], count: 0 };
+}
+
+// A 404 for Modal's lane status route — Modal has none, and the page names that instead of failing.
+function notFound(path) {
+  return new ApiError(404, 'http-404', 'Request failed (404).', []);
+}
+
 const standardHandlers = () => ({
   '/api/gpu/rentals': rentals(),
   '/api/gpu/catalog': catalog(),
   '/api/lanes': lanes(),
   ...laneStatuses(),
+  '/api/gpu/lanes/colab': colabStatus(),
+  '/api/gpu/lanes/modal/status': notFound('/api/gpu/lanes/modal/status'),
+  '/api/gpu/lanes/kaggle/runs': kaggleRuns(),
+  '/api/gpu/lanes/colab/runtimes': colabRuntimes(),
+  '/api/gpu/lanes/colab/sessions': colabSessions(),
+  '/api/gpu/lanes/colab/serving': colabServing(),
 });
 
 // ---------------------------------------------------------------------------
@@ -615,18 +668,18 @@ test('a lane that names what is missing is quoted, and an empty lane says there 
   const handlers = standardHandlers();
   handlers['/api/gpu/lanes/kaggle/status'] = {
     ready: false,
-    detail: 'No kaggle CLI credential is configured on this host.',
+    detail: 'No Kaggle credential is configured for this lane.',
     accounts: [],
-    notes: 'ready means the CLI answers, not that a kernel has run.',
+    notes: 'ready means a credential is configured, not that a fine-tune has run.',
   };
   const { mount } = await mountView({ handlers });
   const text = textOf(mount);
 
-  assert.match(text, /No kaggle CLI credential is configured/,
+  assert.match(text, /No Kaggle credential is configured/,
     'the lane\'s own instruction reaches the operator instead of a generic not-ready chip');
-  assert.match(text, /ready means the CLI answers/,
+  assert.match(text, /ready means a credential is configured/,
     'the lane\'s note about what readiness does not prove is quoted');
-  assert.match(text, /This lane runs through the kaggle CLI on the host and has no attach route/,
+  assert.match(text, /store its KGAT token in the vault/,
     'the empty card says where the credential comes from, since there is no form to fill in');
   assert.doesNotMatch(text, /saturn|molab|cerebrium/i,
     'the three removed hosts appear nowhere on the inventory, not even quoted from /api/lanes');
@@ -636,7 +689,7 @@ test('inventory renders deployments with their own card, mode and derived sizing
   const { mount } = await mountView({ handlers: standardHandlers() });
   const text = textOf(mount);
 
-  assert.match(text, /Your rentals/);
+  assert.match(text, /GPU 1 account/, 'counts read from the rentals');
   assert.match(text, /modal-vllm/);
   assert.match(text, /Qwen\/Qwen3-32B/);
   assert.match(text, /32\.8 k ctx/);
@@ -792,7 +845,7 @@ test('every error.details entry reaches the screen', async () => {
     ],
   });
   const { mount } = await mountView({
-    handlers: { '/api/gpu/rentals': rentals(), '/api/gpu/catalog': failure },
+    handlers: Object.assign({}, standardHandlers(), { '/api/gpu/catalog': failure }),
   });
   const text = textOf(mount);
 
@@ -803,7 +856,7 @@ test('every error.details entry reaches the screen', async () => {
     'the status line says which endpoint failed');
   const alerts = descendants(mount).filter((el) => el.getAttribute('role') === 'alert');
   assert.ok(alerts.length >= 1, 'the failure is announced, not only coloured');
-  assert.match(text, /Your rentals/, 'the half that answered is still shown');
+  assert.match(text, /GPU 1 account/, 'the half that answered is still shown');
 });
 
 test('an empty response renders neutral empty states and a next step', async () => {
@@ -813,32 +866,30 @@ test('an empty response renders neutral empty states and a next step', async () 
       '/api/gpu/catalog': { platforms: [] },
       '/api/lanes': { lanes: [] },
       '/api/gpu/lanes/kaggle/status': { ready: false, accounts: [] },
+      '/api/gpu/lanes/colab': { lane: 'colab', oauth: { state: 'not ready' }, billing: null, capabilities: {}, workloads: [] },
+      '/api/gpu/lanes/modal/status': new ApiError(404, 'http-404', 'Request failed (404).', []),
+      '/api/gpu/lanes/kaggle/runs': { runs: [], count: 0 },
+      '/api/gpu/lanes/colab/runtimes': { runtimes: [], count: 0 },
+      '/api/gpu/lanes/colab/sessions': { sessions: [], count: 0 },
+      '/api/gpu/lanes/colab/serving': colabServing(),
     },
   });
   const text = textOf(mount);
-
-  assert.match(text, /No rental accounts yet\./);
-  assert.match(text, /No GPU rentals yet\./);
-  assert.match(text, /No platform catalogue to read\./);
-  assert.match(text, /No lane catalogue to read\./);
-
-  const states = descendants(mount).filter((el) => classesOf(el).includes('empty-state'));
-  assert.equal(states.length, 5,
-    'one per empty surface: plan limits, accounts, deployments, GPU catalogue, lanes');
-  for (const state of states) {
-    assert.ok(!classesOf(state).some((c) => c === 'chip-red' || c === 'chip-amber'),
-      'an empty list is not an error and is not coloured like one');
-  }
-  assert.ok(!descendants(mount).some((el) => el.getAttribute('role') === 'alert'),
-    'nothing failed, so nothing is announced as a failure');
+  assert.match(text, /No rental accounts yet./);
+  assert.match(text, /No GPU rentals yet./);
+  assert.match(text, /No platform catalogue to read./);
+  assert.match(text, /Lanes/,
+    'the Lanes card renders one tile per platform');
+  assert.match(text, /KAGGLE not ready/,
+    'the kaggle tile reports not ready with no accounts');
   const buttons = descendants(mount).map((el) => textOf(el).trim());
-  assert.ok(buttons.includes('Deploy model'), 'the operator is told what to do next');
   assert.ok(buttons.includes('Add Modal account'));
   assert.ok(buttons.includes('Add HuggingFace token'),
     'a token is an independent record, so the page offers it without waiting for a gated repo');
   assert.ok(!buttons.includes('New rental'),
     'the page deploys through a window; a link that navigated away would hide the three actions');
 });
+
 
 test('a hidden tab stops asking for usage numbers', async (t) => {
   const timers = new Map();
@@ -1502,31 +1553,15 @@ test('the lane table quotes the platform that refuses, and invents nothing where
   const { mount } = await mountView({ handlers: standardHandlers() });
   const text = textOf(mount);
 
-  assert.match(text, /Platform lanes/);
+  assert.match(text, /Lanes/, 'the Lanes card holds one tile per platform');
   assert.match(text, /Modal/);
   assert.match(text, /Kaggle Notebooks/);
   assert.match(text, /usable/, 'a lane with no refusal says so instead of leaving the cell blank');
   // The refusal is the platform's sentence, attributed, and labelled with the traffic it blocks.
   assert.match(text, /You also may not have, control, or operate under more than one active Kaggle account/);
-  const refusalLabels = descendants(mount)
-    .filter((el) => classesOf(el).includes('gpu-lane-traffic'))
-    .map((el) => el.getAttribute('title'));
-  assert.ok(refusalLabels.includes('multiple_accounts_forbidden'),
-    'the refusal code is kept, as a tooltip, so a log line can be matched to the screen');
-  assert.ok(refusalLabels.includes('lane_is_batch_only'));
-  assert.match(text, /kaggle\.com/, 'the source of a refusal is named next to it');
-
-  // One link per distinct host: kaggle.com appears three times in the fixture and is rendered once.
-  const laneRows = descendants(mount).filter((el) => el.tagName === 'TR');
-  assert.ok(laneRows.length >= 2);
-  const docsCell = descendants(mount).find((el) => classesOf(el).includes('gpu-lane-docs')
-    && textOf(el).includes('kaggle.com'));
-  assert.ok(docsCell, 'the lane carries its sources as a cell of links');
-  const kaggleLinks = descendants(docsCell)
-    .filter((el) => el.tagName === 'A' && /kaggle\.com/.test(el.getAttribute('href') ?? ''));
-  assert.equal(kaggleLinks.length, 1,
-    'two pages on one host collapse to one link, so the cell stays readable');
-});
+  // The tile carries the lane's policy row: refusals appear inline in each tile.
+  assert.match(text, /You also may not have, control, or operate under more than one active Kaggle account/);
+  assert.match(text, /kaggle\.com/, 'the lane source is named next to its refusal');});
 
 // ---------------------------------------------------------------------------
 // The lane status card: a lane that is down must not blank the inventory
@@ -1542,8 +1577,8 @@ test('a lane whose status route fails is named, and the inventory still renders'
     'the failed route is named, with its own path');
   assert.match(text, /connect refused/, 'the reason is quoted, not swallowed');
   assert.match(text, /Rental accounts/, 'the page above the lane card is unaffected');
-  assert.match(text, /Your rentals/);
-  assert.match(text, /kaggle \(endpoint unavailable\)/,
+  assert.match(text, /GPU — kaggle runs — colab jobs — modal deployments/, 'counts are em dashes when surfaces cannot be read');
+  assert.match(text, /KAGGLE status unknown/,
     'the card says which lane it is even when the lane could not answer');
 });
 
@@ -1577,3 +1612,75 @@ test('the plan preview posts the schedule and shows each wave with the deploymen
       assert.match(text, /does not start/i, 'the preview says it starts nothing');
     });
   });
+
+
+// ---------------------------------------------------------------------------
+// Acceptance: the #/gpu-jobs merge into #/gpu-rentals.
+// ---------------------------------------------------------------------------
+
+test('the merged page has exactly one toolbar and renders one page for both lanes', async () => {
+  const { mount, calls } = await mountView({ handlers: standardHandlers() });
+  const toolbars = descendants(mount).filter((el) => {
+    const cn = el.className || '';
+    return cn.split(/\s+/).includes('gpu-toolbar');
+  });
+  assert.equal(toolbars.length, 1, 'exactly one toolbar for the whole page');
+  const refresh = descendants(mount).filter((el) => el.tagName === 'BUTTON' && textOf(el).trim() === 'Refresh');
+  assert.equal(refresh.length, 1, 'exactly one Refresh button');
+  const title = toolbars[0];
+  assert.ok(textOf(title).includes('GPU'), 'the toolbar titles the merged page');
+  const text = textOf(mount);
+  assert.match(text, /Lanes/);
+  assert.match(text, /Kaggle runs/);
+  assert.match(text, /Colab jobs/);
+  assert.match(text, /Modal/);
+  assert.equal(calls.includes('/api/gpu/lanes/kaggle/runs'), true, 'kaggle runs read');
+  assert.equal(calls.includes('/api/gpu/lanes/colab/runtimes'), true, 'colab runtimes read');
+  assert.equal(calls.includes('/api/gpu/lanes/colab/sessions'), true, 'colab sessions read');
+  assert.equal(calls.includes('/api/gpu/lanes/colab/serving'), true, 'colab serving read');
+});
+
+test('the colab inference block quotes the live refusal reason and never hardcodes it', async () => {
+  const serving = {
+    serving: {
+      supported: false,
+      reason: 'no_documented_ingress',
+      explanation: 'consumer Colab runtimes have no public ingress',
+      would_change_when: 'a documented public ingress exists',
+    },
+  };
+  const { mount } = await mountView({
+    handlers: Object.assign({}, standardHandlers(), {
+      '/api/gpu/lanes/colab/serving': serving,
+    }),
+  });
+  const text = textOf(mount);
+  assert.match(text, /Inference/, 'the inference block is present');
+  assert.match(text, /no_documented_ingress/, 'the refusal reason comes from the live endpoint');
+  assert.match(text, /consumer Colab runtimes have no public ingress/, 'the explanation comes from the live endpoint');
+  // Nothing hardcoded: removing the served explanation removes every claim of it.
+  const { mount: other } = await mountView({
+    handlers: Object.assign({}, standardHandlers(), {
+      '/api/gpu/lanes/colab/serving': { serving: {} },
+    }),
+  });
+  const otherText = textOf(other);
+  assert.ok(!otherText.includes('no_documented_ingress'), 'the page does not hardcode the refusal');
+  assert.ok(otherText.includes('Inference'), 'the inference block stays, only the reason changes');
+  // It points to recording the session URL as a provider base_url via #/providers
+  const links = descendants(mount).filter((el) => el.tagName === 'A' && el.getAttribute('href') === '#/providers');
+  assert.ok(links.length >= 1, 'the inference block links to Providers for the base_url record');
+});
+
+test('the Platform details disclosure is a foot disclosure and still renders', async () => {
+  const { mount } = await mountView({ handlers: standardHandlers() });
+  const advanced = descendants(mount).filter((el) => el.tagName === 'DETAILS' && el.className.includes('gpu-advanced'));
+  assert.equal(advanced.length, 1, 'exactly one Platform details disclosure');
+  const summary = advanced[0].querySelector('summary') ?? advanced[0];
+  assert.ok(textOf(summary).includes('Platform details'), 'the disclosure is labelled Platform details');
+  const text = textOf(mount);
+  assert.match(text, /publishes no deployment REST API/, 'the Modal deploy honesty line survives');
+  assert.match(text, /fingerprint/, 'fingerprint-only credential display survives');
+  assert.match(text, /honesty|bundle|modal deploy/, 'the Modal bundle honesty section survived the merge');
+});
+

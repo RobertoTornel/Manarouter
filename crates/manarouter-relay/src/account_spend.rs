@@ -18,7 +18,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mr_core::account_quota::{exhaustion, Exhaustion as QuotaExhaustion, SpendEvent};
+use mr_core::account_quota::{
+    exhaustion, pool_exhaustion_for_model, pools_exhaustion, Exhaustion as QuotaExhaustion,
+    SpendEvent, SpendPool,
+};
 use mr_core::ids::{AccountId, Millis};
 use mr_core::snapshot::AccountPlan;
 use mr_core::store::{AccountSpendRecord, Store};
@@ -29,19 +32,24 @@ use crate::usage_tap::{GenerationUsage, UsageTap};
 /// Append one dialled request to the spend ledger.
 ///
 /// The row is written before the upstream is dialled: counting a request when it is answered
-/// instead would leave a run of refused requests invisible to a request budget. Returns the
-/// record, or `None` when the ledger could not be written — the request still goes out.
+/// instead would leave a run of refused requests invisible to a request budget. `model` is the
+/// model the request was dialled with, when the caller knows it — the pooled windows measure
+/// per-model slices of this ledger, so an unattributed row is credited to every pool rather than
+/// to none. Returns the record, or `None` when the ledger could not be written — the request
+/// still goes out.
 pub fn record_dial(
     store: &Store,
     provider_id: &str,
     account_id: &AccountId,
+    model: Option<&str>,
     now_ms: u64,
 ) -> Option<AccountSpendRecord> {
-    let record = AccountSpendRecord::new(
+    let mut record = AccountSpendRecord::new(
         provider_id,
         account_id.clone(),
         Millis::from_millis(now_ms as i64),
     );
+    record.model = model.map(str::to_owned);
     match store.record_account_spend(&record) {
         Ok(()) => Some(record),
         Err(error) => {
@@ -71,13 +79,17 @@ fn since_for(account: &AccountPlan, now_ms: u64) -> Option<u64> {
     Some(now_ms.saturating_sub(span_ms))
 }
 
-/// Whether an account's declared windows are full, and when the last full one frees.
+/// Whether an account's declared windows are full for `model`, and when the last full one frees.
 ///
 /// Reads the account's own events only, so the cost is proportional to one account's
-/// recent traffic rather than to the whole ledger.
+/// recent traffic rather than to the whole ledger. A generic window is measured over every event;
+/// a pooled one over the slice its pool names — the pools exist because Antigravity's own report
+/// cannot say which of its two allowances a cached window describes, while this ledger can say
+/// which model every dial used.
 pub fn exhaustion_for(
     store: &Store,
     account: &AccountPlan,
+    model: Option<&str>,
     now_ms: u64,
 ) -> Option<QuotaExhaustion> {
     if account.quota.is_empty() {
@@ -95,31 +107,44 @@ pub fn exhaustion_for(
             return None;
         }
     };
+    // The pool verdict first: it is the stricter, narrower read, and a full pool must hold the
+    // route even when the same events leave the generic windows under their limits. A hit from
+    // either carries a reset instant the caller parks the route with.
+    let pooled = pool_exhaustion_for_model(model, &account.quota, &events, now_ms);
+    if pooled.is_some() {
+        return pooled;
+    }
     exhaustion(&account.quota, &events, now_ms)
 }
 
-/// Keep only the candidates whose declared windows are not full.
+/// Keep only the candidates whose declared windows are not full *for this model*.
 ///
-/// An account without declared windows is never filtered here — it has no cap to be over.
+/// An account without declared windows is never filtered here — it has no cap to be over. The
+/// model is what makes the pooled windows work: an account whose Antigravity Claude-5.5 pool is
+/// spent stays usable for `gemini-*`, because the second pool is a different allowance, and
+/// only the model being requested decides which one the request would draw from.
 pub fn filter_spent_candidates<'a>(
     candidates: Vec<&'a AccountPlan>,
     store: &Store,
+    model: &str,
     now_ms: u64,
 ) -> Vec<&'a AccountPlan> {
     candidates
         .into_iter()
-        .filter(|account| match exhaustion_for(store, account, now_ms) {
-            Some(hit) => {
-                tracing::info!(
-                    account = %account.id,
-                    window = hit.window_index,
-                    reset_at_ms = hit.reset_at_ms,
-                    "account skipped: a declared quota window is full"
-                );
-                false
-            }
-            None => true,
-        })
+        .filter(
+            |account| match exhaustion_for(store, account, Some(model), now_ms) {
+                Some(hit) => {
+                    tracing::info!(
+                        account = %account.id,
+                        window = hit.window_index,
+                        reset_at_ms = hit.reset_at_ms,
+                        "account skipped: a declared quota window is full"
+                    );
+                    false
+                }
+                None => true,
+            },
+        )
         .collect()
 }
 
@@ -134,6 +159,131 @@ pub fn exhaustion_from_events(
     now_ms: u64,
 ) -> Option<QuotaExhaustion> {
     exhaustion(windows, events, now_ms)
+}
+
+/// [`exhaustion_from_events`] with the pool dimension: the same pure form, for a model the
+/// caller has already resolved, so a pooled window is measured over that model's slice of
+/// `events` and a generic one over all of them. Falls back to the generic verdict only when
+/// the pool has no full window — the same precedence the store-reading path uses.
+pub fn pool_exhaustion_from_events(
+    model: Option<&str>,
+    windows: &[mr_core::model::QuotaWindow],
+    events: &[SpendEvent],
+    now_ms: u64,
+) -> Option<QuotaExhaustion> {
+    pool_exhaustion_for_model(model, windows, events, now_ms)
+        .or_else(|| exhaustion(windows, events, now_ms))
+}
+
+/// Whether an account has headroom on *every* declared pool, regardless of model.
+///
+/// The ordering predicate sees an account without the model the request would name — a combo's
+/// steps may each name a different one — so it cannot ask "is this model's pool spent". Asking
+/// about one model and applying the answer to all of them would be the wrong question answered
+/// confidently; taking the worst pool instead can only demote a step for ordering, and the
+/// attempt path re-decides with the step's own model.
+pub fn all_pools_usable(store: &Store, account: &AccountPlan, now_ms: u64) -> bool {
+    if account.quota.is_empty() {
+        return true;
+    }
+    if !account.quota.iter().any(|window| window.pool.is_some()) {
+        // No pooled windows: the generic verdict is the whole story.
+        return exhaustion_for(store, account, None, now_ms).is_none();
+    }
+    let Some(since) = since_for(account, now_ms) else {
+        return true;
+    };
+    let events = match store.account_spend_since(account.id.as_str(), since) {
+        Ok(events) => events,
+        Err(error) => {
+            tracing::warn!(
+                account = %account.id,
+                error = %error,
+                "could not read the account spend ledger; the account is treated as usable"
+            );
+            return true;
+        }
+    };
+    for pool in SpendPool::ALL {
+        if pools_exhaustion(pool, &account.quota, &events, now_ms).is_some() {
+            return false;
+        }
+    }
+    // Pooled windows are measured; the generic ones still gate on their own.
+    exhaustion(&account.quota, &events, now_ms).is_none()
+}
+
+/// How long a cached catalog stays evidence of what an account can serve.
+///
+/// Shared with the freshness test so the boundary is pinned in one place: a catalog from another
+/// era describes an account that may have gained or lost models since, and the readers below must
+/// agree on when that happens. One hour matches the window [`model_spent_until`] trusts its own row
+/// for, because both answer from the same refresher on the same cadence.
+pub const MAX_CATALOG_AGE_MS: u64 = 3_600_000;
+
+/// Whether the provider's own catalog proves this account cannot serve this model.
+///
+/// The conductor caches the provider's quota answer beside every account in
+/// `provider_quota_state`, and for a provider with an authenticated catalog that payload also
+/// carries the model ids the catalog listed (`UsageQuota::available_models`). That set is the one
+/// availability signal in the cache: a catalog states what the credential can route, which is a
+/// different question from how much of it is left.
+///
+/// The distinction is the bug this exists to close. Antigravity listed `gemini-4-neon-high` in an
+/// account's catalog while that account could not serve it in its project, so every request for it
+/// paid a Cloud Code `404 NOT_FOUND` and the combo failed over one step at a time. Reading the
+/// windows instead would not have helped: a catalog entry with no `quotaInfo` is skipped by the
+/// window readers, so the listed-but-unmeasured models are exactly the ones a window-derived answer
+/// cannot see. Presence in the catalog is the statement; windows are the measurement.
+///
+/// Every uncertain case answers `false`, because the two errors are not symmetric. Skipping an
+/// account that could have served sends the request to a worse route and hides a healthy
+/// credential; dialling one that cannot costs a single round trip and then fails over, which is what
+/// happened before this filter existed. So a missing row, a stale row, a malformed payload and an
+/// absent or empty model list all mean "not proven", and the account is tried.
+///
+/// The freshness bound is the same hour `model_spent_until` uses, for the same reason: a catalog
+/// from another era describes an account that may have gained or lost models since. An expired row
+/// is not evidence, and a filter that trusted one could strand an account that has since been
+/// granted the model.
+pub fn account_cannot_serve(
+    store: &Store,
+    provider_id: &str,
+    account: &AccountPlan,
+    model: &str,
+    now_ms: u64,
+) -> bool {
+    let Ok(rows) = store.provider_quota_state(provider_id) else {
+        return false;
+    };
+    let Some(row) = rows.into_iter().find(|row| row.account_id == account.id) else {
+        return false;
+    };
+    let fetched_at = row.fetched_at.as_millis() as u64;
+    if fetched_at > now_ms || now_ms.saturating_sub(fetched_at) > MAX_CATALOG_AGE_MS {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.payload) else {
+        return false;
+    };
+    let Some(models) = value
+        .get("available_models")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    // An empty list means "this provider published no catalog", never "can serve nothing". A row
+    // that wrote `[]` must not filter every model on the account away.
+    if models.is_empty() {
+        return false;
+    }
+    // Matching mirrors `select::eq_model`: the stored ids are bare slugs, a step may spell the
+    // model as `provider/model`, and case is not significant.
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    !models
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .any(|known| known.eq_ignore_ascii_case(bare))
 }
 
 /// When the provider's own quota report says this account has nothing left **for this model**, and
@@ -179,14 +329,19 @@ pub fn model_spent_until(
     // The model's own detail row, when the provider names per-model consumption. Matching is
     // case-insensitive on the bare id, mirroring `select::eq_model`'s tolerance for provider
     // prefixes: the row says `claude-opus-4-6-thinking`, the step may say
-    // `antigravity/claude-opus-4-6-thinking`.
+    // `antigravity/claude-opus-4-6-thinking`. The detail name may carry a provenance suffix
+    // (`[source=fetchAvailableModels family=claude]`), so the bare slug is compared against the
+    // name with that suffix stripped; a substring match here would let one variant's spent bucket
+    // park every sibling variant of the same family.
     let bare = model.rsplit('/').next().unwrap_or(model);
-    let lower = bare.to_ascii_lowercase();
     let names_model = |detail: &serde_json::Value| -> bool {
         detail
             .get("name")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|name| name.to_ascii_lowercase().contains(lower.as_str()))
+            .is_some_and(|name| {
+                let name = name.split_once(" [source=").map(|(bare, _)| bare).unwrap_or(name);
+                name.eq_ignore_ascii_case(&bare)
+            })
     };
     for window in windows {
         let fraction_reported = window
@@ -202,7 +357,7 @@ pub fn model_spent_until(
         let matched = details.and_then(|ds| ds.iter().find(|d| names_model(d)));
         let source = match matched {
             Some(detail) => detail,
-            None if details.map_or(true, |ds| ds.is_empty()) && windows.len() == 1 => window,
+            None if details.is_none_or(|ds| ds.is_empty()) && windows.len() == 1 => window,
             _ => continue,
         };
         // The live detail rows carry only a name and a used figure; the total lives on the
@@ -254,6 +409,8 @@ pub struct AccountSpendTicket {
     account_id: AccountId,
     record_id: String,
     windows: Vec<mr_core::model::QuotaWindow>,
+    /// The model this request was dialled with, for the pooled windows.
+    model: Option<String>,
     usage: Arc<Mutex<Option<GenerationUsage>>>,
     occurred_at_ms: u64,
     settled: AtomicBool,
@@ -269,12 +426,13 @@ impl AccountSpendTicket {
         health: Arc<Health>,
         provider_id: &str,
         account: &AccountPlan,
+        model: Option<&str>,
         now_ms: u64,
     ) -> Option<Arc<Self>> {
         if account.quota.is_empty() {
             return None;
         }
-        let record = record_dial(&store, provider_id, &account.id, now_ms)?;
+        let record = record_dial(&store, provider_id, &account.id, model, now_ms)?;
         Some(Arc::new(Self {
             store,
             health,
@@ -282,6 +440,7 @@ impl AccountSpendTicket {
             account_id: account.id.clone(),
             record_id: record.id,
             windows: account.quota.clone(),
+            model: model.map(str::to_owned),
             usage: Arc::new(Mutex::new(None)),
             occurred_at_ms: now_ms,
             settled: AtomicBool::new(false),
@@ -359,9 +518,19 @@ impl AccountSpendTicket {
                 return;
             }
         };
-        if let Some(hit) = exhaustion(&self.windows, &events, self.occurred_at_ms) {
+        // The pool verdict wins when both are full: it names the narrower allowance, and parking
+        // until the latest of the two resets is the same latest-reset rule the generic path uses.
+        let hit = pool_exhaustion_for_model(
+            self.model.as_deref(),
+            &self.windows,
+            &events,
+            self.occurred_at_ms,
+        )
+        .or_else(|| exhaustion(&self.windows, &events, self.occurred_at_ms));
+        if let Some(hit) = hit {
             tracing::info!(
                 account = %self.account_id,
+                model = self.model.as_deref().unwrap_or(""),
                 window = hit.window_index,
                 reset_at_ms = hit.reset_at_ms,
                 "account parked: a declared quota window is full"
@@ -516,6 +685,8 @@ mod tests {
             placeholders: Default::default(),
             credit_cents: None,
             quota: vec![mr_core::model::QuotaWindow::requests_per(seconds, limit)],
+            billing_plan: None,
+            model_billing: Default::default(),
         }
     }
 
@@ -524,13 +695,13 @@ mod tests {
         let store = store();
         let account = account_with_windows("a", 60, 2);
         let health = Arc::new(Health::new());
-        assert!(exhaustion_for(&store, &account, 10_000).is_none());
-        let _ = record_dial(&store, "prov", &account.id, 9_000);
-        let _ = record_dial(&store, "prov", &account.id, 9_500);
-        let hit = exhaustion_for(&store, &account, 10_000).expect("full");
+        assert!(exhaustion_for(&store, &account, None, 10_000).is_none());
+        let _ = record_dial(&store, "prov", &account.id, Some("m"), 9_000);
+        let _ = record_dial(&store, "prov", &account.id, Some("m"), 9_500);
+        let hit = exhaustion_for(&store, &account, None, 10_000).expect("full");
         assert_eq!(hit.reset_at_ms, 69_000);
         let other = account_with_windows("b", 60, 100);
-        let kept = filter_spent_candidates(vec![&account, &other], &store, 10_000);
+        let kept = filter_spent_candidates(vec![&account, &other], &store, "m", 10_000);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].id.as_str(), "b");
         assert!(health.cooling_count() == 0);
@@ -548,17 +719,142 @@ mod tests {
             Arc::clone(&health),
             "prov",
             &account,
+            Some("m"),
             10_000,
         )
         .expect("ticket");
         // No body ever ran, so no usage was published. Dropping settles with unknown tokens.
         drop(ticket);
-        let hit =
-            exhaustion_for(&store, &account, 10_001).expect("one dial fills a 1-request window");
+        let hit = exhaustion_for(&store, &account, None, 10_001)
+            .expect("one dial fills a 1-request window");
         assert_eq!(hit.reset_at_ms, 70_000);
         // The park is recorded so the reset-aware view can show when the account recovers.
         let view = health.view();
         assert!(view.contains_key("a"));
+    }
+
+    #[test]
+    fn the_antigravity_pools_split_the_ledger_by_model() {
+        // The Antigravity directive: the claude tiers (any reasoning suffix) share one
+        // allowance, gemini models draw on their own, and everything else on a third. The
+        // provider's own report carries one aggregate window per period and cannot say which
+        // pool a row describes, so enforcement runs over this ledger — the only record that
+        // knows which model each dial served. No network is involved: the rows are written by
+        // record_dial and measured by exhaustion_for.
+        let store = store();
+        let health = Arc::new(Health::new());
+        let account = AccountPlan {
+            quota: vec![
+                mr_core::model::QuotaWindow {
+                    name: Some("5h".into()),
+                    pool: Some(SpendPool::Claude),
+                    ..mr_core::model::QuotaWindow::requests_per(18_000, 2)
+                },
+                mr_core::model::QuotaWindow {
+                    name: Some("1w".into()),
+                    pool: Some(SpendPool::Claude),
+                    ..mr_core::model::QuotaWindow::requests_per(604_800, 40)
+                },
+                mr_core::model::QuotaWindow {
+                    name: Some("5h".into()),
+                    pool: Some(SpendPool::Other),
+                    ..mr_core::model::QuotaWindow::requests_per(18_000, 50)
+                },
+            ],
+            ..account_with_windows("agy", 60, 1000)
+        };
+        // Two claude-tier dials fill the claude pool's 5h window; the gemini dial draws on
+        // its own pool and must not count against the first.
+        let _ = record_dial(&store, "agy", &account.id, Some("claude-opus-5-5"), 1_000);
+        let _ = record_dial(
+            &store,
+            "agy",
+            &account.id,
+            Some("claude-sonnet-5.5-low"),
+            2_000,
+        );
+        let _ = record_dial(&store, "agy", &account.id, Some("gemini-3-pro"), 3_000);
+
+        let sonnet = exhaustion_for(&store, &account, Some("claude-sonnet-5.5-low"), 4_000)
+            .expect("the shared 5.5 pool is full at two dials");
+        assert_eq!(
+            sonnet.reset_at_ms, 18_001_000,
+            "it frees when the oldest 5.5 dial ages out of the 5h window"
+        );
+        assert!(
+            exhaustion_for(&store, &account, Some("gemini-3-pro"), 4_000).is_none(),
+            "the other pool keeps its own allowance"
+        );
+
+        // The selection path: the 5.5 step skips the spent account, the gemini step uses it.
+        let sibling = account_with_windows("agy-2", 60, 1000);
+        let kept_sonnet = filter_spent_candidates(
+            vec![&account, &sibling],
+            &store,
+            "claude-sonnet-5-5-high",
+            4_000,
+        );
+        assert_eq!(
+            kept_sonnet
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agy-2"],
+            "the spent claude pool parks the account for a claude-tier model"
+        );
+        let kept_gemini =
+            filter_spent_candidates(vec![&account, &sibling], &store, "gemini-3-pro", 4_000);
+        assert_eq!(
+            kept_gemini.len(),
+            2,
+            "the same account stays usable for the other pool"
+        );
+
+        // The ticket writes the same attribution on the dial row and settles without reported
+        // usage; the pool verdict then parks the account through the health map.
+        let ticket = AccountSpendTicket::open(
+            Arc::clone(&store),
+            Arc::clone(&health),
+            "agy",
+            &account,
+            Some("claude-opus-5-5"),
+            5_000,
+        )
+        .expect("ticket");
+        drop(ticket);
+        let view = health.view();
+        assert!(
+            view.contains_key("agy"),
+            "the third 5.5 dial is one over the pool, and the account parks"
+        );
+        assert_eq!(
+            view.get("agy").map(|cooldown| cooldown.until_ms),
+            Some(18_002_000),
+            "the park lasts until enough pooled dials age out to free the window"
+        );
+
+        // A ledger row with no model — the shape every row had before the model column — is
+        // credited to every pool: the pool it spent cannot be known, and charging the pool it
+        // might have spent is the recoverable direction.
+        let blind_store = Arc::new(Store::open_in_memory().expect("open"));
+        let blind = AccountPlan {
+            quota: vec![
+                mr_core::model::QuotaWindow {
+                    pool: Some(SpendPool::Gemini),
+                    ..mr_core::model::QuotaWindow::requests_per(60, 1)
+                },
+                mr_core::model::QuotaWindow {
+                    pool: Some(SpendPool::Other),
+                    ..mr_core::model::QuotaWindow::requests_per(60, 1)
+                },
+            ],
+            ..account_with_windows("agy-blind", 60, 1000)
+        };
+        let _ = record_dial(&blind_store, "agy", &blind.id, None, 1_000);
+        assert!(
+            exhaustion_for(&blind_store, &blind, Some("gemini-3-pro"), 2_000).is_some(),
+            "a row with no model is charged to the pool it might have spent"
+        );
     }
 
     #[cfg(test)]
@@ -589,16 +885,170 @@ mod tests {
                 placeholders: Default::default(),
                 credit_cents: None,
                 quota: vec![mr_core::model::QuotaWindow::requests_per(3600, 1)],
+                billing_plan: None,
+                model_billing: Default::default(),
             };
             let now = Millis::now().as_millis() as u64;
-            println!("exhaustion: {:?}", exhaustion_for(&store, &account, now));
+            println!(
+                "exhaustion: {:?}",
+                exhaustion_for(&store, &account, None, now)
+            );
             assert!(
-                exhaustion_for(&store, &account, now).is_some(),
+                exhaustion_for(&store, &account, None, now).is_some(),
                 "one dial must fill a 1-request window"
             );
         }
     }
 
+    /// The catalog is an availability statement, so absence is a skip and everything uncertain is not.
+    ///
+    /// Each arm pins one of the ways the read could go wrong and silently strand a working account:
+    /// a missing row, an empty list, a stale row, a malformed payload, a non-array value. Every one of
+    /// them must answer "try it", because a wrong skip removes capacity while a wrong dial costs one
+    /// round trip that then fails over.
+    #[test]
+    fn an_account_catalog_proves_absence_only_when_it_is_present_and_fresh() {
+        let catalog = |payload: &str| {
+            let fixture = test_app_with_quota_row(payload);
+            let now = fixture.now();
+            (fixture, now)
+        };
+
+        // Present and fresh: a listed model is servable, an unlisted one is not.
+        let (fixture, now) = catalog(
+            r#"{"windows":[],"available_models":["gemini-3.8-flash-high","claude-opus-5-5-high"]}"#,
+        );
+        assert!(!account_cannot_serve(
+            fixture.quota_store(),
+            "p",
+            &fixture.account,
+            "gemini-3.8-flash-high",
+            now,
+        ));
+        assert!(
+            account_cannot_serve(
+                fixture.quota_store(),
+                "p",
+                &fixture.account,
+                "gemini-4-neon-high",
+                now,
+            ),
+            "a model the catalog never listed is the case this filter exists for"
+        );
+        // A step may name the provider, and the stored ids are bare: both must match.
+        assert!(!account_cannot_serve(
+            fixture.quota_store(),
+            "p",
+            &fixture.account,
+            "antigravity/Claude-Opus-5-5-High",
+            now,
+        ));
+        // Another provider, or another account, shares nothing with this row.
+        assert!(!account_cannot_serve(
+            fixture.quota_store(),
+            "other-provider",
+            &fixture.account,
+            "gemini-4-neon-high",
+            now,
+        ));
+        let mut sibling = fixture.account.clone();
+        sibling.id = AccountId::from_raw("not-a0".to_owned());
+        assert!(!account_cannot_serve(
+            fixture.quota_store(),
+            "p",
+            &sibling,
+            "gemini-4-neon-high",
+            now,
+        ));
+
+        // An empty list is "published no catalog", never "serves nothing".
+        let (fixture, now) = catalog(r#"{"windows":[],"available_models":[]}"#);
+        assert!(!account_cannot_serve(
+            fixture.quota_store(),
+            "p",
+            &fixture.account,
+            "gemini-4-neon-high",
+            now,
+        ));
+
+        // A row that predates the field carries no availability claim at all.
+        let (fixture, now) = catalog(r#"{"windows":[]}"#);
+        assert!(!account_cannot_serve(
+            fixture.quota_store(),
+            "p",
+            &fixture.account,
+            "gemini-4-neon-high",
+            now,
+        ));
+
+        // A malformed payload and a non-array value are both "unknown", not "unavailable".
+        let (fixture, now) = catalog("not json at all");
+        assert!(!account_cannot_serve(
+            fixture.quota_store(),
+            "p",
+            &fixture.account,
+            "gemini-4-neon-high",
+            now,
+        ));
+        let (fixture, now) = catalog(r#"{"windows":[],"available_models":"gemini-3"}"#);
+        assert!(!account_cannot_serve(
+            fixture.quota_store(),
+            "p",
+            &fixture.account,
+            "gemini-4-neon-high",
+            now,
+        ));
+
+        // Staleness is measured from the row's own stamp, not from the clock the test happens to
+        // read: the two differ by however long the fixture took to run, and a boundary test written
+        // against the wall clock is off by that much every time. Reading the stamp makes the
+        // boundary exact and the assertions deterministic.
+        let (fixture, _) =
+            catalog(r#"{"windows":[],"available_models":["gemini-3.8-flash-high"]}"#);
+        let stamped = fixture
+            .quota_store()
+            .provider_quota_state("p")
+            .expect("rows read")
+            .into_iter()
+            .find(|row| row.account_id == fixture.account.id)
+            .expect("the fixture row")
+            .fetched_at
+            .as_millis() as u64;
+
+        // An hour and a millisecond later the catalog has expired: it is not evidence any more, and
+        // the account may have been granted the model since, so it must be dialled.
+        assert!(!account_cannot_serve(
+            fixture.quota_store(),
+            "p",
+            &fixture.account,
+            "gemini-4-neon-high",
+            stamped + MAX_CATALOG_AGE_MS + 1,
+        ));
+        // Exactly at the bound is still fresh: the test is "older than an hour", not "an hour old".
+        assert!(account_cannot_serve(
+            fixture.quota_store(),
+            "p",
+            &fixture.account,
+            "gemini-4-neon-high",
+            stamped + MAX_CATALOG_AGE_MS,
+        ));
+    }
+
+    /// A row stamped in the future is a clock that moved, not a fresher catalog.
+    #[test]
+    fn a_future_stamped_catalog_is_not_evidence() {
+        let fixture = test_app_with_quota_row(
+            r#"{"windows":[],"available_models":["gemini-3.8-flash-high"]}"#,
+        );
+        let now = fixture.now();
+        assert!(!account_cannot_serve(
+            fixture.quota_store(),
+            "p",
+            &fixture.account,
+            "gemini-4-neon-high",
+            now.saturating_sub(1_000),
+        ));
+    }
     #[test]
     fn a_spent_model_bucket_in_the_provider_report_parks_that_model() {
         // Captured shape from the antigravity refresher (2026-11-26): fetchAvailableModels rows
@@ -642,6 +1092,28 @@ mod tests {
             ),
             None,
             "a sibling model with allowance is not parked by the spent one"
+        );
+        assert_eq!(
+            model_spent_until(
+                app.quota_store(),
+                "p",
+                &app.account,
+                "claude-opus-4-6",
+                app.now()
+            ),
+            None,
+            "a base model must not be parked by a spent sibling variant's bucket"
+        );
+        assert_eq!(
+            model_spent_until(
+                app.quota_store(),
+                "p",
+                &app.account,
+                "claude-opus-4-6-thinking",
+                app.now()
+            ),
+            Some(9_999_999_999_999),
+            "the exact spent variant is still parked"
         );
     }
 

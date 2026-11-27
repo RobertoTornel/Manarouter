@@ -258,6 +258,64 @@ pub enum PricingSource {
     Manual,
 }
 
+/// What a subscription on an account costs, as far as the operator has declared.
+///
+/// The vocabulary is deliberately two words. Provider plans are not comparable across providers,
+/// but every plan is either one the operator pays for or one they do not, and that is the only
+/// distinction the account picker acts on: free accounts are tried before paid ones, so a
+/// request lands on an allowance that refills itself before it lands on a metered one.
+///
+/// `Deserialize` is **case-insensitive** and trims, so `"free"`, `"Free"` and `" PAID "` all
+/// read as intended; `Serialize` spells the canonical kebab-case form. Nothing about a provider's
+/// own plan naming leaks into this file — the operator translates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BillingPlan {
+    /// An allowance that refills itself: a free tier, a trial, a bundled quota. The account the
+    /// picker prefers. The default, and the reading of an account with no plan recorded.
+    #[default]
+    Free,
+    /// A metered or subscription plan the operator pays for. Usable, but only after every free
+    /// account that can serve the model has been tried.
+    Paid,
+}
+
+impl BillingPlan {
+    /// The canonical string, for config serialisation, logs and the panel.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Paid => "paid",
+        }
+    }
+
+    /// Parse the operator's spelling, forgiving case and surrounding whitespace.
+    ///
+    /// `None` means the text is not a plan name. The caller decides whether that is a validation
+    /// problem (a panel form is) or a reason to keep the account unlabelled (an unknown value
+    /// read from disk is: the config must still load).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "free" => Some(Self::Free),
+            "paid" | "pro" | "plus" | "team" | "enterprise" | "prepaid" | "pay-as-you-go"
+            | "pay_as_you_go" => Some(Self::Paid),
+            _ => None,
+        }
+    }
+}
+/// Deserialisation is deliberate here, and lenient in one direction only.
+///
+/// The derived impl would refuse `"Paid"` (case) and abort an entire configuration load over
+/// a value it does not know (`"mystery-tier"`). Neither is acceptable: a plan is an operator's
+/// annotation, not schema, and [`BillingPlan::Free`] is already what an unlabelled account
+/// means, so any value the picker cannot read simply leaves the account free — the safe
+/// direction, because free accounts are only ever tried *first*, never excluded.
+impl<'de> Deserialize<'de> for BillingPlan {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Ok(BillingPlan::parse(&text).unwrap_or(BillingPlan::Free))
+    }
+}
 /// One credential belonging to a provider: a single API key, or a single OAuth account.
 ///
 /// Accounts are the unit of quota, rate limiting, health and rotation. A provider with six Codex
@@ -296,6 +354,21 @@ pub struct Account {
     /// If non-empty, these model ids may never use this account.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models_deny: Vec<String>,
+    /// What the account's subscription costs the operator, when the operator has said.
+    ///
+    /// An account with **no** plan recorded reads as [`BillingPlan::Free`], never as "unknown":
+    /// the picker must never spend a paid allowance because a plan happened to be unlabelled. See
+    /// [`Account::allows_model_with_billing`] and [`Account::billing_for_model`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_plan: Option<BillingPlan>,
+    /// Per-model cost labels, overriding [`Account::billing_plan`] for the named models.
+    ///
+    /// An OpenAdapter account is free for the Lite catalogue but billed for Pro models; a label per
+    /// model is the only shape that expresses that. Matching follows [`Account::allows_model`]:
+    /// literal equality, `*`, and a single trailing `*` glob. A model covered by no entry uses the
+    /// account-wide plan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_billing: BTreeMap<String, BillingPlan>,
     /// Per-account quota windows, when they differ from the provider's.
     ///
     /// `windows` is accepted as an alias: the quota documentation has always shown the field
@@ -378,6 +451,8 @@ impl Account {
             proxy: None,
             placeholders: BTreeMap::new(),
             credit_usd: None,
+            billing_plan: None,
+            model_billing: BTreeMap::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -400,6 +475,38 @@ impl Account {
         self.models_allow
             .iter()
             .any(|m| m == model || m == "*" || glob_match(m, model))
+    }
+
+    /// Whether this account is allowed to serve `model`, and at what declared cost.
+    ///
+    /// The access half is exactly [`Account::allows_model`]; the cost half reads the per-model
+    /// labels first and falls back to the account-wide plan. `None` for the plan means the
+    /// operator has not labelled the account, which the picker reads as free.
+    pub fn allows_model_with_billing(&self, model: &str) -> (bool, Option<BillingPlan>) {
+        if !self.allows_model(model) {
+            return (false, None);
+        }
+        (true, Some(self.billing_for_model(model)))
+    }
+
+    /// The declared cost of serving `model` on this account.
+    ///
+    /// The per-model label wins when one covers the model — the same matching
+    /// [`Account::allows_model`]-style rule as the access lists, so `claude-*` labels the whole
+    /// family — and the account-wide plan answers otherwise. An account with neither is free:
+    /// unlabelled must not read as paid, or a config that never mentioned plans would send every
+    /// request to the metered accounts first.
+    pub fn billing_for_model(&self, model: &str) -> BillingPlan {
+        let exact = self.model_billing.get(model);
+        let globbed = self
+            .model_billing
+            .iter()
+            .find(|(pattern, _)| glob_match(pattern, model))
+            .map(|(_, plan)| plan);
+        exact
+            .or(globbed)
+            .copied()
+            .unwrap_or(self.billing_plan.unwrap_or(BillingPlan::Free))
     }
 
     /// Whether this account carries `tag`, ignoring case and surrounding whitespace.
@@ -496,6 +603,19 @@ pub struct QuotaWindow {
     /// [`WindowKind::ProviderDeclared`] so only the reset timing is used for demotion.
     #[serde(default)]
     pub reset_only: bool,
+    /// The shared allowance pool this window draws from, when it is not the account's whole
+    /// allowance.
+    ///
+    /// The one current use is Antigravity, whose `claude-opus-5-5-*`/`claude-sonnet-5-5-*`
+    /// tiers share one allowance while every other model shares a second: upstream's own quota
+    /// report carries one aggregate window per period and cannot say which pool a row describes,
+    /// so the spend ledger — which does record the model each dial used — is what measures these
+    /// windows, per pool. `None` (the default) is the generic, provider-agnostic window every
+    /// other provider keeps using; a pooled window is measured per pool by
+    /// `mr_core::account_quota::measure_pools` and is invisible to the generic
+    /// `measure`/`exhaustion` pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<crate::account_quota::SpendPool>,
 }
 
 fn default_window_kind() -> WindowKind {
@@ -518,6 +638,7 @@ impl Default for QuotaWindow {
             limit_output_tokens: 0,
             limit_usd_cents: 0,
             reset_only: false,
+            pool: None,
         }
     }
 }
@@ -2186,6 +2307,73 @@ mod tests {
         assert!(glob_match("a*b", "a*b"));
     }
 
+    #[test]
+    fn billing_plan_parses_forgiving_and_serialises_kebab_case() {
+        assert_eq!(BillingPlan::parse("free"), Some(BillingPlan::Free));
+        assert_eq!(BillingPlan::parse("  PAID "), Some(BillingPlan::Paid));
+        assert_eq!(BillingPlan::parse("pro"), Some(BillingPlan::Paid));
+        assert_eq!(BillingPlan::parse("pay-as-you-go"), Some(BillingPlan::Paid));
+        assert_eq!(BillingPlan::parse("freebie"), None);
+        assert_eq!(BillingPlan::parse(""), None);
+
+        assert_eq!(serde_json::to_value(BillingPlan::Free).unwrap(), "free");
+        assert_eq!(serde_json::to_value(BillingPlan::Paid).unwrap(), "paid");
+    }
+
+    #[test]
+    fn an_unlabelled_account_reads_as_free_for_every_model() {
+        let a = Account::new("k");
+        assert_eq!(a.billing_plan, None);
+        assert!(a.model_billing.is_empty());
+        assert_eq!(a.billing_for_model("claude-opus-4-7"), BillingPlan::Free);
+        assert_eq!(
+            a.allows_model_with_billing("gpt-5"),
+            (true, Some(BillingPlan::Free)),
+        );
+    }
+
+    #[test]
+    fn per_model_billing_overrides_the_account_wide_plan() {
+        let mut a = Account::new("k");
+        a.billing_plan = Some(BillingPlan::Paid);
+        a.model_billing.insert("claude-*".into(), BillingPlan::Free);
+        a.model_billing.insert("o3".into(), BillingPlan::Paid);
+
+        assert_eq!(a.billing_for_model("claude-opus-4-7"), BillingPlan::Free);
+        assert_eq!(a.billing_for_model("claude-haiku"), BillingPlan::Free);
+        assert_eq!(a.billing_for_model("o3"), BillingPlan::Paid);
+        assert_eq!(a.billing_for_model("gpt-5"), BillingPlan::Paid);
+
+        // And the access answer is unchanged: billing labels never widen access.
+        assert_eq!(
+            a.allows_model_with_billing("claude-haiku"),
+            (true, Some(BillingPlan::Free))
+        );
+        assert_eq!(
+            a.allows_model_with_billing("gpt-5"),
+            (true, Some(BillingPlan::Paid))
+        );
+        let mut denied = Account::new("k2");
+        denied.models_deny = vec!["*".into()];
+        assert_eq!(denied.allows_model_with_billing("gpt-5"), (false, None));
+    }
+
+    #[test]
+    fn billing_deserialisation_is_forgiving_and_keeps_unknown_keys() {
+        // Lower-case is the canonical spelling; forgiving parse means a hand-edited file's
+        // "Paid" still works.
+        let a: Account = serde_json::from_str(r#"{"id": "a", "billing_plan": "Paid"}"#).unwrap();
+        assert_eq!(a.billing_plan, Some(BillingPlan::Paid));
+
+        // An unknown sibling key survives the parse, and unknown *values* do not abort the
+        // config load — an unrecognised spelling leaves the account free, which is the safe
+        // direction: free accounts are only ever tried first, never excluded.
+        let b: Account =
+            serde_json::from_str(r#"{"id": "a", "billing_plan": "mystery-tier", "future_key": 1}"#)
+                .unwrap();
+        assert_eq!(b.billing_plan, Some(BillingPlan::Free));
+        assert_eq!(b.extra.get("future_key"), Some(&serde_json::json!(1)));
+    }
     #[test]
     fn manual_models_are_never_overwritten_by_sync() {
         assert!(!ModelSource::Manual.is_overwritable_by_sync());

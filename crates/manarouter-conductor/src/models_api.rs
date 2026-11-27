@@ -472,7 +472,7 @@ mod tests {
         let answered =
             json!({"choices": [{"message": {"content": "yes"}, "finish_reason": "stop"}]});
         assert_eq!(
-            tested_answer(&answered).ok().expect("an answer passes"),
+            tested_answer(&answered).expect("an answer passes"),
             json!("yes")
         );
         let parts =
@@ -538,15 +538,12 @@ mod tests {
             }]
         });
         assert_eq!(
-            tested_answer(&answered).ok().expect("an answer passes"),
+            tested_answer(&answered).expect("an answer passes"),
             json!("OK")
         );
 
         let flat = json!({"status": "completed", "output_text": "OK", "output": []});
-        assert_eq!(
-            tested_answer(&flat).ok().expect("an answer passes"),
-            json!("OK")
-        );
+        assert_eq!(tested_answer(&flat).expect("an answer passes"), json!("OK"));
 
         let silent = json!({"status": "completed", "output": []});
         let refusal = tested_answer(&silent)

@@ -38,7 +38,7 @@ the only reason they are not written out is to keep `git push` working.
 | Client id | `681255809395-oo8f…` (`GEMINI_CLI_CLIENT_ID`) | `1071006060591-tmhs…` (`ANTIGRAVITY_CLIENT_ID`) |
 | Client secret | `GOCSPX-4uHg…` (`GEMINI_CLI_CLIENT_SECRET`) | `GOCSPX-K58F…` (`ANTIGRAVITY_CLIENT_SECRET`) |
 | Scopes | `cloud-platform`, `userinfo.email`, `userinfo.profile` | T1's three **plus** `cclog` and `experimentsandconfigs` |
-| Loopback redirect | `http://127.0.0.1:{port}/oauth2callback`, ephemeral port | `http://localhost:51121/oauth-callback`, fixed port |
+| Redirect | `http://127.0.0.1:{port}/oauth2callback`, ephemeral port | `https://antigravity.google/oauth-callback`, out-of-band (code pasted back) |
 | PKCE on the loopback path | no | see the warning below |
 | Provenance | Google's open-source [`gemini-cli`](https://github.com/google-gemini/gemini-cli), `packages/core/src/code_assist/oauth2.ts` | extracted from the shipped Antigravity IDE application bundle |
 | Confidence | **verified (T1 primary)** | **UNCERTAIN (T2)** |
@@ -126,7 +126,7 @@ copied without the other.
 https://accounts.google.com/o/oauth2/v2/auth
   ?client_id=1071006060591-tmhs…
   &response_type=code
-  &redirect_uri=http%3A%2F%2Flocalhost%3A51121%2Foauth-callback
+  &redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback
   &scope=<the 5 scopes, space-joined, URL-encoded>
   &code_challenge=<base64url(SHA-256(verifier))>
   &code_challenge_method=S256
@@ -137,8 +137,10 @@ https://accounts.google.com/o/oauth2/v2/auth
 
 Two details beyond the PKCE question:
 
-- The redirect is `localhost`, **not** `127.0.0.1`, and the port is fixed at `51121`. The provider
-  has that exact string registered; substituting the numeric address is a `redirect_uri_mismatch`.
+- The redirect is the provider's own out-of-band callback page, `https://antigravity.google/oauth-callback`.
+  The browser lands there, the page displays the code, and the operator pastes it back to the router
+  — the CLI's "copy the code" step. Nothing local is bound, so the flow works on a headless server.
+  The provider registered that exact string for the shared client.
 - The `state` is an ordinary random, single-use nonce here (`flow::new_state()` — 32 CSPRNG bytes,
   base64url, unpadded). The project id does **not** travel in `state`: it is discovered after the
   token exchange by `loadCodeAssist` / `onboardUser` and persisted as `cloudcode_project_id` in the

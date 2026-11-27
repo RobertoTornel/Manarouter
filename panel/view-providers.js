@@ -58,7 +58,7 @@ function pollFailure(result) {
 //   another host, the port may be busy, or the tab may be closed after approval. The address bar
 //   still holds `?code=…&state=…`, so this block hands that URL to the waiting session.
 // * Paste-only platforms (a fixed `paste_redirect_uri`, e.g. Anthropic's Claude login). The page
-//   never redirects anywhere this machine can answer; it *displays* a one-time `code#state` and
+//   never redirects anywhere this machine can answer; it *displays* a one-time code (sometimes
 //   the human copies it. There is no URL to fall back from, so the same box is shown immediately
 //   with `codeOnly` wording.
 //
@@ -69,6 +69,43 @@ function pollFailure(result) {
 // blocking /complete call stays in flight; this block only delivers the pasted text and reports
 // whether the server accepted it. It deliberately never calls /complete a second time: two
 // completions would race for one callback.
+// --------------------------------------------------------------------------- account order
+//
+// The relay walks a provider's candidates by ascending numeric priority, after filtering for
+// eligibility and moving billed accounts behind free ones. Account rows therefore display in
+// effective order, and dragging a row rewrites that order through the ordinary account PUT so
+// no second ordering store can drift from the snapshot the relay compiles.
+export function accountPriority(a) {
+  const n = Number(a?.priority);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// Stable effective account order: lowest priority first, configuration order as the tiebreak.
+export function orderedAccounts(accounts) {
+  return (Array.isArray(accounts) ? accounts : [])
+    .map((account, index) => ({ account, index }))
+    .sort((x, y) => (accountPriority(x.account) - accountPriority(y.account)) || (x.index - y.index))
+    .map(({ account }) => account);
+}
+
+// Move one account before or after another in an id list.
+export function movedAccountOrder(ids, movingId, targetId, after = false) {
+  const list = [...ids];
+  const from = list.indexOf(movingId);
+  const onto = list.indexOf(targetId);
+  if (from < 0 || onto < 0 || from === onto) return list;
+  list.splice(from, 1);
+  const target = list.indexOf(targetId);
+  list.splice(after ? target + 1 : target, 0, movingId);
+  return list;
+}
+
+// Account priorities are contiguous from zero so drag order renumbers the same values the relay
+// uses, rather than leaving stale gaps behind.
+export function accountPrioritiesForOrder(ids) {
+  return ids.map((id, index) => ({ id, priority: index }));
+}
+
 export function buildRedirectPaste(p, ctx, session) {
   const input = h('input', {
     class: 'input mono',
@@ -107,7 +144,7 @@ export function buildRedirectPaste(p, ctx, session) {
 
   /// `codeOnly` is the `paste` flow: there is no address bar to copy from, only the code the
   /// provider's page displays.
-  function show(redirectUri, { codeOnly = false } = {}) {
+  function show(redirectUri, { codeOnly = false, acceptAnyPaste = false } = {}) {
     input.value = '';
     submit.disabled = false;
     status.replaceChildren();
@@ -116,15 +153,19 @@ export function buildRedirectPaste(p, ctx, session) {
       ? 'Paste the code the provider showed you'
       : 'Paste the URL you were redirected to');
     relabel(notice, codeOnly
-      ? 'The sign-in page shows a one-time code instead of sending the browser back. Copy the '
-        + 'whole value it displays — it looks like code#state — and paste it below.'
+      ? acceptAnyPaste
+        ? 'The sign-in page shows a one-time code. Paste whatever value it displayed.'
+        : 'The sign-in page shows a one-time code instead of sending the browser back. Copy the '
+          + 'whole value it displays — it looks like code#state — and paste it below.'
       : remote
         ? 'You are using the panel from another device, so the sign-in page will end on a URL this '
           + 'computer cannot open — that is expected. The address bar still holds the one-time code: '
           + 'copy the whole URL and paste it below.'
         : 'If the browser did not come back on its own, the address bar still holds the one-time code.');
-    input.placeholder = codeOnly
-      ? 'code#state'
+    input.placeholder = codeOnly && acceptAnyPaste
+      ? 'the one-time code the page displayed'
+      : codeOnly
+        ? 'code#state'
       : redirectUri
         ? `${redirectUri}?code=…&state=…`
         : 'http://127.0.0.1:1455/auth/callback?code=…&state=…';
@@ -136,7 +177,11 @@ export function buildRedirectPaste(p, ctx, session) {
     input.addEventListener('paste', () => {
       setTimeout(() => {
         const pasted = input.value;
-        const usable = codeOnly ? pasted.includes('#') : pasted.includes('code=');
+        // A bare code must also count: it may carry a slash (a Google code is 4/0A...), so
+        // "looks like a code" is a bare token of a few characters, not the absence of '#'.
+        const usable = acceptAnyPaste
+          ? pasted.trim().length > 0
+          : codeOnly ? pasted.includes('#') : pasted.includes('code=');
         if (usable && !submit.disabled) submit.click();
       }, 0);
     }, { once: true });
@@ -227,6 +272,7 @@ const CAPABILITIES = [
   { id: 'fine-tuning', label: 'Fine-tuning', group: 'Other', hint: 'Manages `/v1/fine_tuning/jobs` and their events and checkpoints.' },
   { id: 'evals', label: 'Evals', group: 'Other', hint: 'Manages `/v1/evals`, its runs and output items.' },
   { id: 'search', label: 'Search', group: 'Other', hint: 'Answers hosted web search on `POST /v1/search`.' },
+  { id: 'ocr', label: 'Document understanding', group: 'Other', hint: 'Answers document understanding on `POST /v1/ocr` (the Mistral document surface).' },
 ];
 // The headings the capability editor renders, in the order it renders them. `chat` and `models`
 // are what a plain text provider needs, which is why the Text group says so once instead of
@@ -631,7 +677,7 @@ export function buildOAuthAccountForm(p, ctx, onConnected, isDrawerOpen = () => 
     window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
     // The code lives on that page, so the box is the instruction — shown before the first await
     // so it is on screen while /complete is still pending.
-    redirectPaste.show(null, { codeOnly: true });
+    redirectPaste.show(null, { codeOnly: true, acceptAnyPaste: platformId === 'antigravity' });
     progress.replaceChildren(
       h('span', {}, 'Waiting for you to paste the code… '),
       h('a', { href: authorizeUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Reopen the page'),
@@ -1582,10 +1628,55 @@ export async function renderProviders(mount, ctx) {
 
     // --- accounts ---
     await loadQuota();
-    const accounts = Array.isArray(p.accounts) ? p.accounts : [];
-    const accSection = h('section', {}, h('h3', {}, `Accounts (${accounts.length})`));
+    const accounts = orderedAccounts(Array.isArray(p.accounts) ? p.accounts : []);
+    const drawerAccountsTitle = `Accounts (${accounts.length})`;
+    const accSection = h('section', {},
+      h('div', { class: 'provider-accounts-head' },
+        h('h3', {}, drawerAccountsTitle),
+        accounts.length > 1
+          ? h('p', { class: 'hint provider-accounts-order-hint' },
+              'Drag rows to set routing order — the first eligible free account is tried first; a paid account is still deferred until no free one can serve the model. The order shown is the relay’s effective order.')
+          : null));
     if (accounts.length) {
       const accTb = h('tbody');
+      let draggedAccountId = null;
+      const endAccountDrag = () => {
+        draggedAccountId = null;
+        document.body?.classList.remove('provider-account-dragging');
+        accTb.querySelectorAll('.drag-over, .dragging').forEach((row) => {
+          row.classList.remove('drag-over');
+          row.classList.remove('dragging');
+        });
+      };
+      const reorderAccount = async (movingId, targetId, after = false) => {
+        if (!movingId || !targetId || movingId === targetId) return;
+        const byId = new Map(accounts.map((account) => [account.id, account]));
+        const order = movedAccountOrder(accounts.map((account) => account.id), movingId, targetId, after);
+        // Renumber contiguously from zero: the snapshot sorts on this number, and sparse values would
+        // leave the table looking reordered while the picker still ranked an untouched row first.
+        const pending = order
+          .map((id, index) => ({ account: byId.get(id), priority: index }))
+          .filter(({ account, priority }) => account && accountPriority(account) !== priority);
+        if (!pending.length) return;
+        // One PUT per changed account, in the new order: each write is a full account object, so
+        // secret refs, tags and billing labels survive untouched.
+        let saved = 0;
+        try {
+          for (const { account, priority } of pending) {
+            await api.put(`/api/providers/${encodeURIComponent(p.id)}/accounts/${encodeURIComponent(account.id)}`,
+              { ...account, priority });
+            saved += 1;
+          }
+          ctx.toast.success(`Account routing order updated for ${p.id}.`);
+        } catch (err) {
+          // A mid-way failure leaves a committed *partial* order; say so rather than claiming the
+          // drag did nothing, and let the reload below show what the relay will actually read.
+          ctx.toast.error(saved
+            ? `Could not finish reordering accounts (${saved} of ${pending.length} saved)`
+            : 'Could not reorder accounts', err);
+        }
+        await reload(true);
+      };
       for (const a of accounts) {
         const s = accountState(a);
         const quota = quotaCache.get(`${p.id}|${a.id}`);
@@ -1604,7 +1695,12 @@ export async function renderProviders(mount, ctx) {
 
 
 
-        accTb.append(h('tr', {},
+        const grip = h('span', {
+          class: 'icon-btn provider-grip', 'aria-hidden': 'true',
+          title: 'Drag to reorder',
+        }, icon('grip'));
+        const tr = h('tr', { class: 'row-draggable', 'data-account-id': a.id ?? '' },
+          h('td', { class: 'provider-grip-cell' }, grip),
           h('td', { class: 'mono' }, a.id ?? ''),
           h('td', {}, a.label ?? a.identity ?? ''),
           buildInlineAccountTags(p, a),
@@ -1612,17 +1708,65 @@ export async function renderProviders(mount, ctx) {
           h('td', {}, chip(s.label, s.cls, `state: ${s.key}`), quotaChip),
           buildInlineAccountNumber(p, a, 'priority', 'priority'),
           buildInlineAccountNumber(p, a, 'weight', 'weight'),
+          buildInlineAccountBilling(p, a),
           buildInlineAccountCredit(p, a),
-          h('td', { class: 'actions' }, toggle, buildInlineAccountPlaceholders(p, a), buildInlineAccountSecret(p, a), del)));
+          h('td', { class: 'actions' }, toggle, buildInlineAccountPlaceholders(p, a), buildInlineAccountSecret(p, a), del));
+        if (accounts.length > 1) {
+          tr.draggable = true;
+          tr.addEventListener('dragstart', (e) => {
+            if (e.target.closest('button, a, input, select, textarea')) { e.preventDefault(); return; }
+            draggedAccountId = a.id;
+            if (e.dataTransfer) {
+              e.dataTransfer.effectAllowed = 'move';
+              try { e.dataTransfer.setData('text/plain', String(a.id)); } catch { /* external drags only */ }
+            }
+            document.body?.classList.add('provider-account-dragging');
+            tr.classList.add('dragging');
+          });
+          tr.addEventListener('dragend', endAccountDrag);
+          tr.addEventListener('dragover', (e) => {
+            if (!draggedAccountId || draggedAccountId === a.id) return;
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+            accTb.querySelectorAll('tr.drag-over').forEach((row) => {
+              if (row !== tr) row.classList.remove('drag-over');
+            });
+            tr.classList.add('drag-over');
+          });
+          tr.addEventListener('dragleave', (e) => {
+            if (e.relatedTarget && tr.contains(e.relatedTarget)) return;
+            tr.classList.remove('drag-over');
+          });
+          tr.addEventListener('drop', (e) => {
+            e.preventDefault();
+            const source = draggedAccountId;
+            endAccountDrag();
+            if (source) void reorderAccount(source, a.id);
+          });
+          tr.addEventListener('keydown', (e) => {
+            // Keyboard reorder: the grip is the keyboard affordance, and the arrows move the
+            // focused row one place at a time.
+            if (!['ArrowUp', 'ArrowDown'].includes(e.key) || e.target !== grip) return;
+            e.preventDefault();
+            const ids = accounts.map((account) => account.id);
+            const from = ids.indexOf(a.id);
+            const next = e.key === 'ArrowUp' ? from - 1 : from + 1;
+            if (next < 0 || next >= ids.length) return;
+            void reorderAccount(a.id, ids[next], e.key === 'ArrowDown');
+          });
+        }
+        accTb.append(tr);
       }
       accSection.append(h('div', { class: 'table-scroll provider-accounts-scroll' },
         h('table', { class: 'tbl' },
           h('thead', {}, h('tr', {},
+            h('th', { scope: 'col', class: 'provider-grip-cell' }, h('span', { class: 'sr-only' }, 'Order')),
             h('th', { scope: 'col' }, 'ID'), h('th', { scope: 'col' }, 'Label'),
             h('th', { scope: 'col', title: 'Free-text notes. A tag that names a person in Settings sends this account through that person\u2019s proxy.' }, 'Tags'),
             h('th', { scope: 'col', title: 'Model access for this account. Allowed patterns are shown green; blocked patterns are shown red. Blocked patterns win.' }, 'Models'),
             h('th', { scope: 'col' }, 'State'), h('th', { scope: 'col' }, 'Pri'),
             h('th', { scope: 'col' }, 'Weight'),
+            h('th', { scope: 'col', title: 'What this account costs. The relay tries free accounts before paid ones for every model several of them can serve; an unlabelled account counts as free.' }, 'Plan'),
             h('th', { scope: 'col', title: 'Known credit in US dollars; a fine-tuning job is only started on an account with more than $15' }, 'Credit'),
             h('th', { scope: 'col' }, ''))),
           accTb)));
@@ -2584,6 +2728,110 @@ export async function renderProviders(mount, ctx) {
     return cell;
   }
 
+  /// An account's billing labels: which plans cost the operator money.
+  ///
+  /// The relay picks free accounts before paid ones for every model they can both serve, so this
+  /// cell is the only place an operator says what the picker may not guess from the wire: a
+  /// subscription an allowance already covers is `free`, a metered key is `paid`. Labels are
+  /// per model (`claude-*` on an otherwise-paid account leaves the Lite catalogue free) with the
+  /// account-wide plan underneath. An account with no label at all reads as free, and shows it.
+  function buildInlineAccountBilling(p, account) {
+    const slot = `account:${p.id}:${account.id}:billing`;
+    const plan = typeof account.billing_plan === 'string' ? account.billing_plan : '';
+    const perModel = (account.model_billing && typeof account.model_billing === 'object')
+      ? Object.entries(account.model_billing).map(([pattern, value]) => [pattern, String(value)])
+      : [];
+    const cell = h('td', { class: 'billing-cell' });
+    const edit = h('button', {
+      class: 'icon-btn', type: 'button',
+      'aria-label': `Edit billing plan for account ${account.id ?? ''}`,
+      title: 'Billing plan for this account',
+    }, icon('pencil'));
+    edit.addEventListener('click', () => renderEditor(inlineDrafts.get(slot) ?? {
+      plan,
+      perModel: perModel.map(([pattern, value]) => `${pattern}=${value}`).join(', '),
+    }));
+
+    function renderView() {
+      const chips = perModel.map(([pattern, value]) =>
+        chip(`${pattern} ${value}`, value === 'paid' ? 'chip-amber' : 'chip-green',
+          `${pattern} is ${value}`));
+      if (plan) {
+        chips.unshift(chip(plan, plan === 'paid' ? 'chip-amber' : 'chip-green', `plan: ${plan}`));
+      }
+      cell.replaceChildren(h('div', { class: 'billing-view' },
+        ...(chips.length ? chips : [h('span', { class: 'hint' }, 'free (unlabelled)')]),
+        edit));
+    }
+
+    function renderEditor(initial) {
+      const planSel = h('select', {
+        class: 'input',
+        'aria-label': `Billing plan for account ${account.id ?? ''}`,
+      },
+        h('option', { value: '' }, 'free (unlabelled)'),
+        h('option', { value: 'free' }, 'free'),
+        h('option', { value: 'paid' }, 'paid'));
+      planSel.value = ['free', 'paid'].includes(initial?.plan) ? initial.plan : '';
+      const perModelInput = h('input', {
+        class: 'input mono', type: 'text', value: initial?.perModel ?? '',
+        placeholder: 'claude-*=free, o3=paid',
+        'aria-label': `Per-model billing for account ${account.id ?? ''}`, style: 'min-width:150px',
+      });
+      const save = h('button', { class: 'btn btn-sm btn-primary', type: 'button' }, 'Save');
+      const cancel = h('button', { class: 'btn btn-sm', type: 'button' }, 'Cancel');
+      cell.replaceChildren(h('div', { class: 'billing-edit' }, planSel, perModelInput, save, cancel));
+      const remember = () => inlineDrafts.set(slot, {
+        plan: planSel.value,
+        perModel: perModelInput.value,
+      });
+      planSel.addEventListener('input', remember);
+      perModelInput.addEventListener('input', remember);
+      const restore = () => { inlineDrafts.delete(slot); renderView(); };
+      const persist = async () => {
+        const nextPerModel = {};
+        let invalid = null;
+        for (const part of parseTagList(perModelInput.value)) {
+          const eq = part.indexOf('=');
+          if (eq <= 0) { invalid = part; break; }
+          const pattern = part.slice(0, eq).trim();
+          const value = part.slice(eq + 1).trim().toLowerCase();
+          if (!pattern || (value !== 'free' && value !== 'paid')) { invalid = part; break; }
+          nextPerModel[pattern] = value;
+        }
+        if (invalid) {
+          ctx.toast.error(`“${invalid}” is not a model=billing pair`,
+            new Error('Use model=billing pairs like claude-*=free or o3=paid.'));
+          return;
+        }
+        const next = { ...account, billing_plan: planSel.value || null, model_billing: nextPerModel };
+        save.disabled = true;
+        save.textContent = 'Saving…';
+        try {
+          await api.put(`/api/providers/${encodeURIComponent(p.id)}/accounts/${encodeURIComponent(account.id)}`,
+            next);
+          inlineDrafts.delete(slot);
+          ctx.toast.success('Billing plan saved.');
+          await reload(true);
+        } catch (err) {
+          save.disabled = false;
+          save.textContent = 'Save';
+          ctx.toast.error('Could not save the account billing plan', err);
+        }
+      };
+      save.addEventListener('click', persist);
+      cancel.addEventListener('click', restore);
+      perModelInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); persist(); }
+        if (e.key === 'Escape') { e.preventDefault(); restore(); }
+      });
+      planSel.focus();
+    }
+
+    if (inlineDrafts.has(slot)) renderEditor(inlineDrafts.get(slot));
+    else renderView();
+    return cell;
+  }
   function buildInlineModelNumber(p, model, key, label) {
     const slot = `model:${p.id}:${model.id}:${key}`;
     return buildInlineNumericCell(model[key], label, slot, async (value) => {

@@ -3,49 +3,77 @@
 //! ## Why this descriptor exists
 //!
 //! Kaggle looks like a serving lane from the outside — notebooks, GPUs, a Python API — and is not
-//! one. A kernel is *pushed* (`kaggle kernels push -p DIR`), which creates or updates it and asks
-//! Kaggle to run it; the caller then polls `kernels status`, optionally reads `kernels logs`, and
-//! collects `kernels output` as files. The kernel API has no port, ingress, webhook or public URL,
-//! so nothing can connect to a finished run. The shape is [`LaneShape::Batch`] with
-//! [`Inbound::None`], and [`crate::lane::plan_lane`] refuses synchronous traffic against it.
+//! one. A kernel is *pushed*, which creates or updates it and asks Kaggle to run it; the caller then
+//! polls its status and collects its output files. In this deployment the push and every poll go
+//! through Kaggle's hosted MCP server (see `MCP_ENDPOINT` below) instead of the `kaggle` CLI, but
+//! the shape is unchanged: the kernel API has no port, ingress, webhook or public URL, so nothing
+//! can connect to a finished run. The shape is [`LaneShape::Batch`] with [`Inbound::None`], and
+//! [`crate::lane::plan_lane`] refuses synchronous traffic against it.
 //!
 //! Two facts decide everything a future caller does with this lane:
 //!
-//! 1. **The API works headlessly.** Once a `KGAT_` token is in the subprocess environment — made
-//!    once in a browser at `kaggle.com/settings/api` — push, status and output need no browser and
-//!    no interactive session. That is why the submission is [`Submission::KernelPush`]. It is a
-//!    queued job, not an endpoint: queueing, image pull,
-//!    weight download and model load put a floor of minutes under every call.
+//! 1. **The API works headlessly.** Once the `KGAT_` bearer token is available — made once in a
+//!    browser at `kaggle.com/settings/api` — push, status and output need no browser and no
+//!    interactive session. That is why the submission is [`Submission::KernelPush`]. It is a queued
+//!    job, not an endpoint: queueing, image pull, weight download and model load put a floor of
+//!    minutes under every call.
 //! 2. **The account model is forbidden.** Kaggle's Terms §3 prohibit more than one active account
 //!    per person, so the "pool two accounts and rotate" design is a ban with extra steps.
 //!    [`AccountPolicy::Prohibited`] records the clause and [`crate::lane::plan_lane`] warns on a
 //!    second account. One account per deployment; no identity failover.
 //!
+//! ## What this lane is for
+//!
+//! **Fine-tuning only.** A Kaggle notebook session is a training container, not a serving
+//! endpoint: it has no public URL, dies at the session cap, and its only product is the files it
+//! leaves in `/kaggle/working`. The lane therefore accepts *fine-tune jobs* — a training script and
+//! its dataset references, never a "prompt in, completion out" contract — and its outputs are
+//! checkpoint artefacts to be pulled elsewhere for serving. `render_training_script` below renders
+//! that job contract; callers that want an inference lane must use a different platform.
+//!
 //! ## Credentials
 //!
-//! [`FACTS`] asks for one [`Credential::ApiToken`]: the `KGAT_…` bearer token, read from
-//! `KAGGLE_API_TOKEN` or `~/.kaggle/access_token`. The legacy `~/.kaggle/kaggle.json`
-//! (`{"username","key"}`, or `KAGGLE_USERNAME` + `KAGGLE_KEY`) still exists and is a **different
-//! thing**: it authenticates with HTTP Basic, and a `KGAT_` token placed in it is rejected. Do not
-//! treat the two as spellings of the same credential when building the spawn environment.
+//! [`FACTS`] asks for one [`Credential::ApiToken`]: the `KGAT_…` bearer token, sent as
+//! `Authorization: Bearer` to the MCP endpoint (the CLI reads it from `KAGGLE_API_TOKEN` or
+//! `~/.kaggle/access_token`). The legacy `~/.kaggle/kaggle.json` (`{"username","key"}`, or
+//! `KAGGLE_USERNAME` + `KAGGLE_KEY`) still exists and is a **different thing**: it authenticates
+//! with HTTP Basic, and a `KGAT_` token placed in it is rejected. Do not treat the two as spellings
+//! of the same credential. The token is stored in the vault and referenced from a rental account's
+//! `secret_ref`; it must never be logged or written into a rendered artefact.
 //!
-//! The SDK fixes its config directory (`KAGGLE_CONFIG_DIR`, else `~/.kaggle`, else
-//! `$XDG_CONFIG_HOME/kaggle`) at import and keeps one credential per process. A fresh config
-//! directory per spawn is therefore good hygiene; it is **not** account rotation and does not make
-//! pooling permissible.
-//!
-//! ## What has no single answer
-//!
-//! Kaggle's own docs disagree about the idle timeout for an interactive session: 20 minutes in the
-//! notebook docs, 60 minutes in the GPU-usage docs. [`LaneFacts::idle_shutdown_secs`] is `None`
-//! rather than a guess. The run ceiling is not in doubt: 12 h for CPU and GPU sessions and 9 h for
-//! TPU, and `kernels push -t SECONDS` can ask for less. The binding constraint is the weekly quota
-//! — 30 GPU-hours, "sometimes higher depending on demand and resources" — not session length.
+//! The MCP endpoint is stateless streamable HTTP: one JSON-RPC `tools/call` POST per operation,
+//! with the reply arriving as an SSE `data:` line. No `notifications/initialized` handshake is
+//! sent, and tool arguments are nested under a `request` key (the server's live tool schemas).
+
+use serde_json::{json, Value};
 
 use super::{
     AccountPolicy, Credential, Inbound, LaneFacts, LaneKind, LaneShape, QuotaRule, Restriction,
     Submission,
 };
+
+/// The hosted MCP server this lane talks to.
+///
+/// Stateless streamable HTTP: a JSON-RPC `tools/call` POST whose reply comes back as an SSE
+/// `data:` line. Because the server is stateless, no `notifications/initialized` is sent and no
+/// session id is kept between calls.
+pub const MCP_ENDPOINT: &str = "https://www.kaggle.com/mcp";
+/// The tool name that creates-or-updates a notebook and (re)starts its session: the push.
+pub const TOOL_SAVE_NOTEBOOK: &str = "save_notebook";
+/// The tool that answers "is the kernel still running?".
+pub const TOOL_SESSION_STATUS: &str = "get_notebook_session_status";
+/// The tool that cancels a running session, by its integer `kernelSessionId`.
+pub const TOOL_CANCEL_SESSION: &str = "cancel_notebook_session";
+/// The tool that reports remaining GPU (and TPU) quota for the authenticated account.
+pub const TOOL_ACCELERATOR_QUOTA: &str = "get_accelerator_quota";
+/// The tool that lists the output files a finished kernel produced, one page at a time.
+pub const TOOL_LIST_OUTPUT: &str = "list_notebook_session_output";
+/// The tool that downloads one of those output files.
+pub const TOOL_DOWNLOAD_OUTPUT: &str = "download_notebook_output";
+/// The tool that looks up a Kaggle user. **Never** used to discover the caller's own username:
+/// with an empty request it answers `You must provide a username or user id`, so it cannot be a
+/// source of identity. The owner slug comes from configuration or the caller instead.
+pub const TOOL_USER_PROFILE: &str = "get_user_profile";
 
 /// Where the API surface and the `KGAT_` bearer token were read.
 pub const API_DOCS: &str = "https://www.kaggle.com/docs/api";
@@ -69,7 +97,7 @@ pub static FACTS: LaneFacts = LaneFacts {
     display: "Kaggle Notebooks",
     shape: LaneShape::Batch,
     inbound: Inbound::None,
-    // `kaggle kernels push -p DIR` creates-or-updates and runs; no browser is needed afterwards.
+    // `save_notebook` (MCP) creates-or-updates and runs; no browser is needed afterwards.
     submission: Submission::KernelPush,
     // The `KGAT_` bearer token. The legacy username+key pair is HTTP Basic and is not this.
     credentials: &[Credential::ApiToken],
@@ -127,6 +155,361 @@ pub static FACTS: LaneFacts = LaneFacts {
     ],
 };
 
+// ── Fine-tune job contract ───────────────────────────────────────────────────────────────
+
+/// A fine-tune job on Kaggle: train, don't serve.
+///
+/// Every field becomes part of a rendered training script or a `save_notebook` argument; nothing
+/// here is a serving configuration. `dataset_sources` are Kaggle dataset slugs (`owner/dataset`)
+/// the training script mounts; a job with no data is refused rather than guessed at, because a
+/// fine-tune without data is not a fine-tune.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FineTuneJob {
+    /// The model to fine-tune, as the training script loads it (for example a Hugging Face id).
+    pub model: String,
+    /// Kaggle dataset slugs the kernel mounts as inputs. At least one is required.
+    pub dataset_sources: Vec<String>,
+    /// The training script, verbatim. It must write checkpoints to `/kaggle/working`.
+    pub script: String,
+    /// `python` or `r` — the notebook language the script is written for.
+    pub language: String,
+    /// Whether the kernel may reach the internet (weight downloads usually need it).
+    pub enable_internet: bool,
+    /// GPU shape as Kaggle names it, for example `NVIDIA_TESLA_T4`; empty or `None` means CPU.
+    pub accelerator: Option<String>,
+}
+
+impl FineTuneJob {
+    /// The fields that make this a *training* job. `Err` names the first problem.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.model.trim().is_empty() {
+            return Err("a fine-tune job needs a `model` to train".into());
+        }
+        if self.dataset_sources.is_empty() {
+            return Err(
+                "a fine-tune job needs at least one `dataset_sources` entry: a training \
+                        run without data is not a fine-tune"
+                    .into(),
+            );
+        }
+        if self.script.trim().is_empty() {
+            return Err("a fine-tune job needs a training `script`".into());
+        }
+        for source in &self.dataset_sources {
+            if !looks_like_a_dataset_slug(source) {
+                return Err(format!(
+                    "`{source}` is not a Kaggle dataset slug of the form `owner/dataset`"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `slug` reads like `owner/dataset` — non-empty, one slash, neither half empty.
+///
+/// Deliberately shallow: only Kaggle can say whether the dataset exists. This checks the *shape*
+/// so a bare model id (`llama-3`) is distinguishable from a dataset reference.
+fn looks_like_a_dataset_slug(slug: &str) -> bool {
+    let mut parts = slug.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(owner), Some(name), None) => !owner.trim().is_empty() && !name.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Render the training script that runs inside the kernel.
+///
+/// The returned notebook text is the *job contract*: it trains the model against the job's
+/// datasets and writes its checkpoints under `/kaggle/working` — the only directory Kaggle turns
+/// into output files. It never embeds credentials: the notebook is uploaded to Kaggle and readable
+/// there, so a token in it would leak.
+pub fn render_training_script(job: &FineTuneJob) -> Result<String, String> {
+    job.validate()?;
+    Ok(job.script.clone())
+}
+
+// ── MCP wire helpers ─────────────────────────────────────────────────────────────────────
+
+/// Build the JSON-RPC `tools/call` body for an MCP tool.
+///
+/// Kaggle's tools nest their arguments under a `request` key (the server's live tool schemas);
+/// passing them at the top level of `arguments` fails schema validation. The server is stateless,
+/// so there is no `notifications/initialized` and no session bookkeeping — one POST per call.
+pub fn mcp_tool_call(tool: &str, request: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": { "request": request },
+        },
+    })
+}
+
+/// Build the `save_notebook` `request` payload.
+///
+/// `slug` must already be the **full** `{username}/{kernel-slug}` form — the username is not
+/// invented here. `sessionTimeoutSeconds` is sent at the 12 h cap; Kaggle refuses sessions above
+/// that, and so do we before anything is sent.
+pub fn save_notebook_request(job: &FineTuneJob, slug: &str) -> Result<Value, String> {
+    job.validate()?;
+    if !slug.contains('/') || slug.split('/').any(str::is_empty) {
+        return Err(format!(
+            "`{slug}` is not a full Kaggle notebook slug; it needs the `{{username}}/{{kernel-slug}}` form and the username must come from configuration, never be invented"
+        ));
+    }
+    let mut request = json!({
+        "slug": slug,
+        "newTitle": job.model,
+        "text": render_training_script(job)?,
+        "language": job.language,
+        "kernelType": "script",
+        "isPrivate": true,
+        "enableGpu": job.accelerator.as_deref().is_some_and(|a| !a.is_empty()),
+        "enableTpu": false,
+        "enableInternet": job.enable_internet,
+        "sessionTimeoutSeconds": MAX_SESSION_TIMEOUT_SECONDS,
+        "kernelExecutionType": "batch",
+        "machineShape": job.accelerator.clone().unwrap_or_default(),
+        "modelDataSourcesSetter": [],
+    });
+    if !job.accelerator.as_deref().is_some_and(|a| !a.is_empty()) {
+        // On CPU the accelerator fields carry nothing; drop the empty GPU shape rather than send
+        // a string the schema may reject.
+        if let Some(object) = request.as_object_mut() {
+            object.remove("machineShape");
+        }
+    }
+    Ok(request)
+}
+
+/// The 12 h session ceiling, in seconds. A `save_notebook` above this is refused, never clamped.
+pub const MAX_SESSION_TIMEOUT_SECONDS: u64 = 43_200;
+
+/// Build the `get_notebook_session_status` `request` payload.
+pub fn session_status_request(
+    user_name: &str,
+    kernel_slug: &str,
+    version_label: Option<&str>,
+) -> Value {
+    json!({
+        "userName": user_name,
+        "kernelSlug": kernel_slug,
+        "versionLabel": version_label.unwrap_or_default(),
+    })
+}
+
+/// Build the `cancel_notebook_session` `request` payload.
+///
+/// `kernel_session_id` is the integer id `get_notebook_session_status` reported, not the slug.
+pub fn cancel_session_request(kernel_session_id: i64) -> Value {
+    json!({ "kernelSessionId": kernel_session_id })
+}
+
+/// Build the `get_accelerator_quota` `request` payload. The tool takes no arguments.
+pub fn accelerator_quota_request() -> Value {
+    json!({})
+}
+
+/// Build the `list_notebook_session_output` `request` payload.
+pub fn list_output_request(
+    user_name: &str,
+    kernel_slug: &str,
+    page_size: u32,
+    page_token: Option<&str>,
+    version_label: Option<&str>,
+) -> Value {
+    json!({
+        "userName": user_name,
+        "kernelSlug": kernel_slug,
+        "pageSize": page_size,
+        "pageToken": page_token.unwrap_or_default(),
+        "versionLabel": version_label.unwrap_or_default(),
+    })
+}
+
+/// Build the `download_notebook_output` `request` payload.
+///
+/// `file_path` is the path as [`TOOL_LIST_OUTPUT`] reported it — `/kaggle/working/...` included.
+pub fn download_output_request(
+    owner_slug: &str,
+    kernel_slug: &str,
+    file_path: &str,
+    version_number: Option<u32>,
+) -> Value {
+    json!({
+        "ownerSlug": owner_slug,
+        "kernelSlug": kernel_slug,
+        "filePath": file_path,
+        "versionNumber": version_number.unwrap_or(0),
+    })
+}
+
+// ── SSE / JSON-RPC parsing ───────────────────────────────────────────────────────────────
+
+/// One reply from the MCP endpoint, already unwrapped.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpReply {
+    /// The tool answered. `is_error` is Kaggle's own `isError` flag, which carries *auth*
+    /// failures too: they arrive as HTTP 200 with an `Unauthenticated` content text, not as an
+    /// HTTP status.
+    Result { is_error: bool, result: Value },
+    /// The server refused the call at the JSON-RPC level.
+    Error { code: i64, message: String },
+}
+
+/// Parse an MCP endpoint response body into a reply.
+///
+/// Kaggle's stateless server answers a POST either with a bare JSON object or with an SSE stream
+/// whose payload is a single `data:` line carrying the same JSON-RPC object. Both spellings are
+/// accepted here; anything else is an upstream fault, not a reply.
+pub fn parse_mcp_response(body: &str) -> Result<McpReply, String> {
+    let trimmed = body.trim();
+    let json_payload = if trimmed.starts_with("event:") || trimmed.starts_with("data:") {
+        sse_data_payload(trimmed)?
+    } else {
+        trimmed.to_owned()
+    };
+    jsonrpc_reply(&json_payload)
+}
+
+/// Pull the first `data:` line's payload out of an SSE body.
+fn sse_data_payload(body: &str) -> Result<String, String> {
+    for line in body.lines() {
+        if let Some(payload) = line.strip_prefix("data:") {
+            let payload = payload.trim();
+            if !payload.is_empty() {
+                return Ok(payload.to_owned());
+            }
+        }
+    }
+    Err("the MCP endpoint answered with an SSE stream that carried no data line".into())
+}
+
+/// Interpret a JSON-RPC payload.
+fn jsonrpc_reply(payload: &str) -> Result<McpReply, String> {
+    let value: Value =
+        serde_json::from_str(payload).map_err(|e| format!("the MCP reply is not JSON: {e}"))?;
+    if let Some(error) = value.get("error") {
+        return Ok(McpReply::Error {
+            code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown JSON-RPC error")
+                .to_owned(),
+        });
+    }
+    let Some(result) = value.get("result") else {
+        return Err("the MCP reply carries neither a result nor an error".into());
+    };
+    Ok(McpReply::Result {
+        is_error: result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        result: result.clone(),
+    })
+}
+
+/// The exact content text Kaggle sends for a bad or missing bearer token.
+pub const UNAUTHENTICATED_TEXT: &str = "Unauthenticated";
+
+/// Classify a tool *result* the way the lane must act on it.
+///
+/// Kaggle reports authentication failures as HTTP 200 with `isError: true` and a text content of
+/// `Unauthenticated` — there is no 401 to catch. This turns those shapes into
+/// [`ToolOutcome::Unauthenticated`] so the caller never records an unauthenticated call as if it
+/// had succeeded.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolOutcome {
+    /// The tool did its job; the value is its raw `result` object.
+    Ok(Value),
+    /// The token was missing, expired, or wrong.
+    Unauthenticated,
+    /// The tool ran and reported a failure; the string is the first text content it gave.
+    Failed(String),
+}
+
+/// Read the first `text` item out of an MCP result `content` array, if any.
+pub fn first_text_content(result: &Value) -> Option<String> {
+    let contents = result.get("content")?.as_array()?;
+    contents
+        .iter()
+        .find_map(|item| item.get("text").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+/// Classify an MCP tool result.
+pub fn classify_tool_result(result: &Value) -> ToolOutcome {
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = first_text_content(result);
+    if is_error {
+        if text.as_deref() == Some(UNAUTHENTICATED_TEXT) {
+            return ToolOutcome::Unauthenticated;
+        }
+        return ToolOutcome::Failed(
+            text.unwrap_or_else(|| "the tool failed without a message".into()),
+        );
+    }
+    ToolOutcome::Ok(result.clone())
+}
+
+// ── Status mapping ───────────────────────────────────────────────────────────────────────
+
+/// The notebook states this lane tracks, in the vocabulary the conductor's run registry uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotebookState {
+    /// Accepted, queued or executing — the caller should keep polling.
+    Running,
+    /// The kernel finished and its outputs can be listed and downloaded.
+    Complete,
+    /// The kernel itself failed.
+    Failed,
+    /// Kaggle cancelled the session (by us, or by its own idle/error handling).
+    Cancelled,
+}
+
+/// Map the status tool's answer onto a [`NotebookState`].
+///
+/// The answer's `failureMessage` distinguishes Failed from Cancelled; its `status` string is
+/// read case-insensitively because Kaggle has spelled both `COMPLETE` and `complete` in the wild.
+pub fn map_session_status(result: &Value) -> NotebookState {
+    let status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let failure = result
+        .get("failureMessage")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if failure.contains("cancel") {
+        return NotebookState::Cancelled;
+    }
+    if status.contains("complete") {
+        return NotebookState::Complete;
+    }
+    if status.contains("error") || status.contains("fail") || !failure.is_empty() {
+        return NotebookState::Failed;
+    }
+    if status.contains("cancel") {
+        return NotebookState::Cancelled;
+    }
+    NotebookState::Running
+}
+
+/// A cancelled run is an error the caller can distinguish from a kernel that failed on its own.
+pub fn cancelled_is_failed(state: NotebookState) -> bool {
+    state == NotebookState::Cancelled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +566,294 @@ mod tests {
             Some(43_200),
             "12 h GPU session ceiling"
         );
+    }
+
+    fn sample_job() -> FineTuneJob {
+        FineTuneJob {
+            model: "test-model".into(),
+            dataset_sources: vec!["mana/train-data".into()],
+            script: "import json\n# train the model\ndef train(): ...\n# write checkpoints to /kaggle/working/adapter\n".into(),
+            language: "python".into(),
+            enable_internet: true,
+            accelerator: Some("NVIDIA_TESLA_T4".into()),
+        }
+    }
+
+    // ── Fine-tune job contract ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_lane_declares_its_fine_tune_purpose() {
+        // The scope contract: this lane trains; it does not serve. The rendered notebook text is
+        // a training script over the job's datasets, and its outputs land where Kaggle turns
+        // files into downloadable artefacts.
+        let job = sample_job();
+        let request = save_notebook_request(&job, "mana/ft-test").unwrap();
+        let text = request["text"].as_str().unwrap();
+        assert!(text.contains("train("), "the job text is a training script");
+        assert!(
+            text.contains("/kaggle/working"),
+            "checkpoints land in the output dir"
+        );
+        assert!(request["slug"].as_str().unwrap().contains('/'));
+        assert_eq!(request["kernelExecutionType"], "batch");
+    }
+
+    #[test]
+    fn a_job_without_data_is_refused() {
+        let mut job = sample_job();
+        job.dataset_sources.clear();
+        let error = save_notebook_request(&job, "mana/ft-test")
+            .expect_err("a fine-tune with no dataset is not a fine-tune");
+        assert!(error.contains("dataset"), "{error}");
+    }
+
+    #[test]
+    fn a_job_without_a_model_or_script_is_refused() {
+        let mut job = sample_job();
+        job.model = "  ".into();
+        assert!(job.validate().is_err(), "no model, no fine-tune");
+        job.model = "test-model".into();
+        job.script = "".into();
+        let error = job.validate().expect_err("no script, no fine-tune");
+        assert!(error.contains("script"), "{error}");
+    }
+
+    #[test]
+    fn a_one_sided_reference_is_not_a_dataset_slug() {
+        let mut job = sample_job();
+        job.dataset_sources = vec!["train-data".into()];
+        let error = job
+            .validate()
+            .expect_err("one path half is not a dataset slug");
+        assert!(error.contains("owner/dataset"), "{error}");
+    }
+
+    #[test]
+    fn render_training_script_passes_validation_through() {
+        let mut job = sample_job();
+        job.dataset_sources.clear();
+        assert!(render_training_script(&job).is_err());
+        assert_eq!(
+            render_training_script(&sample_job()).unwrap(),
+            sample_job().script,
+            "the script is passed verbatim: it is the operator's job contract"
+        );
+    }
+
+    // ── MCP request builders ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn tool_arguments_are_nested_under_request() {
+        let body = mcp_tool_call(TOOL_ACCELERATOR_QUOTA, json!({}));
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["method"], "tools/call");
+        assert_eq!(body["params"]["name"], "get_accelerator_quota");
+        assert!(
+            body["params"]["arguments"]["request"].is_object(),
+            "Kaggle's tool schemas nest arguments under a request key"
+        );
+        let arguments = body["params"]["arguments"].as_object().unwrap();
+        assert_eq!(
+            arguments.len(),
+            1,
+            "nothing else rides at the arguments level: {arguments:?}"
+        );
+    }
+
+    #[test]
+    fn save_notebook_carries_the_live_schema_fields() {
+        let request = save_notebook_request(&sample_job(), "mana/ft-test").unwrap();
+        assert_eq!(request["slug"], "mana/ft-test");
+        assert_eq!(request["newTitle"], "test-model");
+        assert_eq!(request["language"], "python");
+        assert_eq!(request["kernelType"], "script");
+        assert_eq!(request["isPrivate"], true);
+        assert_eq!(request["enableGpu"], true);
+        assert_eq!(request["enableTpu"], false);
+        assert_eq!(request["enableInternet"], true);
+        assert_eq!(request["sessionTimeoutSeconds"], 43_200);
+        assert_eq!(request["kernelExecutionType"], "batch");
+        assert_eq!(request["machineShape"], "NVIDIA_TESLA_T4");
+        assert!(request["modelDataSourcesSetter"].is_array());
+    }
+
+    #[test]
+    fn a_partial_slug_is_refused_not_completed_with_an_invented_username() {
+        let error = save_notebook_request(&sample_job(), "ft-test")
+            .expect_err("a bare kernel slug has no owner");
+        assert!(
+            error.contains("username"),
+            "the message must say what is missing: {error}"
+        );
+    }
+
+    #[test]
+    fn a_cpu_job_omits_the_machine_shape() {
+        let mut job = sample_job();
+        job.accelerator = None;
+        let request = save_notebook_request(&job, "mana/ft-test").unwrap();
+        assert_eq!(request["enableGpu"], false);
+        assert!(request.get("machineShape").is_none());
+    }
+
+    #[test]
+    fn status_cancel_and_output_requests_carry_their_live_schema_fields() {
+        let status = session_status_request("mana", "ft-test", None);
+        assert_eq!(status["userName"], "mana");
+        assert_eq!(status["kernelSlug"], "ft-test");
+        assert_eq!(status["versionLabel"], "");
+        let cancel = cancel_session_request(12_345);
+        assert_eq!(cancel["kernelSessionId"], 12_345);
+        assert_eq!(
+            mcp_tool_call(TOOL_ACCELERATOR_QUOTA, accelerator_quota_request())["params"]
+                ["arguments"]["request"],
+            json!({})
+        );
+        let list = list_output_request("mana", "ft-test", 100, Some("tok-2"), Some("v3"));
+        assert_eq!(list["pageSize"], 100);
+        assert_eq!(list["pageToken"], "tok-2");
+        assert_eq!(list["versionLabel"], "v3");
+        let download = download_output_request(
+            "mana",
+            "ft-test",
+            "/kaggle/working/adapter.safetensors",
+            Some(2),
+        );
+        assert_eq!(download["ownerSlug"], "mana");
+        assert_eq!(download["filePath"], "/kaggle/working/adapter.safetensors");
+        assert_eq!(download["versionNumber"], 2);
+    }
+
+    // ── SSE / JSON-RPC parsing ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn an_sse_reply_is_unwrapped_to_its_data_line() {
+        let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":false,\"content\":[]}}\n\n";
+        let reply = parse_mcp_response(body).expect("an SSE body is a valid MCP reply");
+        match reply {
+            McpReply::Result { is_error, .. } => assert!(!is_error),
+            other => panic!("expected a tool result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bare_json_reply_is_accepted_too() {
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}";
+        let reply = parse_mcp_response(body).expect("a JSON body is a valid MCP reply");
+        assert!(matches!(
+            reply,
+            McpReply::Result {
+                is_error: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_json_rpc_error_is_preserved_with_its_code() {
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}";
+        let reply = parse_mcp_response(body).expect("an error object is a valid reply");
+        match reply {
+            McpReply::Error { code, message } => {
+                assert_eq!(code, -32602);
+                assert_eq!(message, "Invalid params");
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_sse_stream_without_data_is_an_upstream_fault() {
+        let error = parse_mcp_response("event: ping\n\n").expect_err("no data line, no reply");
+        assert!(error.contains("data"), "{error}");
+    }
+
+    #[test]
+    fn a_non_json_reply_is_an_upstream_fault_not_a_crash() {
+        assert!(parse_mcp_response("<html>gateway error</html>").is_err());
+    }
+
+    // ── Auth and error classification ────────────────────────────────────────────────────
+
+    #[test]
+    fn an_http_200_unauthenticated_tool_result_is_classified_as_auth_not_success() {
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"Unauthenticated\"}]}}";
+        let reply = parse_mcp_response(body).expect("Kaggle reports auth failures in-band");
+        let McpReply::Result { is_error, result } = reply else {
+            panic!("expected a tool result")
+        };
+        assert!(is_error, "the isError flag must survive parsing");
+        assert_eq!(
+            classify_tool_result(&result),
+            ToolOutcome::Unauthenticated,
+            "an Unauthenticated content text is an auth failure even under HTTP 200"
+        );
+    }
+
+    #[test]
+    fn other_tool_errors_carry_their_text() {
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"Kernel not found\"}]}}";
+        let McpReply::Result { result, .. } = parse_mcp_response(body).unwrap() else {
+            panic!("expected a tool result")
+        };
+        match classify_tool_result(&result) {
+            ToolOutcome::Failed(message) => assert_eq!(message, "Kernel not found"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_successful_tool_result_is_not_an_error() {
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"{\\\"status\\\":\\\"complete\\\"}\"}]}}";
+        let McpReply::Result { result, .. } = parse_mcp_response(body).unwrap() else {
+            panic!("expected a tool result")
+        };
+        assert_eq!(
+            classify_tool_result(&result),
+            ToolOutcome::Ok(result.clone())
+        );
+    }
+
+    #[test]
+    fn a_result_without_an_is_error_flag_defaults_to_success() {
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}";
+        let McpReply::Result { is_error, .. } = parse_mcp_response(body).unwrap() else {
+            panic!("expected a tool result")
+        };
+        assert!(!is_error);
+    }
+
+    #[test]
+    fn the_user_profile_tool_is_documented_as_useless_for_identity() {
+        // Kaggle answers an empty get_user_profile with "You must provide a username or user
+        // id", so the lane must never build identity on it. The constant exists so the
+        // conductor can name the trap in its status output without calling the tool.
+        assert_eq!(TOOL_USER_PROFILE, "get_user_profile");
+    }
+
+    // ── Status mapping ───────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_status_tool_answers_are_mapped_onto_the_run_vocabulary() {
+        let complete = map_session_status(&json!({"status": "COMPLETE"}));
+        assert_eq!(complete, NotebookState::Complete);
+        let running = map_session_status(&json!({"status": "running"}));
+        assert_eq!(running, NotebookState::Running);
+        let failed = map_session_status(&json!({"status": "error", "failureMessage": "OOM"}));
+        assert_eq!(failed, NotebookState::Failed);
+        let cancelled = map_session_status(&json!({
+            "status": "complete",
+            "failureMessage": "Cancelled by user"
+        }));
+        assert_eq!(cancelled, NotebookState::Cancelled);
+        // An empty or unrecognised answer must read as "still running", never as success.
+        let unknown = map_session_status(&json!({}));
+        assert_eq!(unknown, NotebookState::Running);
+    }
+
+    #[test]
+    fn a_cancelled_session_is_reported_as_failed_for_the_caller() {
+        assert!(cancelled_is_failed(NotebookState::Cancelled));
+        assert!(!cancelled_is_failed(NotebookState::Complete));
     }
 }

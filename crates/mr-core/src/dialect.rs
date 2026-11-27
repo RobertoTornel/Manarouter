@@ -529,7 +529,6 @@ impl Capability {
             Self::FineTuning => "fine-tuning",
             Self::Evals => "evals",
             Self::Search => "search",
-            Self::Ocr => "ocr",
         }
     }
 

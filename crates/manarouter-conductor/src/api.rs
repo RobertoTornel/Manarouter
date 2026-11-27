@@ -187,6 +187,7 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         .merge(activity_api::routes())
         .merge(gpu_api::routes())
         .merge(lane_kaggle::routes())
+        .merge(crate::colab_api::routes(crate::colab_api::ColabState::new()))
         // --- a client pointed at the wrong port gets told which one to use ---
         //
         // Registered before the `/api/{*rest}` catch-all, and before the panel's static fallback
@@ -2085,6 +2086,8 @@ async fn persist_oauth_account(
         proxy: None,
         placeholders: Default::default(),
         credit_usd: None,
+        billing_plan: None,
+        model_billing: Default::default(),
         extra: Default::default(),
     };
     provider.accounts.push(account.clone());
@@ -3730,9 +3733,15 @@ mod tests {
         assert_eq!(marked.code, "oauth_verification_required");
         assert_eq!(marked.status, StatusCode::BAD_GATEWAY);
         let detail = marked.details.first().expect("the URL detail must travel");
-        assert_eq!(detail["verification_url"], "https://accounts.google.com/signin/continue?verify=opus");
+        assert_eq!(
+            detail["verification_url"],
+            "https://accounts.google.com/signin/continue?verify=opus"
+        );
         assert_eq!(detail["code"], "oauth_verification_required");
-        assert!(detail["message"].as_str().expect("detail message").contains("retry the login"));
+        assert!(detail["message"]
+            .as_str()
+            .expect("detail message")
+            .contains("retry the login"));
         let plain = oauth_flow_error("device authorization expired; start again".to_owned());
         assert_eq!(plain.code, "oauth_error");
         assert!(plain.details.is_empty(), "no detail without the marker");

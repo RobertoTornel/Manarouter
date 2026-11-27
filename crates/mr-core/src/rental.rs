@@ -202,6 +202,97 @@ fn slugify(text: &str) -> String {
     out.trim_matches('-').to_owned()
 }
 
+/// The base URL a **multi-account** rental deployment records on its derived provider.
+///
+/// One provider with N enabled accounts cannot carry one concrete hostname: each account's app
+/// lives under its own workspace, so a single URL would point at one of them and serve the
+/// others' traffic from the wrong place. The provider therefore records the URL as a *template*
+/// naming two per-account placeholders — `workspace` (that account's workspace slug) and `app`
+/// (the app name the deployment runs under that account) — and each account of the provider
+/// carries the two values. The relay fills them at request time from the chosen account, exactly
+/// the mechanism a catalogue provider already uses for `{account_id}` (see
+/// [`crate::placeholders`]).
+///
+/// A **single-account** deployment never uses this: it records the concrete URL
+/// [`modal_base_url`] derives, so a one-account provider stays byte-identical to the form it has
+/// always had.
+pub const MULTI_ACCOUNT_RENTAL_URL_TEMPLATE: &str = "https://{workspace}--{app}-serve.modal.run";
+
+/// The two placeholder names [`MULTI_ACCOUNT_RENTAL_URL_TEMPLATE`] names, in template order.
+pub const RENTAL_URL_PLACEHOLDERS: [&str; 2] = ["workspace", "app"];
+
+/// The per-account values that fill [`MULTI_ACCOUNT_RENTAL_URL_TEMPLATE`] for one account: its
+/// workspace slug and the app name the deployment runs under that account.
+///
+/// Both halves are derived with the same rules [`modal_base_url`] uses, so the URL a filled
+/// template produces for this account is byte-identical to the concrete URL that account would
+/// derive on its own.
+///
+/// `None` when the account's workspace is empty: an account with no resolvable workspace cannot be
+/// given a URL, and inventing one would route its traffic to somebody else's workspace. The caller
+/// reports that account as unfilled rather than guessing.
+pub fn rental_account_placeholders(
+    workspace: &str,
+    shape: DeploymentShape<'_>,
+) -> Option<BTreeMap<String, String>> {
+    let workspace = slugify(workspace);
+    let app = modal_app_name(shape).replace('.', "-");
+    if workspace.is_empty() || app.is_empty() {
+        return None;
+    }
+    Some(BTreeMap::from([
+        ("workspace".to_owned(), workspace),
+        ("app".to_owned(), app),
+    ]))
+}
+
+/// The prefix a generated rental call name carries, `modal-gpu/`.
+///
+/// A rental deployment mints a generated alias from this name to its `{provider_id}/{repo}`
+/// address so the model is callable like any other. The config loader and the snapshot compiler
+/// both use this prefix to tell a *new* generated alias (kept, because it is how the deployment is
+/// called) from the retired bare-model convention (still scrubbed, because it is dead). A
+/// generated alias whose name does not start here is legacy and never enters routing.
+pub const RENTAL_ALIAS_PREFIX: &str = "modal-gpu/";
+
+/// The generated call name a rental deployment mints as a `generated` alias for itself:
+/// `modal-gpu/{gpu}/{mode}/{org}/{model}/{quant}`.
+///
+/// Every segment is derived from the deployment's own record, so the same deployment always mints
+/// the same name, and two deployments that differ in any one segment mint different names. The
+/// segments, in order:
+///
+/// * `gpu` — the catalog GPU id, slugified with the *same* [`slugify`] the provider id and the Modal
+///   app name use (`RTX-PRO-6000` becomes `rtx-pro-6000`), so the call name's card half agrees
+///   with the provider id it is minted beside;
+/// * `mode` — `streaming` for [`RentalMode::Streaming`] and `batching` for [`RentalMode::Batch`];
+/// * `org/model` — the deployment's repository split on its one `/`, the model name kept verbatim
+///   (case preserved) and the org lowercased — the model name is an identifier the relay resolves,
+///   so it is not slugified the way the GPU segment is;
+/// * `quant` — the recorded `weight_quant` id, lowercased (`fp8`, `gguf`, `awq`, …, `none`).
+///
+/// The repository is validated to carry at most one `/` before this is reached, so the split is
+/// unambiguous; a repo with no `/` (the operator pasted a bare name) puts the whole string in the
+/// model half and leaves the org half empty rather than guessing one.
+pub fn rental_call_name(deployment: &RentalDeployment) -> String {
+    let (org, model) = match deployment.repo.split_once('/') {
+        Some((org, model)) => (org.to_ascii_lowercase(), model.to_string()),
+        None => (String::new(), deployment.repo.clone()),
+    };
+    let mode = match deployment.mode {
+        RentalMode::Streaming => "streaming",
+        RentalMode::Batch => "batching",
+    };
+    format!(
+        "{RENTAL_ALIAS_PREFIX}{}/{}/{}/{}/{}",
+        slugify(&deployment.gpu),
+        mode,
+        org,
+        model,
+        deployment.weight_quant.to_ascii_lowercase()
+    )
+}
+
 /// Which platform a rental account bills against.
 ///
 /// The known platforms are variants rather than plain strings so the panel can offer them, but the
@@ -737,6 +828,15 @@ pub struct RentalDeployment {
     /// deployments that need different tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hf_token: Option<String>,
+    /// The name of the **Modal** secret that carries the Hugging Face token into the container,
+    /// when the operator's workspace already has one under a name this build does not assume.
+    ///
+    /// The generated app mounts a Modal secret *by name* and never carries the token, so the name
+    /// is the only coupling to the credential. An absent value keeps the default the bundle has
+    /// always used; a recorded name lets a deployment reuse an existing secret instead of asking
+    /// the operator to create a second one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_secret_name: Option<String>,
     /// HuggingFace repo id, for example `orcarouter/Qwen3.8-27B-Uncensored-FP8`.
     pub repo: String,
     /// Commit, tag or branch. `None` means the repo's default revision.
@@ -861,6 +961,7 @@ impl RentalDeployment {
             account: account.into(),
             accounts: None,
             hf_token: None,
+            hf_secret_name: None,
             repo: repo.into(),
             revision: None,
             gpu: gpu.into(),
@@ -1664,6 +1765,91 @@ mod tests {
         assert_eq!(modal_base_url("   ", shape("a", "org/repo", "L40S")), None);
         assert_eq!(modal_base_url("mana", shape("", "org/repo", "L40S")), None);
         assert_eq!(modal_base_url("mana", shape("a", "", "L40S")), None);
+    }
+
+    #[test]
+    fn a_multi_account_deployment_records_a_url_template_with_per_account_values() {
+        // One provider, several workspaces: a single concrete URL names one of them, so the
+        // provider records the template and each account supplies its two values. The filled
+        // template must come out byte-identical to what `modal_base_url` would derive for that
+        // account on its own, or the relay would route to a URL the deploy never produced.
+        let ytm_shape = shape("ytm", "Qwen/Qwen3-8B", "RTX-PRO-6000");
+        let values = rental_account_placeholders("ytm", ytm_shape).expect("a recorded workspace");
+        assert_eq!(
+            crate::placeholders::substitute(MULTI_ACCOUNT_RENTAL_URL_TEMPLATE, &values)
+                .expect("both names are supplied"),
+            modal_base_url("ytm", ytm_shape).expect("the concrete form agrees")
+        );
+        // A different account of the same deployment fills the same template with its own
+        // values, and the two URLs differ only where they must: the workspace and the account
+        // slug the app name carries.
+        // The app name is derived from the shape's account, so the second account gets its own
+        // shape (account outlook), not the first account's; the two differ exactly where they must.
+        let outlook_shape = shape("outlook", "Qwen/Qwen3-8B", "RTX-PRO-6000");
+        let outlook_values =
+            rental_account_placeholders("outlook", outlook_shape).expect("a recorded workspace");
+        assert_ne!(values["workspace"], outlook_values["workspace"]);
+        assert_ne!(values["app"], outlook_values["app"]);
+        assert!(values.contains_key("workspace") && values.contains_key("app"));
+        assert_eq!(
+            crate::placeholders::names(MULTI_ACCOUNT_RENTAL_URL_TEMPLATE),
+            RENTAL_URL_PLACEHOLDERS.to_vec()
+        );
+    }
+
+    #[test]
+    fn an_account_with_no_resolvable_workspace_gets_no_placeholder_values() {
+        // The account without a recorded workspace, and none that could be derived, cannot be given
+        // a URL: an invented one would route its traffic to somebody else's workspace. The values
+        // are `None`, and the caller reports that account rather than guessing.
+        assert_eq!(
+            rental_account_placeholders("", shape("a", "org/repo", "L40S")),
+            None
+        );
+        assert_eq!(
+            rental_account_placeholders("   ", shape("a", "org/repo", "L40S")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_deployment_mints_its_generated_call_name_from_its_own_record() {
+        // The operator's live record: the name must come out exactly as the convention states,
+        // segment for segment — a GPU slug, the mode, the repository halves, the quant.
+        let mut d = RentalDeployment::new(
+            "ytm",
+            "orcarouter/Qwen3.8-27B-Uncensored-FP8",
+            "RTX-PRO-6000",
+        );
+        d.weight_quant = "fp8".to_string();
+        assert_eq!(
+            rental_call_name(&d),
+            "modal-gpu/rtx-pro-6000/streaming/orcarouter/Qwen3.8-27B-Uncensored-FP8/fp8"
+        );
+
+        // A different segment is a different name: the mode word moves the second slot.
+        let mut batch = d.clone();
+        batch.mode = RentalMode::Batch;
+        batch.batch = Some(BatchShape::full(4));
+        assert_eq!(
+            rental_call_name(&batch),
+            "modal-gpu/rtx-pro-6000/batching/orcarouter/Qwen3.8-27B-Uncensored-FP8/fp8"
+        );
+        // The quant half moves with the quant, not the card.
+        let mut requantised = d.clone();
+        requantised.weight_quant = "gguf".to_string();
+        assert!(
+            rental_call_name(&requantised).ends_with("/orcarouter/Qwen3.8-27B-Uncensored-FP8/gguf"),
+            "the quant half moves: {}",
+            rental_call_name(&requantised)
+        );
+        // The model half keeps its case; only the org half is lowercased.
+        let mut upper = d.clone();
+        upper.repo = "SomeOrg/Model.Name".to_string();
+        assert_eq!(
+            rental_call_name(&upper),
+            "modal-gpu/rtx-pro-6000/streaming/someorg/Model.Name/fp8"
+        );
     }
 
     #[test]

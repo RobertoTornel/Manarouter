@@ -561,6 +561,17 @@ pub struct AccountPlan {
     /// positive is dropped too: there is no interval to count over, and enforcement cannot be
     /// derived from it.
     pub quota: Vec<crate::model::QuotaWindow>,
+    /// What the operator has declared this account costs, when they declared it.
+    ///
+    /// A `None` here is unlabelled, and the relay reads unlabelled as free: an account in a
+    /// configuration that predates billing labels must never be pushed to the back of the pick
+    /// order on the strength of a guess. See [`crate::model::BillingPlan`].
+    pub billing_plan: Option<crate::model::BillingPlan>,
+    /// Per-model cost labels, read before [`AccountPlan::billing_plan`].
+    ///
+    /// Compiled verbatim from [`crate::model::Account::model_billing`]; the match semantics live
+    /// with the relay's picker, which reads the same pattern shapes the allow lists accept.
+    pub model_billing: std::collections::BTreeMap<String, crate::model::BillingPlan>,
 }
 
 /// A compiled client key: everything the relay needs to authenticate a request and charge it to
@@ -1792,6 +1803,8 @@ fn account_plan(
             .filter(|window| window.seconds > 0 && window.constrains())
             .cloned()
             .collect(),
+        billing_plan: account.billing_plan,
+        model_billing: account.model_billing.clone(),
     }
 }
 
@@ -2478,11 +2491,16 @@ fn compile_aliases(config: &Config) -> Result<Vec<AliasPlan>> {
     let mut seen: HashSet<String> = HashSet::new();
     for alias in &config.aliases {
         if alias.generated {
-            // These aliases were created by a now-retired naming convention. The config loader
-            // removes them with a backup, but filtering here also protects callers that compile an
-            // in-memory Config directly (tests, embedders and future control-plane code) from
-            // quietly reintroducing the old bare-model route.
-            continue;
+            // A generated alias is one the router minted itself. The *legacy* kind — a bare model
+            // name — is the retired convention: the config loader scrubs it with a backup, and
+            // filtering here protects callers that compile an in-memory Config directly (tests,
+            // embedders and future control-plane code) from quietly reintroducing the old
+            // bare-model route. The *rental* kind — `modal-gpu/…`, the call name a deployment
+            // mints beside its provider — is live routing state and is kept, exactly like a
+            // manual alias.
+            if !alias.from.starts_with(crate::rental::RENTAL_ALIAS_PREFIX) {
+                continue;
+            }
         }
         let from = alias.from.trim();
         let to = alias.to.trim();
@@ -2603,6 +2621,24 @@ fn encode_account(encoder: &mut Encoder, account: &AccountPlan) {
     for window in &account.quota {
         encode_quota_window(encoder, window);
     }
+    // What the operator declared this account costs: one byte for the account-wide plan — 0 free,
+    // 1 paid, 2 unlabelled, keeping 2 as the wide value because "no plan recorded" is the state
+    // every snapshot written before billing labels existed decodes to — and then the per-model
+    // labels as pattern/tag pairs. A tag per model rather than one folded string, so a decoder
+    // that grows a third plan one day has a byte free to spend on it.
+    encoder.put_u8(match account.billing_plan {
+        None => 2,
+        Some(crate::model::BillingPlan::Free) => 0,
+        Some(crate::model::BillingPlan::Paid) => 1,
+    });
+    encoder.put_u32(u32::try_from(account.model_billing.len()).unwrap_or(u32::MAX));
+    for (pattern, plan) in &account.model_billing {
+        encoder.put_str(pattern);
+        encoder.put_u8(match plan {
+            crate::model::BillingPlan::Free => 0,
+            crate::model::BillingPlan::Paid => 1,
+        });
+    }
 }
 
 /// Encode one declared quota window.
@@ -2621,6 +2657,11 @@ fn encode_quota_window(encoder: &mut Encoder, window: &crate::model::QuotaWindow
     encoder.put_u64(window.limit_output_tokens);
     encoder.put_u64(window.limit_usd_cents);
     encoder.put_bool(window.reset_only);
+    // The spend pool the window constrains, as a string-table id — 0 when the window is not
+    // pooled, which is the state every window written before pools existed carries. The pool
+    // arithmetic runs on the decoded snapshot, so the attribution must survive the frame.
+    let pool_id = encoder.opt_str_id(window.pool.as_ref().map(|pool| pool.as_str()));
+    encoder.put_u32(pool_id);
 }
 
 /// Encode an auth kind.
@@ -3413,6 +3454,34 @@ fn decode_account(reader: &mut Reader, strings: &[String]) -> Result<AccountPlan
             }
             quota
         },
+        billing_plan: match reader.u8()? {
+            0 => Some(crate::model::BillingPlan::Free),
+            1 => Some(crate::model::BillingPlan::Paid),
+            2 => None,
+            other => {
+                return Err(Error::Snapshot(format!(
+                    "snapshot account billing plan tag {other} is not one this binary knows"
+                )))
+            }
+        },
+        model_billing: {
+            let count = reader.u32()? as usize;
+            let mut model_billing = std::collections::BTreeMap::new();
+            for _ in 0..count {
+                let pattern = reader.string(strings)?;
+                let plan = match reader.u8()? {
+                    0 => crate::model::BillingPlan::Free,
+                    1 => crate::model::BillingPlan::Paid,
+                    other => {
+                        return Err(Error::Snapshot(format!(
+                            "snapshot model billing plan tag {other} is not one this binary knows"
+                        )))
+                    }
+                };
+                model_billing.insert(pattern, plan);
+            }
+            model_billing
+        },
     })
 }
 
@@ -3431,6 +3500,14 @@ fn decode_quota_window(
         limit_output_tokens: reader.u64()?,
         limit_usd_cents: reader.u64()?,
         reset_only: reader.bool()?,
+        pool: match reader.opt_string(strings)? {
+            None => None,
+            Some(tag) => Some(crate::account_quota::SpendPool::parse(&tag).ok_or_else(|| {
+                Error::Snapshot(format!(
+                    "snapshot quota window pool {tag} is not one this binary knows"
+                ))
+            })?),
+        },
     })
 }
 
@@ -4093,7 +4170,23 @@ mod tests {
         let mut first = account("a", "a", 0);
         let mut second = account("b", "b", 1);
         // An account's own windows replace the provider's; an account with none inherits them.
-        second.quota = vec![crate::model::QuotaWindow::requests_per(60, 5)];
+        // One of them carries a spend pool: the attribution must survive the frame, because
+        // the pool arithmetic runs on the decoded snapshot the relay holds.
+        second.quota = vec![
+            crate::model::QuotaWindow {
+                pool: Some(crate::account_quota::SpendPool::Claude),
+                ..crate::model::QuotaWindow::requests_per(60, 5)
+            },
+            crate::model::QuotaWindow {
+                pool: Some(crate::account_quota::SpendPool::Gemini),
+                ..crate::model::QuotaWindow::requests_per(60, 20)
+            },
+            crate::model::QuotaWindow {
+                pool: Some(crate::account_quota::SpendPool::Other),
+                kind: crate::dialect::WindowKind::Fixed,
+                ..crate::model::QuotaWindow::requests_per(3600, 50)
+            },
+        ];
         // A window that constrains nothing, and one with no positive length, never reach the
         // data plane: enforcement cannot be derived from either.
         second.quota.push(crate::model::QuotaWindow {
@@ -4112,8 +4205,22 @@ mod tests {
         let accounts = &snapshot.providers()[0].accounts;
         assert_eq!(accounts[0].quota.len(), 1);
         assert_eq!(accounts[0].quota[0].limit_requests, 100);
-        assert_eq!(accounts[1].quota.len(), 1);
+        assert_eq!(accounts[1].quota.len(), 3);
         assert_eq!(accounts[1].quota[0].seconds, 60);
+        assert_eq!(
+            accounts[1].quota[0].pool,
+            Some(crate::account_quota::SpendPool::Claude),
+        );
+        assert_eq!(
+            accounts[1].quota[1].pool,
+            Some(crate::account_quota::SpendPool::Gemini),
+            "the gemini family carries its own pool through the frame"
+        );
+        assert_eq!(
+            accounts[1].quota[2].pool,
+            Some(crate::account_quota::SpendPool::Other),
+            "three windows on one account draw on three different pools"
+        );
 
         let bytes = snapshot.encode().unwrap();
         let decoded = RoutingSnapshot::decode(&bytes).unwrap();
@@ -4128,6 +4235,50 @@ mod tests {
         assert!(accounts[0].quota.len() == 1);
     }
 
+    #[test]
+    fn billing_labels_compile_and_survive_the_encode_decode_round_trip() {
+        let mut config = Config::default();
+        let mut provider = provider("openrouter");
+        let mut free = account("free", "free", 0);
+        free.billing_plan = Some(crate::model::BillingPlan::Free);
+        let mut paid = account("paid", "paid", 1);
+        paid.billing_plan = Some(crate::model::BillingPlan::Paid);
+        // A per-model carve-out: the paid account is free for the Lite family.
+        paid.model_billing
+            .insert("lite-*".into(), crate::model::BillingPlan::Free);
+        // And an account with nothing declared must compile to an unlabelled plan, not to a
+        // guess.
+        provider.accounts = vec![free, paid, account("quiet", "quiet", 2)];
+        provider.models = vec![model("m"), model("lite-1")];
+        config.providers = vec![provider];
+
+        let snapshot = RoutingSnapshot::compile(&config).unwrap();
+        let accounts = &snapshot.providers()[0].accounts;
+        assert_eq!(
+            accounts[0].billing_plan,
+            Some(crate::model::BillingPlan::Free)
+        );
+        assert_eq!(
+            accounts[1].billing_plan,
+            Some(crate::model::BillingPlan::Paid)
+        );
+        assert_eq!(
+            accounts[1].model_billing.get("lite-*"),
+            Some(&crate::model::BillingPlan::Free)
+        );
+        assert_eq!(
+            accounts[2].billing_plan, None,
+            "unlabelled stays unlabelled"
+        );
+        assert!(accounts[2].model_billing.is_empty());
+
+        let bytes = snapshot.encode().unwrap();
+        let decoded = RoutingSnapshot::decode(&bytes).unwrap();
+        assert_eq!(
+            decoded, snapshot,
+            "the binary frame must carry the labels losslessly"
+        );
+    }
     #[test]
     fn model_context_is_preserved_when_no_provider_override_exists() {
         let mut config = Config::default();
@@ -4205,7 +4356,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn a_copilot_provider_with_an_oauth_account_compiles() {
         // Adding a Copilot account must not be able to kill the router: the snapshot the
         // conductor compiles and the relay installs has to accept the copilot dialect with an
@@ -4244,6 +4394,7 @@ mod tests {
         assert!(plan.accounts[0].oauth_ref.is_some());
         assert_eq!(plan.dialect, Dialect::Copilot);
     }
+    #[test]
     fn every_capability_tag_round_trips() {
         // The encoder writes `*capability as u8`; `capability_from_tag` is the only decoder. A
         // capability appended without a tag arm would encode fine and then fail to load, which is

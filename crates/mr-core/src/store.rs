@@ -92,6 +92,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_V5,
     MIGRATION_V6,
     MIGRATION_V7,
+    MIGRATION_V8,
 ];
 
 /// Schema v1: four tables, their indexes, and the revision/tombstone columns every row carries
@@ -318,6 +319,20 @@ CREATE INDEX IF NOT EXISTS account_spend_by_account_time ON account_spend(accoun
 /// unknown spend, and a stored zero would under-report a money window.
 const MIGRATION_V7: &str = r#"
 ALTER TABLE account_spend ADD COLUMN cost_cents INTEGER;
+"#;
+
+/// Schema v8 adds the model a spend row was dialled with to `account_spend`.
+///
+/// The column is nullable for the reason every added column here is nullable — `ALTER TABLE
+/// ADD COLUMN` is not idempotent, and a pre-v8 row has no model to invent — and `NULL` reads as
+/// "unknown model", not "no model": in the pool arithmetic that credits the event to *every* pool
+/// rather than to none, because under-attribution is the direction that spends an operator's real
+/// allowance. The one consumer today is the Antigravity spend pools (`SpendPool`), which cannot
+/// be measured from the provider's own aggregate report and need to know which model each dial
+/// served; a row recorded before this migration simply under-parks those pools until it ages out
+/// of the longest window.
+const MIGRATION_V8: &str = r#"
+ALTER TABLE account_spend ADD COLUMN model TEXT;
 "#;
 
 /// Compile-time guarantee that every migration has a schema version and vice versa.
@@ -984,6 +999,12 @@ pub struct AccountSpendRecord {
     pub completion_tokens: Option<u64>,
     /// Upstream-reported spend in US cents, if it reported any.
     pub cost_cents: Option<u64>,
+    /// The model the request was dialled with, when the caller knew it.
+    ///
+    /// `None` is "unknown", never "no model": the pool arithmetic credits an unknown-model row
+    /// to every pool, so a generic window is unaffected and a pooled one may park early rather
+    /// than under-count.
+    pub model: Option<String>,
     /// When the request was dialled, in milliseconds since the epoch.
     pub occurred_at: Millis,
     /// When the row was written, in milliseconds since the epoch.
@@ -1000,6 +1021,7 @@ impl AccountSpendRecord {
             prompt_tokens: None,
             completion_tokens: None,
             cost_cents: None,
+            model: None,
             occurred_at,
             created_at: Millis::now(),
         }
@@ -1017,6 +1039,15 @@ impl AccountSpendRecord {
         self.cost_cents = cost_cents;
         self
     }
+
+    /// Attribute the dial to the model it was about.
+    ///
+    /// The pooled windows read this off the ledger row, so a writer that knows the model must
+    /// say so: an unattributed row is charged to every pool.
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model = model;
+        self
+    }
 }
 
 impl Store {
@@ -1030,7 +1061,8 @@ impl Store {
         let guard = self.guard()?;
         guard.execute(
             "INSERT INTO account_spend (id, provider_id, account_id, prompt_tokens, \
-             completion_tokens, cost_cents, occurred_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             completion_tokens, cost_cents, model, occurred_at, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
              ON CONFLICT(id) DO NOTHING",
             params![
                 record.id,
@@ -1045,6 +1077,7 @@ impl Store {
                 record
                     .cost_cents
                     .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                record.model,
                 record.occurred_at.as_millis(),
                 record.created_at.as_millis(),
             ],
@@ -1093,19 +1126,21 @@ impl Store {
     ) -> Result<Vec<crate::account_quota::SpendEvent>> {
         let guard = self.guard()?;
         let mut stmt = guard.prepare(
-            "SELECT prompt_tokens, completion_tokens, cost_cents, occurred_at FROM account_spend \
+            "SELECT prompt_tokens, completion_tokens, cost_cents, model, occurred_at FROM account_spend \
              WHERE account_id = ?1 AND occurred_at >= ?2 ORDER BY occurred_at ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![account_id, since_ms], |row| {
             let prompt: Option<i64> = row.get(0)?;
             let completion: Option<i64> = row.get(1)?;
             let cost: Option<i64> = row.get(2)?;
-            let occurred_at: i64 = row.get(3)?;
+            let model: Option<String> = row.get(3)?;
+            let occurred_at: i64 = row.get(4)?;
             Ok(crate::account_quota::SpendEvent {
                 at_ms: u64::try_from(occurred_at).unwrap_or(0),
                 input_tokens: prompt.and_then(|v| u64::try_from(v).ok()),
                 output_tokens: completion.and_then(|v| u64::try_from(v).ok()),
                 cost_cents: cost.and_then(|v| u64::try_from(v).ok()),
+                model,
             })
         })?;
         let mut out = Vec::new();
@@ -1126,7 +1161,7 @@ impl Store {
     ) -> Result<std::collections::BTreeMap<AccountId, Vec<crate::account_quota::SpendEvent>>> {
         let guard = self.guard()?;
         let mut stmt = guard.prepare(
-            "SELECT account_id, prompt_tokens, completion_tokens, cost_cents, occurred_at FROM account_spend \
+            "SELECT account_id, prompt_tokens, completion_tokens, cost_cents, model, occurred_at FROM account_spend \
              WHERE provider_id = ?1 AND occurred_at >= ?2 ORDER BY account_id ASC, occurred_at ASC",
         )?;
         let rows = stmt.query_map(params![provider_id, since_ms], |row| {
@@ -1134,7 +1169,8 @@ impl Store {
             let prompt: Option<i64> = row.get(1)?;
             let completion: Option<i64> = row.get(2)?;
             let cost: Option<i64> = row.get(3)?;
-            let occurred_at: i64 = row.get(4)?;
+            let model: Option<String> = row.get(4)?;
+            let occurred_at: i64 = row.get(5)?;
             Ok((
                 AccountId::from_raw(account),
                 crate::account_quota::SpendEvent {
@@ -1142,6 +1178,7 @@ impl Store {
                     input_tokens: prompt.and_then(|v| u64::try_from(v).ok()),
                     output_tokens: completion.and_then(|v| u64::try_from(v).ok()),
                     cost_cents: cost.and_then(|v| u64::try_from(v).ok()),
+                    model,
                 },
             ))
         })?;
@@ -2965,6 +3002,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             // `ALTER TABLE ADD COLUMN` has no idempotent spelling in SQLite. When the
             // migration has already run but the version bump did not survive, changing a
             // no-op into an error would brick an otherwise healthy database.
+        } else if (current as usize) + offset == 7
+            && table_has_column(&tx, "account_spend", "model")?
+        {
+            // Same reason as the v7 arm: a v8 column that already exists (a crash between the
+            // ALTER and the version bump) is a completed migration, not a failure.
         } else {
             tx.execute_batch(migration)?;
         }
@@ -3403,6 +3445,72 @@ mod tests {
             .account_spend_by_provider_since("nope", 0)
             .expect("query")
             .is_empty());
+    }
+
+    #[test]
+    fn the_spend_ledger_remembers_which_model_each_dial_served() {
+        // The pooled windows are enforced from this ledger because the provider's own report
+        // cannot say which pool a row describes. The model column is the whole attribution:
+        // a row that lost it would count against every pool, so it must round-trip exactly.
+        let store = Store::open_in_memory().expect("open");
+        let named = AccountSpendRecord::new("antigravity", account("a"), t(1_000))
+            .with_model(Some("claude-sonnet-5.5-low".to_owned()));
+        let unnamed = AccountSpendRecord::new("antigravity", account("a"), t(2_000));
+        store.record_account_spend(&named).expect("record named");
+        store
+            .record_account_spend(&unnamed)
+            .expect("record unnamed");
+
+        let events = store.account_spend_since("acct-a", 0).expect("query");
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].model.as_deref(),
+            Some("claude-sonnet-5.5-low"),
+            "the model survives the write and the read"
+        );
+        assert_eq!(
+            events[1].model, None,
+            "an unattributed row stays unattributed"
+        );
+
+        let by_provider = store
+            .account_spend_by_provider_since("antigravity", 0)
+            .expect("query by provider");
+        assert_eq!(
+            by_provider[&account("a")][0].model.as_deref(),
+            Some("claude-sonnet-5.5-low"),
+            "the provider-wide read carries the same attribution"
+        );
+    }
+
+    #[test]
+    fn the_v8_migration_adds_the_model_column_without_losing_rows() {
+        // The column the pool enforcement reads must exist after a plain open of a fresh
+        // database, and a reopen must not fail on the arm that adds it.
+        // `user_version` the file carries; in-memory is fresh every time, so a file-backed
+        // round trip is what pins the idempotency arm.
+        let dir = tempdir().expect("tempdir");
+        let file = dir.path().join("state.sqlite");
+        let store = Store::open(&file).expect("open file store");
+        let record = AccountSpendRecord::new("antigravity", account("a"), t(500))
+            .with_model(Some("claude-opus-5-5".to_owned()));
+        store
+            .record_account_spend(&record)
+            .expect("record into file store");
+        let events = store.account_spend_since("acct-a", 0).expect("query");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].model.as_deref(), Some("claude-opus-5-5"));
+        drop(store);
+        let again = Store::open(&file).expect("reopen file store");
+        let events = again
+            .account_spend_since("acct-a", 0)
+            .expect("query after reopen");
+        assert_eq!(
+            events[0].model.as_deref(),
+            Some("claude-opus-5-5"),
+            "reopening the file re-runs the migration arms idempotently and keeps the column"
+        );
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

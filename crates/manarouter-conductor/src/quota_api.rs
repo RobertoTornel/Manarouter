@@ -305,7 +305,14 @@ async fn get_quota(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             if entry.is_none() && !reports_quota(provider, account, &config.quota_probe) {
                 continue;
             }
-            rows.push(account_row(provider, account, entry, None));
+            let declared = provider.effective_windows(account);
+            rows.push(account_row(
+                provider,
+                account,
+                entry,
+                None,
+                pool_rows_for(&state, account, declared),
+            ));
         }
     }
     Ok(Json(json!({"accounts": rows})))
@@ -444,9 +451,11 @@ pub async fn refresh_account(state: &AppState, provider: &Provider, account: &Ac
         .provider_quota_state(provider.id.as_str())
         .ok()
         .and_then(|rows| rows.into_iter().find(|row| row.account_id == account.id));
+    let declared = provider.effective_windows(account);
+    let pool_rows = pool_rows_for(state, account, declared);
     match result {
-        Ok(entry) => account_row(provider, account, Some(&entry), None),
-        Err(message) => account_row(provider, account, cached.as_ref(), Some(message)),
+        Ok(entry) => account_row(provider, account, Some(&entry), None, pool_rows),
+        Err(message) => account_row(provider, account, cached.as_ref(), Some(message), pool_rows),
     }
 }
 
@@ -546,11 +555,43 @@ async fn fetch_and_store(
         .source
         .clone()
         .unwrap_or_else(|| "provider".to_owned());
-    // The headline quota is stored beside the windows only when it is a reported USD balance.
-    // The relay reads this object for the fine-tuning credit floor; a percentage window, an
-    // unlimited plan and an unlabelled count are all "not a dollar balance" and are left out
-    // rather than guessed at. Windows carry their own `unit`, so an old row still deserialises.
+    let payload = quota_payload_json(windows, &quota);
+    let payload = serde_json::to_string(&payload)
+        .map_err(|e| format!("could not encode quota snapshot: {e}"))?;
+    let row = ProviderQuotaState::new(provider.id.as_str(), account.id.clone(), source, payload);
+    state
+        .store
+        .put_provider_quota_state(&row)
+        .map_err(|e| format!("could not cache quota: {e}"))?;
+    Ok(row)
+}
+
+/// The JSON a quota refresh caches, assembled away from the network so it can be tested directly.
+///
+/// Three things live in this payload and they answer three different questions, which is why they
+/// are written side by side rather than folded into one shape:
+///
+/// * `windows` — the measured allowances, per family and per model;
+/// * `available_models` — what the account's own catalog said it can serve, which is an
+///   **availability** statement and not a measurement. It is kept whole and raw because the window
+///   readers drop any model with no `quotaInfo`, so a set derived from the windows would omit
+///   precisely the models this key exists to report;
+/// * `credit` — a reported USD balance, for the relay's fine-tuning floor.
+///
+/// Two absences are deliberate. An empty `available_models` is **omitted rather than written as**
+/// `[]`, because the relay reads an empty list as "this provider published no catalog" and a written
+/// `[]` would make a provider that never had a catalog look like one that can serve nothing. And
+/// `credit` is written only for a *reported* USD balance: a percentage window, an unlimited plan and
+/// an unlabelled count are all "not a dollar balance", and guessing one would put a number the
+/// provider never stated in front of the relay's floor.
+fn quota_payload_json(
+    windows: Vec<mr_core::quota::types::QuotaWindow>,
+    quota: &UsageQuota,
+) -> serde_json::Value {
     let mut payload = json!({"windows": windows, "details": quota.details});
+    if !quota.available_models.is_empty() {
+        payload["available_models"] = json!(quota.available_models);
+    }
     if quota.unit.as_deref() == Some("USD") && quota.fraction_reported && !quota.unlimited {
         payload["credit"] = json!({
             "remaining": quota.remaining,
@@ -561,14 +602,7 @@ async fn fetch_and_store(
             "fraction_reported": true,
         });
     }
-    let payload = serde_json::to_string(&payload)
-        .map_err(|e| format!("could not encode quota snapshot: {e}"))?;
-    let row = ProviderQuotaState::new(provider.id.as_str(), account.id.clone(), source, payload);
-    state
-        .store
-        .put_provider_quota_state(&row)
-        .map_err(|e| format!("could not cache quota: {e}"))?;
-    Ok(row)
+    payload
 }
 
 fn quota_windows(
@@ -582,8 +616,13 @@ fn quota_windows(
         &provider.quota
     };
     if !declared.is_empty() {
-        return declared
+        // A pooled window is measured from the local ledger (see pool_rows_for), never from the
+        // upstream aggregate: the upstream reports one blended number and cannot attribute it to a
+        // pool, so stamping an aggregate reading onto a pooled declaration would fabricate a
+        // "measured pool" that is really the whole account's quota.
+        let generic: Vec<mr_core::quota::types::QuotaWindow> = declared
             .iter()
+            .filter(|window| window.pool.is_none())
             .map(|window| {
                 let mut normalized = mr_core::quota::types::QuotaWindow::from_quota(
                     mr_core::quota::types::WindowFamily::from_seconds(window.seconds.max(0) as u64),
@@ -593,6 +632,15 @@ fn quota_windows(
                 normalized
             })
             .collect();
+        if !generic.is_empty() {
+            return generic;
+        }
+        // Every declared window is pooled. The upstream's own binding window stays as the one
+        // measured row; the pool split comes from the ledger next to it.
+        return vec![mr_core::quota::types::QuotaWindow::from_quota(
+            observed_family(quota),
+            quota,
+        )];
     }
     // Nothing is declared, so the only fact left is the one the upstream just reported: *when* the
     // window resets. Classify from that rather than assuming a session window. Command Code reports
@@ -659,11 +707,103 @@ fn declared_window_json(window: &mr_core::QuotaWindow) -> Value {
     row
 }
 
+/// The spend-pool rows for one account, measured exactly the way the relay enforces them.
+///
+/// The pools live in the declared windows (a window carries a pool name); the consumption comes
+/// from the local account_spend ledger, because the upstream report cannot attribute its one
+/// aggregate figure to a pool. An account with no pooled window returns no rows and the
+/// generic display is untouched.
+fn pool_rows_for(
+    state: &AppState,
+    account: &Account,
+    declared: &[mr_core::QuotaWindow],
+) -> Vec<Value> {
+    if declared.iter().all(|window| window.pool.is_none()) {
+        return Vec::new();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let events = state
+        .store
+        .account_spend_since(account.id.as_str(), 0)
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    for pool in mr_core::account_quota::SpendPool::ALL {
+        for window in mr_core::account_quota::measure_pools(pool, declared, &events, now) {
+            rows.push(pool_window_json(pool, &window));
+        }
+    }
+    rows
+}
+
+/// One pool measured window in the row shape the panel already renders. The pool name rides
+/// in display_name so the card reads "spend pool gemini" instead of a bare "window".
+fn pool_window_json(
+    pool: mr_core::account_quota::SpendPool,
+    spend: &mr_core::account_quota::WindowSpend,
+) -> Value {
+    let family = mr_core::quota::types::WindowFamily::from_seconds(spend.seconds.max(0) as u64);
+    let (total, unit) = if spend.limit_usd_cents > 0 {
+        (json!(spend.limit_usd_cents), Some("USD"))
+    } else if spend.limit_requests > 0 {
+        (json!(spend.limit_requests), None)
+    } else if spend.limit_tokens > 0 {
+        (json!(spend.limit_tokens), None)
+    } else if spend.limit_input_tokens > 0 {
+        (json!(spend.limit_input_tokens), None)
+    } else if spend.limit_output_tokens > 0 {
+        (json!(spend.limit_output_tokens), None)
+    } else {
+        (Value::Null, None)
+    };
+    let used = if spend.limit_usd_cents > 0 {
+        spend.cost_cents
+    } else if spend.limit_requests > 0 {
+        spend.requests
+    } else if spend.limit_tokens > 0 {
+        spend.tokens
+    } else if spend.limit_input_tokens > 0 {
+        spend.input_tokens
+    } else {
+        spend.output_tokens
+    };
+    let total_value = total.as_u64().unwrap_or(0);
+    let remaining = total_value.saturating_sub(used);
+    let percentage = if total_value > 0 {
+        (remaining as f64 / total_value as f64) * 100.0
+    } else {
+        0.0
+    };
+    let mut row = json!({
+        "family": family,
+        // Keep the declaration itself: five days currently shares the broad 1w family,
+        // but the pooled quota view must still show and order it as 5d.
+        "duration_seconds": spend.seconds,
+        "window_label": spend.name,
+        "display_name": format!("spend pool {}", pool.as_str()),
+        "total": total,
+        "used": used,
+        "remaining": remaining,
+        "remaining_percentage": percentage,
+        "fraction_reported": true,
+        "unlimited": false,
+        "pooled": pool.as_str(),
+        "details": [],
+    });
+    if let Some(unit) = unit {
+        row["unit"] = json!(unit);
+    }
+    row
+}
+
 fn account_row(
     provider: &Provider,
     account: &Account,
     cached: Option<&ProviderQuotaState>,
     error: Option<String>,
+    pool_rows: Vec<Value>,
 ) -> Value {
     let parsed: Value = cached
         .and_then(|entry| serde_json::from_str(&entry.payload).ok())
@@ -686,6 +826,9 @@ fn account_row(
             windows = declared.iter().map(declared_window_json).collect();
         }
     }
+    // Pooled windows (the Antigravity spend pools) are enforced locally from the spend ledger;
+    // the caller measured them the same way the relay does and hands the rows in.
+    windows.extend(pool_rows);
     let details = parsed.get("details").cloned().unwrap_or_else(|| json!([]));
     let windows = windows
         .into_iter()
@@ -708,6 +851,85 @@ fn account_row(
 
 #[cfg(test)]
 mod tests {
+
+    /// The catalog reaches the cache, and a provider without one writes no claim at all.
+    ///
+    /// This is the seam the relay reads: `UsageQuota::available_models` is captured in the fetcher,
+    /// and this test pins that it survives into the persisted payload under the key the relay looks
+    /// for. The two omissions are as load-bearing as the write — an absent catalog must leave the key
+    /// out entirely, because the relay treats absent and empty as the same "unknown" and a written
+    /// `[]` would be indistinguishable from a provider that can serve nothing.
+    #[test]
+    fn the_catalog_reaches_the_cached_payload_and_an_absent_one_writes_no_key() {
+        let windows = || Vec::new();
+
+        // A captured catalog is written verbatim, in the sorted form the capture produced.
+        let mut quota = UsageQuota::unlimited();
+        quota.available_models = vec![
+            "claude-opus-5-5-high".to_owned(),
+            "gemini-4-neon-high".to_owned(),
+        ];
+        let payload = quota_payload_json(windows(), &quota);
+        assert_eq!(
+            payload["available_models"],
+            json!(["claude-opus-5-5-high", "gemini-4-neon-high"]),
+            "the relay reads exactly this key"
+        );
+        // The windows and details the panel already consumed are untouched beside it.
+        assert_eq!(payload["windows"], json!([]));
+        assert!(payload.get("details").is_some());
+
+        // No catalog: the key is absent, never an empty array.
+        let payload = quota_payload_json(windows(), &UsageQuota::unlimited());
+        assert!(
+            payload.get("available_models").is_none(),
+            "an absent catalog must not be written as an empty claim: {payload}"
+        );
+    }
+
+    /// A dollar balance is cached; anything that is not one is left out rather than guessed at.
+    ///
+    /// The relay's fine-tuning floor trusts this object, so the cases that must *not* produce it are
+    /// the ones worth pinning: a percentage window, an unlimited plan, and an unlabelled count are
+    /// not dollars, and a fabricated `credit` would silently move the floor.
+    #[test]
+    fn only_a_reported_usd_balance_is_cached_as_credit() {
+        let mut usd = UsageQuota::from_usage(25.0, 100.0, &json!(null));
+        usd.unit = Some("USD".to_owned());
+        let payload = quota_payload_json(Vec::new(), &usd);
+        assert_eq!(payload["credit"]["remaining"], json!(75.0));
+        assert_eq!(payload["credit"]["total"], json!(100.0));
+        assert_eq!(payload["credit"]["unit"], json!("USD"));
+
+        // The same balance in a non-dollar unit is not a dollar balance.
+        let mut tokens = usd.clone();
+        tokens.unit = Some("tokens".to_owned());
+        assert!(quota_payload_json(Vec::new(), &tokens)
+            .get("credit")
+            .is_none());
+
+        // An unlabelled balance cannot be assumed to be USD either.
+        let mut bare = usd.clone();
+        bare.unit = None;
+        assert!(quota_payload_json(Vec::new(), &bare)
+            .get("credit")
+            .is_none());
+
+        // An unlimited plan has no balance to floor.
+        let mut unlimited = usd.clone();
+        unlimited.unlimited = true;
+        unlimited.fraction_reported = false;
+        assert!(quota_payload_json(Vec::new(), &unlimited)
+            .get("credit")
+            .is_none());
+
+        // A sentinel zero — the upstream never reported a fraction — is not a spent dollar balance.
+        let mut unreported = usd.clone();
+        unreported.fraction_reported = false;
+        assert!(quota_payload_json(Vec::new(), &unreported)
+            .get("credit")
+            .is_none());
+    }
     /// A reported row with a real window yields a rate; without one it yields nothing, because a
     /// rate needs both a count and the time the count took.
     #[test]
@@ -836,6 +1058,120 @@ mod tests {
             .with_tokens(tokens.0, tokens.1)
             .with_bytes(bytes.0, bytes.1);
         state.store.record_key_usage(&record).expect("record");
+    }
+
+    /// A pooled declared window surfaces as its own row, measured from the spend ledger, and an
+    /// account with no pooled window gets none — the generic display is untouched.
+    ///
+    /// The row also carries the declared duration and label: a five-day window shares the broad
+    /// `1w` family, but the panel must not need to infer `5d` from that family.
+    #[test]
+    fn pooled_declared_windows_surface_as_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = AppState::for_test(dir.path());
+        let mut account = Account::new("Music Youtube");
+        account.quota = vec![
+            mr_core::QuotaWindow {
+                name: Some("5h".into()),
+                kind: mr_core::WindowKind::Rolling,
+                seconds: 18_000,
+                limit_requests: 250,
+                pool: Some(mr_core::account_quota::SpendPool::Claude),
+                ..Default::default()
+            },
+            mr_core::QuotaWindow {
+                name: Some("5d".into()),
+                kind: mr_core::WindowKind::Rolling,
+                seconds: 432_000,
+                limit_requests: 100,
+                pool: Some(mr_core::account_quota::SpendPool::Claude),
+                ..Default::default()
+            },
+            mr_core::QuotaWindow {
+                name: Some("1w".into()),
+                kind: mr_core::WindowKind::Rolling,
+                seconds: 604_800,
+                limit_requests: 500,
+                pool: Some(mr_core::account_quota::SpendPool::Claude),
+                ..Default::default()
+            },
+            mr_core::QuotaWindow {
+                name: Some("5h gemini".into()),
+                kind: mr_core::WindowKind::Rolling,
+                seconds: 18_000,
+                limit_requests: 1_000,
+                pool: Some(mr_core::account_quota::SpendPool::Gemini),
+                ..Default::default()
+            },
+            mr_core::QuotaWindow {
+                name: Some("5h other".into()),
+                kind: mr_core::WindowKind::Rolling,
+                seconds: 18_000,
+                limit_requests: 2_500,
+                pool: Some(mr_core::account_quota::SpendPool::Other),
+                ..Default::default()
+            },
+        ];
+        let mut provider = Provider::new(
+            "antigravity",
+            mr_core::Dialect::Antigravity,
+            "https://example.invalid",
+        );
+        provider.accounts.push(account);
+        // Two model-less requests: every pool is charged them (the docs/08 rule), so the claude
+        // row shows 248 left, gemini 998, other 2498.
+        for _ in 0..2 {
+            state
+                .store
+                .record_account_spend(&mr_core::store::AccountSpendRecord::new(
+                    "antigravity",
+                    provider.accounts[0].id.clone(),
+                    mr_core::ids::Millis::now(),
+                ))
+                .expect("record spend");
+        }
+        let rows = pool_rows_for(
+            &state,
+            &provider.accounts[0],
+            provider.effective_windows(&provider.accounts[0]),
+        );
+        assert_eq!(rows.len(), 5, "five measured pool windows: {rows:?}");
+        let claude_5d = rows
+            .iter()
+            .find(|r| r["pooled"] == "claude" && r["window_label"] == "5d")
+            .expect("claude 5d row");
+        // The row must describe the declared window exactly, not the broad `1w` family it falls in.
+        assert_eq!(claude_5d["family"], "1w");
+        assert_eq!(claude_5d["duration_seconds"], 432_000);
+        assert_eq!(claude_5d["window_label"], "5d");
+
+        let claude_1w = rows
+            .iter()
+            .find(|r| r["pooled"] == "claude" && r["window_label"] == "1w")
+            .expect("claude 1w row");
+        assert_eq!(claude_1w["duration_seconds"], 604_800);
+        assert_eq!(claude_1w["window_label"], "1w");
+
+        let claude = rows
+            .iter()
+            .find(|r| r["pooled"] == "claude" && r["window_label"] == "5h")
+            .expect("claude row");
+        assert_eq!(claude["total"], 250);
+        assert_eq!(claude["used"], 2);
+        assert_eq!(claude["remaining"], 248);
+        let gemini = rows
+            .iter()
+            .find(|r| r["pooled"] == "gemini")
+            .expect("gemini row");
+        assert_eq!(gemini["total"], 1_000);
+        assert_eq!(gemini["used"], 2);
+        let other = rows
+            .iter()
+            .find(|r| r["pooled"] == "other")
+            .expect("other row");
+        // A recorded row whose model is unknown counts against EVERY pool (docs/08 rule), so the
+        // other-pool row shows the same two requests rather than none.
+        assert_eq!(other["used"], 2);
     }
 
     /// A row the provider said nothing about is served with the router's estimate, and the

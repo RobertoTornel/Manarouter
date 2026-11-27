@@ -279,7 +279,7 @@ fn is_adaptive_thinking_only(model: &str) -> bool {
 /// exists to prevent. A client-stated `output_config.effort` wins: an explicit ask is never
 /// overwritten. Returns the body unchanged when there is nothing to do, so the pass is cheap on
 /// the default path.
-pub fn steer_adaptive_effort<'a>(body: &[u8], model: &'a str, level: Option<&str>) -> Result<Bytes> {
+pub fn steer_adaptive_effort(body: &[u8], model: &str, level: Option<&str>) -> Result<Bytes> {
     let adaptive_only = is_adaptive_thinking_only(model);
     let effort = level.and_then(effort_name);
     let mut value: Value =
@@ -301,31 +301,31 @@ pub fn steer_adaptive_effort<'a>(body: &[u8], model: &'a str, level: Option<&str
         .and_then(Value::as_str)
         .is_some();
     if client_steered_somewhere {
-        return serde_json::to_vec(&value)
-            .map(Bytes::from)
-            .map_err(|e| TranslateError::MalformedRequest {
+        return serde_json::to_vec(&value).map(Bytes::from).map_err(|e| {
+            TranslateError::MalformedRequest {
                 dialect: "anthropic",
                 detail: format!("the request body could not be re-encoded: {e}"),
-            });
+            }
+        });
     }
 
     // The steering only applies where the model can read it.
     if !adaptive_only {
-        return serde_json::to_vec(&value)
-            .map(Bytes::from)
-            .map_err(|e| TranslateError::MalformedRequest {
+        return serde_json::to_vec(&value).map(Bytes::from).map_err(|e| {
+            TranslateError::MalformedRequest {
                 dialect: "anthropic",
                 detail: format!("the request body could not be re-encoded: {e}"),
-            });
+            }
+        });
     }
     let Some(effort) = effort else {
         // No steerable tier resolved: leave the body to the model's own default.
-        return serde_json::to_vec(&value)
-            .map(Bytes::from)
-            .map_err(|e| TranslateError::MalformedRequest {
+        return serde_json::to_vec(&value).map(Bytes::from).map_err(|e| {
+            TranslateError::MalformedRequest {
                 dialect: "anthropic",
                 detail: format!("the request body could not be re-encoded: {e}"),
-            });
+            }
+        });
     };
 
     // Adaptive-only models refuse `enabled` budgets and `disabled` alike; the effort suffix is
@@ -333,12 +333,12 @@ pub fn steer_adaptive_effort<'a>(body: &[u8], model: &'a str, level: Option<&str
     // adaptive; with none, a pinned level opens one.
     let pinned = level.is_some();
     if !object.contains_key("thinking") && !pinned {
-        return serde_json::to_vec(&value)
-            .map(Bytes::from)
-            .map_err(|e| TranslateError::MalformedRequest {
+        return serde_json::to_vec(&value).map(Bytes::from).map_err(|e| {
+            TranslateError::MalformedRequest {
                 dialect: "anthropic",
                 detail: format!("the request body could not be re-encoded: {e}"),
-            });
+            }
+        });
     }
     let thinking = object
         .entry("thinking")
@@ -549,10 +549,12 @@ mod tests {
             "messages": []
         });
         let bytes = serde_json::to_vec(&body).expect("serialize");
-        let out =
-            steer_adaptive_effort(&bytes, "claude-haiku-4-5", Some("high")).expect("steer");
+        let out = steer_adaptive_effort(&bytes, "claude-haiku-4-5", Some("high")).expect("steer");
         let value: Value = serde_json::from_slice(&out).expect("parse");
-        assert_eq!(value, body, "a manual-budget model is forwarded byte-stable");
+        assert_eq!(
+            value, body,
+            "a manual-budget model is forwarded byte-stable"
+        );
     }
 
     #[test]
@@ -564,8 +566,7 @@ mod tests {
             "messages": []
         });
         let bytes = serde_json::to_vec(&body).expect("serialize");
-        let out =
-            steer_adaptive_effort(&bytes, "claude-haiku-5-5", Some("max")).expect("steer");
+        let out = steer_adaptive_effort(&bytes, "claude-haiku-5-5", Some("max")).expect("steer");
         let value: Value = serde_json::from_slice(&out).expect("parse");
         assert_eq!(value["output_config"], json!({"effort": "low"}));
     }

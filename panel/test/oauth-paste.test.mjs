@@ -44,6 +44,9 @@ function makeEl(tag) {
     addEventListener(type, fn) {
       (this.listeners[type] ||= []).push(fn);
     },
+    click() {
+      for (const fn of this.listeners.click ?? []) fn({ preventDefault() {} });
+    },
     append(...kids) {
       for (const kid of kids) this.children.push(kid);
     },
@@ -101,6 +104,12 @@ function makeCtx() {
 }
 
 let releaseComplete = null;
+const pendingTimers = [];
+globalThis.setTimeout = (fn) => { pendingTimers.push(fn); return pendingTimers.length; };
+async function flushPaste() {
+  while (pendingTimers.length) pendingTimers.shift()();
+  await new Promise((resolve) => setImmediate(resolve));
+}
 
 function stubApi({ platforms, paste }) {
   const calls = [];
@@ -203,6 +212,36 @@ test('connect starts a paste session, opens the code page and finishes on the pa
     await until(() => ctx.successes.length > 0, 'the flow to report success');
     assert.deepEqual(ctx.successes, ['Connected Claude Max.']);
     await until(() => walk(form).find((n) => n.tagName === 'INPUT').value === '', 'the code to be dropped');
+  } finally {
+    stub.restore();
+  }
+});
+
+
+test('Antigravity auto-submits any nonempty pasted value', async () => {
+  opened.length = 0;
+  releaseComplete = null;
+  const antigravity = { id: 'antigravity', auth: { type: 'oauth', platform: 'antigravity' } };
+  const antigravityPlatform = { id: 'antigravity', label: 'Antigravity', flow: 'paste', flows: ['paste'] };
+  const stub = stubApi({
+    platforms: [antigravityPlatform],
+    paste: { session_id: 'sess-a1', authorization_url: 'https://antigravity.google/oauth-callback' },
+  });
+  try {
+    const form = buildOAuthAccountForm(antigravity, makeCtx(), null);
+    const connect = walk(form).find((n) => n.tagName === 'BUTTON' && n.className.includes('btn-primary'));
+    await until(() => connect.textContent === 'Connect and paste the code', 'Antigravity paste action');
+    for (const fn of connect.listeners.click ?? []) await fn({ preventDefault() {} });
+    await until(() => stub.calls.some((c) => c.path.endsWith('/paste')), 'Antigravity paste start');
+    const input = walk(form).find((n) => n.tagName === 'INPUT');
+    const pasted = '4/a?x=anything # randomized';
+    input.value = pasted;
+    for (const fn of input.listeners.paste ?? []) fn();
+    await flushPaste();
+    await until(() => stub.calls.some((c) => c.path.endsWith('/redirect')), 'Antigravity redirect post');
+    assert.deepEqual(stub.calls.find((c) => c.path.endsWith('/redirect')).body, {
+      provider_id: 'antigravity', url: pasted,
+    });
   } finally {
     stub.restore();
   }

@@ -157,6 +157,20 @@ pub struct AppState {
     pub batch: Arc<crate::batch::BatchLane>,
     /// The GPU-job lane: custom containerized jobs on rental or simulator backends.
     pub jobs: Arc<crate::jobs::JobLane>,
+    /// Whether a down `modal-vllm` endpoint triggers its own `modal deploy` instead of
+    /// parking it.
+    ///
+    /// A startup posture, read from the configuration `auto_start_rentals` flag: enabling it
+    /// starts spending the operator's money on boots, and that is the kind of behaviour a
+    /// hand edit to config.json must not change silently mid-day. Off is the default, and
+    /// off leaves the dial path byte-identical to the flag's absence.
+    pub auto_start_rentals: bool,
+    /// The waker that triggers a staged bundle's deploy when the flag is on.
+    ///
+    /// Inert while the flag is off: the dial path consults it only after reading
+    /// [`auto_start_rentals`], so a waker pointed at a configuration directory with no
+    /// staged bundles costs nothing on the normal path.
+    pub waker: Arc<crate::modal_wake::ModalWaker>,
 }
 
 /// Build the route table.
@@ -1465,8 +1479,12 @@ async fn forward_with_bytes(
             &step.model,
             &load,
         );
-        let candidates =
-            crate::account_spend::filter_spent_candidates(candidates, &app.quota_store, now_ms);
+        let candidates = crate::account_spend::filter_spent_candidates(
+            candidates,
+            &app.quota_store,
+            &step.model,
+            now_ms,
+        );
         let mut usable = Vec::new();
         for account in candidates {
             match account_credential(&app, step, account).await {
@@ -1542,6 +1560,7 @@ async fn forward_with_bytes(
                 std::sync::Arc::clone(&app.health),
                 provider.id.as_str(),
                 account,
+                Some(&step.model),
                 now_ms,
             );
             // The client's own path, treated as a dialect path so `build_url` performs the same
@@ -2764,7 +2783,7 @@ async fn dispatch_routed(
                 counter,
                 now_ms,
                 &|account| {
-                    crate::account_spend::exhaustion_for(&app.quota_store, account, now_ms)
+                    crate::account_spend::exhaustion_for(&app.quota_store, account, None, now_ms)
                         .is_none()
                 },
             );
@@ -4029,7 +4048,34 @@ async fn account_credential(
         Err(failure) => {
             // A refresh the provider rejected is this account's problem. A sibling account may
             // hold a credential that works, so the step moves on rather than failing outright.
+            // The dead credential is also parked under AuthFailed: it will not recover by
+            // retrying, and without the park every subsequent request pays an external refresh
+            // dial for an account that cannot serve until repaired.
             tracing::warn!(platform, class = %failure.class, "OAuth credential refresh failed");
+            let scope = mr_core::model::CooldownScope::Account;
+            let failures = app.health.failures(
+                scope,
+                step.provider_id.as_str(),
+                account.id.as_str(),
+                &step.model,
+            );
+            let until = select::cooldown_until(
+                select::CooldownReason::AuthFailed,
+                failures,
+                None,
+                &app.relay.quota_config(),
+            );
+            app.health.cool_down(
+                &select::cooldown_key(
+                    scope,
+                    step.provider_id.as_str(),
+                    account.id.as_str(),
+                    &step.model,
+                    select::CooldownReason::AuthFailed,
+                ),
+                until,
+                select::CooldownReason::AuthFailed,
+            );
             AccountCredential::Unusable(CredentialMiss::Unusable)
         }
     }
@@ -4269,8 +4315,12 @@ async fn attempt_step(
     // An account whose declared quota windows are full is skipped like a cooling one: failover to
     // a sibling is the whole point of holding several accounts, and a spent account that answered
     // 429 would only cost the request a round trip to learn what the ledger already knows.
-    let candidates =
-        crate::account_spend::filter_spent_candidates(candidates, &app.quota_store, now_ms);
+    let candidates = crate::account_spend::filter_spent_candidates(
+        candidates,
+        &app.quota_store,
+        &step.model,
+        now_ms,
+    );
     // The provider's own quota report can also have the answer: a per-model window it says is
     // empty with a future reset parks the (account, model) route without paying the upstream
     // round trip. Swapping to the model-keyed cooldown shape keeps every reader in agreement —
@@ -4888,6 +4938,10 @@ async fn attempt_step(
     // combo step from failing on every request with a constant body.
     current_body = clamp_generation_caps(current_body, step.max_output_tokens);
     let mut reconciled_once = false;
+    // The hold of a down auto-started rental endpoint, when the flag is on and this step's last
+    // dial met a down signal. `None` (the whole time, when the flag is off) means the loop runs
+    // exactly as before: one dial, one decision, no waits.
+    let mut auto_start_hold: Option<AutoStartHold> = None;
 
     // The dial is recorded before the request goes out, so a refused request still counts against
     // a request budget. The ticket settles the upstream's reported token counts when the answer
@@ -4898,6 +4952,7 @@ async fn attempt_step(
         std::sync::Arc::clone(&app.health),
         provider.id.as_str(),
         account,
+        Some(&step.model),
         now_ms,
     );
 
@@ -5004,7 +5059,91 @@ async fn attempt_step(
                 }
                 break Ok(resp);
             }
-            other => break other,
+            other => {
+                // The auto-start hold: a down `modal-vllm` endpoint (a refused connection or a
+                // 502/503 while the app is cold) is asked to wake — the waker deploys the staged
+                // bundle and answers whether the request should hold. Everything else falls to
+                // the `break` below, which is the whole of the flag-off behaviour: with the flag
+                // off the `if` never runs and the loop breaks on the first down signal, byte
+                // for byte what it did before this feature existed.
+                if app.auto_start_rentals
+                    && step.dialect == Dialect::ModalVllm
+                    && dial_is_down(&other)
+                {
+                    let outcome = app
+                        .waker
+                        .wake(
+                            step.provider_id.as_str(),
+                            account.id.as_str(),
+                            credential.as_deref(),
+                        )
+                        .await;
+                    // Only a Waking or RecentDeploy hold: NoBundle and NoCredential fall back to
+                    // today's park and failover, which the waker already logged once.
+                    if outcome.holds() {
+                        let now = std::time::Instant::now();
+                        let hold = auto_start_hold.get_or_insert_with(|| {
+                            // The budget is the provider's cold-start ceiling: the dial that just
+                            // met the down signal was already allowed that long to answer while
+                            // Modal held it through the boot, so the re-dials spend that time
+                            // rather than a fresh one.
+                            let budget = Duration::from_millis(
+                                provider.cold_start_ttfb_timeout_ms.unwrap_or(300_000),
+                            );
+                            let deadline = now + budget;
+                            // A client with its own total timeout is the ceiling: holding past
+                            // it would answer the client late or not at all, and a deadline that
+                            // already passed must not start a new hold of its own.
+                            let deadline = if step.total_timeout_ms > 0 {
+                                std::cmp::min(
+                                    deadline,
+                                    started + Duration::from_millis(step.total_timeout_ms),
+                                )
+                            } else {
+                                deadline
+                            };
+                            AutoStartHold {
+                                deadline,
+                                next_wait: crate::modal_wake::RETRY_BACKOFF_START,
+                            }
+                        });
+                        if now < hold.deadline {
+                            // The wait grows 5 s -> 10 s -> 15 s and holds there: past the
+                            // ceiling the probe is slower than the boot it is waiting for, and
+                            // capping the sleep at the deadline means the client's total
+                            // timeout is never overslept.
+                            let wait = std::cmp::min(
+                                hold.next_wait,
+                                hold.deadline.saturating_duration_since(now),
+                            );
+                            hold.next_wait = std::cmp::min(
+                                hold.next_wait.saturating_mul(2),
+                                crate::modal_wake::RETRY_BACKOFF_MAX,
+                            );
+                            tracing::info!(
+                                provider = %step.provider_id,
+                                account = %account.id,
+                                model = model_name,
+                                wait_ms = wait.as_millis(),
+                                remaining_ms = hold.deadline.saturating_duration_since(now).as_millis(),
+                                "holding the request behind the down endpoint; re-dialing"
+                            );
+                            tokio::time::sleep(wait).await;
+                            auto_start_hold = Some(hold.clone());
+                            continue;
+                        }
+                        // The budget ran out: stop holding, and the last down signal takes the
+                        // ordinary park and failover below, exactly as one without this feature.
+                        tracing::info!(
+                            provider = %step.provider_id,
+                            account = %account.id,
+                            model = model_name,
+                            "the cold-start hold budget elapsed; parking and failing over"
+                        );
+                    }
+                }
+                break other;
+            }
         }
     };
 
@@ -5341,9 +5480,13 @@ async fn attempt_step(
                 };
             }
             let reason = select::CooldownReason::Backoff;
+            // A transport failure belongs to this account and its credential/egress, not to the
+            // provider as a whole: scoping it to the provider's configured default would park every
+            // sibling account on one account's broken egress. Same rule as RateLimited.
+            let scope = mr_core::model::CooldownScope::Account;
             app.health.cool_down(
                 &select::cooldown_key(
-                    provider.cooldown_scope,
+                    scope,
                     step.provider_id.as_str(),
                     account.id.as_str(),
                     &step.model,
@@ -5352,7 +5495,7 @@ async fn attempt_step(
                 select::cooldown_until(
                     reason,
                     app.health.failures(
-                        provider.cooldown_scope,
+                        scope,
                         step.provider_id.as_str(),
                         account.id.as_str(),
                         &step.model,
@@ -5915,8 +6058,13 @@ fn last_resort_step<'a>(
                 .filter(|account| select::account_allows_model(account, &step.model))
                 .filter(|account| {
                     select::step_allows_account(step, account)
-                        && crate::account_spend::exhaustion_for(&app.quota_store, account, now_ms)
-                            .is_none()
+                        && crate::account_spend::exhaustion_for(
+                            &app.quota_store,
+                            account,
+                            Some(&step.model),
+                            now_ms,
+                        )
+                        .is_none()
                 })
                 .map(|account| {
                     select::route_reset_instant(
@@ -6150,8 +6298,14 @@ fn is_google_not_found(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|value| {
-            let error = value.get("error")?;
-            let status = error.get("status").and_then(serde_json::Value::as_str)?;
+            // Google/Vertex nest `status` under `error.status`; some upstreams place it at the
+            // document root. Read both, matching how the refusal classifier normalizes the same
+            // envelope.
+            let error = value.get("error");
+            let status = error
+                .and_then(|e| e.get("status"))
+                .or_else(|| value.get("status"))
+                .and_then(serde_json::Value::as_str)?;
             (status == "NOT_FOUND").then_some(())
         })
         .is_some()
@@ -6715,6 +6869,44 @@ fn duration_after(rest: &str) -> Option<u64> {
         rest = next;
     }
     found.then(|| total.min(86_400_000)).filter(|ms| *ms > 0)
+}
+
+/// The hold of a request behind a down auto-started rental endpoint, across its re-dials.
+#[derive(Debug, Clone)]
+struct AutoStartHold {
+    /// When the provider's cold-start budget runs out and the request must stop holding and let
+    /// the ordinary park and failover run.
+    ///
+    /// Measured from the request's own start, not from the moment the hold began: a dial that has
+    /// already spent most of the budget must not be given a full second one, and a client's own
+    /// total timeout (when set) is the ceiling the deadline respects.
+    deadline: std::time::Instant,
+    /// How long the next re-dial waits: 5 s, 10 s, then 15 s and held there. Growing past the
+    /// ceiling would make the probe slower than the boot it is waiting for.
+    next_wait: Duration,
+}
+
+/// Whether a dial result is a *down signal* for a `modal-vllm` endpoint: the endpoint is not up
+/// (a connection refused, a DNS failure or a connect timeout), it is still answering while its
+/// app scales from cold (`HeadersTimeout`/`TtfbTimeout` while Modal holds the dial through the
+/// boot), or it answered 502/503 — the two statuses a down or cold Modal endpoint produces.
+///
+/// Every other result is not a down signal: a 4xx refusal means the endpoint answered, and a
+/// mid-stream `Body` error or a proxy failure means something else broke entirely, so neither
+/// may start a deploy.
+fn dial_is_down(sent: &Result<crate::upstream::UpstreamResponse, UpstreamError>) -> bool {
+    match sent {
+        Err(
+            UpstreamError::Connect(_)
+            | UpstreamError::ConnectTimeout(_)
+            | UpstreamError::HeadersTimeout(_)
+            | UpstreamError::TtfbTimeout(_),
+        ) => true,
+        Ok(resp) => {
+            resp.status == StatusCode::BAD_GATEWAY || resp.status == StatusCode::SERVICE_UNAVAILABLE
+        }
+        _ => false,
+    }
 }
 
 /// Which cooldown a status code deserves.
@@ -7883,7 +8075,8 @@ fn step_can_serve(app: &AppState, table: &RouteTable, step: &StepPlan, now_ms: u
         return false;
     };
     select::step_has_usable_account_if(provider, &health, now_ms, step, |account| {
-        crate::account_spend::exhaustion_for(&app.quota_store, account, now_ms).is_none()
+        crate::account_spend::exhaustion_for(&app.quota_store, account, Some(&step.model), now_ms)
+            .is_none()
             && crate::account_spend::model_spent_until(
                 &app.quota_store,
                 provider.id.as_str(),
@@ -9651,6 +9844,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         }
     }
 
@@ -11490,6 +11685,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         // capacity away while the model kept failing over. The park must be model-scoped,
         let body = br#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
         assert!(is_google_not_found(body));
+        // Some upstreams spell the same refusal at the document root.
+        let root = br#"{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}"#;
+        assert!(is_google_not_found(root));
         assert!(!is_google_not_found(
             br#"{"error":{"code":404,"message":"no such conversation","status":"FAILED_PRECONDITION"}}"#,
         ));
@@ -12102,6 +12300,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, text_seen, vision_seen)
     }
@@ -12199,6 +12399,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, seen)
     }
@@ -12308,6 +12510,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let response = dispatch(
@@ -12483,6 +12687,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, seen)
     }
@@ -12713,6 +12919,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, upstream_seen)
     }
@@ -13055,6 +13263,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, first_seen, second_seen)
     }
@@ -13140,6 +13350,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let response = dispatch(
@@ -13214,6 +13426,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         let response = dispatch(
             state,
@@ -13386,6 +13600,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         // Both accounts cooling; the dead one recovers soonest, so recovery order dials it first.
@@ -13498,6 +13714,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         // The account is parked for six days: far beyond the last-resort horizon.
@@ -13633,6 +13851,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let response = chat(state.clone(), "shared/shared-model").await;
@@ -13714,6 +13934,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         let resp = dispatch(
             state,
@@ -13807,6 +14029,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let response = dispatch(
@@ -13893,6 +14117,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let response = dispatch(
@@ -13981,6 +14207,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let started = std::time::Instant::now();
@@ -14074,6 +14302,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let response = dispatch(
@@ -14150,6 +14380,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         let resp = dispatch(
             state,
@@ -14250,6 +14482,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let response = dispatch(
@@ -14344,6 +14578,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let response = dispatch(
@@ -14454,6 +14690,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let started = std::time::Instant::now();
@@ -14575,6 +14813,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let response = dispatch(
@@ -14705,6 +14945,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, first_seen, second_seen)
     }
@@ -14855,6 +15097,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         // Two requests, each baking its own nonce into the prompt, dispatched together.
@@ -15073,6 +15317,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         // Deliberately *not* streaming: this is the path that folded the answer into nothing.
@@ -15184,6 +15430,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let response = dispatch(
@@ -15317,6 +15565,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let response = dispatch(
@@ -15553,6 +15803,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         }
     }
 
@@ -15598,6 +15850,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let request_body =
@@ -15680,6 +15934,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let request_body = r#"{"model":"p/m","messages":[{"role":"developer","content":"You are terse."},{"role":"user","content":"hello"}]}"#;
@@ -15751,6 +16007,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let request_body = r#"{"model":"p/m","store":false,"metadata":{"a":"b"},"prompt_cache_key":"k","service_tier":"auto","messages":[{"role":"developer","content":"be terse"},{"role":"assistant","reasoning_content":"I was thinking","reasoning":"a summary of the thinking","reasoning_details":[{"type":"reasoning.encrypted","data":"Q-PaDg"}],"content":"an earlier answer"},{"role":"assistant","assistant":{"reasoning":"thinking nested under the assistant turn","reasoning_details":[{"type":"reasoning.encrypted","data":"X"}],"content":"nested answer"}},{"role":"user","content":"hello"}],"temperature":0.5}"#;
@@ -15884,6 +16142,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let request_body = r#"{"model":"p/m","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
@@ -15964,6 +16224,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         // `mistral_property` names a field no re-encode would invent; its presence in the
@@ -16442,6 +16704,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, winner_seen)
     }
@@ -16870,6 +17134,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, seen, dir)
     }
@@ -17208,6 +17474,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         }
     }
 
@@ -17415,6 +17683,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, seen)
     }
@@ -17544,6 +17814,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             // lane that recovered the operator's real batches would be both slow and surprising.
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, seen)
     }
@@ -17695,6 +17967,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
 
         let mut headers = HeaderMap::new();
@@ -17915,6 +18189,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, seen, dir)
     }
@@ -18191,6 +18467,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         }
     }
 

@@ -464,7 +464,10 @@ fn add_with(ctx: &Ctx, args: AddArgs, stdin: impl Read) -> Result<(), CliError> 
 
 /// One-line summary of an account's model access for the list table.
 fn access_summary(account: &Account) -> String {
-    match (account.models_allow.as_slice(), account.models_deny.as_slice()) {
+    match (
+        account.models_allow.as_slice(),
+        account.models_deny.as_slice(),
+    ) {
         ([], []) => String::new(),
         (allow, []) => format!("allow: {}", allow.join(", ")),
         ([], deny) => format!("deny: {}", deny.join(", ")),
@@ -864,11 +867,7 @@ mod tests {
 
     #[test]
     fn model_patterns_normalize_and_dedupe() {
-        let ok = parse_model_patterns(&[
-            "claude-*, gpt-5".into(),
-            "Claude-*".into(),
-            "".into(),
-        ]);
+        let ok = parse_model_patterns(&["claude-*, gpt-5".into(), "Claude-*".into(), "".into()]);
         assert_eq!(ok, ["claude-*", "gpt-5"]);
         // Comma and newline separators both split; surrounding whitespace is trimmed.
         let ok = parse_model_patterns(&[" gpt-5 \n o3 ".into()]);

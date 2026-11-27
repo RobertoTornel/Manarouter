@@ -113,12 +113,14 @@ assuming one convention.
 ## Redirect URI
 
 ```
-http://localhost:51121/oauth-callback
+https://antigravity.google/oauth-callback
 ```
 
-`localhost`, not `127.0.0.1`, and a **fixed** port. This is the opposite of the gemini-cli loopback,
-which uses `127.0.0.1` and an ephemeral port. The provider compares the redirect byte for byte, so a
-shared helper that normalised the two hosts would break one of the two registrations.
+Out-of-band: the browser lands on the provider's own callback page, which displays the authorization
+code, and the operator pastes it back into the panel. No local port is bound — the opposite of the
+gemini-cli loopback, which binds an ephemeral `127.0.0.1` port. The provider compares the redirect
+byte for byte, so the full HTTPS string is registered verbatim. This is exactly the CLI's "copy the
+code" step.
 
 ## Fingerprint headers
 

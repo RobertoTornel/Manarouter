@@ -1,4 +1,5 @@
 [package]
+
 name = "rquest-util"
 description = "Common utilities for rquest"
 repository = "https://github.com/0x676e67/rquest-util"
@@ -69,38 +70,7 @@ tracing-subscriber = "0.3.19"
 [lib]
 doctest = false
 
-[[test]]
-name = "client"
-path = "tests/client.rs"
-
-[[test]]
-name = "emulation_chrome"
-path = "tests/emulation_chrome.rs"
-
-[[test]]
-name = "emulation_okhttp"
-path = "tests/emulation_okhttp.rs"
-
-[[test]]
-name = "emulation_firefox"
-path = "tests/emulation_firefox.rs"
-
-[[test]]
-name = "emulation_safari"
-path = "tests/emulation_safari.rs"
-
-
-[[example]]
-name = "emulation"
-path = "examples/emulation.rs"
-required-features = ["emulation", "gzip", "brotli", "deflate", "zstd", "rquest/full"]
-
-[[example]]
-name = "emulation_rand"
-path = "examples/emulation_rand.rs"
-required-features = ["emulation", "gzip", "brotli", "deflate", "zstd", "rquest/full", "emulation-rand"]
-
-[[example]]
-name = "emulation_option"
-path = "examples/emulation_option.rs"
-required-features = ["emulation", "gzip", "brotli", "deflate", "zstd", "rquest/full"]
+# Vendor patch: the vendored copy is a pinned upstream snapshot; scope clippy
+# lints off for the vendored code only so workspace -D warnings builds stay honest.
+[lints.clippy]
+all = { level = "allow", priority = -1 }

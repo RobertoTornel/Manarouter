@@ -252,6 +252,10 @@ pub fn build_state(
         tracing::warn!(orphaned, "marked interrupted jobs failed after the restart");
     }
 
+    // The config directory the waker stages from — the same free function RelayState
+    // captured at build, so the waker reads the tree the conductor stages into.
+    let waker_dir = mr_core::config::config_dir();
+
     let state = AppState {
         relay,
         quota_store: Arc::clone(&oauth_store),
@@ -267,7 +271,14 @@ pub fn build_state(
         kv_usage,
         batch,
         jobs,
+        auto_start_rentals: config.auto_start_rentals,
+        waker: Arc::new(crate::modal_wake::ModalWaker::new(waker_dir)),
     };
+    if config.auto_start_rentals {
+        tracing::info!(
+            "auto-start rentals enabled: a down modal-vllm endpoint triggers a modal deploy of              its staged bundle and holds the request through the boot; the flag is a startup              posture, so turning it off requires a restart"
+        );
+    }
 
     // Now that the state exists, hand the executor the pieces it needs and let the workers drain
     // whatever was recovered. Until this point the queue is populated and nothing consumes it, which
@@ -323,12 +334,12 @@ fn degraded_state(config: &Config, message: String) -> AppState {
             // Vault opening is allowed to fail here (unlike the healthy path): refusing to
             // start because the vault is unreadable would hide the configuration error
             // behind a crash. A fresh empty vault serves the same 503 path.
-            Vault::open(&mr_core::config::config_dir())
+            Vault::open(mr_core::config::config_dir())
                 .unwrap_or_else(|_| panic!("vault must be openable for degraded mode"))
         }),
     );
     let refresh_vault = Vault::open(mr_core::config::config_dir()).unwrap_or_else(|_| {
-        Vault::open(&mr_core::config::config_dir())
+        Vault::open(mr_core::config::config_dir())
             .unwrap_or_else(|_| panic!("vault must be openable for degraded mode"))
     });
     let refresh_store = Arc::new(mr_core::oauth::refresh::VaultStore::new(refresh_vault));
@@ -370,6 +381,12 @@ fn degraded_state(config: &Config, message: String) -> AppState {
         kv_usage,
         batch,
         jobs,
+        // Degraded mode serves the startup error on every route; the flag and the waker are
+        // carried for shape only, the request path that consults them is not reached.
+        auto_start_rentals: config.auto_start_rentals,
+        waker: Arc::new(crate::modal_wake::ModalWaker::new(
+            mr_core::config::config_dir(),
+        )),
     };
     batch_executor.install(state.clone());
     state

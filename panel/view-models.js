@@ -563,6 +563,59 @@ export async function renderModels(mount, ctx) {
         fact('Declared', declaredText),
         fact('Input modalities', inputsText)));
 
+    // Accounts & billing: which credentials can serve this model, and what each is labelled to
+    // cost. The relay picks free accounts before paid ones for every model several of them can
+    // serve, so the label is the operator's one lever on where a request for this model lands.
+    // The matching here mirrors the relay's picker: per-model labels win over the account-wide
+    // plan, a trailing `*` globs a family on the provider-suffix of the id, and an unlabelled
+    // account reads as free. Editing happens on the provider's account table — one editor per
+    // account, not one per (model, account) pair.
+    const accounts = Array.isArray(p.accounts) ? p.accounts : [];
+    const baseName = (s) => { const i = s.indexOf('/'); return i >= 0 ? s.slice(i + 1) : s; };
+    const billingMatches = (pattern, model) => {
+      if (pattern.endsWith('*')) {
+        const prefix = baseName(pattern.slice(0, -1)).toLowerCase();
+        const target = baseName(model).toLowerCase();
+        return target.length >= prefix.length
+          && target.slice(0, prefix.length) === prefix;
+      }
+      return baseName(pattern).toLowerCase() === baseName(model).toLowerCase();
+    };
+    const planFor = (account) => {
+      const perModel = account.model_billing && typeof account.model_billing === 'object'
+        ? account.model_billing : {};
+      for (const [pattern, value] of Object.entries(perModel)) {
+        if ((value === 'free' || value === 'paid') && billingMatches(pattern, m.id)) return value;
+      }
+      return account.billing_plan === 'paid' ? 'paid' : 'free';
+    };
+    // Eligibility uses the same rules as the relay's `account_allows_model`: a deny entry wins,
+    // an empty allow list means every model, and matching is provider-prefix and case tolerant
+    // with a single trailing `*` as the only glob.
+    const accessAllows = (account) => {
+      const allow = Array.isArray(account.models_allow) ? account.models_allow.map(String) : [];
+      const deny = Array.isArray(account.models_deny) ? account.models_deny.map(String) : [];
+      const hits = (patterns) => patterns.some((pattern) => billingMatches(pattern, m.id));
+      if (deny.some((pattern) => pattern === '*' || billingMatches(pattern, m.id))) return false;
+      return allow.length === 0 || hits(allow);
+    };
+    const accountChips = accounts.map((account) => {
+      const plan = planFor(account);
+      const name = account.label || account.identity || account.id || '';
+      if (!accessAllows(account)) {
+        return chip(txt(name, ' · not eligible'), 'chip-neutral',
+          txt(name, ': not eligible for this model'));
+      }
+      return chip(txt(name, ' · ', plan), plan === 'paid' ? 'chip-amber' : 'chip-green',
+        txt(name, ': ', plan === 'paid' ? 'paid — tried after every free account' : 'free — tried first'));
+    });
+    const accountsBilling = h('section', { class: 'model-inline-section' },
+      h('h3', {}, 'Accounts & billing'),
+      ...(accounts.length
+        ? [h('div', { class: 'models-chip-row' }, ...accountChips)]
+        : [h('p', { class: 'hint' }, 'No accounts on this provider yet.')]),
+      h('p', { class: 'hint' },
+        'The relay tries free accounts before paid ones for this model. Label plans on the provider\u2019s account page.'));
     const metadata = h('section', { class: 'model-inline-section model-inline-meta-section' },
       h('h3', {}, 'Metadata overrides'),
       modelMetadataEditor(p, m));
@@ -598,6 +651,7 @@ export async function renderModels(mount, ctx) {
       identity,
       capabilities,
       reasoning,
+      accountsBilling,
       metadata);
 
     const body = h('div', { class: 'model-inline-body' }, actionsBar, grid);

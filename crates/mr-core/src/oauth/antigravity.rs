@@ -452,45 +452,55 @@ impl OAuthPlatform for Antigravity {
     }
 
     fn description(&self) -> &'static str {
-        "Google account login on the registered localhost:51121 redirect, with Cloud Code onboarding."
+        "Google account login: the browser lands on antigravity.google's OAuth callback page, the \
+         operator pastes the code back, and Cloud Code onboarding follows. No local port is used, \
+         so this works on a headless server."
     }
 
     fn begins_with_loopback(&self) -> bool {
-        true
+        // The IDE flow is out-of-band (the CLI's "copy the code" step), so it binds nothing;
+        // only the gemini-cli tier still loops back through an ephemeral port.
+        self.tier == ClientTier::GeminiCli
+    }
+
+    /// The IDE flow comes back through the provider's own page: the browser lands on
+    /// `ANTIGRAVITY_REDIRECT_URI`, which displays the code the operator pastes into the panel.
+    /// Nothing is bound locally — the same out-of-band signal as Claude's flow.
+    fn paste_redirect_uri(&self) -> Option<&'static str> {
+        (self.tier == ClientTier::Ide).then_some(ANTIGRAVITY_REDIRECT_URI)
     }
 
     fn redirect_ports(&self) -> RedirectPorts {
-        // Registered as `http://localhost:51121/oauth-callback` — note `localhost`, not
-        // `127.0.0.1`: the redirect URI is compared against the registration verbatim.
+        // The IDE flow binds no port at all; the gemini-cli tier builds its own redirect from
+        // the bound ephemeral port. Neither has a fixed port to name here.
         RedirectPorts {
-            host: "localhost",
-            primary: 51121,
+            host: "",
+            primary: 0,
             fallback: None,
-            path: "/oauth-callback",
+            path: "",
         }
     }
 
     fn requires_pkce(&self) -> bool {
-        // T2 PKCE is dossier-derived and still needs live-provider verification. Do not use this
-        // flow as production-ready until tested; this flag matches the research protocol.
+        // The out-of-band IDE flow must bind the pasted code to this session with a PKCE verifier
+        // (a bare code is otherwise anyone's), exactly like the CLI's S256 step.
         self.tier == ClientTier::Ide
     }
 
     fn validates_redirect_port(&self) -> bool {
-        // One registered port, bound exactly or not at all.
-        true
+        // A port is only validated where one is actually bound; the out-of-band IDE flow binds
+        // none, so it cannot validate one.
+        self.tier == ClientTier::GeminiCli
     }
 
     fn authorization_url(&self, state: &str, pkce: Option<&Pkce>, port: u16) -> Result<String> {
         let (redirect, scopes) = match self.tier {
-            ClientTier::Ide => {
-                if port != 51121 {
-                    return Err(oauth_error(
-                        "Antigravity IDE redirect must bind registered port 51121",
-                    ));
-                }
-                (ANTIGRAVITY_REDIRECT_URI.to_owned(), all_ide_scopes())
-            }
+            ClientTier::Ide => (
+                // Out-of-band: the redirect is the provider's fixed callback page, independent of
+                // any bound port.
+                ANTIGRAVITY_REDIRECT_URI.to_owned(),
+                all_ide_scopes(),
+            ),
             ClientTier::GeminiCli => (
                 crate::published::gemini_cli_loopback_redirect(port),
                 GEMINI_CLI_SCOPES.to_vec(),
@@ -519,12 +529,9 @@ impl OAuthPlatform for Antigravity {
 
     async fn exchange_code(&self, code: &str, pkce: Option<&Pkce>, port: u16) -> Result<TokenSet> {
         let redirect = match self.tier {
-            ClientTier::Ide if port == 51121 => ANTIGRAVITY_REDIRECT_URI.to_owned(),
-            ClientTier::Ide => {
-                return Err(oauth_error(
-                    "Antigravity IDE redirect must bind registered port 51121",
-                ))
-            }
+            // Out-of-band: the redirect URI is the provider's fixed callback page; the (unused)
+            // local port is irrelevant to Google's token endpoint.
+            ClientTier::Ide => ANTIGRAVITY_REDIRECT_URI.to_owned(),
             ClientTier::GeminiCli => crate::published::gemini_cli_loopback_redirect(port),
         };
         let mut pairs = vec![
@@ -768,20 +775,16 @@ impl OAuthPlatform for Antigravity {
         // catalogue-only, but its `Antigravity/<version>` token is rewritten per request from the
         // release feed (see the dialect branch in the relay's `upstream_headers`), so the catalogue
         // can record a literal without pinning an old build.
-        // UNCERTAIN: the exact `X-Goog-Api-Client` spelling (`google-cloud-sdk
-        // vscode_cloudshelleditor/0.1`) is reverse-engineered (docs/12); if it is wrong the
-        // request may land in the wrong client's quota pool — a silent wrong-bucket, not an
-        // error, which is why the catalogue note pins it.
-        &[
-            (
-                "X-Goog-Api-Client",
-                "google-cloud-sdk vscode_cloudshelleditor/0.1",
-            ),
-            (
-                "Client-Metadata",
-                r#"{"ideType":"ANTIGRAVITY","platform":"WINDOWS","pluginType":"GEMINI"}"#,
-            ),
-        ]
+        //
+        // There is nothing else to add. The CLI's `codeassistclient.setHeaders` sets exactly
+        // three things: `User-Agent` (the `antigravity/cli/<version> (aidev_client; ...)` string,
+        // supplied by the catalogue), an optional `X-Goog-Request-Reason`, and
+        // `Content-Type: application/json` on POST. It emits no `X-Goog-Api-Client` and no
+        // `Client-Metadata` header — a binary-wide search finds neither name, and the client
+        // metadata rides in the `loadCodeAssist` / `onboardUser` *body* instead, which is where
+        // this platform already puts it. Claiming a second, unverified identity in a header is how
+        // a request gets classified as a client the backend has never onboarded.
+        &[]
     }
 
     fn refresh_lead(&self) -> Duration {
@@ -922,13 +925,13 @@ mod tests {
             .complete_login_with(&mut tokens, &fake)
             .await
             .expect_err("a VALIDATION_REQUIRED refusal must fail the login");
-        assert!(
-            error.to_string().contains("VALIDATION_REQUIRED"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("VALIDATION_REQUIRED"), "{error}");
         let url = crate::oauth::login_verification_url(&error)
             .expect("the refusal must decode into a verification URL");
-        assert_eq!(url, "https://accounts.google.com/signin/continue?verify=opus");
+        assert_eq!(
+            url,
+            "https://accounts.google.com/signin/continue?verify=opus"
+        );
         assert!(crate::oauth::login_needs_verification(&error));
     }
 
@@ -1011,12 +1014,13 @@ mod tests {
     }
 
     #[test]
-    fn ide_authorize_url_has_fixed_redirect_scopes_and_pkce() {
+    fn ide_authorize_url_points_at_the_clis_out_of_band_callback() {
+        // The CLI never binds a local port: the browser lands on the provider's own callback
+        // page and the operator pastes the code back, so the URL is independent of the port and
+        // the redirect is the full HTTPS callback, not a loopback.
         let pkce = Pkce::from_verifier("A".repeat(43)).unwrap();
-        let url = IDE
-            .authorization_url("csrf-state", Some(&pkce), 51121)
-            .unwrap();
-        assert!(url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A51121%2Foauth-callback"));
+        let url = IDE.authorization_url("csrf-state", Some(&pkce), 0).unwrap();
+        assert!(url.contains("redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("prompt=consent"));
         assert!(url.contains("access_type=offline"));
@@ -1024,7 +1028,34 @@ mod tests {
             assert!(url.contains(&url_encode(scope)));
         }
         assert!(!url.contains(&url_encode(pkce.verifier())));
-        assert!(IDE.authorization_url("x", Some(&pkce), 51122).is_err());
+        // No port is checked any more: any port (including the old 51121) authorizes the same URL.
+        assert!(IDE.authorization_url("x", Some(&pkce), 51121).is_ok());
+        // Without PKCE the out-of-band code could not be bound to this session.
+        assert!(IDE.authorization_url("x", None, 0).is_err());
+    }
+
+    #[test]
+    fn ide_tier_offers_the_paste_flow_and_binds_no_port() {
+        assert!(!IDE.begins_with_loopback());
+        assert_eq!(IDE.paste_redirect_uri(), Some(ANTIGRAVITY_REDIRECT_URI));
+        assert!(!IDE.validates_redirect_port());
+        let ports = IDE.redirect_ports();
+        assert_eq!(ports.primary, 0);
+        assert_eq!(ports.host, "");
+        // The gemini-cli tier is unchanged: still an ephemeral-port loopback.
+        let cli = Antigravity::gemini_cli();
+        assert!(cli.begins_with_loopback());
+        assert_eq!(cli.paste_redirect_uri(), None);
+        assert!(cli.validates_redirect_port());
+    }
+
+    #[test]
+    fn the_out_of_band_exchange_needs_no_local_port() {
+        // A paste session authorizes with port 0; the redirect is the provider's fixed callback
+        // page, not a loopback.
+        let pkce = Pkce::from_verifier("B".repeat(43)).unwrap();
+        let url = IDE.authorization_url("s", Some(&pkce), 0).unwrap();
+        assert!(url.contains(&url_encode(ANTIGRAVITY_REDIRECT_URI)));
     }
 
     #[test]
