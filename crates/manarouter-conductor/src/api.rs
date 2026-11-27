@@ -3039,6 +3039,7 @@ async fn create_combo(
     let combo: Combo = serde_json::from_value(Value::Object(combo_body))
         .map_err(|e| ApiError::bad("config_parse", format!("the combo could not be read: {e}")))?;
 
+    let _mutation = state.mutation_lock.lock().await;
     let mut next = state.current_config().await;
     if next.combos.iter().any(|c| c.id.as_str() == id) {
         return Err(ApiError::conflict(format!(
@@ -3047,7 +3048,7 @@ async fn create_combo(
     }
     check_unique_combo_name(&next, &combo.name, None)?;
     next.combos.push(combo);
-    state.commit(next).await?;
+    state.commit_locked(next).await?;
 
     let config = state.current_config().await;
     let created = config
@@ -3076,6 +3077,7 @@ async fn update_combo(
     let combo: Combo = serde_json::from_value(Value::Object(combo_body))
         .map_err(|e| ApiError::bad("config_parse", format!("the combo could not be read: {e}")))?;
 
+    let _mutation = state.mutation_lock.lock().await;
     let mut next = state.current_config().await;
     let position = next
         .combos
@@ -3084,7 +3086,7 @@ async fn update_combo(
         .ok_or_else(|| ApiError::not_found(format!("no combo with id {id}")))?;
     check_unique_combo_name(&next, &combo.name, Some(&id))?;
     next.combos[position] = combo;
-    state.commit(next).await?;
+    state.commit_locked(next).await?;
 
     let config = state.current_config().await;
     let updated = config
@@ -3118,6 +3120,7 @@ async fn delete_combo(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    let _mutation = state.mutation_lock.lock().await;
     let mut config = state.current_config().await;
     let position = config
         .combos
@@ -3125,7 +3128,7 @@ async fn delete_combo(
         .position(|c| c.id.as_str() == id)
         .ok_or_else(|| ApiError::not_found(format!("no combo with id {id}")))?;
     config.combos.remove(position);
-    state.commit(config).await?;
+    state.commit_locked(config).await?;
     Ok(Json(json!({"deleted": id})))
 }
 
@@ -3155,6 +3158,7 @@ async fn create_alias(
     let alias: mr_core::Alias = serde_json::from_value(Value::Object(alias_body))
         .map_err(|e| ApiError::bad("config_parse", format!("the alias could not be read: {e}")))?;
 
+    let _mutation = state.mutation_lock.lock().await;
     let mut next = state.current_config().await;
     if next.aliases.iter().any(|a| a.from == from) {
         return Err(ApiError::conflict(format!(
@@ -3162,7 +3166,7 @@ async fn create_alias(
         )));
     }
     next.aliases.push(alias);
-    state.commit(next).await?;
+    state.commit_locked(next).await?;
 
     let config = state.current_config().await;
     let created = config
@@ -3185,6 +3189,7 @@ async fn delete_alias(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    let _mutation = state.mutation_lock.lock().await;
     let mut config = state.current_config().await;
     let position = config
         .aliases
@@ -3192,7 +3197,7 @@ async fn delete_alias(
         .position(|a| a.from == name)
         .ok_or_else(|| ApiError::not_found(format!("no alias named {name:?}")))?;
     config.aliases.remove(position);
-    state.commit(config).await?;
+    state.commit_locked(config).await?;
     Ok(Json(json!({"deleted": name})))
 }
 

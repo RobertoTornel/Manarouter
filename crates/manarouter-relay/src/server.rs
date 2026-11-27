@@ -3192,7 +3192,11 @@ async fn dispatch_routed(
                         resource_exhausted: true,
                         ..
                     } => {
-                        if priority_exhausts_step {
+                        // A priority combo exhausts its step before failing over, because its
+                        // windows recover on their own schedule. A single-step combo has nothing
+                        // to fail over to: holding until the ceiling only delays the surfaced
+                        // refusal, so surface it immediately.
+                        if priority_exhausts_step && later_available {
                             absorbing = true;
                         } else {
                             tracing::info!(
@@ -7543,6 +7547,31 @@ fn upstream_headers(
                 }
             }
         }
+        // The CLI identifies itself in two more headers the backend uses to tier a request:
+        // `x-goog-api-client` (the client family) and `client-metadata` (the UI, OS and
+        // version). The relay's own UA is already the CLI's, so mirror those too: a client
+        // that presents as an unrecognised surface is throttled harder than the CLI the
+        // operator sees working. Operator-configured values win.
+        let cli = mr_core::quota::antigravity::cli_version();
+        match HeaderValue::from_str(&format!("cloud-code/0.1.0 gemini-cli/{}", cli)) {
+            Ok(value) => {
+                map.entry("x-goog-api-client").or_insert(value);
+            }
+            Err(_) => {
+                tracing::warn!("the Antigravity api-client header is not a valid header");
+            }
+        }
+        match HeaderValue::from_str(&format!(
+            "{{\"ui\":\"cli\",\"os\":\"linux\",\"version\":\"{}\"}}",
+            cli
+        )) {
+            Ok(value) => {
+                map.entry("client-metadata").or_insert(value);
+            }
+            Err(_) => {
+                tracing::warn!("the Antigravity client metadata is not a valid header");
+            }
+        }
     }
 
     map
@@ -10916,6 +10945,51 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             &[],
         );
         assert_eq!(out.get("user-agent").unwrap().to_str().unwrap(), RECORDED);
+    }
+
+    #[test]
+    fn antigravity_carries_the_cli_identity_headers() {
+        // The CLI tiers requests by `x-goog-api-client` and `client-metadata`, not just the UA;
+        // a relay that omits them presents as an older surface and is throttled harder. The
+        // headers are added unless the operator configured their own.
+        let p = provider_plan();
+        let head = scan_request_head(br#"{"model":"m"}"#);
+        let out = upstream_headers(
+            &p,
+            &step(Dialect::Antigravity, "https://example.com"),
+            None,
+            &HeaderMap::new(),
+            &head,
+            false,
+            None,
+            &[],
+        );
+        let api_client = out.get("x-goog-api-client").unwrap().to_str().unwrap();
+        assert!(api_client.contains("cloud-code/0.1.0 gemini-cli/"), "{api_client}");
+        let metadata = out.get("client-metadata").unwrap().to_str().unwrap();
+        assert!(metadata.contains("\"ui\":\"cli\""), "{metadata}");
+        assert!(metadata.contains("\"version\":\""), "{metadata}");
+
+        // Operator-configured values win over the defaults.
+        let mut p2 = provider_plan();
+        p2.headers.insert(
+            "client-metadata".to_owned(),
+            "{\"ui\":\"ide\"}".to_owned(),
+        );
+        let out2 = upstream_headers(
+            &p2,
+            &step(Dialect::Antigravity, "https://example.com"),
+            None,
+            &HeaderMap::new(),
+            &head,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(
+            out2.get("client-metadata").unwrap().to_str().unwrap(),
+            "{\"ui\":\"ide\"}"
+        );
     }
 
     #[test]
