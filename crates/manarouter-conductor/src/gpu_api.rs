@@ -2340,16 +2340,31 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             deployment.hf_token = None;
         } else {
             let token_id = string_field(&deployment_map, "hf_token").ok_or_else(|| {
-                ApiError::bad("invalid_body", "`hf_token` must be a non-empty string or null")
+                ApiError::bad(
+                    "invalid_body",
+                    "`hf_token` must be a non-empty string or null",
+                )
             })?;
-            let Some(token) = current.huggingface_tokens.iter().find(|token| token.id == token_id) else {
+            let Some(token) = current
+                .huggingface_tokens
+                .iter()
+                .find(|token| token.id == token_id)
+            else {
                 return Err(ApiError::not_found(format!("there is no Hugging Face token with id `{token_id}`; create it with the `create-hf-token` action, or omit `hf_token` for a public repository")));
             };
-            let vault_id = token.secret_ref.clone().unwrap_or_else(|| hf_token_vault_id(&token.id));
+            let vault_id = token
+                .secret_ref
+                .clone()
+                .unwrap_or_else(|| hf_token_vault_id(&token.id));
             {
                 let vault = state.vault.lock().await;
                 if !vault.contains(&vault_id) {
-                    return Err(ApiError::bad("missing_credential", format!("Hugging Face token `{token_id}` has no vault entry at `{vault_id}`")));
+                    return Err(ApiError::bad(
+                        "missing_credential",
+                        format!(
+                            "Hugging Face token `{token_id}` has no vault entry at `{vault_id}`"
+                        ),
+                    ));
                 }
             }
             deployment.hf_token = Some(token_id);
@@ -2375,7 +2390,7 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         .with_details(details));
     }
 
-    let bundle = deployment_bundle(provider.id.as_str(), &deployment, gpu);
+    let bundle = deployment_bundle(provider.id.as_str(), &deployment, gpu)?;
     deployment.bundle_id = Some(bundle.id.clone());
 
     // Rebuild the provider's account set from the deployment's account list. Only *enabled*
@@ -2452,7 +2467,11 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         // provider did not have yet. Rows are matched by credential (`rental:<id>`), the stable
         // link between a deployment's rental account and the derived provider account.
         let mut existing_by_credential: std::collections::HashMap<String, mr_core::Account> =
-            provider.accounts.drain(..).map(|a| (a.secret_ref.clone().unwrap_or_default(), a)).collect();
+            provider
+                .accounts
+                .drain(..)
+                .map(|a| (a.secret_ref.clone().unwrap_or_default(), a))
+                .collect();
         provider.accounts.clear();
         for (rental, credential_id) in accounts.iter().zip(credential_ids.iter()) {
             if let Some(mut row) = existing_by_credential.remove(credential_id) {
@@ -2675,7 +2694,23 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             },
         };
 
-        let bundle = deployment_bundle(&provider_id, &per_account, gpu);
+        let bundle = match deployment_bundle(&provider_id, &per_account, gpu) {
+            Ok(bundle) => bundle,
+            Err(reason) => {
+                results.push(json!({
+                    "account": account_id,
+                    "workspace": Value::Null,
+                    "ok": false,
+                    "exit": Value::Null,
+                    "duration_ms": 0,
+                    "bundle_id": Value::Null,
+                    "bundle_file": Value::Null,
+                    "output_tail": Value::Null,
+                    "error_tail": format!("{reason}"),
+                }));
+                continue;
+            }
+        };
 
         // Stage this account's bundle beside the configuration so `modal deploy` runs against
         // the file this exact account will publish, under this account's own credential.
@@ -3572,7 +3607,7 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         .with_details(details));
     }
 
-    let bundle = deployment_bundle(&provider_id, &deployment, gpu);
+    let bundle = deployment_bundle(&provider_id, &deployment, gpu)?;
     deployment.bundle_id = Some(bundle.id.clone());
 
     // A recorded token id is not a token in the container. The bundle mounts the Modal secret by
@@ -3831,12 +3866,38 @@ class BatchHandler(BaseHTTPRequestHandler):
         self._reply(status, content_type, payload)
 "#;
 
+/// Why a GPU cannot be paired with the template's fixed image.
+///
+/// The bundle pins `vllm/vllm-openai:v0.24.0`, a CUDA-12 build. A card whose catalog entry
+/// requires a newer toolkit (`min_cuda`, e.g. B300 requires 13.1) cannot be driven by that image,
+/// so generation is refused instead of emitting a bundle that fails at container startup.
+fn b300_image_pairing_problem(gpu: &GpuSpec) -> Option<String> {
+    let min = gpu.min_cuda?;
+    Some(format!(
+        "GPU {} requires CUDA {min}+, but this bundle pins the CUDA-12 vLLM image \
+         `vllm/vllm-openai:v0.24.0`, which cannot drive the card. Choose a different card until \
+         the bundle generator can emit a CUDA {min}+ image.",
+        gpu.id
+    ))
+}
+
 /// Render `modal_app.py` for a deployment.
 ///
 /// Nothing in `mr_core` generates this file, so it is generated here. Every interpolation is
 /// escaped for a Python string literal, and the repository id is validated before it gets this far,
 /// so the file cannot be broken out of by a crafted `repo`.
-fn deployment_bundle(provider_id: &str, deployment: &RentalDeployment, gpu: &GpuSpec) -> Bundle {
+///
+/// Fallible: a card whose catalog entry requires a CUDA toolkit newer than the template's pinned
+/// vLLM image is refused (see [`b300_image_pairing_problem`]) rather than generating a bundle that
+/// would fail at container startup.
+fn deployment_bundle(
+    provider_id: &str,
+    deployment: &RentalDeployment,
+    gpu: &GpuSpec,
+) -> Result<Bundle, ApiError> {
+    if let Some(problem) = b300_image_pairing_problem(gpu) {
+        return Err(ApiError::bad("gpu_unsupported", problem));
+    }
     // The same derivation the recorded `base_url` uses, so the URL the panel shows is the URL this
     // app is deployed under.
     let app_name =
@@ -4081,12 +4142,12 @@ def serve() -> None:
     // `PlatformSpec::deployment.has_detach_flag` is false for Modal, so the command is plain
     // `modal deploy`: there is no detach flag to add.
     let command = format!("modal deploy {}", "modal_app.py");
-    Bundle {
+    Ok(Bundle {
         id: format!("bundle-{}", &sha256_hex(&text)[..16]),
         filename: "modal_app.py".to_owned(),
         text,
         command,
-    }
+    })
 }
 
 /// A Python string literal for `value`, safe against quotes, backslashes, and newlines.
@@ -4871,7 +4932,7 @@ mod tests {
     fn the_bundle_is_a_modal_app_that_matches_the_platform_facts() {
         let deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
         let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
-        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
         assert_eq!(bundle.filename, "modal_app.py");
         assert!(bundle.id.starts_with("bundle-"));
         assert_eq!(bundle.command, "modal deploy modal_app.py");
@@ -4885,7 +4946,7 @@ mod tests {
 
         let mut multi = deployment.clone();
         multi.gpu_count = 8;
-        let bundle = deployment_bundle("rental-acc-qwen38", &multi, gpu);
+        let bundle = deployment_bundle("rental-acc-qwen38", &multi, gpu).expect("bundle");
         assert!(
             bundle.text.contains("\"H100:8\""),
             "multi-GPU uses the `card:N` spelling: {}",
@@ -4897,7 +4958,7 @@ mod tests {
     fn a_streaming_bundle_serves_vllm_on_the_public_port_and_generates_no_assembler() {
         let deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
         let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
-        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
         assert!(!bundle.text.contains("BATCH_SIZE"));
         assert!(!bundle.text.contains("BatchHandler"));
         assert!(bundle.text.contains("\"--port\",\n        \"8000\","));
@@ -4914,14 +4975,14 @@ mod tests {
         let deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
         let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
         assert_eq!(deployment.max_num_seqs, None);
-        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
         assert!(bundle.text.contains("MAX_NUM_SEQS = 32"), "{}", bundle.text);
         assert!(!bundle.text.contains("\"--max-num-seqs\""));
         assert!(!bundle.text.contains("max_inputs=1"));
 
         let mut pinned = deployment.clone();
         pinned.max_num_seqs = Some(54);
-        let bundle = deployment_bundle("rental-acc-qwen38", &pinned, gpu);
+        let bundle = deployment_bundle("rental-acc-qwen38", &pinned, gpu).expect("bundle");
         assert!(bundle.text.contains("MAX_NUM_SEQS = 54"), "{}", bundle.text);
         assert!(bundle.text.contains("\"--max-num-seqs\",\n        \"54\","));
     }
@@ -4936,8 +4997,7 @@ mod tests {
             timeout_secs: None,
         });
         let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
-        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
-
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
         assert!(bundle.text.contains("BATCH_SIZE = 8\n"), "{}", bundle.text);
         assert!(bundle.text.contains("BATCH_TIMEOUT = None\n"));
         // vLLM keeps an internal port so the assembler can own the one Modal proxies.
@@ -4969,8 +5029,7 @@ mod tests {
             timeout_secs: Some(45),
         });
         let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
-        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
-
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
         assert!(bundle.text.contains("BATCH_SIZE = 4\n"), "{}", bundle.text);
         assert!(bundle.text.contains("BATCH_TIMEOUT = 45.0\n"));
         assert!(bundle.text.contains("half-full batch still goes out"));
@@ -4985,8 +5044,7 @@ mod tests {
             RentalDeployment::new("acc", "orcarouter/Qwen3.8-27B-Uncensored", "H100");
         deployment.hf_token = Some("hf-token-1".to_owned());
         let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
-        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
-
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
         assert!(bundle
             .text
             .contains("HF_SECRET = modal.Secret.from_name(\"manarouter-hf\")"));
@@ -5006,8 +5064,7 @@ mod tests {
         // deployment at it rather than creating a second one.
         deployment.hf_secret_name = Some("huggingface-secret".to_owned());
         let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
-        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
-
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
         assert!(bundle
             .text
             .contains("HF_SECRET = modal.Secret.from_name(\"huggingface-secret\")"));
@@ -5019,7 +5076,7 @@ mod tests {
 
         // Absent (None) keeps the default the bundle has always used.
         deployment.hf_secret_name = None;
-        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
         assert!(bundle
             .text
             .contains("HF_SECRET = modal.Secret.from_name(\"manarouter-hf\")"));
@@ -5029,7 +5086,7 @@ mod tests {
     fn a_public_deployment_mounts_no_secret() {
         let deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
         let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
-        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
         assert!(!bundle.text.contains("modal.Secret"));
         assert!(!bundle.text.contains("secrets="));
         assert!(!bundle.text.contains("HF_SECRET"));
@@ -5048,8 +5105,7 @@ mod tests {
         deployment.max_model_len = Some(262_144);
         deployment.max_num_seqs = Some(6);
         let gpu = gpu_by_id("L40S").expect("L40S is in the catalog");
-        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
-
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
         assert!(
             !bundle.text.contains("--quantization"),
             "the generated bundle never emits --quantization: vLLM reads the checkpoint's own quant_method, and a flag that disagrees raises ValueError at startup:\\n{}",
@@ -5078,6 +5134,26 @@ mod tests {
                 bundle.text
             );
         }
+    }
+
+    #[test]
+    fn b300_is_refused_with_the_cuda_12_image() {
+        // The template pins `vllm/vllm-openai:v0.24.0`, a CUDA-12 build; B300 needs 13.1+.
+        // Generation must refuse, not hand back a bundle that dies at container startup.
+        let deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "B300");
+        let gpu = gpu_by_id("B300").expect("B300 is in the catalog");
+        let err = match deployment_bundle("rental-acc-qwen38", &deployment, gpu) {
+            Ok(_) => panic!("B300 must be refused with the CUDA-12 image"),
+            Err(e) => e,
+        };
+        let text = format!("{err}");
+        assert!(text.contains("CUDA 13.1"), "{text}");
+        assert!(text.contains("vllm/vllm-openai:v0.24.0"), "{text}");
+
+        // A card with no minimum CUDA still generates.
+        let h100 = gpu_by_id("H100").expect("H100 is in the catalog");
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, h100).expect("bundle");
+        assert!(bundle.text.contains("vllm/vllm-openai:v0.24.0"));
     }
 
     #[test]
@@ -5487,8 +5563,16 @@ mod tests {
         let provider_id = created["provider_id"].as_str().expect("provider id");
         let account_ids = {
             let config = state.current_config().await;
-            let provider = config.providers.iter().find(|p| p.id.as_ref() == provider_id).unwrap();
-            provider.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>()
+            let provider = config
+                .providers
+                .iter()
+                .find(|p| p.id.as_ref() == provider_id)
+                .unwrap();
+            provider
+                .accounts
+                .iter()
+                .map(|a| a.id.clone())
+                .collect::<Vec<_>>()
         };
         assert_eq!(account_ids.len(), 2);
 
@@ -5510,9 +5594,21 @@ mod tests {
         .await
         .expect("update the deployment without touching accounts");
         let config = state.current_config().await;
-        let provider = config.providers.iter().find(|p| p.id.as_ref() == provider_id).unwrap();
-        assert_eq!(provider.accounts.len(), 2, "sibling accounts must survive an edit");
-        let now = provider.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        let provider = config
+            .providers
+            .iter()
+            .find(|p| p.id.as_ref() == provider_id)
+            .unwrap();
+        assert_eq!(
+            provider.accounts.len(),
+            2,
+            "sibling accounts must survive an edit"
+        );
+        let now = provider
+            .accounts
+            .iter()
+            .map(|a| a.id.clone())
+            .collect::<Vec<_>>();
         assert_eq!(now, account_ids, "account identities must survive an edit");
     }
 
@@ -5544,8 +5640,16 @@ mod tests {
         let provider_id = created["provider_id"].as_str().expect("provider id");
         let account_ids = {
             let config = state.current_config().await;
-            let provider = config.providers.iter().find(|p| p.id.as_ref() == provider_id).unwrap();
-            provider.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>()
+            let provider = config
+                .providers
+                .iter()
+                .find(|p| p.id.as_ref() == provider_id)
+                .unwrap();
+            provider
+                .accounts
+                .iter()
+                .map(|a| a.id.clone())
+                .collect::<Vec<_>>()
         };
 
         apply_body(
@@ -5565,9 +5669,20 @@ mod tests {
         .await
         .expect("update relisting the same accounts");
         let config = state.current_config().await;
-        let provider = config.providers.iter().find(|p| p.id.as_ref() == provider_id).unwrap();
-        let now = provider.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
-        assert_eq!(now, account_ids, "accounts must keep their ids when relisted");
+        let provider = config
+            .providers
+            .iter()
+            .find(|p| p.id.as_ref() == provider_id)
+            .unwrap();
+        let now = provider
+            .accounts
+            .iter()
+            .map(|a| a.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            now, account_ids,
+            "accounts must keep their ids when relisted"
+        );
     }
     #[tokio::test]
     async fn a_deployment_honors_per_model_account_toggles() {
