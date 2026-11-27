@@ -1896,6 +1896,7 @@ pub fn is_advisory(problem: &str) -> bool {
     problem.contains("has no accounts")
         || problem.contains("has no credential attached")
         || problem.contains("has no OAuth platform")
+        || problem.contains("does not offer (known models:")
 }
 
 #[cfg(test)]
