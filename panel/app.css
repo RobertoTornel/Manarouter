@@ -705,6 +705,21 @@ textarea.input { resize: vertical; min-height: 60px; font-family: var(--mono); f
 .form-errors ul { margin: 4px 0 0; padding-left: 18px; }
 .form-errors li { margin: 2px 0; }
 
+/* The one OAuth failure a click can clear: the link to Google's verification page, with the
+   instruction beside it. Also shown inside toasts (there without the button styling). */
+.verification-cta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.toast .verification-cta a {
+  color: var(--tx1);
+  font-weight: 600;
+  text-decoration: underline;
+}
+
 .form-ok {
   border: 1px solid color-mix(in srgb, var(--green) 45%, transparent);
   background: var(--green-dim);

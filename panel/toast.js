@@ -4,7 +4,7 @@
 // All message text — including server error messages — is inserted via text nodes/props only
 // (h does this), never innerHTML: error strings come from the server.
 
-import { h, icon, detailsList } from './dom.js';
+import { h, icon, detailsList, verificationLink } from './dom.js';
 
 const TTL_MS = { success: 6000, info: 6000, warning: 9000, error: 10000 };
 
@@ -16,6 +16,19 @@ export function createToasts(container) {
       role: kind === 'error' ? 'alert' : 'status',
     });
     box.append(h('div', { class: 'toast-msg' }, message));
+    // A verification refusal is the one error a click can clear, so the toast carries the link
+    // too — same guard as everywhere else a server-supplied URL becomes an href.
+    const verification = verificationLink(err);
+    if (verification) {
+      box.append(
+        h('div', { class: 'verification-cta' },
+          h('a', {
+            href: verification.url,
+            target: '_blank', rel: 'noopener noreferrer',
+          }, 'Open the verification page'),
+        ),
+      );
+    }
     if (err && err.details && err.details.length) {
       // Validation problems are listed in full, per the backend's all-problems-at-once contract.
       box.append(detailsList(err.details));

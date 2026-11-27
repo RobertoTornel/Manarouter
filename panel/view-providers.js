@@ -9,7 +9,7 @@
 // and from third-party catalogues. Everything is attached with textContent (via h()); there is
 // deliberately no innerHTML anywhere in this file.
 
-import { api } from './api.js';
+import { api, ApiError } from './api.js';
 import {
   h, icon, chip, field, toggle, kv, emptyState, errorBlock, applyFieldErrors, clearFieldErrors,
   copyButton, copyText,
@@ -37,6 +37,17 @@ function httpUrl(value) {
   } catch {
     return null;
   }
+}
+
+/**
+ * A poll that answered `failed` as an ApiError, keeping the conductor's structured details.
+ *
+ * The failure payload is the JSON body the conductor sent with its error status; rebuilding it
+ * here (rather than `new Error(result.message)`) is what lets the catch site render the
+ * verification link when the failure is a verification refusal.
+ */
+function pollFailure(result) {
+  return new ApiError(502, result?.code ?? 'oauth_error', result?.message ?? 'The OAuth sign-in failed.', result?.details);
 }
 
 // --------------------------------------------------------------------------- OAuth redirect paste
@@ -656,9 +667,7 @@ export function buildOAuthAccountForm(p, ctx, onConnected, isDrawerOpen = () => 
         await reportConnected(result);
         return;
       }
-      if (result.status === 'failed') throw new Error(result.message);
-      if (result.interval_seconds) intervalMs = Math.max(intervalMs, Number(result.interval_seconds) * 1000 || 0);
-      if (result.retry_after_seconds) intervalMs = Math.max(intervalMs, Number(result.retry_after_seconds) * 1000 || 0);
+      if (result.status === 'failed') throw pollFailure(result);
     }
     throw new Error('The device code expired before it was approved. Start again.');
   }
@@ -706,8 +715,7 @@ export function buildOAuthAccountForm(p, ctx, onConnected, isDrawerOpen = () => 
           await reportConnected(result);
           return;
         }
-        if (result.status === 'failed') throw new Error(result.message);
-        if (result.retry_after_seconds) intervalMs = Math.max(1000, Number(result.retry_after_seconds) * 1000 || 0);
+        if (result.status === 'failed') throw pollFailure(result);
         if (result.interval_seconds) intervalMs = Math.max(intervalMs, Number(result.interval_seconds) * 1000 || 0);
       }
       throw new Error('The sign-in page expired before it was finished. Start again.');

@@ -197,7 +197,15 @@ fn store_cloudcode_context(tokens: &mut TokenSet, project_id: &str, tier: Option
 /// billing, which answers a different question and costs money. When that code is present the
 /// refusal says what Google actually asked for, and carries Google's `validationUrl` when the
 /// response supplies one.
-fn tier_refusal(load_code_assist: &Value, chosen_tier: &str) -> String {
+/// The verdict `loadCodeAssist` gives on onboarding this account, plus the page to open when
+/// the verdict is "verify the account first".
+///
+/// The returned URL is the `validationUrl` (or `validation_url`) Google attaches to an
+/// `ineligibleTiers` entry — present exactly when the refusal is an account-holder check, which
+/// is the one refusal an operator can clear themselves in a browser. The caller turns it into the
+/// structured [`super::oauth_verification_error`] marker so the panel can render it as a link
+/// with a retry, instead of one more dead-end message.
+fn tier_refusal(load_code_assist: &Value, chosen_tier: &str) -> (String, Option<String>) {
     let allowed: Vec<&str> = load_code_assist
         .get("allowedTiers")
         .and_then(Value::as_array)
@@ -229,13 +237,14 @@ fn tier_refusal(load_code_assist: &Value, chosen_tier: &str) -> String {
                         .and_then(Value::as_str)
                         .map(|message| format!(": {message}"))
                         .unwrap_or_default();
-                    if let Some(url) = tier
-                        .get("validationUrl")
-                        .or_else(|| tier.get("validation_url"))
-                        .and_then(Value::as_str)
-                        .filter(|u| !u.is_empty())
-                    {
-                        if validation_url.is_none() {
+                    if validation_url.is_none() {
+                        if let Some(url) = tier
+                            .get("validationUrl")
+                            .or_else(|| tier.get("validation_url"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                        {
                             validation_url = Some(url.to_owned());
                         }
                     }
@@ -279,10 +288,7 @@ fn tier_refusal(load_code_assist: &Value, chosen_tier: &str) -> String {
     if !ineligible.is_empty() {
         refusal.push_str(&format!("; refused: {}", ineligible.join("; ")));
     }
-    if let Some(url) = validation_url {
-        refusal.push_str(&format!("; verification page: {url}"));
-    }
-    refusal
+    (refusal, validation_url)
 }
 
 fn parse_google_identity(reply: &super::flow::HttpReply) -> Result<AccountIdentity> {
@@ -649,7 +655,13 @@ impl OAuthPlatform for Antigravity {
             project_override_for(tier, std::env::var("GOOGLE_CLOUD_PROJECT").ok().as_deref())?;
 
         if tier != "free-tier" && project_override.is_none() {
-            return Err(oauth_error(tier_refusal(&value, tier)));
+            let (refusal, validation_url) = tier_refusal(&value, tier);
+            // A verification page turns the refusal into the one thing an operator can act on
+            // from the panel: the link. Every other refusal stays a plain message.
+            return Err(match validation_url {
+                Some(url) => super::oauth_verification_error(refusal, &url),
+                None => oauth_error(refusal),
+            });
         }
 
         let mut onboard_json = serde_json::json!({
@@ -897,6 +909,49 @@ mod tests {
         assert_eq!(fake.requests.lock().unwrap().len(), 1);
     }
 
+    /// A `VALIDATION_REQUIRED` refusal carries the verification page in two places: the
+    /// operator-readable message and the structured marker the panel decodes. This is the pin
+    /// for the full path from Google's answer to the link the panel can render.
+    #[tokio::test]
+    async fn validation_required_refusal_carries_the_verification_page_structurally() {
+        let fake = FakeHttp::new(vec![reply(
+            r#"{"allowedTiers":[{"id":"standard-tier","isDefault":true}],"ineligibleTiers":[{"reasonCode":"VALIDATION_REQUIRED","reasonMessage":"Your current account is not eligible at this time.","validationUrl":"https://accounts.google.com/signin/continue?verify=opus","tierId":"free-tier"}]}"#,
+        )]);
+        let mut tokens = TokenSet::new("access");
+        let error = IDE
+            .complete_login_with(&mut tokens, &fake)
+            .await
+            .expect_err("a VALIDATION_REQUIRED refusal must fail the login");
+        assert!(
+            error.to_string().contains("VALIDATION_REQUIRED"),
+            "{error}"
+        );
+        let url = crate::oauth::login_verification_url(&error)
+            .expect("the refusal must decode into a verification URL");
+        assert_eq!(url, "https://accounts.google.com/signin/continue?verify=opus");
+        assert!(crate::oauth::login_needs_verification(&error));
+    }
+
+    /// A paid-tier refusal with no `validationUrl` stays a plain error: no marker, no link,
+    /// unchanged message. Verification structure must not be inferred from a refusal that
+    /// Google did not mark as one.
+    #[tokio::test]
+    async fn billing_refusal_without_url_stays_a_plain_error() {
+        let fake = FakeHttp::new(vec![reply(
+            r#"{"allowedTiers":[{"id":"standard-tier","isDefault":true}]}"#,
+        )]);
+        let mut tokens = TokenSet::new("access");
+        let error = IDE
+            .complete_login_with(&mut tokens, &fake)
+            .await
+            .expect_err("a paid-tier refusal must fail the login");
+        assert!(
+            crate::oauth::login_verification_url(&error).is_none(),
+            "{error}"
+        );
+        assert!(!crate::oauth::login_needs_verification(&error));
+    }
+
     #[test]
     fn google_v2_userinfo_id_shape_is_supported() {
         let identity = parse_google_identity(&reply(
@@ -1054,7 +1109,7 @@ mod tests {
             }]
         });
 
-        let refusal = tier_refusal(&reply, "standard-tier");
+        let (refusal, validation_url) = tier_refusal(&reply, "standard-tier");
         assert!(refusal.contains("`standard-tier`"), "{refusal}");
         assert!(refusal.contains("billing"), "{refusal}");
         assert!(
@@ -1062,18 +1117,22 @@ mod tests {
             "{refusal}"
         );
         assert!(refusal.contains("antigravity.google"), "{refusal}");
+        // A URL inside Google's prose is not a verification page; the structured link exists
+        // only for the `validationUrl` field.
+        assert_eq!(validation_url, None);
     }
 
     /// With no ineligible list the message still says what onboarding would need.
     #[test]
     fn a_paid_tier_with_nothing_refused_still_explains_itself() {
         let reply = serde_json::json!({"allowedTiers": [{"id": "legacy-tier", "isDefault": true}]});
-        let refusal = tier_refusal(&reply, "legacy-tier");
+        let (refusal, validation_url) = tier_refusal(&reply, "legacy-tier");
         assert!(refusal.contains("`legacy-tier`"), "{refusal}");
         assert!(refusal.contains("billing"), "{refusal}");
         // A refusal an operator cannot act on is a dead end: name the escape hatch we honour.
         assert!(refusal.contains("GOOGLE_CLOUD_PROJECT"), "{refusal}");
         assert!(!refusal.contains("refused:"), "{refusal}");
+        assert_eq!(validation_url, None);
     }
 
     #[test]
@@ -1089,7 +1148,7 @@ mod tests {
             }]
         });
 
-        let refusal = tier_refusal(&reply, "standard-tier");
+        let (refusal, validation_url) = tier_refusal(&reply, "standard-tier");
         assert!(refusal.contains("VALIDATION_REQUIRED"), "{refusal}");
         // Google's own words are what tells the operator what to do next.
         assert!(
@@ -1100,10 +1159,12 @@ mod tests {
             refusal.contains("Your current account is not eligible"),
             "{refusal}"
         );
-        assert!(refusal.contains("verification page"), "{refusal}");
-        assert!(
-            refusal.contains("https://accounts.google.com/signin/continue?test=1"),
-            "{refusal}"
+        // The URL is returned separately so the caller can raise the structured
+        // verification marker: this is the field the panel's link comes from. It is
+        // deliberately not embedded in the text here — the marker adds it.
+        assert_eq!(
+            validation_url.as_deref(),
+            Some("https://accounts.google.com/signin/continue?test=1")
         );
         // The one thing this refusal must not say: that enabling billing answers it.
         assert!(
@@ -1127,8 +1188,13 @@ mod tests {
                     field: "https://accounts.google.com/signin/continue?test=2"
                 }]
             });
-            let refusal = tier_refusal(&reply, "standard-tier");
-            assert!(refusal.contains("continue?test=2"), "{field}: {refusal}");
+            let (refusal, validation_url) = tier_refusal(&reply, "standard-tier");
+            assert!(!refusal.contains("continue?test=2"), "{field}: {refusal}");
+            assert_eq!(
+                validation_url.as_deref(),
+                Some("https://accounts.google.com/signin/continue?test=2"),
+                "{field}"
+            );
         }
     }
 
