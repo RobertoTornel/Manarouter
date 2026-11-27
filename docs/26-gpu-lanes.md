@@ -1,17 +1,21 @@
-# GPU lanes: driving Kaggle
+# GPU lanes: Kaggle fine-tunes and Colab runtimes
 
 > **What this page is for.** [25-gpu-rentals.md](25-gpu-rentals.md) explains *what* a rented GPU is
-> for and how Manarouter sizes one. This page documents the one remaining *lane* surface: the HTTP
-> routes behind `#/gpu-rentals`, what Kaggle can and cannot do, and which answer means what.
+> for and how Manarouter sizes one. This page documents the *lane* surface — the HTTP routes behind
+> `#/gpu-jobs` and `#/gpu-rentals`, what each wired platform can and cannot do, and which answer
+> means what.
 
-A **lane** is one external platform that can run a rented model. Kaggle is the only lane wired
-today. Modal does not need a lane in this sense — it is the target of the `modal-vllm` dialect and
-the rental deployment path, documented in [25-gpu-rentals.md](25-gpu-rentals.md) §4. Saturn Cloud,
-molab and Cerebrium were wired as lanes earlier; all three, with their modules and routes, have been
-removed (§9).
+A **lane** is one external platform that can run a job. Two lanes are wired today, with different
+jobs: **Kaggle** runs *fine-tunes* (a training script submitted as a notebook, collected as files,
+never a live endpoint), and **Colab** exposes the operator's own Colab runtimes for *fine-tune and
+custom jobs* — its serving surface is refused by design because the documented API grants no public
+ingress to an API-created runtime (§3b). Modal does not need a lane in this sense — it is the target
+of the `modal-vllm` dialect and the rental deployment path, documented in
+[25-gpu-rentals.md](25-gpu-rentals.md) §4. Saturn Cloud, molab and Cerebrium were wired as lanes
+earlier; all three, with their modules and routes, have been removed (§9).
 
 There is no shared abstraction over platforms. They disagree about almost everything that matters
-(batch versus interactive, CLI versus HTTP, one token versus two credentials, hours quota versus
+(batch versus interactive, REST versus JSON-RPC/MCP, one token versus two credentials, hours quota versus
 per-second billing), and a lowest-common-denominator interface would have to lie about at least one
 of them. What *is* shared is a small vocabulary in `mr-core/src/lane/mod.rs` — `LaneKind`,
 `LaneFacts`, `LaneShape`, `Inbound`, `Submission`, `Credential`, `plan_lane` — and the shape of the
@@ -47,12 +51,12 @@ own source/origin/authentication middleware, in the order `source → origin →
 loopback for local use; exposing the panel publicly is a decision about the whole admin API, not
 about these routes.
 
-**Secrets.** No lane writes a credential to `config.json`, and no route returns one. Kaggle is the
-only lane left, and it holds no credential of its own: it shells out to the `kaggle` CLI, which reads
-the operator's key file under their home directory (§7). So there is no lane credential in this
-process's memory and no `lane:` entry in the encrypted vault. The `rental:` namespace stays separate:
-it belongs to rental accounts (`rental:<account id>`), not to lanes. The removed lanes did remember a
-token so their accounts survived a restart; that machinery went with them (§9).
+**Secrets.** No lane writes a credential to `config.json`, and no route returns one. Kaggle reads the
+operator's `KGAT_…` API token from the encrypted vault at submit time, through the kaggle rental
+account's `secret_ref` (default `rental:<account id>`, §7); the token is only ever placed in the
+`Authorization` header of the MCP call and is never logged, returned or stored in a run record. Colab
+reads its OAuth grant the same way, from the vault id `colab:oauth`. The removed lanes' own `lane:`
+vault namespace went with them (§9).
 
 ---
 
@@ -63,12 +67,13 @@ work has to be submitted and collected.
 
 | property | Kaggle |
 |---|---|
-| wire | CLI (`kaggle`) |
+| wire | hosted MCP API (`https://www.kaggle.com/mcp`), one JSON-RPC call per message [27-kaggle-mcp.md](27-kaggle-mcp.md) |
+| workload | **fine-tune only** — a job is a training script plus dataset sources, submitted as a notebook |
 | interactive endpoint | **no** (batch only) |
 | lifetime cap | 12 h session cap, lane-enforced at 43 200 s (§3); TPU sessions ≈9 h — *published only* |
-| quota | read at run time from `get_accelerator_quota`: 108 000 s (30 h) reported for **both** GPU and TPU (§3) |
-| credential | the CLI's own `kaggle.json` key file; the `KGAT_` bearer token is a different credential (§7) |
-| routes | 4 |
+| quota | read live from `get_accelerator_quota` through `GET …/kaggle/quota`; never hardcoded (§3) |
+| credential | a `KGAT_…` API token in the vault, under the kaggle rental account's `secret_ref` (§7) |
+| routes | 6 |
 | on-demand creation | no |
 
 Kaggle's numbers are the ones this page has had to sort into *verified* and *published*; §3 records
@@ -81,45 +86,58 @@ synchronous traffic against it rather than queueing a request nobody can answer.
 
 ---
 
-## 3. Kaggle — four routes, batch only
+## 3. Kaggle — fine-tune lane over the hosted MCP API
 
-`kaggle` is a CLI lane. The process shells out to `kaggle kernels push`, so the lane's health is
-partly the health of that binary.
+`kaggle` is a fine-tune lane. It speaks the hosted MCP API at `https://www.kaggle.com/mcp` directly
+(JSON-RPC over HTTPS, replies as SSE), so there is no CLI and no host-side binary to keep healthy.
+The lane submits a fine-tune job as a Kaggle notebook (`save_notebook`, run-all) and reports its
+state through the session-status tools.
 
 | method | path | what it does |
 |---|---|---|
-| `GET` | `/api/gpu/lanes/kaggle/status` | is the CLI present, is a credential configured |
-| `POST` | `/api/gpu/lanes/kaggle/run` | submit one kernel and record it |
-| `GET` | `/api/gpu/lanes/kaggle/run/{run_id}` | one run's state, results and stderr |
+| `GET` | `/api/gpu/lanes/kaggle/status` | lane readiness from the vault and attached accounts — no network |
+| `POST` | `/api/gpu/lanes/kaggle/run` | submit one fine-tune job and record it |
+| `GET` | `/api/gpu/lanes/kaggle/run/{run_id}` | one run's state (polls Kaggle) |
+| `POST` | `/api/gpu/lanes/kaggle/run/{run_id}/cancel` | cancel the session; `409 session_id_unknown` before the first poll |
 | `GET` | `/api/gpu/lanes/kaggle/runs` | every run this process knows about |
+| `GET` | `/api/gpu/lanes/kaggle/quota?account=` | live `get_accelerator_quota` for one account — the only network probe, free |
 
-**Status** answers `{lane, ready, kaggle_cli_present, credential_configured, sources, notes}`.
-`ready` is the conjunction of the two booleans, and both are reported separately so an operator can
-tell "install the CLI" from "add the key". The `sources` block carries the documentation URLs the
-lane's facts came from; `notes` is the headline fact (batch-only, session caps).
+**Status** answers `{lane, kind, ready, credential_configured, accounts, transport, job_contract,
+tools, sources, notes}`. `kind` is `"fine-tune"` — the lane has no prompt/completion surface, and the
+field is what stops a client from rendering it as one. `ready` means a credential is configured
+**and** at least one kaggle rental account is attached; the route never contacts Kaggle, so
+`ready:true` says nothing about the token being accepted. `job_contract` names what a job requires
+(username, script, dataset_sources, model); `sources` carries the documentation URLs the lane's
+facts came from; `notes` is the headline fact (batch-only, session caps).
 
-**Run** takes:
+**Run** takes a fine-tune spec:
 
 ```json
-{ "account": "kaggle-main", "model": "org/model", "items": ["prompt one"],
+{ "account": "kaggle-main", "username": "your-kaggle-name", "model": "org/model",
+  "script": "...training script...", "dataset_sources": ["owner/dataset"],
   "accelerator": "NvidiaTeslaT4", "deadline_secs": 3600 }
 ```
+
+- `username` is required: Kaggle's MCP cannot discover the caller's own username, and the notebook
+  slug must be the full `{username}/{kernel-slug}`. A bare slug is refused before any network call.
+- `dataset_sources` must carry at least one entry — a fine-tune without data is refused before send.
 
 - `deadline_secs` is optional and capped at **43 200** — the lane's own 12 h bound, safe whatever
   Kaggle's session figure turns out to be (§3). Over the cap is a `400`
   `deadline_exceeds_cap` with `details: [{"max_allowed": 43200}]` — the caller is told the limit
   rather than having it silently clamped.
-- The lane writes the kernel's `script.py` and `kernel-metadata.json` into a per-run temporary
-  directory, pushes it, and returns `{run_id, state: "submitted", …}`. Credentials never appear in
-  either generated file; the config directory is created per run and removed on every exit path.
-- A failed `kaggle kernels push` is a `502 kaggle_push_failed` carrying the CLI's `stderr` in
-  `details`. Reporting `submitted` for a push that failed is the failure mode this guards.
+- The lane translates the spec into a `save_notebook` MCP call (arguments nested under `request`,
+  per the live probed schemas) and returns `{run_id, slug, state: "submitted", …}`. The token
+  never appears in any logged string; a transport failure is a `502 kaggle_transport` naming the
+  host, and an HTTP-200 `isError` reply whose text is `Unauthenticated` is a
+  `401 kaggle_unauthenticated` — never a stored run.
 
 **Run status** checks the deadline *before* asking Kaggle: a run that has outlived its window is
 marked expired and answers `504 kaggle_deadline_exceeded`, because the kernel's own state can lag by
 minutes and "still running" would be wrong in the direction that costs quota.
 
-**Errors**: `503 kaggle_cli_absent`, `502 kaggle_api_error`, `502 kaggle_push_failed`,
+**Errors**: `400 deadline_exceeds_cap`, `400 kaggle_credential_missing`, `401 kaggle_unauthenticated`,
+`502 kaggle_transport`, `502 kaggle_api_error`,
 `504 kaggle_deadline_exceeded`, `404 run_not_found`, `500 internal_error`.
 
 `run_not_found` matters. A run id this process never registered is the caller's mistake, and
@@ -168,6 +186,48 @@ not where it is a claim about what the platform allows.
 
 ---
 
+## 3b. Colab — the operator's own runtimes
+
+`colab` is a lane over the **consumer** Colab API (`colaboratory.googleapis.com`,
+`v1beta` runtimes / `v1` operations — not Colab Enterprise). It does not rent anything and never
+creates a runtime on its own: creation and deletion are operator-explicit calls that spend Colab
+compute units, and every such route is a pass-through of one explicit operator request.
+
+| method | path | what it does |
+|---|---|---|
+| `GET` | `/api/gpu/lanes/colab` | lane status: OAuth state, billing model, capabilities, workloads — no network |
+| `GET` | `/api/gpu/lanes/colab/specs` | `GET /v1beta/runtimespecs` — the availability endpoint, discovered never hardcoded |
+| `GET` | `/api/gpu/lanes/colab/runtimes` | list runtimes (connectionInfo reduced to `connected`) |
+| `POST` | `/api/gpu/lanes/colab/runtimes` | create a runtime — **operator-explicit, spends compute units** |
+| `GET`/`DELETE` | `/api/gpu/lanes/colab/runtimes/{id}` | one runtime / delete it (**spends nothing, frees capacity**) |
+| `GET` | `/api/gpu/lanes/colab/subscription` | the plan verbatim (FREE / PRO / PRO_PLUS) |
+| `GET` | `/api/gpu/lanes/colab/operations/{name}[/wait]` | LRO polling; wait timeout bounded 1–30 s |
+| `POST`/`GET` | `/api/gpu/lanes/colab/sessions` | submit and list *jobs* (finetune / custom) against a connected runtime |
+| `GET`/`DELETE` | `/api/gpu/lanes/colab/sessions/{id}` | one job / forget it (best-effort kernel interrupt) |
+| `GET` | `/api/gpu/lanes/colab/sessions/{id}/wait` | terminal-state report |
+| `GET`/`POST` | `/api/gpu/lanes/colab/serving` | **refused: `501 serving_unavailable`** |
+
+**The serving refusal is a physical impossibility, not an unimplemented feature.** The documented
+consumer API exposes no public ingress for a runtime the API created — `connectionInfo` carries a
+short-lived proxy token for the operator's own session, not a routable endpoint. The refusal names
+the reason (`no_documented_ingress`) and what would change it, and stays refused until a documented
+ingress exists. This is the same “a lane reports what it learned, not what would be convenient”
+rule that keeps Kaggle out of combos (§2).
+
+**Jobs** run on a runtime the operator created and connected: the lane requires `connectionInfo`,
+uploads the script through the documented Jupyter REST surface, executes it in a kernel and collects
+the named output files. A `finetune` job carries a fine-tune recipe id; a `custom` job carries the
+script and output paths directly. The proxy token is refreshed from a fresh runtime read when it
+expires and is never rendered outside the upstream call.
+
+**Credential.** One vault document at `colab:oauth`: `{access_token, refresh_token?, expires_at?,
+scopes?}`. Write calls (runtime create/delete) require the full `https://www.googleapis.com/auth/colaboratory`
+scope when scopes are asserted — a read-only grant is refused for them before any network call.
+There is no CU-balance endpoint; the lane reports `compute_units_remaining: “unknown”` rather than
+inventing a number.
+
+---
+
 ## 4. The panel surface
 
 `#/gpu-rentals` renders one lane card, for Kaggle, from `GET /api/gpu/lanes/kaggle/status`. The card
@@ -177,9 +237,11 @@ error.
 
 The card quotes the lane's own words: `detail` says what is missing, `notes` carries the platform
 headline (batch-only, session caps, the one-account rule), and `ready` is rendered as a chip only
-when the route actually sent a boolean. There is no attach form, because no lane has an attach route
-now; the card says that Kaggle runs through the `kaggle` CLI on the host and has no attach route
-instead. Deploy, run and down still exist only as routes; the cards name the route and fields rather
+when the route actually sent a boolean. The job surface lives one view over, at `#/gpu-jobs`, which
+renders the fine-tune card (submit form mirroring the lane's own refusals, runs table, cancel,
+quota), the Colab card (oauth state, billing, runtimes, sessions, the serving refusal quoted
+verbatim) and the Modal card (which links to the deployment flow — Modal has no lane routes of its
+own). Deploy, run and down still exist only as routes; the cards name the route and fields rather
 than pretending a button exists.
 
 The **launch plan** preview (§9 of [25-gpu-rentals.md](25-gpu-rentals.md)) posts `{schedule}` to
@@ -216,13 +278,15 @@ own doc comments.
 
 ## 6. Testing a lane without a platform account
 
-- The lane is tested at two layers: `mr-core/src/lane/kaggle.rs` carries 3 descriptor tests (shape,
-  batch-only refusal, credential shape) and `crates/manarouter-conductor/src/lane_kaggle.rs` carries
-  11 route tests. The route tests build a router from `AppState::for_test` and drive it with
-  `tower::ServiceExt::oneshot`; none of them needs a network.
-- The Kaggle tests rewrite `PATH`; they take a process-wide lock, because two tests mutating one
-  process's environment is a race that produces a spurious `500`.
-- A real kernel push is the only proof that Kaggle accepts one, and it costs quota and posts a
+- The lane is tested at two layers: `mr-core/src/lane/kaggle.rs` carries 25 wire tests (SSE and
+  bare-JSON parsing, `Unauthenticated` classification, argument nesting, every request builder,
+  slug/owner refusal, status mapping, fine-tune validation) and
+  `crates/manarouter-conductor/src/lane_kaggle.rs` carries 21 route tests (deadline cap and 504,
+  404 unknown run, credential errors, cancel-before-poll 409, token-never-in-messages). The route
+  tests build a router from `AppState::for_test` and drive it with `tower::ServiceExt::oneshot`;
+  none of them needs a network. The Colab lane adds 25 offline tests of its own
+  (`colab_api.rs`).
+- A real fine-tune submission is the only proof that Kaggle accepts one, and it costs quota and posts a
   notebook to the operator's account — which is why the sweep stops short of it (§8).
 - A real attach is the only way to test a real platform. `scripts/test-relay.sh` exists for the
   *relay*, not for these routes; there is no scripted harness for a lane.
@@ -231,19 +295,21 @@ own doc comments.
 
 ## 7. A real run: what the operator supplies
 
-No lane has an attach route any more. Kaggle's credential is the `kaggle` CLI's own: the conductor is
-pointed at a `kaggle.json` key file, and the CLI reads its config from `$KAGGLE_CONFIG_DIR` or
-`~/.kaggle`. The `KGAT_…` bearer token is a different credential from the legacy username+key pair —
-`mr-core/src/lane/kaggle.rs` records both and says not to treat them as spellings of one thing.
+A kaggle rental account in `config.json` (`platform: "kaggle"`) names the vault entry that holds the
+credential: `secret_ref`, or the conventional `rental:<account id>` when it is absent. The value is
+the `KGAT_…` API token from kaggle.com → Settings → API — a different credential from the legacy
+username+key pair, which `mr-core/src/lane/kaggle.rs` records and says not to treat as a spelling of
+the same thing.
 
-`GET …/kaggle/status` reports `kaggle_cli_present` and `credential_configured` without contacting
-Kaggle, and `ready:false` names which of the two is missing. `ready:true` means a CLI and a file, not
-that a model is up — the status route says so in its own `notes`. A run posts a kernel and returns
-files; it cannot answer in-line (§3). Kaggle's one-active-account rule is policy, and the lane does
-not enforce it (§5).
+`GET …/kaggle/status` reports `credential_configured` and the attached accounts without contacting
+Kaggle. `ready:true` means a credential and an account, not that the token is accepted — the first
+real MCP call decides that, and a rejected token surfaces as `401 kaggle_unauthenticated` on the run
+route (§3). A fine-tune job also needs the Kaggle username in the spec, because the API cannot
+discover it (§3). Kaggle's one-active-account rule is policy, and the lane does not enforce it
+(§5).
 
-Keep the key file out of a shell history or a process argument: it is a file, and `chmod 600` is the
-whole of the protection it has.
+Store the token only through the vault (`mr account add` flow or the panel's rental-account form);
+never paste it into a shell history, a process argument, or a generated file.
 
 ---
 
@@ -269,9 +335,9 @@ serving tokens.
 
 | lane | what to attach | where it comes from |
 |---|---|---|
-| Kaggle | the `kaggle` CLI on `PATH` plus the `kaggle.json` key file the conductor is pointed at | `kaggle.com` account settings; one active account only (§3) |
+| Kaggle | a kaggle rental account whose `secret_ref` vault entry holds the `KGAT_…` API token | kaggle.com → Settings → API; one active account only (§3) |
 
-Install the CLI, point the conductor at the key file, then re-run `scripts/gpu-lanes-e2e.py`.
+Attach the account, store the token in the vault, then re-run `scripts/gpu-lanes-e2e.py`.
 
 **The last recorded sweep** was run on 2026-11-12 against the production conductor, when four lanes
 existed. Every route answered 200 and every lane was red for the one honest reason — no credential on

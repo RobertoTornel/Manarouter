@@ -15,6 +15,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  QUOTA_FAMILIES,
   QUOTA_STATUS_CRITICAL_AT_OR_BELOW,
   QUOTA_STATUS_HEALTHY_ABOVE,
   chunkFill,
@@ -74,21 +75,38 @@ test('the countdown beside a percentage names itself and never invents a time', 
 test('a provider that quantifies one window gets one row, not three padded ones', () => {
   const single = [{ family: '1w', fraction_reported: true, remaining_percentage: 100, total: 100 }];
   assert.equal(quotaWindows(single).length, 1);
+  // Sorting a pooled row must not lose the exact label when the family still says 1w.
+  const pooled = {
+    family: '1w',
+    duration_seconds: 432000,
+    window_label: '5d',
+    pooled: 'claude',
+    fraction_reported: true,
+    remaining_percentage: 100,
+    total: 100,
+  };
+  assert.equal(quotaWindows([pooled])[0], pooled);
+  assert.equal(quotaWindows([pooled])[0].window_label, '5d');
   // Unlimited is an answer and keeps its row; a family the provider never mentioned does not appear.
   assert.equal(quotaWindows([{ unlimited: true, fraction_reported: true }]).length, 1);
   assert.deepEqual(quotaWindows(undefined), []);
   assert.deepEqual(quotaWindows([null, 'nope']), []);
 });
 
-test('silent windows are dropped, and the named families lead in 5h, 1w, 30d order', () => {
+test('silent windows are dropped, and the named families lead in 5h, 5d, 1w, 30d order', () => {
   const windows = [
     { family: '30d', fraction_reported: true, remaining_percentage: 78, total: 100 },
     { family: '1w', fraction_reported: true, remaining_percentage: 99.8, total: 100 },
+    { family: '5h', fraction_reported: true, remaining_percentage: 80, total: 100 },
+    // A pooled 5d window still serializes into the broad 1w generic family. Its row carries
+    // window_label, so sorting must use that explicit label rather than the family.
+    { family: '1w', duration_seconds: 432000, window_label: '5d', pooled: 'claude', fraction_reported: true, remaining_percentage: 60, total: 100 },
     { family: { other: { secs: 3600 } }, fraction_reported: true, remaining_percentage: 4, total: 10 },
     { family: '5h' }, // no fraction: silence is not a measurement, so there is no row
   ];
-  assert.deepEqual(quotaWindows(windows).map((window) => window.family),
-    ['1w', '30d', { other: { secs: 3600 } }]);
+  assert.deepEqual(QUOTA_FAMILIES, ['5h', '5d', '1w', '30d']);
+  assert.deepEqual(quotaWindows(windows).map((window) => window.window_label ?? window.family),
+    ['5h', '5d', '1w', '30d', { other: { secs: 3600 } }]);
 });
 
 test('a family the panel has no short name for still gets a label', () => {

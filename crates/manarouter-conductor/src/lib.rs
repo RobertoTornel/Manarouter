@@ -30,10 +30,13 @@
 //!   where a bind failure becomes an actionable error instead of a panic.
 //! * [`gpu_api`] — the GPU-rental surface: the platform/GPU catalog, a checkpoint probe that reads
 //!   Hugging Face without a token, and the accounts and deployments that make up a rental.
+//! * [`colab_api`] — the Google consumer Colab lane: runtime CRUD, discovered specs, and a
+//!   job layer over the runtime's Jupyter server; not merged into the guarded router yet.
 
 pub mod activity_api;
 pub mod api;
 pub mod auth;
+pub mod colab_api;
 pub mod gpu_api;
 pub mod lane_kaggle;
 pub mod models_api;

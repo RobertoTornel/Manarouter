@@ -58,6 +58,7 @@ pub mod egress;
 pub mod evals;
 pub mod jobs;
 pub mod kv_budget;
+pub mod modal_wake;
 pub mod model_scan;
 pub mod proxy;
 pub mod quota;

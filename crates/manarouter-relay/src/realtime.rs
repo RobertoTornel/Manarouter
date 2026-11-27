@@ -1474,6 +1474,8 @@ mod tests {
             kv_usage: std::sync::Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: std::sync::Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: std::sync::Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         };
         (state, dir)
     }

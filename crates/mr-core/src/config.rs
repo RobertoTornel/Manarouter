@@ -198,6 +198,21 @@ pub struct Config {
     /// deliberate act rather than a side effect of flipping one switch.
     pub allow_remote_without_key: bool,
 
+    /// Whether the relay auto-starts a down GPU rental instead of parking it.
+    ///
+    /// Defaults to **false**. When on, a [`crate::dialect::Dialect::ModalVllm`] step whose dial
+    /// meets a down signal — a refused connection, or a 502/503 off the endpoint — triggers a
+    /// `modal deploy` of the bundle the conductor staged for the account, and the request is
+    /// held, re-dialled on a growing backoff, until the provider's cold-start budget elapses.
+    /// The deploy is idempotent: one that lands on a running app costs nothing, and the billable
+    /// boot happens only while the container is actually down. The feature needs three things the
+    /// relay already owns — the staged bundle under `gpu-deploys/` in the configuration
+    /// directory, the `modal` CLI on PATH, and the account's credential in the vault — and when
+    /// any of them is missing the relay falls back to today's behaviour: the request is parked
+    /// and failed over exactly as before. See `docs/25-gpu-rentals.md`.
+    #[serde(default)]
+    pub auto_start_rentals: bool,
+
     /// Cross-instance sync groundwork; inert unless enabled.
     pub sync: SyncConfig,
 
@@ -754,6 +769,7 @@ impl Default for Config {
             proxy_strategy: ProxyStrategy::default(),
             no_key_required: false,
             allow_remote_without_key: false,
+            auto_start_rentals: false,
             sync: SyncConfig::default(),
             rental_accounts: Vec::new(),
             huggingface_tokens: Vec::new(),
@@ -887,7 +903,19 @@ pub fn migrate_generated_aliases(document: &mut Value) -> usize {
         return 0;
     };
     let before = aliases.len();
-    aliases.retain(|alias| !matches!(alias.get("generated").and_then(Value::as_bool), Some(true)));
+    // Legacy bare-model generated aliases are scrubbed: they kept a retired naming convention
+    // alive. A rental call name (`modal-gpu/…`) is a different, *live* kind of generated alias —
+    // the deployment's own address, minted beside its provider — so it is preserved rather than
+    // guessed at. Only the legacy shape is dropped; a new rental alias survives, and a
+    // `generated: true` name outside the rental prefix is still treated as the retired form.
+    aliases.retain(|alias| {
+        let generated = matches!(alias.get("generated").and_then(Value::as_bool), Some(true));
+        if !generated {
+            return true;
+        }
+        let from = alias.get("from").and_then(Value::as_str).unwrap_or("");
+        from.starts_with(crate::rental::RENTAL_ALIAS_PREFIX)
+    });
     before - aliases.len()
 }
 
@@ -2155,6 +2183,108 @@ mod tests {
         );
     }
 
+    /// A configuration written before accounts carried billing labels. Every account in it must
+    /// read as free — and, because unlabelled is the default, the file must round-trip without
+    /// the new field names appearing at all, so an older binary could still read it.
+    const PRE_BILLING_CONFIG: &str = r#"{
+        "format_version": 1,
+        "providers": [{
+            "id": "p1", "label": "p1", "dialect": "open-ai",
+            "base_url": "https://x.test",
+            "future_provider_field": "keep me",
+            "accounts": [{"id": "a1", "label": "main"}]
+        }],
+        "future_top_level": {"nested": [1, 2, 3]}
+    }"#;
+
+    #[test]
+    fn a_config_without_billing_labels_loads_as_free_and_saves_without_the_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.json");
+        std::fs::write(&p, PRE_BILLING_CONFIG).unwrap();
+
+        let cfg = Config::load(&p).unwrap();
+        let account = &cfg.providers[0].accounts[0];
+        assert_eq!(account.billing_plan, None);
+        assert!(account.model_billing.is_empty());
+        // Unlabelled reads as free, never as unknown: the picker's contract with every
+        // configuration written before this field existed.
+        assert_eq!(
+            account.billing_for_model("any-model"),
+            crate::model::BillingPlan::Free
+        );
+
+        cfg.save(&p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            !text.contains("billing_plan") && !text.contains("model_billing"),
+            "an unlabelled config must not grow billing keys: {text}"
+        );
+        // The unknown keys that were already there survive alongside.
+        assert!(
+            text.contains("keep me"),
+            "provider unknown key lost: {text}"
+        );
+        assert!(
+            text.contains("future_top_level"),
+            "top-level unknown key lost"
+        );
+        let reparsed = Config::load(&p).unwrap();
+        assert_eq!(reparsed.providers[0].accounts[0].billing_plan, None);
+    }
+
+    #[test]
+    fn billing_labels_round_trip_and_unknown_keys_survive_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.json");
+        std::fs::write(
+            &p,
+            r#"{
+                "format_version": 1,
+                "providers": [{
+                    "id": "p1", "label": "p1", "dialect": "open-ai",
+                    "base_url": "https://x.test",
+                    "future_provider_field": "keep me",
+                    "accounts": [{
+                        "id": "a1",
+                        "billing_plan": "paid",
+                        "model_billing": {"claude-*": "free", "o3": "paid"}
+                    }]
+                }],
+                "future_top_level": {"nested": [1, 2, 3]}
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(&p).unwrap();
+        let account = &cfg.providers[0].accounts[0];
+        assert_eq!(account.billing_plan, Some(crate::model::BillingPlan::Paid));
+        assert_eq!(
+            account.billing_for_model("claude-opus-4-7"),
+            crate::model::BillingPlan::Free,
+            "the per-model free label must override the paid account-wide plan"
+        );
+        assert_eq!(
+            account.billing_for_model("o3"),
+            crate::model::BillingPlan::Paid
+        );
+        assert_eq!(
+            account.billing_for_model("gpt-5"),
+            crate::model::BillingPlan::Paid,
+            "a model no per-model label covers uses the account-wide plan"
+        );
+
+        cfg.save(&p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("billing_plan"), "labelled plan lost: {text}");
+        assert!(text.contains("claude-*"), "per-model label lost: {text}");
+        assert!(
+            text.contains("keep me"),
+            "unknown key lost when billing keys present"
+        );
+        let reparsed = Config::load(&p).unwrap();
+        assert_eq!(reparsed, cfg, "round-trip must be lossless");
+    }
     #[test]
     fn a_future_format_version_is_loaded_but_marked_unwritable() {
         let dir = tempfile::tempdir().unwrap();
@@ -2946,6 +3076,33 @@ mod tests {
                 "/v1/usage",
             ]
         );
+    }
+
+    #[test]
+    fn auto_start_rentals_defaults_off_and_reads_the_key() {
+        // Off by default: the billable boot is a deliberate operator choice, and a file written
+        // before the key existed must keep the parking behaviour it was shipped with.
+        assert!(!Config::default().auto_start_rentals);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"format_version":1}"#).unwrap();
+        let back = Config::load(&path).unwrap();
+        assert!(
+            !back.auto_start_rentals,
+            "an old file keeps the old behaviour"
+        );
+
+        std::fs::write(&path, r#"{"format_version":1,"auto_start_rentals":true}"#).unwrap();
+        let back = Config::load(&path).unwrap();
+        assert!(back.auto_start_rentals);
+        // The flag is routing-agnostic: flipping it must not invalidate a compiled snapshot.
+        let on = Config {
+            auto_start_rentals: true,
+            ..Default::default()
+        };
+        let off = Config::default();
+        assert_eq!(on.routing_digest(), off.routing_digest());
     }
 
     #[test]

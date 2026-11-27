@@ -45,19 +45,15 @@ So Manarouter does the honest thing:
 3. When the deployment answers at its `*.modal.run` URL, Manarouter registers it as a provider and
    routes to it.
 
-**Modal flow: bundle → manual deploy → paste `base_url`.** The operator runs the `modal deploy`
-command themselves (or on a host where the CLI is installed) and pastes the resulting `*.modal.run`
-URL back so Manarouter can route to it.
+**Modal flow: prepare the deployment → explicitly choose how to run it → record the endpoint.** The
+panel generates and shows the `modal_app.py` bundle and command. It can record deployment intent and
+configure the provider without itself starting a GPU. The backend also exposes an explicit
+`deploy-deployment` operation that may invoke the local Modal CLI; this is the costly, opt-in path and
+must remain behind an explicit operator action. The panel's standard setup flow remains reviewable
+and distinguishes a saved provider record from a live Modal app.
 
-**Manarouter never claims to have deployed anything it did not deploy.** There is no code path that
-fabricates a successful `modal deploy`. If the `modal` CLI happens to be installed and the operator
-opts in, the bundle can be executed locally — but that path is a convenience, not the mechanism, and
-it degrades to "here is the command, run it yourself" when the CLI or the Python SDK is absent. On the
-development host used for this work, **neither is installed**, so that path is *unverified by
-construction* and must never become load-bearing.
-
-Everything else in this document is built on that split: Manarouter computes and plans with high
-confidence, and hands the irreversible platform action to the human.
+Everything else in this document is built on that split: Manarouter computes and plans, and any
+operation that can start billable compute requires explicit operator action.
 
 ## Other deployment platforms
 

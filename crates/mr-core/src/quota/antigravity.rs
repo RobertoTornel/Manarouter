@@ -642,7 +642,7 @@ pub fn parse(catalog: &Value, live: Option<&Value>, weekly: Option<&Value>) -> O
             used: window.used,
         });
     }
-    Some(quota)
+    Some(quota.with_available_models(available_model_ids(catalog)))
 }
 
 fn all_windows(catalog: &Value, live: Option<&Value>, weekly: Option<&Value>) -> Vec<Window> {
@@ -688,6 +688,32 @@ impl Window {
         (self.reported && self.total > 0.0)
             .then(|| ((self.total - self.used) / self.total).clamp(0.0, 1.0))
     }
+}
+
+/// The model ids the account's catalog lists, for the availability filter.
+///
+/// This reads the `models` map **keyed by presence**, which is the whole point: an authenticated
+/// catalog lists exactly what this credential can route, so a listed id is servable and an absent
+/// one is not. It deliberately does not reuse [`catalog_windows`], because that reader filters on
+/// `quotaInfo` and skips every model whose allowance was never measured — the models it drops are
+/// precisely the ones an availability filter must keep. Conflating the two is what made a
+/// servable-but-unmeasured model look unservable, and a model missing from one project look absent
+/// from the portfolio.
+///
+/// `isInternal` entries are dropped, matching the window reader and the upstream contract that
+/// marks them not-for-routing. Blank keys are dropped too; the length bound and de-duplication live
+/// in [`UsageQuota::with_available_models`].
+fn available_model_ids(catalog: &Value) -> Vec<String> {
+    let Some(models) = catalog.get("models").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    models
+        .iter()
+        .filter(|(_, info)| info.get("isInternal").and_then(Value::as_bool) != Some(true))
+        .map(|(model_id, _)| model_id.as_str())
+        .filter(|model_id| !model_id.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Build the model windows from the catalog, letting a live bucket override the catalog's.
@@ -1441,6 +1467,69 @@ mod tests {
         assert_eq!(http.seen().len(), 1);
     }
 
+    /// The availability capture must survive the models the window readers deliberately drop.
+    ///
+    /// This is the exact shape that produced the bug: the catalog lists `gemini-4-neon-high`, whose
+    /// entry carries no `quotaInfo` because nothing about it has been measured. `catalog_windows`
+    /// skips it — correctly, since it has no bucket to report — so a set derived from the windows
+    /// would not contain the model at all, and an availability filter built on windows would consider
+    /// the account able to serve it. The captured ids must instead mirror the catalog map itself.
+    #[test]
+    fn the_catalog_capture_keeps_models_that_report_no_quota_bucket() {
+        const CATALOG: &str = r#"{
+            "models": {
+                "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)"},
+                "gemini-3.8-flash-high": {
+                    "quotaInfo": {"remainingFraction": 0.5, "resetTime": "2026-01-02T03:04:05Z"}
+                },
+                "tab-completion": {"isInternal": true, "quotaInfo": {"remainingFraction": 1.0}}
+            }
+        }"#;
+        let quota =
+            parse(&payload(CATALOG), None, None).expect("the measured model forms a bucket");
+
+        // The unmeasured model is absent from the windows...
+        assert!(
+            quota
+                .details
+                .iter()
+                .all(|detail| !detail.name.contains("neon")),
+            "no bucket was measured for it, so no window names it: {:?}",
+            quota.details
+        );
+        // ...but present in the availability set.
+        assert_eq!(
+            quota.available_models,
+            vec!["gemini-3.8-flash-high", "gemini-4-neon-high"],
+            "the catalog map is the availability statement, not the measured windows"
+        );
+        assert!(!quota.proves_model_unavailable("gemini-4-neon-high"));
+        // An internal entry is not a routing target, so it is not advertised as one.
+        assert!(!quota
+            .available_models
+            .iter()
+            .any(|id| id == "tab-completion"));
+        // A model the catalog never listed is the absence the filter acts on.
+        assert!(quota.proves_model_unavailable("gemini-9-imaginary"));
+    }
+
+    /// A catalog that measured nothing still lists what the account can serve.
+    ///
+    /// `parse` returns `None` here — with no bucket there is no quota to report — but the fetch is
+    /// the only moment the catalog is in hand, so the capture must not depend on a bucket existing,
+    /// and an account in this state must not be read as serving nothing.
+    #[test]
+    fn a_catalog_without_any_bucket_captures_nothing_because_it_reports_nothing() {
+        const UNMEASURED: &str = r#"{"models": {"gemini-4-neon-high": {"displayName": "Neon"}}}"#;
+        assert!(
+            parse(&payload(UNMEASURED), None, None).is_none(),
+            "no bucket means no quota row, which is reported as NotFound rather than fabricated"
+        );
+        // The empty case must answer "not proven", never "unavailable": an account whose row is
+        // absent is dialled exactly as it was before this filter existed.
+        let empty = UsageQuota::unlimited();
+        assert!(!empty.proves_model_unavailable("gemini-4-neon-high"));
+    }
     #[test]
     fn a_catalog_with_no_usable_bucket_is_not_found() {
         let http = Arc::new(FakeHttp::new(

@@ -57,7 +57,7 @@ legible rather than to make it for them.
 | Platform | Flow | Redirect | Why this flow |
 |---|---|---|---|
 | Codex | authorization code + PKCE `S256` | loopback `127.0.0.1:1455`, fallback `1457` | the first-party client is a native CLI on the same machine as the browser |
-| Antigravity (T2) | authorization code + PKCE `S256` | loopback `localhost:51121` | an IDE with a browser on the same machine |
+| Antigravity (T2) | pasted code + PKCE `S256` | out-of-band `https://antigravity.google/oauth-callback`, bound nowhere | the CLI's browser lands on the provider's page, which shows the code; the operator pastes it back — no local port, works headless |
 | gemini-cli (T1) | authorization code, no PKCE on the loopback path | loopback `127.0.0.1:{ephemeral}/oauth2callback` | Google's installed-app client; the client secret substitutes for PKCE |
 | Copilot | **device flow** | none | the client has no browser and cannot receive a loopback callback |
 | Cursor | **page login** (browser-completion) | none | the provider owns the sign-in page, and its own CLI learns of completion by polling |
@@ -418,7 +418,7 @@ its address as the OAuth `redirect_uri`.
 | Platform | Host | Port | Path | Notes |
 |---|---|---|---|---|
 | Codex | `127.0.0.1` | **1455**, fallback **1457** | `/auth/callback` | both ports are registered with the provider |
-| Antigravity (T2) | `localhost` | **51121** (fixed) | `/oauth-callback` | registered for the Antigravity IDE |
+| Antigravity (T2) | — (nothing is bound) | — | — | the out-of-band redirect is a fixed page on antigravity.google; the operator pastes the code it displays (see *The pasted code*) |
 | gemini-cli (T1) | `127.0.0.1` | ephemeral (OS-assigned) | `/oauth2callback` | the installed-app client secret, not a registered port, is the protection |
 | Claude Code | — (nothing is bound) | — | — | the redirect is a fixed page on Anthropic's origin; the person pastes `code#state` (see *The pasted code*) |
 
@@ -438,7 +438,7 @@ fallback to an unregistered port would not work.
 ### The host string is part of the match
 
 `localhost` and `127.0.0.1` resolve to the same interface but are different strings to the provider.
-Antigravity registers `http://localhost:51121/oauth-callback`; Codex and gemini-cli register the
+Antigravity's IDE flow is out-of-band on the provider's own page (no host string of the router at all); Codex and gemini-cli register the
 `127.0.0.1` spelling. Substituting one for the other is a mismatch even though the listener is
 identical. The catalogue records the string, and the implementation must not normalise it.
 

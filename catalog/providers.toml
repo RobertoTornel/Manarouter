@@ -116,12 +116,19 @@ oauth_onboard_path = "/v1internal:onboardUser"
 oauth_project_required = true
 
 [providers.headers]
-"X-Goog-Api-Client" = "google-cloud-sdk vscode_cloudshelleditor/0.1"
-"Client-Metadata" = '{"ideType":"ANTIGRAVITY","platform":"WINDOWS","pluginType":"GEMINI"}'
-# The relay rewrites the Antigravity/<version> token from the IDE release feed on every request
-# (crates/mr-core/src/quota/antigravity.rs), so this literal may lag the installed IDE without
-# tripping the backend's out-of-date-client rejection. Keep the browser shape intact.
-"User-Agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/2.6.0 Chrome/142.0.7444.175 Electron/39.2.3 Safari/537.36"
+# The CLI's `codeassistclient.setHeaders` sets exactly three things: this `User-Agent`, an
+# optional `X-Goog-Request-Reason`, and `Content-Type: application/json` on POST. It sends no
+# `X-Goog-Api-Client` and no `Client-Metadata` header — neither name occurs anywhere in the
+# installed binary, and the client metadata belongs in the `loadCodeAssist` / `onboardUser` body,
+# which is where this platform already puts it. Two headers claiming an identity the CLI never
+# presents are how a request gets classified as a client the backend has not onboarded, and the
+# answer to that is `404 NOT_FOUND`, not anything about quota.
+#
+# The identity is the CLI's own shape, not the IDE's browser string:
+# `antigravity/cli/<version> (aidev_client; os_type=..; arch=..; auth_method=consumer)`. The relay
+# rewrites the version token from the release feed on every request, so this literal may lag the
+# installed build without tripping the out-of-date-client rejection.
+"User-Agent" = "antigravity/cli/1.5.18 (aidev_client; os_type=linux; arch=amd64; auth_method=consumer)"
 
 [[providers.quota]]
 name = "weekly"

@@ -1624,6 +1624,8 @@ mod tests {
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         }
     }
 
@@ -1798,7 +1800,6 @@ mod tests {
                 Some("batch".to_owned()),
             )
             .await
-            .ok()
             .expect("a stored file");
         let file_id = file["id"].as_str().expect("a file id").to_owned();
 

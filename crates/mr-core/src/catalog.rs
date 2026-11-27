@@ -780,13 +780,25 @@ mod tests {
         let antigravity = catalog.get("antigravity").expect("antigravity is shipped");
         assert_eq!(antigravity.dialect, Dialect::Antigravity);
         assert_eq!(antigravity.oauth_platform.as_deref(), Some("antigravity"));
+        // The installed CLI sends no `X-Goog-Api-Client` and no `Client-Metadata`; both names are
+        // absent from the binary, and the client metadata travels in the `loadCodeAssist` /
+        // `onboardUser` body instead. Asserting them here is what kept the catalogue shipping an
+        // identity the backend does not recognise as a cloud-code client.
         assert!(
-            antigravity.headers.contains_key("X-Goog-Api-Client"),
-            "Antigravity requires the X-Goog-Api-Client fingerprint"
+            !antigravity.headers.contains_key("X-Goog-Api-Client"),
+            "Antigravity must not claim an X-Goog-Api-Client the CLI never sends"
         );
         assert!(
-            antigravity.headers.contains_key("Client-Metadata"),
-            "Antigravity requires the Client-Metadata JSON header"
+            !antigravity.headers.contains_key("Client-Metadata"),
+            "Antigravity must not claim a Client-Metadata header the CLI never sends"
+        );
+        let agent = antigravity
+            .headers
+            .get("User-Agent")
+            .expect("Antigravity identifies itself with the CLI-shaped user agent");
+        assert!(
+            agent.starts_with("antigravity/cli/") && agent.contains("auth_method=consumer"),
+            "the user agent must be the CLI identity, not the IDE browser string: {agent}"
         );
 
         let oauth_ids: BTreeSet<&str> = catalog

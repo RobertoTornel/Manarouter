@@ -261,7 +261,7 @@ export async function renderQuota(mount, ctx) {
         const rowChips = h('div', { class: 'quota-glance-chips' });
         for (const { window, usage } of windows) {
           const level = quotaStatusLevel(usage.remainingPercent);
-          const family = quotaFamilyLabel(window?.family) || window?.display_name || 'window';
+          const family = window?.window_label || quotaFamilyLabel(window?.family) || window?.display_name || 'window';
           const reset = formatResetInLabel(window?.reset_at);
           rowChips.append(h('button', {
             class: `quota-chip quota-level-${level}`,
@@ -439,7 +439,11 @@ export async function renderQuota(mount, ctx) {
     if (error) card.append(errorBlock({ message: errorMessage(error) }));
 
     for (const window of windows) {
-      card.append(renderWindow(quotaFamilyLabel(window?.family) || window?.display_name || 'Window', window));
+      // A spend-pool row is locally measured against one model pool, so its label names the pool:
+      // two "5h" rows that enforce different budgets must not read as the same window twice.
+      const family = window?.window_label || quotaFamilyLabel(window?.family) || window?.display_name || 'Window';
+      const label = window?.pooled ? family + ' · pool ' + window.pooled : family;
+      card.append(renderWindow(label, window));
     }
     return card;
   }

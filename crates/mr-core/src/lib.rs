@@ -154,7 +154,7 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"MROUTES1";
 /// attach. The format itself is unchanged — the version bump exists to force
 /// a rebuild after an upgrade, otherwise the digest-stable cache would keep
 /// serving a frame the new logic would compile differently.
-pub const SNAPSHOT_VERSION: u32 = 28;
+pub const SNAPSHOT_VERSION: u32 = 29;
 
 /// Current on-disk database schema version.
 ///
@@ -170,5 +170,8 @@ pub const SNAPSHOT_VERSION: u32 = 28;
 /// `account_spend`, the append-only ledger of what each account was dialled and spent, which
 /// declared per-account quota windows are measured against. Version 7 adds
 /// the upstream-reported spend in US cents to `account_spend`, so a generic
-/// money window can be measured without fabricating a zero.
-pub const SCHEMA_VERSION: u32 = 7;
+/// money window can be measured without fabricating a zero. Version 8 adds the
+/// model each `account_spend` row was dialled with, so a pooled window — the
+/// Antigravity spend pools — can be measured over one pool's slice of the ledger
+/// instead of the account's whole traffic.
+pub const SCHEMA_VERSION: u32 = 8;

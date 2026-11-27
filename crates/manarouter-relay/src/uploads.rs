@@ -919,6 +919,8 @@ mod tests {
             kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
         }
     }
 

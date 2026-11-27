@@ -63,6 +63,8 @@
 //! passed through [`scrub_secret`] before it leaves the process, so "the token is not in the body"
 //! holds by construction even if a future error path were to interpolate it.
 
+use std::collections::BTreeMap;
+
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -184,6 +186,96 @@ fn modal_api_credential_problem(value: &str) -> Option<String> {
         return Some("the API credential contains whitespace".to_owned());
     }
     None
+}
+
+/// Splits a combined Modal credential into its two halves exactly as the relay does.
+///
+/// Modal shows two credential kinds with this same two-half shape: proxy auth tokens
+/// (`wk-…` / `ws-…`) and API tokens (`ak-…` / `as-…`). This splits on the first dot so each half
+/// can be fed to the Modal CLI as `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET`.
+///
+/// Returns `None` when the value has no dot, more than one dot, or an empty half — the same shape
+/// [`modal_credential_problem`] already rejects.
+fn modal_credential_split(value: &str) -> Option<(&str, &str)> {
+    let mut parts = value.split('.');
+    let token_id = parts.next()?;
+    let token_secret = parts.next()?;
+    if parts.next().is_some() || token_id.trim().is_empty() || token_secret.trim().is_empty() {
+        return None;
+    }
+    Some((token_id, token_secret))
+}
+
+/// The environment a per-account `modal deploy` (or `modal token info`) run needs so that each
+/// account deploys under **its own** credential and its own workspace.
+///
+/// Modal 1.6.4 resolves credentials from the environment rather than from `.modal.toml`:
+/// `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` take precedence over every profile, and a platform
+/// credential (`wk-<id>.ws-<secret>`) splits into exactly those two halves.
+///
+/// There is **no `MODAL_WORKSPACE` environment variable** in the installed CLI (`modal deploy
+/// --help` has no workspace flag; the workspace is looked up from the credential itself, see
+/// [`modal_workspace_from_credential_env`]), so passing one would be silently ignored. Per-account
+/// isolation is therefore honest by construction: each account's token pair authenticates its own
+/// workspace, and `modal deploy` publishes that account's app under that account's workspace.
+fn modal_api_env(token_id: &str, token_secret: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("MODAL_TOKEN_ID".to_owned(), token_id.to_owned()),
+        ("MODAL_TOKEN_SECRET".to_owned(), token_secret.to_owned()),
+    ])
+}
+
+/// Derives an account's workspace from its own credential by asking Modal directly.
+///
+/// Runs `modal token info` with the account's credential in the environment. Modal answers
+/// `Workspace: <name> [dim](<id>)[/dim]`, so the first whitespace-delimited word after that label
+/// is the workspace slug. This is a read-only call: it inspects the token, it starts nothing.
+///
+/// Returns `Err` when the CLI is missing, the credential is rejected, or the output cannot be
+/// parsed — the caller then marks that account's deploy row failed with the honest reason and
+/// continues the others, never silently deploying into somebody else's workspace.
+fn modal_workspace_from_credential_env(env: &BTreeMap<String, String>) -> Result<String, String> {
+    let output = std::process::Command::new("modal")
+        .arg("token")
+        .arg("info")
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .env_remove("MODAL_PROFILE")
+        .output()
+        .map_err(|e| format!("could not run `modal token info`: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`modal token info` exited {}: {}",
+            output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let marker = "Workspace:";
+    let Some(line) = text.lines().find(|line| line.contains(marker)) else {
+        return Err(format!(
+            "`modal token info` did not print a `Workspace:` line:\n{text}"
+        ));
+    };
+    let workspace = line
+        .split_once(marker)
+        .map(|(_, rest)| rest)
+        .unwrap_or("")
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(']')
+        .trim_end_matches(')')
+        .to_owned();
+    if workspace.is_empty() {
+        return Err(format!(
+            "`modal token info` printed an empty workspace name:\n{text}"
+        ));
+    }
+    Ok(workspace)
 }
 
 /// The Hub's metadata endpoint. Anonymous, always.
@@ -2227,6 +2319,43 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         }
     }
 
+    if let Some(value) = deployment_map.get("hf_secret_name") {
+        if value.is_null() {
+            deployment.hf_secret_name = None;
+        } else {
+            let name = string_field(&deployment_map, "hf_secret_name").ok_or_else(|| {
+                ApiError::bad(
+                    "invalid_body",
+                    "`hf_secret_name` must be a non-empty string",
+                )
+            })?;
+            deployment.hf_secret_name = Some(name);
+        }
+    }
+    // `hf_token` names the Hugging Face token this deployment bundles mount. Update honors the
+    // same resolution as create, including `null` to clear a previously named token: a public
+    // repository needs none, and mounting an absent Modal secret fails the deploy.
+    if deployment_map.contains_key("hf_token") {
+        if deployment_map["hf_token"].is_null() {
+            deployment.hf_token = None;
+        } else {
+            let token_id = string_field(&deployment_map, "hf_token").ok_or_else(|| {
+                ApiError::bad("invalid_body", "`hf_token` must be a non-empty string or null")
+            })?;
+            let Some(token) = current.huggingface_tokens.iter().find(|token| token.id == token_id) else {
+                return Err(ApiError::not_found(format!("there is no Hugging Face token with id `{token_id}`; create it with the `create-hf-token` action, or omit `hf_token` for a public repository")));
+            };
+            let vault_id = token.secret_ref.clone().unwrap_or_else(|| hf_token_vault_id(&token.id));
+            {
+                let vault = state.vault.lock().await;
+                if !vault.contains(&vault_id) {
+                    return Err(ApiError::bad("missing_credential", format!("Hugging Face token `{token_id}` has no vault entry at `{vault_id}`")));
+                }
+            }
+            deployment.hf_token = Some(token_id);
+        }
+    }
+
     // Re-validate the GPU/quant/dtype choices against the catalog.
     let gpu = gpu_by_id(&deployment.gpu).ok_or_else(|| {
         ApiError::bad("invalid_body", "the deployment's GPU is not in the catalog")
@@ -2253,10 +2382,12 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     // accounts join the provider: the relay fails over across exactly those, and a toggled-off
     // account stays in the record but is skipped here.
     let parsed_accounts = parse_deployment_accounts(map.get("accounts"), &deployment.account)?;
+    let has_explicit_accounts = parsed_accounts.is_some();
+    deployment.accounts = parsed_accounts.clone();
     let selected = parsed_accounts
-        .clone()
-        .unwrap_or_else(|| vec![DeploymentAccountRef::enabled(deployment.account.clone())]);
-    deployment.accounts = parsed_accounts;
+        .as_ref()
+        .map(|list| list.iter().filter(|a| a.enabled).collect::<Vec<_>>())
+        .unwrap_or_default();
 
     let mut accounts: Vec<&RentalAccount> = Vec::new();
     let mut credential_ids: Vec<String> = Vec::new();
@@ -2292,7 +2423,7 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             accounts.push(account);
         }
     }
-    if accounts.is_empty() {
+    if has_explicit_accounts && accounts.is_empty() {
         return Err(ApiError::bad(
             "invalid_body",
             "at least one selected account must be enabled",
@@ -2315,12 +2446,25 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         }
         provider.base_url = url;
     }
-    provider.accounts.clear();
-    for (rental, credential_id) in accounts.iter().zip(credential_ids.iter()) {
-        let mut account_row = mr_core::Account::new(rental.label.clone());
-        account_row.secret_ref = Some(credential_id.clone());
-        account_row.max_concurrent = 1;
-        provider.accounts.push(account_row);
+    if has_explicit_accounts {
+        // Keep the identity of an account that already exists so its ledger rows, cached quota
+        // state and combo-step selections survive the edit; mint a fresh row only for a rental the
+        // provider did not have yet. Rows are matched by credential (`rental:<id>`), the stable
+        // link between a deployment's rental account and the derived provider account.
+        let mut existing_by_credential: std::collections::HashMap<String, mr_core::Account> =
+            provider.accounts.drain(..).map(|a| (a.secret_ref.clone().unwrap_or_default(), a)).collect();
+        provider.accounts.clear();
+        for (rental, credential_id) in accounts.iter().zip(credential_ids.iter()) {
+            if let Some(mut row) = existing_by_credential.remove(credential_id) {
+                row.secret_ref = Some(credential_id.clone());
+                provider.accounts.push(row);
+            } else {
+                let mut account_row = mr_core::Account::new(rental.label.clone());
+                account_row.secret_ref = Some(credential_id.clone());
+                account_row.max_concurrent = 1;
+                provider.accounts.push(account_row);
+            }
+        }
     }
 
     let mut next = current.clone();
@@ -2454,8 +2598,87 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     for account_id in &account_ids {
         let mut per_account = deployment.clone();
         per_account.account = account_id.clone();
+
+        // Run this account's deploy under *its* credential: split the vault's combined
+        // `wk-<id>.ws-<secret>` into MODAL_TOKEN_ID / MODAL_TOKEN_SECRET so `modal deploy`
+        // authenticates as this account and publishes under this account's workspace.
+        let account = rental_accounts(&config)
+            .iter()
+            .find(|a| a.id == *account_id)
+            .ok_or_else(|| {
+                ApiError::not_found(format!("there is no rental account with id `{account_id}`"))
+            })?;
+        // The CLI/SDK authenticates with the API token pair, not the proxy pair. Use the API
+        // credential when the account carries one; fall back to the legacy proxy-pair flow for
+        // accounts created before API tokens existed.
+        let credential_id = account
+            .api_secret_ref
+            .clone()
+            .or_else(|| account.secret_ref.clone())
+            .unwrap_or_else(|| rental_credential_id(account_id));
+        let credential = state
+            .vault
+            .lock()
+            .await
+            .get(&credential_id)
+            .map_err(|e| ApiError::internal(format!("could not read the vault: {e}")))?
+            .ok_or_else(|| {
+                ApiError::bad(
+                    "missing_credential",
+                    format!(
+                        "rental account `{account_id}` has no credential at `{credential_id}` in                          the vault; add the Modal token to the account before deploying"
+                    ),
+                )
+            })?;
+        let (token_id, token_secret) = modal_credential_split(&credential).ok_or_else(|| {
+            ApiError::bad(
+                "invalid_credential",
+                format!(
+                    "the credential for account `{account_id}` at `{credential_id}` is not a                      `wk-<id>.ws-<secret>` pair and cannot be split into MODAL_TOKEN_ID /                      MODAL_TOKEN_SECRET"
+                ),
+            )
+        })?;
+        let env = modal_api_env(token_id, token_secret);
+
+        // Decide which workspace this account's app publishes under. Trust a recorded workspace;
+        // when the account has none (outlook), ask Modal directly under this account's
+        // credential — `modal token info` prints `Workspace: <name>` and starts nothing. If that
+        // fails, refuse this account honestly rather than deploying into someone else's workspace.
+        let workspace = match account.workspace.as_deref() {
+            Some(workspace) if !workspace.trim().is_empty() => workspace.trim().to_owned(),
+            _ => match modal_workspace_from_credential_env(&env) {
+                Ok(workspace) => workspace,
+                Err(reason) => {
+                    let error_tail = |text: &str| -> String {
+                        let text = text.trim();
+                        if text.len() > 1500 {
+                            let mut out = text[text.len() - 1500..].to_string();
+                            out.insert(0, '…');
+                            out
+                        } else {
+                            text.to_string()
+                        }
+                    };
+                    results.push(json!({
+                        "account": account_id,
+                        "workspace": Value::Null,
+                        "ok": false,
+                        "exit": Value::Null,
+                        "duration_ms": 0,
+                        "bundle_id": Value::Null,
+                        "bundle_file": Value::Null,
+                        "output_tail": Value::Null,
+                        "error_tail": error_tail(&reason),
+                    }));
+                    continue;
+                }
+            },
+        };
+
         let bundle = deployment_bundle(&provider_id, &per_account, gpu);
 
+        // Stage this account's bundle beside the configuration so `modal deploy` runs against
+        // the file this exact account will publish, under this account's own credential.
         let dir = staging_root.join(account_id);
         std::fs::create_dir_all(&dir).map_err(|e| {
             ApiError::internal(format!(
@@ -2478,6 +2701,8 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
                 .arg("-c")
                 .arg(&deploy_cmd)
                 .current_dir(&deploy_dir)
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .env_remove("MODAL_PROFILE")
                 .output();
             match output {
                 Ok(out) => Ok((out.status, out.stdout, out.stderr)),
@@ -2509,6 +2734,7 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         };
         results.push(json!({
             "account": account_id,
+            "workspace": workspace,
             "ok": ok.success(),
             "exit": ok.code(),
             "duration_ms": started.elapsed().as_millis(),
@@ -3303,6 +3529,10 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     // source of truth for the derived provider's account set and for sequential deploys.
     deployment.accounts = Some(selected.clone());
     deployment.hf_token = hf_token;
+    // The Modal secret the container mounts, when the operator named one in their own workspace.
+    let hf_secret_name = string_field(map, "hf_secret_name")
+        .or_else(|| string_field(&deployment_map, "hf_secret_name"));
+    deployment.hf_secret_name = hf_secret_name;
     deployment.gpu_count = gpu_count as u32;
     deployment.weight_quant = weight_quant;
     deployment.kv_cache_dtype = kv_cache_dtype;
@@ -3349,12 +3579,16 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     // name and never carries the value, so the secret has to exist before the first deploy; say
     // that now rather than letting the first fetch inside the container discover it.
     if deployment.hf_token.is_some() {
-        warnings.push(
-            "the generated app mounts the Hugging Face secret `manarouter-hf`: create it before \
-             the first deploy with `modal secret create manarouter-hf HF_TOKEN=...`, or the \
-             container will fail to resolve the secret and a gated repository will not load"
-                .to_owned(),
-        );
+        let secret_name = deployment
+            .hf_secret_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "manarouter-hf".to_owned());
+        warnings.push(format!(
+            "the generated app mounts the Hugging Face secret `{secret_name}`: make sure it \
+                 exists in this Modal workspace before the first deploy, or the container will \
+                 fail to resolve it and a gated repository will not load"
+        ));
     }
 
     let mut provider = mr_core::Provider::new(provider_id.clone(), Dialect::ModalVllm, &base_url);
@@ -3626,14 +3860,11 @@ fn deployment_bundle(provider_id: &str, deployment: &RentalDeployment, gpu: &Gpu
         .max_num_seqs
         .map(|seqs| seqs.to_string())
         .unwrap_or_else(|| DEFAULT_STREAMING_INPUTS.to_owned());
-    let quant_args = if deployment.weight_quant == "none" {
-        String::new()
-    } else {
-        format!(
-            "        \"--quantization\",\n        {},\n",
-            py_str(&deployment.weight_quant)
-        )
-    };
+    // Never emit a `--quantization` flag, whatever the selected weight dtype claims. vLLM reads
+    // the checkpoint's own quant_method from config.json; a flag that disagrees with the artefact
+    // makes _verify_quantization raise ValueError at startup and the container serves nothing (a
+    // resolved quant should be recorded as the repo's production method, not interpolated into a flag.
+    let quant_args = String::new();
     let kv_args = if deployment.kv_cache_dtype == "auto" {
         String::new()
     } else {
@@ -3739,14 +3970,28 @@ fn deployment_bundle(provider_id: &str, deployment: &RentalDeployment, gpu: &Gpu
 
     // A gated repository needs a token inside the container, and the only place a token may live is
     // a Modal secret the operator created. The file names it and mounts it; it never contains it.
+    // The Modal secret the container mounts is named by the deployment when the operator
+    // pointed it at an existing secret in their own workspace; otherwise the bundle keeps the
+    // name it has always used. Only the name is interpolated here; the token value never touches
+    // this file.
+    let hf_secret_name = deployment
+        .hf_secret_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "manarouter-hf".to_owned());
     let secret_decl = if deployment.hf_token.is_some() {
-        "\n# The token itself lives in this Modal secret, never in this file.\n\
-         HF_SECRET = modal.Secret.from_name(\"manarouter-hf\")\n"
-            .to_owned()
+        format!(
+            "\n# The token itself lives in this Modal secret, never in this file.\n\
+             HF_SECRET = modal.Secret.from_name({})\n",
+            py_str(&hf_secret_name)
+        )
     } else {
         String::new()
     };
-    let secret_arg = if deployment.hf_token.is_some() {
+    // A gated repository needs a token inside the container; a public one does not, and mounting an
+    // absent secret fails the deploy before the container even starts. The declaration and the
+    // mount must agree: this gates the mount on the declaration, not on `hf_token` alone.
+    let secret_arg = if !secret_decl.is_empty() {
         "\n    secrets=[HF_SECRET],".to_owned()
     } else {
         String::new()
@@ -3776,19 +4021,27 @@ MAX_NUM_SEQS = {max_seqs}
 
 app = modal.App(APP_NAME)
 
-# The vLLM server image. `add_python=None` keeps the image's own entrypoint off the path so the
-# process this function starts is the only server on the port.
-image = modal.Image.from_registry("vllm/vllm-openai:latest", add_python=None)
+# The vLLM server image. `add_python` pins the interpreter this web-server function body runs
+# under: the vllm-openai image ships its own Python under the uv install dir, which is not on
+# the image's PATH, so Modal's own detection cannot determine the version and the deploy
+# fails ("unable to determine the version of Python installed in the Image"). Pinning a
+# supported series installs Modal's standalone interpreter; the `vllm` process this function
+# starts still uses the image's own interpreter through its shebang.
+# `entrypoint([])` clears the image's own `vllm serve` entrypoint so Modal's runner controls the
+# container; without it the runner's args are appended to the image entrypoint and `vllm` aborts
+# with "unrecognized arguments", crash-looping the web-server function on every startup.
+image = modal.Image.from_registry("vllm/vllm-openai:v0.24.0", add_python="3.12").entrypoint([])
 {batch_block}
 
 @app.function(
     image=image,
     gpu=GPU,
     scaledown_window=SCALEDOWN_WINDOW,
-    timeout=60 * 60,{secret_arg}
+    timeout=60 * 60,
+    startup_timeout=900,{secret_arg}
 )
 @modal.concurrent(max_inputs={max_inputs})
-@modal.web_server(port=8000, startup_timeout=60 * 20)
+@modal.web_server(port=8000, startup_timeout=60 * 20, requires_proxy_auth=True)
 def serve() -> None:
     args = [
         "vllm",
@@ -4745,6 +4998,34 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_secret_name_overrides_the_default_the_bundle_mounts() {
+        let mut deployment =
+            RentalDeployment::new("acc", "orcarouter/Qwen3.8-27B-Uncensored", "H100");
+        deployment.hf_token = Some("hf-token-1".to_owned());
+        // An operator who already has the token under their own secret name points the
+        // deployment at it rather than creating a second one.
+        deployment.hf_secret_name = Some("huggingface-secret".to_owned());
+        let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
+
+        assert!(bundle
+            .text
+            .contains("HF_SECRET = modal.Secret.from_name(\"huggingface-secret\")"));
+        // The default name is no longer the one mounted.
+        assert!(!bundle.text.contains("from_name(\"manarouter-hf\")"));
+        assert!(bundle.text.contains("    secrets=[HF_SECRET],"));
+        assert!(!bundle.text.contains("HF_TOKEN="));
+        assert!(!bundle.text.contains("hf-token-1"));
+
+        // Absent (None) keeps the default the bundle has always used.
+        deployment.hf_secret_name = None;
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
+        assert!(bundle
+            .text
+            .contains("HF_SECRET = modal.Secret.from_name(\"manarouter-hf\")"));
+    }
+
+    #[test]
     fn a_public_deployment_mounts_no_secret() {
         let deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
         let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
@@ -4770,10 +5051,8 @@ mod tests {
         let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu);
 
         assert!(
-            bundle
-                .text
-                .contains("        \"--quantization\",\n        \"fp8\",\n"),
-            "each argument is one Python string literal:\n{}",
+            !bundle.text.contains("--quantization"),
+            "the generated bundle never emits --quantization: vLLM reads the checkpoint's own quant_method, and a flag that disagrees raises ValueError at startup:\\n{}",
             bundle.text
         );
         assert!(
@@ -5180,6 +5459,116 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_update_without_an_account_list_keeps_the_provider_account_set() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        for (id, credential) in [
+            ("mana-modal", "wk-one-id.ws-one-secret"),
+            ("second-rental", "wk-two-id.ws-two-secret"),
+        ] {
+            create_modal_account(&state, id, "mana", credential).await;
+        }
+        let created = apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "accounts": ["mana-modal", "second-rental"],
+                "deployment": {
+                    "repo": "Qwen/Qwen3-8B",
+                    "gpu": "H100",
+                    "gpu_count": 1,
+                    "max_model_len": 32768,
+                },
+            }),
+        )
+        .await
+        .expect("create a multi-account deployment");
+        let provider_id = created["provider_id"].as_str().expect("provider id");
+        let account_ids = {
+            let config = state.current_config().await;
+            let provider = config.providers.iter().find(|p| p.id.as_ref() == provider_id).unwrap();
+            provider.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(account_ids.len(), 2);
+
+        // The panel's edit form sends no `accounts` key: the provider's account set must be left
+        // untouched, not collapsed to the primary account and not reseeded with fresh ids.
+        apply_body(
+            &state,
+            json!({
+                "action": "update-deployment",
+                "provider_id": provider_id,
+                "deployment": {
+                    "repo": "Qwen/Qwen3-8B",
+                    "gpu": "H100",
+                    "gpu_count": 2,
+                    "max_model_len": 32768,
+                },
+            }),
+        )
+        .await
+        .expect("update the deployment without touching accounts");
+        let config = state.current_config().await;
+        let provider = config.providers.iter().find(|p| p.id.as_ref() == provider_id).unwrap();
+        assert_eq!(provider.accounts.len(), 2, "sibling accounts must survive an edit");
+        let now = provider.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        assert_eq!(now, account_ids, "account identities must survive an edit");
+    }
+
+    #[tokio::test]
+    async fn an_update_relisting_the_same_accounts_keeps_their_identities() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        for (id, credential) in [
+            ("mana-modal", "wk-one-id.ws-one-secret"),
+            ("second-rental", "wk-two-id.ws-two-secret"),
+        ] {
+            create_modal_account(&state, id, "mana", credential).await;
+        }
+        let created = apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "accounts": ["mana-modal", "second-rental"],
+                "deployment": {
+                    "repo": "Qwen/Qwen3-8B",
+                    "gpu": "H100",
+                    "gpu_count": 1,
+                    "max_model_len": 32768,
+                },
+            }),
+        )
+        .await
+        .expect("create a multi-account deployment");
+        let provider_id = created["provider_id"].as_str().expect("provider id");
+        let account_ids = {
+            let config = state.current_config().await;
+            let provider = config.providers.iter().find(|p| p.id.as_ref() == provider_id).unwrap();
+            provider.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>()
+        };
+
+        apply_body(
+            &state,
+            json!({
+                "action": "update-deployment",
+                "provider_id": provider_id,
+                "accounts": ["mana-modal", "second-rental"],
+                "deployment": {
+                    "repo": "Qwen/Qwen3-8B",
+                    "gpu": "H100",
+                    "gpu_count": 2,
+                    "max_model_len": 32768,
+                },
+            }),
+        )
+        .await
+        .expect("update relisting the same accounts");
+        let config = state.current_config().await;
+        let provider = config.providers.iter().find(|p| p.id.as_ref() == provider_id).unwrap();
+        let now = provider.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        assert_eq!(now, account_ids, "accounts must keep their ids when relisted");
+    }
     #[tokio::test]
     async fn a_deployment_honors_per_model_account_toggles() {
         let dir = tempfile::tempdir().expect("temp dir");

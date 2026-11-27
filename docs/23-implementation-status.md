@@ -90,7 +90,7 @@ not project dependencies.
 
 The count includes the generic per-account quota round: `mr_core::account_quota` (window arithmetic
 with no provider name in it), the `account_spend` ledger (schema v7, with the upstream-reported
-`cost_cents` column) and snapshot window round-trip (binary `SNAPSHOT_VERSION` 26, carrying
+`cost_cents` column) and snapshot window round-trip (binary `SNAPSHOT_VERSION` 29, carrying
 `limit_usd_cents`), the relay's dial recording + token + cost settlement + candidate filtering
 (`crates/manarouter-relay/src/account_spend.rs`), the generic cost parser in the usage tap, the
 conductor's declared-window quota rows, the idempotent re-run of the v7 column migration, the
@@ -295,12 +295,24 @@ in the conductor, presentation in the panel, and the request path in the relay.
   host will not let you do; no HTTP, no clock, no verdicts beyond the ones quoted.
 * `crates/manarouter-conductor/src/gpu_api.rs` — **six routes**: `GET /api/gpu/catalog`,
   `GET /api/lanes`, `POST /api/gpu/probe`, `GET /api/gpu/rentals`, `POST /api/gpu/apply` and
-  `POST /api/gpu/launch-plan`. `apply` takes one of three actions — `create-account`,
-  `create-hf-token`, `create-deployment` — and is create-only: there is no update or delete route for
-  an account, a token or a deployment, which is why the panel offers an already-stored account by id
-  instead of pretending to edit it.
-* `crates/manarouter-conductor/src/lane_kaggle.rs` — **four lane routes** for the one lane that
-  remains: `status`, `run`, `run/{id}`, `runs`. Kaggle is batch only and has no attach route.
+  `POST /api/gpu/launch-plan`. `apply` dispatches to `create-account`,
+  `create-hf-token`, `create-deployment`, `update-account` (rotate credential or label),
+  `delete-account`, `update-deployment`, `delete-deployment`, and `deploy-deployment`,
+  which stages the generated bundle and runs `modal deploy` on the host when the CLI is present —
+  the explicit, opt-in, potentially costly path; without it the panel hands the operator the command
+  and the recorded `base_url` to paste back in.
+* `crates/manarouter-conductor/src/lane_kaggle.rs` — the **Kaggle fine-tune lane**, rewritten onto
+  the hosted MCP API (`https://www.kaggle.com/mcp`; the CLI lane was removed): `status` (no
+  network), `run`, `run/{id}`, `run/{id}/cancel`, `runs` and `quota?account=` (the only route that
+  contacts Kaggle, free). A run is a fine-tune spec — account, username, model, script,
+  dataset_sources, accelerator, deadline — submitted as a notebook via `save_notebook`. The
+  credential is the account's `KGAT_…` token from the vault.
+* `crates/manarouter-conductor/src/colab_api.rs` — the **Colab lane** over the consumer Colab API:
+  runtime list/create/delete (create and delete are operator-explicit and spend compute units),
+  runtimespecs, subscription, operations get/wait, and a job layer (`sessions`) that runs
+  fine-tune and custom scripts on a connected runtime through the documented Jupyter surface.
+  Serving is refused (`501 serving_unavailable`, reason `no_documented_ingress`) because the
+  documented API grants no public ingress to an API-created runtime.
 * `panel/gpu-setup-model.js` (pure) and `panel/view-gpu-rentals.js` (the two-mode view).
 * The panel's lane surface is one Kaggle card. `grep -c -i cerebrium panel/view-gpu-rentals.js`
   returns 2, both inside the comment recording that the lane was removed; there is no bundle button
@@ -499,10 +511,13 @@ restricts the feature that was requested. A warning never blocks: the operator's
 account per person, so a policy finding travels with its citation and the person who owns the
 account decides.
 
-* **#11 Kaggle** — four routes: `status`, `run`, `run/{id}`, `runs`, batch only. It has no attach
-  route: it drives the `kaggle` CLI on this host under the operator's own login, and `status`
-  reports `kaggle_cli_present` and `credential_configured` without contacting Kaggle. A run posts a
-  kernel and returns files; it cannot answer in-line. The Terms §3 one-active-account finding is a
+* **#11 Kaggle** — six routes: `status`, `run`, `run/{id}`, `run/{id}/cancel`, `runs`, `quota`. A
+  fine-tune lane over the hosted MCP API: the conductor speaks JSON-RPC to
+  `https://www.kaggle.com/mcp` with the account's `KGAT_…` token from the vault (the CLI lane and
+  its `kaggle_cli_present` status field are gone). `status` reports `ready`,
+  `credential_configured` and the attached accounts without contacting Kaggle; `quota` reads
+  `get_accelerator_quota` live and is the only network probe. A run submits a notebook via
+  `save_notebook` and cannot answer in-line. The Terms §3 one-active-account finding is a
   warning, not an enforcement, per the operator's ruling.
 
 Two honesty constraints carried into the UI: a `(Paid)` per-card badge is only shown where the
@@ -510,19 +525,22 @@ platform really does gate card types by plan (none of the remaining platforms do
 invents no facts — it renders the route's rows,
 including the warnings and the lane's own `detail`/`note`/`notes` text.
 
-The panel is a **read-only** lane surface: it renders one Kaggle status card from
-`GET /api/gpu/lanes/kaggle/status`. There is no attach route to document, and deploy, run and down
-exist only as HTTP routes, so the card names no button it cannot offer.
+The lane surface is `#/gpu-jobs`: one card per platform. Kaggle renders the fine-tune submit
+form, the runs table, cancel and the live quota readout. Colab renders the OAuth/billing state, the
+runtime list with operator-explicit create/delete, and the job (session) form; its serving refusal
+is quoted verbatim rather than softened. Modal links to the deployment flow — it has no lane routes
+of its own. Buttons exist only where a route exists.
 
 **Nothing survives a restart, and nothing needs to.** Saturn Cloud, molab and Cerebrium used to
 write the credential they were given to the encrypted vault under `lane:<platform>:<account>` so the
 accounts came back; those lanes and the shared `lane_vault.rs` helper were removed with them. Kaggle
-never used it — its credential is the `kaggle` CLI's own login, not a lane secret — so no lane
-credential is stored today. [26-gpu-lanes.md](26-gpu-lanes.md) §9 records the removal.
+never used it — its credential was the `kaggle` CLI's own login. Kaggle now stores its token the
+way the removed lanes did: as a rental-account secret (`rental:<account id>`), and Colab stores its
+OAuth grant at `colab:oauth`. [26-gpu-lanes.md](26-gpu-lanes.md) §9 records the removal.
 
-Test totals on this revision: `cargo test --workspace` → 2 147 passing with 4 ignored (the
-reference-vault refresh test and three quota doctests marked `no_run`), and
-`node --test panel/test/*.test.mjs` → 405 passing.
+Test totals on this revision: `cargo test --workspace` → 2 421 passing with 5 ignored (the
+Colab module's `no_run` doctest, one vendored-crate doctest and three quota doctests marked
+`no_run`), and `node --test panel/test/*.test.mjs` → 441 passing.
 
 The gate for the OpenAI surface work was `cargo fmt --all -- --check`, `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo test --workspace`, and the two Node suites above, all clean on
