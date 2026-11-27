@@ -10,10 +10,11 @@ that is ready but has no deployment is not serving anything.
 
 What it does not do
 -------------------
-It starts nothing and spends nothing. Kaggle is batch-only: proving it end to end means submitting a
-kernel, which consumes the operator's weekly GPU allowance and posts a notebook to their account, so
-that stays a deliberate manual step (see `docs/26-gpu-lanes.md`). A green status means the
-conductor has a CLI and a credential; only a real completion proves inference.
+It starts nothing and spends nothing. Kaggle runs fine-tune jobs: proving one end to end means
+submitting a notebook through the hosted MCP API, which consumes the operator's GPU allowance and
+posts to their account, so that stays a deliberate manual step (see `docs/26-gpu-lanes.md`). A
+green status means a credential is configured and an account is attached; only a real completion
+proves the fine-tune.
 
 Exit status is 0 only when the lane is ready. Anything less is a failure with the reason printed,
 because a test that always passes tests nothing.
@@ -67,15 +68,22 @@ def readiness(lane: str, status: dict) -> tuple[bool, str]:
     on their own terms. Nothing is inferred.
     """
     if lane == "kaggle":
-        ready = bool(status.get("kaggle_cli_present")) and bool(status.get("credential_configured"))
+        # The MCP-era lane publishes `ready` itself, computed from a configured credential and at
+        # least one attached rental account. Read it on the lane's own terms; fall back to the
+        # two fields only for a conductor predating that flag.
+        if "ready" in status:
+            if status.get("ready"):
+                return True, "a Kaggle credential is configured and an account is attached"
+            missing = []
+            if not status.get("credential_configured"):
+                missing.append("no Kaggle credential is configured in the vault")
+            if not status.get("accounts"):
+                missing.append("no kaggle rental account is attached")
+            return False, "; ".join(missing)
+        ready = bool(status.get("credential_configured"))
         if ready:
-            return True, "the kaggle CLI is present and a credential is configured"
-        missing = []
-        if not status.get("kaggle_cli_present"):
-            missing.append("the kaggle CLI is not on PATH")
-        if not status.get("credential_configured"):
-            missing.append("no Kaggle credential is configured")
-        return False, "; ".join(missing)
+            return True, "a Kaggle credential is configured"
+        return False, "no Kaggle credential is configured"
     return False, f"unknown lane {lane}"
 
 

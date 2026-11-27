@@ -920,9 +920,11 @@ mod tests {
         assert!(!s.debug_log_messages());
         let baseline = s.rate_limit_retry_config().clone();
 
-        let mut config = Config::default();
-        config.debug_log_messages = true;
-        config.rate_limit_retry.max_wait_ms = baseline.max_wait_ms + 3_000;
+        let mut config = Config {
+            debug_log_messages: true,
+            ..Config::default()
+        };
+        config.rate_limit_retry.max_wait_ms = baseline.max_wait_ms + 3_000; // one field tweak, no Default creation involved
         s.install_reloaded(&config, RoutingSnapshot::default());
 
         assert!(s.debug_log_messages());

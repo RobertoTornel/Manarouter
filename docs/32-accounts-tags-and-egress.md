@@ -8,7 +8,7 @@ belongs to is enough to send it through their machine.
 
 > **Status.** All of this is implemented and tested: the authored fields in `mr-core/src/model.rs` and
 > `mr-core/src/config.rs`, the compiled `StepPlan::accounts` and `AccountPlan::proxy` in
-> `mr-core/src/snapshot.rs` (snapshot version 24), the request-path filter in
+> `mr-core/src/snapshot.rs` (snapshot version 29), the request-path filter in
 > `manarouter-relay/src/select.rs` and `server.rs`, the two-stage proxy fallback in
 > `manarouter-relay/src/upstream.rs`, and the `mr person`, `mr account tag` and `mr combo step
 > accounts` commands. All three are also editable in the panel — the account table's `Tags` column,

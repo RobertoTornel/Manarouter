@@ -56,6 +56,7 @@ pub struct OAuthSessions {
 /// `redirect_uri` the authorization request used.
 struct ManualSlot {
     provider_id: String,
+    platform_id: &'static str,
     state: String,
     /// Whether this platform binds the code to the attempt with a PKCE verifier of its own. When
     /// it does, a paste carrying only the code is still ours and is accepted; when it does not,
@@ -193,6 +194,7 @@ impl OAuthSessions {
             id.clone(),
             Arc::new(ManualSlot {
                 provider_id,
+                platform_id: platform.id(),
                 state,
                 pkce_bound: platform.requires_pkce(),
                 port: redirect_port,
@@ -253,6 +255,7 @@ impl OAuthSessions {
             id.clone(),
             Arc::new(ManualSlot {
                 provider_id,
+                platform_id: platform.id(),
                 state,
                 pkce_bound: platform.requires_pkce(),
                 port: 0,
@@ -452,7 +455,15 @@ impl OAuthSessions {
         provider_id: &str,
         pasted: &str,
     ) -> Result<(), String> {
-        let parsed = super::flow::parse_pasted_redirect(pasted)?;
+        let platform_id = {
+            let map = self.manual.lock().await;
+            map.get(id).map(|slot| slot.platform_id)
+        };
+        let parsed = if platform_id == Some("antigravity") {
+            super::flow::parse_antigravity_paste(pasted)?
+        } else {
+            super::flow::parse_pasted_redirect(pasted)?
+        };
         let slot = {
             let map = self.manual.lock().await;
             map.get(id).cloned()
@@ -1382,7 +1393,7 @@ mod tests {
         assert!(error.contains("state parameter"), "{error}");
     }
 
-    /// A fixed redirect port (Antigravity has exactly one, with no fallback) makes this the
+    /// A fixed redirect port (the test double holds one, with no fallback) makes this the
     /// difference between "click Connect again" and "wait ten minutes or restart the panel": the
     /// abandoned attempt must release the port when the next one starts.
     #[tokio::test]

@@ -253,7 +253,9 @@ const ROUTES = [
   { id: 'docs', re: /^#\/docs(?:\/(.+))?$/, title: 'Documentation', navLabel: 'Documentation', navTitle: 'Read and download Manarouter documentation.', render: renderDocs },
   // The setup flow lives on a sub-path of the same route (`#/gpu-rentals/new/<step>`), so the
   // regex captures the step — the same shape the combos and docs routes use.
-  { id: 'gpu-rentals', re: /^#\/gpu-rentals(?:\/(.+))?$/, title: 'GPU rentals', navLabel: 'GPU rentals', navTitle: 'Plan and track GPU capacity for self-hosted providers.', render: renderGpuRentals },
+  // The GPU lane workbench (Kaggle fine-tune runs, Colab runtimes and jobs, Modal deployment
+  // records) lives on this one route; the setup wizard follows it under #/gpu-rentals/new/<step>.
+  { id: 'gpu-rentals', re: /^#\/gpu-rentals(?:\/(.+))?$/, title: 'GPU rentals', navLabel: 'GPU', navTitle: 'Rent GPUs, and drive the lane platforms that host them: Kaggle runs, Colab jobs, Modal deployments.', render: renderGpuRentals }
 ];
 
 // Bumped on every route render: a stale view's late rejection must not touch the current route.
@@ -346,6 +348,13 @@ async function handleHashChange() {
     do {
       navigationRequestedAgain = false;
       if (currentHash() === renderedHash) continue;
+      // #/gpu-jobs was retired into #/gpu-rentals: rewrite the hash before the guard or the
+      // fallback run, so a bookmark or a stale link lands on the merged page, not on Overview.
+      if (currentHash() === '#/gpu-jobs' || currentHash().startsWith('#/gpu-jobs/')) {
+        if (renderedHash) history.replaceState(null, '', renderedHash);
+        location.hash = '#/gpu-rentals';
+        continue;
+      }
 
       const guard = ctx.leaveGuard;
       if (guard) {

@@ -765,6 +765,9 @@ fn account_candidates_with<'a>(
     if let Some(load) = load {
         candidates.sort_by_key(|account| load.get(account.id.as_str()).copied().unwrap_or(0));
     }
+    // Free accounts before paid ones, within the order everything above produced. This runs last
+    // so neither the strategy's rotation nor the load sort can undo it; see [`prefer_free_first`].
+    prefer_free_first(&mut candidates, model);
     candidates
 }
 
@@ -812,6 +815,86 @@ pub fn account_allows_model(account: &AccountPlan, model: &str) -> bool {
     account.models_allow.iter().any(|m| eq_model(m, model))
 }
 
+/// Whether the operator has labelled the cost of serving `model` on this account as paid.
+///
+/// The account-wide [`BillingPlan`] is the default answer, and a per-model label overrides it
+/// exactly as the per-model access lists do: a label whose pattern matches the model decides,
+/// with the **free** label winning over the account-wide **paid** one, because the restrictive
+/// reading of a contradiction about spending money is the one that keeps allowances intact.
+///
+/// The match is deliberately the same shape as [`account_allows_model`]: provider prefixes on
+/// either side are the same model, and a single trailing `*` globs a family. An unlabelled
+/// account reads as free, never as unknown — the config file has carried no plan information for
+/// its whole life, and every account in such a configuration must keep today's order.
+fn account_paid_for_model(account: &AccountPlan, model: &str) -> bool {
+    use mr_core::model::BillingPlan;
+    let covered_by = |plan: BillingPlan| {
+        account
+            .model_billing
+            .iter()
+            .any(|(pattern, own)| *own == plan && billing_pattern_matches(pattern, model))
+    };
+    if covered_by(BillingPlan::Free) {
+        return false;
+    }
+    if covered_by(BillingPlan::Paid) {
+        return true;
+    }
+    account.billing_plan == Some(BillingPlan::Paid)
+}
+
+/// Whether a per-model billing pattern names `model`, with [`eq_model`]'s tolerance plus the
+/// trailing-`*` glob the allow lists accept. A glob is matched on the provider-suffix of both
+/// sides, so `claude-*` labels `anthropic/claude-opus` without the operator spelling the prefix.
+fn billing_pattern_matches(pattern: &str, model: &str) -> bool {
+    // A fn item rather than a closure: a closure that returns a borrow of its own argument does
+    // not have a nameable lifetime, and a plain fn elides it correctly.
+    fn tail(s: &str) -> &str {
+        s.rsplit_once('/').map_or(s, |(_, tail)| tail)
+    }
+    match pattern.strip_suffix('*') {
+        Some(prefix) => {
+            let (p, m) = (tail(prefix), tail(model));
+            m.len() >= p.len() && m[..p.len()].eq_ignore_ascii_case(p)
+        }
+        None => eq_model(pattern, model),
+    }
+}
+
+/// Reorder the candidate list so every account labelled **paid** for this model is tried last,
+/// keeping the order inside each group exactly as the strategy produced it.
+///
+/// This is the free-first account picker. The rule it implements is a preference, not a filter:
+/// paid accounts stay in the list, and when every eligible account is paid (or none is labelled)
+/// the order the strategy chose is returned untouched. That last part is deliberate — a
+/// configuration that never mentions plans produces byte-identical candidate lists to the
+/// previous build, and an operator who labels one account `paid` changes only where that account
+/// sits, never who is eligible.
+///
+/// The partition runs **last**, after the strategy and the load sort, so it cannot be undone by
+/// either: an earlier re-ordering would decide within a group, and this decides only between
+/// groups. It is a stable partition rather than a sort for the same reason
+/// [`stable_partition_by`] is — a sort is only stable by convention, and the operator's order is
+/// not ours to permute.
+fn prefer_free_first(candidates: &mut Vec<&AccountPlan>, model: &str) {
+    let paid_known = candidates.iter().any(|a| account_paid_for_model(a, model));
+    if !paid_known {
+        // No account is labelled paid for this model: nothing here can inform the order, so the
+        // strategy's own order stands. This is the branch every pre-existing configuration takes.
+        return;
+    }
+    let mut free = Vec::with_capacity(candidates.len());
+    let mut paid = Vec::new();
+    for account in candidates.drain(..) {
+        if account_paid_for_model(account, model) {
+            paid.push(account);
+        } else {
+            free.push(account);
+        }
+    }
+    free.extend(paid);
+    *candidates = free;
+}
 /// Model-id comparison, tolerant of a provider prefix on either side.
 ///
 /// An operator writes `claude-sonnet-4-5` in one place and `anthropic/claude-sonnet-4-5` in another,
@@ -1036,6 +1119,8 @@ mod tests {
             placeholders: Default::default(),
             credit_cents: None,
             quota: Vec::new(),
+            billing_plan: None,
+            model_billing: Default::default(),
         }
     }
 
@@ -1142,6 +1227,184 @@ mod tests {
         assert_eq!(ids, vec!["a1", "a2", "a3"]);
     }
 
+    // ---------------------------------------------------------------- billing order
+
+    /// A helper for the billing tests: `account` but with the plan set.
+    fn paid(id: &str) -> AccountPlan {
+        let mut a = account(id);
+        a.billing_plan = Some(mr_core::model::BillingPlan::Paid);
+        a
+    }
+
+    fn ids<'a>(candidates: &[&'a AccountPlan]) -> Vec<&'a str> {
+        candidates.iter().map(|a| a.id.as_str()).collect()
+    }
+
+    #[test]
+    fn free_accounts_are_tried_before_paid_ones() {
+        // The operator's order puts the paid account first; the picker must still reach the free
+        // one first, keeping each group's internal order as the operator wrote it.
+        let p = provider(
+            "p",
+            vec![
+                paid("paid-1"),
+                account("free-1"),
+                paid("paid-2"),
+                account("free-2"),
+            ],
+        );
+        let candidates = account_candidates(&p, KeyStrategy::Priority, 0, &healthy(), 0, "m");
+        assert_eq!(
+            ids(&candidates),
+            vec!["free-1", "free-2", "paid-1", "paid-2"],
+            "free accounts first, stable within each group"
+        );
+
+        // The same partition holds under round-robin: the strategy rotates, then the picker
+        // groups. Whatever rotation produced, free leads.
+        let candidates = account_candidates(&p, KeyStrategy::RoundRobin, 1, &healthy(), 0, "m");
+        // rotate_left(1) of [paid-1, free-1, paid-2, free-2] is [free-1, paid-2, free-2, paid-1];
+        // the partition then groups free ahead of paid, stable within each group.
+        assert_eq!(
+            ids(&candidates),
+            vec!["free-1", "free-2", "paid-2", "paid-1"]
+        );
+    }
+
+    #[test]
+    fn a_paid_account_is_used_when_it_is_the_only_one_that_serves_the_model() {
+        // `gpt-5` exists only on the paid account; the free accounts do not allow it. Paid is a
+        // preference, never an exclusion.
+        let mut only_paid = paid("paid");
+        only_paid.models_allow = vec!["gpt-5".into()];
+        let mut free_other = account("free");
+        free_other.models_allow = vec!["other-model".into()];
+        let p = provider("p", vec![free_other, only_paid]);
+        let candidates = account_candidates(&p, KeyStrategy::Priority, 0, &healthy(), 0, "gpt-5");
+        assert_eq!(
+            ids(&candidates),
+            vec!["paid"],
+            "the only eligible account wins"
+        );
+        assert_eq!(
+            pick_account(&p, KeyStrategy::Priority, 0, &healthy(), 0, "gpt-5")
+                .map(|a| a.id.as_str().to_owned()),
+            Some("paid".to_owned()),
+        );
+    }
+
+    #[test]
+    fn a_per_model_free_label_pulls_the_account_into_the_free_group() {
+        // The account-wide plan is paid, but `claude-*` is labelled free: for a claude model the
+        // account is a free account, and for everything else it stays a paid one.
+        let mut hybrid = paid("hybrid");
+        hybrid
+            .model_billing
+            .insert("claude-*".into(), mr_core::model::BillingPlan::Free);
+        let p = provider("p", vec![account("plain"), hybrid]);
+
+        let candidates = account_candidates(
+            &p,
+            KeyStrategy::Priority,
+            0,
+            &healthy(),
+            0,
+            "claude-opus-4-7",
+        );
+        assert_eq!(ids(&candidates), vec!["plain", "hybrid"]);
+
+        let candidates =
+            account_candidates(&p, KeyStrategy::Priority, 0, &healthy(), 0, "other-model");
+        assert_eq!(
+            ids(&candidates),
+            vec!["plain", "hybrid"],
+            "neither account is labelled paid for this model, so the order stands"
+        );
+    }
+
+    #[test]
+    fn paid_accounts_fall_through_only_when_no_free_account_can_serve() {
+        // Free and paid accounts both allow the model; free first. Then the free accounts cool
+        // down, and the paid one takes the traffic without the step being declared unusable.
+        let mut free_a = account("free-a");
+        free_a.models_allow = vec!["m".into()];
+        let mut free_b = account("free-b");
+        free_b.models_allow = vec!["m".into()];
+        let mut must_pay = paid("paid");
+        must_pay.models_allow = vec!["m".into()];
+        let p = provider("p", vec![free_a, free_b, must_pay]);
+
+        let candidates = account_candidates(&p, KeyStrategy::Priority, 0, &healthy(), 0, "m");
+        assert_eq!(ids(&candidates), vec!["free-a", "free-b", "paid"]);
+
+        // Cooldowns key on the account id under the helper provider's `CooldownScope::Account`,
+        // the same shape the neighbouring tests use.
+        let mut health = healthy();
+        for id in ["free-a", "free-b"] {
+            health.insert(
+                id.to_owned(),
+                Cooldown {
+                    until_ms: 5_000,
+                    reason: CooldownReason::RateLimited,
+                    failures: 1,
+                },
+            );
+        }
+        let candidates = account_candidates(&p, KeyStrategy::Priority, 0, &health, 0, "m");
+        assert_eq!(
+            ids(&candidates),
+            vec!["paid"],
+            "paid serves when free cannot"
+        );
+    }
+
+    #[test]
+    fn an_all_paid_provider_keeps_the_operators_order() {
+        let p = provider("p", vec![paid("b"), paid("a"), paid("c")]);
+        let candidates = account_candidates(&p, KeyStrategy::Priority, 0, &healthy(), 0, "m");
+        assert_eq!(
+            ids(&candidates),
+            vec!["b", "a", "c"],
+            "nothing to group, so the strategy's order is returned untouched"
+        );
+    }
+
+    #[test]
+    fn an_unlabelled_pool_keeps_the_operators_order_exactly() {
+        // The compatibility branch: a configuration that has never mentioned plans produces the
+        // candidate list the previous build produced, byte for byte.
+        let p = provider("p", vec![account("c"), account("a"), account("b")]);
+        let candidates = account_candidates(&p, KeyStrategy::Priority, 0, &healthy(), 0, "m");
+        assert_eq!(ids(&candidates), vec!["c", "a", "b"]);
+
+        // Round-robin still rotates; the no-paid-labels short-circuit must not have frozen it.
+        let candidates = account_candidates(&p, KeyStrategy::RoundRobin, 1, &healthy(), 0, "m");
+        assert_eq!(ids(&candidates), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_conflicting_billing_label_resolves_to_free() {
+        // `claude-*` says paid, `claude-opus-*` says free: the restrictive reading of a
+        // contradiction about spending money is the one that keeps allowances intact.
+        let mut a = account("a");
+        a.billing_plan = Some(mr_core::model::BillingPlan::Paid);
+        a.model_billing
+            .insert("claude-*".into(), mr_core::model::BillingPlan::Paid);
+        a.model_billing
+            .insert("claude-opus-*".into(), mr_core::model::BillingPlan::Free);
+        let p = provider("p", vec![a]);
+        let candidates = account_candidates(
+            &p,
+            KeyStrategy::Priority,
+            0,
+            &healthy(),
+            0,
+            "claude-opus-4-7",
+        );
+        // The account is free for this model, so nothing is labelled paid and the order stands;
+        // the assertion that matters is that it is still eligible either way.
+        assert_eq!(ids(&candidates), vec!["a"]);
+    }
     #[test]
     fn two_steps_for_the_same_model_at_distinct_levels_remain_independently_selectable() {
         let provider = provider("p0", vec![account("a0")]);

@@ -28,6 +28,23 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::quota::window::WindowFamily;
 
+/// The most model ids kept from one catalog for one account.
+///
+/// The cap exists so a single account row cannot be unbounded: the ids are persisted in the quota
+/// payload, read on the request path, and an upstream that returned a runaway catalog would
+/// otherwise grow every row and every read. Antigravity currently lists a few dozen models; 512
+/// leaves an order of magnitude of headroom over that while staying far below anything that would
+/// show up in a payload-size or latency measurement.
+pub const MAX_AVAILABLE_MODELS: usize = 512;
+
+/// The longest model id kept from a catalog.
+///
+/// A model id is a slug. Anything past this is not a model — it is a corrupt row, or an upstream
+/// echoing something that is not an identifier — and keeping it would put an arbitrarily long
+/// string in the path of an equality test on every request. The bound is generous: the longest id
+/// any current provider publishes is well under a hundred bytes.
+pub const MAX_AVAILABLE_MODEL_ID: usize = 200;
+
 /// A money or credit line item inside a quota, from OmniRoute's `details` array.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaDetail {
@@ -91,6 +108,23 @@ pub struct UsageQuota {
     /// The router itself interprets `"USD"` and carries every other value verbatim for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// The model ids this account's own catalog said it can serve, when the provider publishes one.
+    ///
+    /// This is an **availability** statement and nothing else: the set of models the authenticated
+    /// catalog listed for this credential, captured at fetch time. Presence means this account can
+    /// serve that model; absence from a non-empty set means it cannot, and a request for it here is
+    /// answered with a refusal that has nothing to do with quota.
+    ///
+    /// It is deliberately not derived from the quota windows. A catalog entry carrying no
+    /// `quotaInfo` is skipped by the window readers — nothing was measured, so there is no bucket to
+    /// report — yet the model is listed and servable. Deriving availability from windows therefore
+    /// loses exactly the models whose windows are unmeasured, which is the opposite of the models a
+    /// caller needs to hear about.
+    ///
+    /// Empty means "this provider published no catalog", never "can serve nothing": every consumer
+    /// must treat an empty list as unknown and decline to filter on it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<String>,
 }
 
 impl UsageQuota {
@@ -136,6 +170,7 @@ impl UsageQuota {
             display_name: None,
             details: Vec::new(),
             unit: None,
+            available_models: Vec::new(),
         }
     }
 
@@ -178,6 +213,7 @@ impl UsageQuota {
             display_name: None,
             details: Vec::new(),
             unit: None,
+            available_models: Vec::new(),
         }
     }
 
@@ -197,6 +233,56 @@ impl UsageQuota {
     pub fn with_unit(mut self, unit: impl Into<String>) -> Self {
         self.unit = Some(unit.into());
         self
+    }
+
+    /// Record the model ids this account's catalog said it can serve, sorted and de-duplicated.
+    ///
+    /// The list is normalised here rather than at each reader so every consumer sees the same
+    /// order, and so a duplicated or reordered catalog cannot make two otherwise-identical rows
+    /// compare unequal. Blank ids and ids longer than MAX_AVAILABLE_MODEL_ID are dropped: the first
+    /// would match every request through a prefix comparison, and the second is not a model id but
+    /// a corrupt or hostile row that would bloat the persisted payload. Repeats collapse.
+    ///
+    /// Capped at MAX_AVAILABLE_MODELS entries. The cap keeps one account's payload bounded when an
+    /// upstream returns an unexpectedly large catalog; it truncates in sorted order, which is
+    /// deterministic, so a row that exceeds the cap is stable across refreshes instead of flipping
+    /// between two arbitrary subsets.
+    pub fn with_available_models<I, S>(mut self, models: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut ids: Vec<String> = models
+            .into_iter()
+            .map(|model| model.as_ref().trim().to_owned())
+            .filter(|model| !model.is_empty() && model.len() <= MAX_AVAILABLE_MODEL_ID)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.truncate(MAX_AVAILABLE_MODELS);
+        self.available_models = ids;
+        self
+    }
+
+    /// Whether this account's catalog proves it **cannot** serve the named model.
+    ///
+    /// False is the answer for every uncertain case, because the cost of the two errors is not
+    /// symmetric: skipping an account that could have served sends the request to a worse route,
+    /// while trying one that cannot costs a single round trip and then fails over. So an empty or
+    /// absent catalog (nothing is known), and any model id that merely differs in case or carries a
+    /// provider prefix, are all "not proven unavailable".
+    ///
+    /// Matching mirrors select::eq_model: the stored ids are bare, a step may spell the model as
+    /// provider/model, and case is not significant.
+    pub fn proves_model_unavailable(&self, model: &str) -> bool {
+        if self.available_models.is_empty() {
+            return false;
+        }
+        let bare = model.rsplit('/').next().unwrap_or(model);
+        !self
+            .available_models
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(bare))
     }
 
     /// Attach a breakdown line item.
@@ -799,5 +885,99 @@ mod tests {
         let long = QuotaWindow::new(WindowFamily::Other { secs: 3_456_001 }, 1.0, 2.0, None);
         assert_eq!(long.label(), "other(3456001)");
         assert_eq!(long.remaining, 1.0);
+    }
+
+    #[test]
+    fn a_catalog_capture_is_sorted_deduplicated_and_capped() {
+        // The list is normalised at capture so every reader sees one order: a catalog that reordered
+        // its keys between refreshes must not make two otherwise-identical rows compare unequal, and
+        // a duplicate must not survive as a second chance for a matcher to miss.
+        let quota = UsageQuota::unlimited().with_available_models(vec![
+            "gemini-3.8-flash-high",
+            "  claude-opus-5-5-high  ",
+            "gemini-3.8-flash-high",
+            "",
+            "   ",
+        ]);
+        assert_eq!(
+            quota.available_models,
+            vec!["claude-opus-5-5-high", "gemini-3.8-flash-high"],
+            "trimmed, sorted, de-duplicated, and blank ids dropped"
+        );
+
+        // A hostile or corrupt id is dropped rather than persisted and compared on every request.
+        let long_id = "x".repeat(MAX_AVAILABLE_MODEL_ID + 1);
+        let at_limit = "y".repeat(MAX_AVAILABLE_MODEL_ID);
+        let quota = UsageQuota::unlimited()
+            .with_available_models(vec![long_id.as_str(), at_limit.as_str()]);
+        assert_eq!(
+            quota.available_models,
+            vec![at_limit],
+            "an id exactly at the bound is kept; one past it is not a model id"
+        );
+
+        // The cap truncates deterministically in sorted order, so an oversized catalog produces the
+        // same row every refresh instead of flipping between arbitrary subsets.
+        let many: Vec<String> = (0..MAX_AVAILABLE_MODELS + 50)
+            .map(|index| format!("model-{index:04}"))
+            .collect();
+        let quota = UsageQuota::unlimited().with_available_models(&many);
+        assert_eq!(quota.available_models.len(), MAX_AVAILABLE_MODELS);
+        assert_eq!(quota.available_models[0], "model-0000");
+        assert_eq!(
+            quota.available_models[MAX_AVAILABLE_MODELS - 1],
+            format!("model-{:04}", MAX_AVAILABLE_MODELS - 1),
+            "the truncation keeps the sorted prefix, not an arbitrary subset"
+        );
+    }
+
+    #[test]
+    fn an_absent_or_empty_catalog_never_proves_a_model_unavailable() {
+        // This is the asymmetry that keeps the filter safe to ship: a provider that publishes no
+        // catalog, and a row that wrote an empty one, must both fall back to dialling.
+        let unknown = UsageQuota::unlimited();
+        assert!(unknown.available_models.is_empty());
+        assert!(!unknown.proves_model_unavailable("anything-at-all"));
+        assert!(!UsageQuota::unlimited()
+            .with_available_models(Vec::<String>::new())
+            .proves_model_unavailable("anything-at-all"));
+    }
+
+    #[test]
+    fn a_catalog_proves_absence_but_not_across_case_or_provider_prefix() {
+        let quota = UsageQuota::unlimited()
+            .with_available_models(vec!["claude-opus-5-5-high", "gemini-3.8-flash-high"]);
+        assert!(!quota.proves_model_unavailable("claude-opus-5-5-high"));
+        // A step may spell the model with the provider prefix; the stored ids are bare slugs.
+        assert!(!quota.proves_model_unavailable("antigravity/claude-opus-5-5-high"));
+        // Case is not significant, mirroring select::eq_model.
+        assert!(!quota.proves_model_unavailable("Claude-Opus-5-5-High"));
+        // The case this filter exists for: listed nowhere, so the account cannot serve it.
+        assert!(quota.proves_model_unavailable("gemini-4-neon-high"));
+        assert!(quota.proves_model_unavailable("antigravity/gemini-4-neon-high"));
+        // A prefix of a listed id is still absent: matching is exact, not a prefix test.
+        assert!(quota.proves_model_unavailable("claude-opus-5"));
+    }
+
+    #[test]
+    fn the_capture_round_trips_through_json_and_stays_out_of_the_payload_when_empty() {
+        let quota = UsageQuota::from_usage(0.0, 100.0, &json!(null))
+            .with_available_models(vec!["b-model", "a-model"]);
+        let value = serde_json::to_value(&quota).expect("serialises");
+        assert_eq!(value["available_models"], json!(["a-model", "b-model"]));
+        let back: UsageQuota = serde_json::from_value(value).expect("deserialises");
+        assert_eq!(back, quota);
+
+        // Absent in the document must deserialise to empty, not fail: rows written before this field
+        // existed are still readable, and every other provider writes no catalog at all.
+        let legacy: UsageQuota =
+            serde_json::from_value(json!({"used": 1.0, "total": 2.0})).expect("legacy row");
+        assert!(legacy.available_models.is_empty());
+        assert!(!legacy.proves_model_unavailable("whatever"));
+
+        // An empty list is omitted rather than written as [], so an operator reading the cache cannot
+        // mistake "no catalog" for "can serve nothing".
+        let empty = serde_json::to_value(UsageQuota::unlimited()).expect("serialises");
+        assert!(empty.get("available_models").is_none());
     }
 }

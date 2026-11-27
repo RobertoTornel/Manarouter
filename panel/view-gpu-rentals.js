@@ -27,7 +27,8 @@
 
 import { api } from './api.js';
 import {
-  h, chip, field, kv, emptyState, errorBlock, copyButton, spinner, formActions, applyFieldErrors,
+  h, icon, chip, field, kv, emptyState, errorBlock, copyButton, spinner, formActions, applyFieldErrors,
+  clearFieldErrors,
 } from './dom.js';
 import { contentDialog } from './dialog.js';
 import { formatAge, formatCompact, formatUptime, truncateMiddle } from './format.js';
@@ -36,10 +37,9 @@ import { createPoller } from './poll.js';
 // ---------------------------------------------------------------------------
 // Value helpers.
 //
-// The GPU endpoints are specified (docs/research/ARCHITECTURE-gpu-rentals.md §5) but not yet
-// implemented in the backend, so no serializer exists to check key names against. Every read goes
-// through pick() with the documented name first and a plausible alias after it, and every missing
-// value degrades to a visible em dash rather than to "undefined" on the screen.
+// Backend payloads are evolving with the implementation. Every server value is rendered through
+// explicit normalisers and every missing value degrades to a visible em dash rather than
+// "undefined" on the screen; secrets are never put back into the DOM.
 // ---------------------------------------------------------------------------
 
 function pick(obj, ...keys) {
@@ -474,11 +474,196 @@ function bundlePanel(bundle, platform, { emptyNote = null, honesty = true } = {}
 
 const USAGE_POLL_MS = 15000;
 
-/* The lane the panel still reports on. Molab, Saturn Cloud and Cerebrium were removed from this
-   screen together with their attach forms, budget and bundle: the catalogue rents on Modal, and
-   Kaggle is the one host left with a lane status route. Order matters — it is the index the
-   parallel fetch results are matched against. */
-const LANE_PLATFORMS = Object.freeze(['kaggle']);
+/* The three lane platforms the merged page drives: Kaggle fine-tune runs, Colab runtimes and
+   jobs, Modal deployment records. Molab, Saturn Cloud and Cerebrium were removed from this screen
+   together with their attach forms, budget and bundle: the catalogue rents on Modal, Kaggle and
+   Colab host the conductor's lanes, and order matters — it is the index the parallel fetch
+   results are matched against. */
+const LANE_PLATFORMS = Object.freeze(['kaggle', 'colab', 'modal']);
+
+// Kaggle's own session cap. The backend refuses a larger deadline with 400 deadline_exceeds_cap
+// rather than clamping; the form's max attribute carries the same number so the mistake is caught
+// at the input before it is ever sent.
+const KAGGLE_DEADLINE_CAP_SECS = 43200;
+
+// ---------------------------------------------------------------------------
+// Lane workbench helpers (merged from the former #/gpu-jobs view).
+//
+// The jobs page is now the lower half of this one route: Kaggle runs, Colab runtimes and jobs,
+// and the Modal deployment records. The lane tiles up top hold each platform's live status; the
+// section cards below hold the work each lane actually drives. The honesty rules are the same:
+// a route this view does not know to exist gets no button; a refusal is quoted from the backend;
+// a missing value renders as an em dash; nothing is invented. Every server string enters the DOM
+// as a text node through h() — there is deliberately no innerHTML in this file.
+// ---------------------------------------------------------------------------
+
+// The lane status route differs per platform: Colab answers on its own bare route, the others on
+// `/status`. A lane that answers 404 (Modal has no status route) is named for what it is, not
+// blanked — the same honesty the disclosure applies to its lane cards.
+function laneStatusPath(platform) {
+  return platform === 'colab' ? '/api/gpu/lanes/colab' : '/api/gpu/lanes/' + platform + '/status';
+}
+
+/** Run states are the lanes' own snake_case words: quoted as-is, coloured only when known. */
+function stateChip(state) {
+  const text = dashes(state);
+  if (text === 'running') return chip(text, 'chip-green');
+  if (text === 'failed') return chip(text, 'chip-red');
+  if (text === 'expired') return chip(text, 'chip-amber');
+  return chip(text, 'chip-neutral');
+}
+
+/**
+ * One readiness line, in the lane's own vocabulary. Only ready:true is green; a refusal or a
+ * missing field is plain text, never an invented verdict.
+ */
+function readinessChip(status) {
+  if (status?.ready === true) return chip('ready', 'chip-green');
+  if (status?.ready === false) return chip('not ready', 'chip-neutral');
+  const count = listOf(pick(status, 'accounts')).length;
+  if (count > 0) return chip(String(count) + (count === 1 ? ' account' : ' accounts'), 'chip-neutral');
+  return chip('status unknown', 'chip-neutral');
+}
+
+// Colab's workload words come from the status body (WorkloadKind::ALL, lowercase serde).
+function colabWorkloads(status) {
+  const listed = listOf(pick(status, 'workloads')).map((w) => asString(w).trim()).filter(Boolean);
+  return listed.length ? listed : [];
+}
+
+// Colab runtime states are Google's spellings, verbatim (summarize_runtime).
+function colabStateClass(state) {
+  const s = asString(state).trim();
+  if (s === 'ACTIVE') return 'chip-green';
+  if (s === 'PROVISIONING') return 'chip-amber';
+  return 'chip-neutral';
+}
+
+// The Colab job states the registry uses: queued, uploading, executing, fetching, completed, failed.
+function colabJobStateClass(state) {
+  const s = asString(state).trim();
+  if (s === 'completed') return 'chip-green';
+  if (s === 'failed') return 'chip-red';
+  if (s === 'uploading' || s === 'executing' || s === 'fetching') return 'chip-green';
+  return 'chip-neutral';
+}
+
+/** A lane error that only says the credential is missing, not that the route is broken. */
+function credentialProblem(err) {
+  if (!err) return null;
+  const code = asString(err.code).trim();
+  if (code === 'colab_oauth_unavailable' || code === 'http-401' || err.status === 401) return err;
+  return null;
+}
+
+/**
+ * A labelled control row with optional, explicitly associated help text — the workbench forms'
+ * field treatment (the setup flow's fieldRow(wizard, desc) is a different machine: it renders
+ * descriptors from the setup model, not operator-keyed values).
+ */
+function jobFieldRow(labelText, control, help, name, { required = false, wide = false } = {}) {
+  const id = 'gpu-job-' + String(name ?? labelText).toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  control.id = id;
+  // Text, number, select and multiline controls share the panel's standard field treatment.
+  // Checkboxes keep their native compact geometry.
+  if (control.tagName !== 'INPUT' || control.getAttribute('type') !== 'checkbox') {
+    control.classList?.add('input');
+  }
+  const row = h('div', { class: wide ? 'field gpu-field gpu-form-wide' : 'field gpu-field' },
+    h('label', { for: id }, labelText), control);
+  if (name) fieldData(control, name);
+  if (required) {
+    control.setAttribute('required', '');
+    control.setAttribute('aria-required', 'true');
+  }
+  if (help) {
+    const helpId = id + '-help';
+    control.setAttribute('aria-describedby', helpId);
+    row.append(h('p', { class: 'hint', id: helpId }, help));
+  }
+  return row;
+}
+
+// --- form helpers: collect + validate, mirroring the backend's refusals -------------------
+
+function textValue(form, name) {
+  return asString(form.querySelector('[data-field="' + name + '"]')?.value).trim();
+}
+
+function kaggleSpecFromForm(form, accountNames) {
+  const deadlineRaw = textValue(form, 'deadline_secs');
+  const spec = {
+    account: accountNames.length === 1 ? accountNames[0] : textValue(form, 'account'),
+    username: textValue(form, 'username'),
+    model: textValue(form, 'model'),
+    script: asString(form.querySelector('[data-field="script"]')?.value),
+    dataset_sources: textValue(form, 'dataset_sources')
+      .split(',').map((s) => s.trim()).filter(Boolean),
+    language: 'python',
+    enable_internet: form.querySelector('[data-field="enable_internet"]')?.checked !== false,
+  };
+  const accelerator = textValue(form, 'accelerator');
+  if (accelerator) spec.accelerator = accelerator;
+  if (deadlineRaw) spec.deadline_secs = Number(deadlineRaw);
+  return spec;
+}
+
+/** Wrap field problems in the error-envelope shape applyFieldErrors reads. */
+function fieldProblems(problems) {
+  return { message: 'Check the marked fields.', details: problems };
+}
+
+/** The same refusals the lane makes, so the operator sees them before a 400 does. */
+function kaggleValidate(spec) {
+  const problems = [];
+  const add = (field, message) => problems.push({ field, message });
+  if (!spec.account) add('account', 'choose or name the kaggle account the run bills to');
+  if (!spec.username) add('username', 'the profile read cannot supply the username');
+  if (!spec.model) add('model', 'name the model to fine-tune');
+  if (!spec.script.trim()) add('script', 'the training script is uploaded verbatim; it is required');
+  if (!spec.dataset_sources.length) add('dataset_sources', 'at least one dataset source is required');
+  const dl = spec.deadline_secs;
+  if (dl !== undefined) {
+    if (!Number.isFinite(dl) || dl < 1) add('deadline_secs', 'deadline must be a positive number of seconds');
+    else if (dl > KAGGLE_DEADLINE_CAP_SECS) add('deadline_secs', 'above the lane\u2019s 12 h cap (43200); the backend refuses, it never clamps');
+  }
+  return problems;
+}
+
+function colabRequestFromForm(form) {
+  const workload = textValue(form, 'workload');
+  const request = {
+    workload,
+    runtime: textValue(form, 'runtime'),
+    output_paths: textValue(form, 'output_paths')
+      .split(',').map((s) => s.trim()).filter(Boolean),
+  };
+  const finetuneId = textValue(form, 'finetune_id');
+  const script = asString(form.querySelector('[data-field="script"]')?.value);
+  if (workload === 'finetune') request.finetune_id = finetuneId;
+  if (workload === 'custom') request.script = script;
+  const label = textValue(form, 'label');
+  if (label) request.label = label;
+  return request;
+}
+
+/** The same refusals validate_session_request makes, surfaced before the 400 is. */
+function colabValidate(request) {
+  const problems = [];
+  const add = (field, message) => problems.push({ field, message });
+  if (request.workload !== 'finetune' && request.workload !== 'custom') add('workload', 'pick a workload the lane names');
+  if (!request.runtime) add('runtime', 'the Google runtime resource name is required');
+  if (request.workload === 'finetune' && !request.finetune_id) add('finetune_id', 'finetune requires a recipe id');
+  if (request.workload === 'custom' && !request.script.trim()) add('script', 'custom requires a script');
+  if (request.output_paths.length > 32) add('output_paths', 'capped at 32 entries');
+  for (const path of request.output_paths) {
+    if (path.startsWith('/') || path.split('/').some((seg) => seg === '..')) {
+      add('output_paths', 'entries must be relative to the runtime home, not ' + path);
+      break;
+    }
+  }
+  return problems;
+}
 
 export async function render(mount, ctx, param = null) {
   navigateFromView = (hash) => ctx.navigate(hash);
@@ -625,50 +810,90 @@ async function renderInventory(mount, ctx) {
     laneStatuses: null,
     planBusy: false,
     planResult: null,
+    // The lane workbench (former #/gpu-jobs): lane statuses for the three platforms, the Kaggle
+    // run registry, Colab's runtimes and job registry, and the Colab serving refusal document.
+    // A lane that is down leaves the others untouched, the same independence the lane cards give
+    // each other.
+    laneStatus: {},        // platform -> lane status body
+    laneStatusError: {},   // platform -> ApiError from GET status
+    runs: null,            // GET /api/gpu/lanes/kaggle/runs body
+    runsError: null,
+    sessions: null,       // GET /api/gpu/lanes/colab/sessions body
+    sessionsError: null,
+    runtimes: null,       // GET /api/gpu/lanes/colab/runtimes body
+    runtimesError: null,
+    servingFacts: null,   // GET /api/gpu/lanes/colab/serving — the documented refusal
+    servingFactsError: null,
+    pollBusy: {},         // run or job id -> true while its poll/cancel request is in flight
+    drafts: {},           // form name -> { field: value }, so a 15 s repaint never wipes typing
+    guardArmed: false,
+    guardFn: null,
   };
 
-  const countEl = h('span', { class: 'count gpu-count', 'aria-live': 'polite' }, 'GPU rentals');
+  const countEl = h('span', { class: 'count gpu-count', 'aria-live': 'polite' }, 'GPU');
   const statusEl = h('p', { class: 'hint gpu-status', role: 'status' }, 'Loading GPU rentals…');
-  // The ledger total and the card count used to be five .stat boxes above the tables; the page
-  // now opens the way the providers page does — one toolbar, then the list it counts.
   const usageEl = h('span', { class: 'gpu-usage' });
   const plansBox = h('div', { class: 'gpu-plans' });
   const accountsBox = h('div', { class: 'gpu-accounts' });
-  const deploymentsBox = h('div', { class: 'gpu-deployments' });
-  const bundleBox = h('div', { class: 'gpu-bundle-panel' });
   const catalogBox = h('div', { class: 'gpu-catalog' });
-  const lanesBox = h('div', { class: 'gpu-lanes' });
-  const laneCardsBox = h('div', { class: 'gpu-lane-cards' });
+  // The lane workbench (merged from the former #/gpu-jobs route): the three compact lane cards
+  // up top, and the Modal card's own surface — its deployment records, the generated bundle with
+  // its honesty line, and the launch-plan preview.
+  const laneTilesBox = h('div', { class: 'gpu-lane-tiles' });
+  const modalRecordsBox = h('div', { class: 'gpu-modal-records' });
+  const bundleBox = h('div', { class: 'gpu-bundle-panel' });
   const planBox = h('div', { class: 'gpu-plan' });
 
-  // Same shape as the providers page: what the list holds on the left, the verbs on the right, and
-  // one framed table underneath. The primary action lives here rather than on a section title,
-  // because "New rental" is the page's action, not the table's.
+  // One toolbar for the whole page: the rentals page used to carry its own state lines and the
+  // jobs page its own counts — now the counts read both halves, and the single Refresh re-reads
+  // every surface. The verbs stay on the right: records are added by windows, not by a verb here.
+  const jobStatsEl = h('span', { class: 'gpu-job-stats' });
   const toolbar = h('div', { class: 'toolbar gpu-toolbar' },
-    h('span', { class: 'gpu-toolbar-title' }, 'Your rentals'),
+    h('span', { class: 'gpu-toolbar-title' }, 'GPU'),
     countEl,
+    jobStatsEl,
     h('span', { class: 'spacer' }),
-    ghostButton('Refresh', () => refresh(false), 'Re-read /api/gpu/rentals and /api/gpu/catalog'),
+    ghostButton('Refresh', () => refresh(false),
+      'Re-read the rentals, the lane statuses and every registry'),
     ghostButton('Add HuggingFace token', () => openHfTokenDialog(view, ctx),
       'Record a HuggingFace token; a gated repository names one token, and one token may serve every account'),
-    ghostButton('Add Modal account', () => openAccountDialog(view, ctx),
-      'Record a Modal account and its credential, the same way a provider is added'),
     button('Deploy model', () => openDeployDialog(view, ctx),
       { className: 'btn btn-primary', title: 'Choose a model, stream or batch, a card and a quantisation; the window checks that it fits before recording it' }));
 
-  // What is rented comes first, then what a rental can be attached to, then what is available.
-  // The platform plumbing — plan tiers, generated bundles, lane endpoints — is reference material,
-  // not the reason somebody opened this page, so it lives in one collapsed disclosure at the end.
+  // What is rented comes first, then the lane workbench, then what a rental can be attached to,
+  // then what is available. The lane workbench (merged from the former #/gpu-jobs route) is three
+  // cards: one compact tile per platform lane, and the Kaggle, Colab and Modal section cards that
+  // hold the work each lane drives — the Kaggle submit form and runs, the Colab runtimes, jobs,
+  // start form and Inference block, and the Modal deployment records with their bundle and
+  // honesty lines.
+  const lanesCard = h('section', { class: 'card gpu-section gpu-lanes-card' },
+    cardHead('Lanes'),
+    hint('One card per lane: its live status, the workloads it drives, the counts the toolbar '
+      + 'quotes, and what the host is allowed to be used for. A refusal is the platform\'s rule '
+      + 'quoted back, not this router\'s preference — and not a live quota, which only the '
+      + 'platform counts.'),
+    laneTilesBox);
+  const kaggleCard = section('Kaggle');
+  const colabCard = section('Colab');
+  const modalCard = section('Modal');
+  modalCard.append(modalRecordsBox, bundleBox, planBox);
+
+  // Plan limits are reference material — the tiers each host publishes — so they stay one
+  // collapsed disclosure at the foot of the page, the way the rentals page had them. The
+  // generated deploy command and the launch preview moved up with the Modal card they belong to.
   const advanced = h('details', { class: 'gpu-advanced' },
     h('summary', {}, 'Platform details'),
-    hint('Plan tiers, the generated deploy command, and what each host allows. Nothing here is '
-      + 'needed to rent a GPU.'),
-    plansBox, bundleBox, lanesBox, laneCardsBox, planBox);
+    hint('Plan tiers, quoted with their sources. The deploy command and the lane policy live on '
+      + 'their own cards above; nothing here is needed to rent a GPU.'),
+    plansBox);
 
   // The toolbar is the head of the first frame, not a strip floating above three boxes: on the
-  // providers page the counts and the verbs sit inside the same border as the table they describe.
+  // providers page the counts and the verbs sit inside the same border as the list they describe.
+  // One toolbar for the whole page: the counts read both halves (the rentals and the lane
+  // registries) and the single Refresh re-reads every surface, so the lane cards carry no button.
   mount.replaceChildren(
-    h('section', { class: 'card gpu-list-card' }, toolbar, statusEl, deploymentsBox),
+    h('section', { class: 'card gpu-list-card' }, toolbar, statusEl),
+    lanesCard, kaggleCard, colabCard, modalCard,
     accountsBox, catalogBox, advanced);
 
   function setStatus(text) {
@@ -683,7 +908,7 @@ async function renderInventory(mount, ctx) {
       api.get('/api/gpu/rentals'),
       api.get('/api/gpu/catalog'),
       api.get('/api/lanes'),
-      Promise.allSettled(LANE_PLATFORMS.map((platform) => api.get(`/api/gpu/lanes/${platform}/status`))),
+      Promise.allSettled(LANE_PLATFORMS.map((platform) => api.get(laneStatusPath(platform)))),
     ]);
     if (!view.alive) return;
     view.rentals = rentals.status === 'fulfilled' ? rentals.value : null;
@@ -706,6 +931,42 @@ async function renderInventory(mount, ctx) {
         ? laneStatuses.reason
         : new Error('lane status requests did not settle');
       view.laneStatuses = LANE_PLATFORMS.map(() => ({ ok: false, error: reason }));
+    }
+    // Mirror the settled lane statuses into the per-platform maps the lane tiles and section cards
+    // read. A lane that answers 404 (Modal has no status route) is recorded as an error, not blanked.
+    for (let i = 0; i < LANE_PLATFORMS.length; i++) {
+      const platform = LANE_PLATFORMS[i];
+      const entry = view.laneStatuses[i];
+      if (entry && entry.ok) {
+        view.laneStatus[platform] = objectOf(entry.data) ?? {};
+        delete view.laneStatusError[platform];
+      } else {
+        view.laneStatusError[platform] = entry ? entry.error : new Error('no data');
+        delete view.laneStatus[platform];
+      }
+    }
+    // The lane workbench registries: each read is independent, so one that refuses or 404s leaves
+    // the others untouched. Modal has no run/session routes; it answers through the deployments the
+    // rentals read above already holds.
+    const [runsResult, runtimesResult, sessionsResult, servingResult] = await Promise.allSettled([
+      api.get('/api/gpu/lanes/kaggle/runs'),
+      api.get('/api/gpu/lanes/colab/runtimes'),
+      api.get('/api/gpu/lanes/colab/sessions'),
+      api.get('/api/gpu/lanes/colab/serving'),
+    ]);
+    if (!view.alive) return;
+    view.runs = runsResult.status === 'fulfilled' ? (objectOf(runsResult.value) ?? {}) : null;
+    view.runsError = runsResult.status === 'fulfilled' ? null : runsResult.reason;
+    view.runtimes = runtimesResult.status === 'fulfilled' ? (objectOf(runtimesResult.value) ?? {}) : null;
+    view.runtimesError = runtimesResult.status === 'fulfilled' ? null : runtimesResult.reason;
+    view.sessions = sessionsResult.status === 'fulfilled' ? (objectOf(sessionsResult.value) ?? {}) : null;
+    view.sessionsError = sessionsResult.status === 'fulfilled' ? null : sessionsResult.reason;
+    if (servingResult.status === 'fulfilled') {
+      view.servingFacts = objectOf(pick(objectOf(servingResult.value) ?? {}, 'serving'));
+      view.servingFactsError = null;
+    } else {
+      view.servingFacts = null;
+      view.servingFactsError = servingResult.reason;
     }
     view.updatedAt = new Date();
     if (quiet) view.quietFailed = Boolean(view.rentalsError || view.catalogError);
@@ -741,131 +1002,113 @@ async function renderInventory(mount, ctx) {
     return { platform: null, limits: [], maxConcurrent: null };
   }
 
-  // -- plan limits: how the free plan actually constrains the operator ----------
-
-  // What each host may be used for, and — where it may not — the platform's own sentence saying so.
+  // -- the lane workbench (merged from the former #/gpu-jobs view) -------------------
   //
-  // This is deliberately not a second copy of the catalogue: the catalogue answers "what hardware
-  // exists and what it costs", this answers "what am I allowed to do with it". Two of the five hosts
-  // researched for issues #10–#13 cannot be driven the way their issue asked, and the refusal on
-  // this screen is quoted from the platform rather than written by this panel. A lane with no
-  // refusal says "usable"; a lane with one shows the clause, because "unavailable" on its own
-  // invites somebody to try to work around it.
-  function paintLanes() {
-    lanesBox.replaceChildren();
-    const card = section('Platform lanes');
-    lanesBox.append(card);
-    if (view.lanesError) {
-      card.append(failedEndpoint('GET /api/lanes', view.lanesError));
-      return;
+  // One compact card per platform lane, up top in the Lanes section: the live status chip, the
+  // workload words the lane reports, the counts the toolbar quotes, and the lane's policy row from
+  // /api/lanes (shape, inbound, submission, refusals, sources). The platform section cards below
+  // hold the work each lane actually drives: Kaggle's submit form and runs, Colab's runtimes,
+  // jobs and start form, Modal's deployment records with their bundles and honesty lines. A lane
+  // that is down leaves the others untouched, exactly as the old lane cards promised.
+
+  function laneCounts(platform) {
+    // Data-backed: a count that has not been read yet is an em dash, never zero.
+    const n = (value, one, many) => (value == null ? '—' : `${value} ${value === 1 ? one : many}`);
+    if (platform === 'kaggle') {
+      return [['runs', n(view.runs ? listOf(pick(view.runs, 'runs')).length : null, 'run', 'runs')]];
     }
-    // The route still answers for the removed hosts; this screen does not. A row for a platform
-    // the panel has no rental, status card or attach route for would only invite a question.
-    const documented = new Set(['modal', ...LANE_PLATFORMS]);
-    const lanes = listOf(pick(view.lanes, 'lanes'))
-      .filter((lane) => documented.has(asString(pick(lane, 'id')).toLowerCase()));
-    if (!lanes.length) {
-      card.append(emptyState('No lane catalogue to read.',
-        'GET /api/lanes returned no rows, so nothing is claimed about what a host may be used for.'));
-      return;
-    }
-    card.append(hint(
-      'What each GPU host may be used for. A refusal is the platform\'s rule quoted back, not this '
-      + 'router\'s preference — and not a live quota, which only the platform counts.'));
-    const rows = lanes.map((lane) => {
-      const refusals = objectOf(pick(lane, 'refusals'));
-      const reasons = [
-        ...listOf(pick(refusals, 'synchronous')).map((r) => ({ r, traffic: 'requests' })),
-        ...listOf(pick(refusals, 'batch')).map((r) => ({ r, traffic: 'batch' })),
+    if (platform === 'colab') {
+      const runtimes = view.runtimes ? listOf(pick(view.runtimes, 'runtimes')).length : null;
+      const jobs = view.sessions ? listOf(pick(view.sessions, 'sessions', 'jobs')).length : null;
+      return [
+        ['runtimes', n(runtimes, 'runtime', 'runtimes')],
+        ['jobs', n(jobs, 'job', 'jobs')],
       ];
-      const seen = new Set();
-      const lines = [];
-      for (const item of reasons) {
-        const message = asString(pick(item.r, 'message')).trim();
-        const key = `${item.traffic}\u0000${message}`;
-        if (!message || seen.has(key)) continue;
-        seen.add(key);
-        lines.push(item);
-      }
-      const why = lines.length
-        ? h('div', { class: 'gpu-lane-why' }, ...lines.map(({ r, traffic }) => {
-          const clause = asString(pick(r, 'clause')).trim();
-          const source = asString(pick(r, 'source')).trim();
-          const code = asString(pick(r, 'code')).trim();
-          // The code goes in the title, not on the line: it is what the docs and the logs name the
-          // refusal by, and it would be noise next to the sentence a human actually needs.
-          return h('p', { class: 'gpu-lane-refusal' },
-            h('span', { class: 'gpu-lane-traffic', title: code || null }, traffic),
-            ' ',
-            asString(pick(r, 'message')),
-            clause ? h('q', { class: 'gpu-lane-clause' }, clause) : null,
-            source ? h('span', { class: 'hint' }, ' · ', externalLink(source, 'source')) : null);
-        }))
-        : h('span', { class: 'gpu-lane-ok' }, 'usable');
-
-      // One link per distinct host, so a lane that cites five pages on kaggle.com does not repeat it.
-      const hosts = new Map();
-      for (const url of listOf(pick(lane, 'sources'))) {
-        const href = safeHref(url);
-        if (!href) continue;
-        let host = href;
-        try { host = new URL(href).host.replace(/^www\./, ''); } catch { /* keep the url as the label */ }
-        if (!hosts.has(host)) hosts.set(host, href);
-      }
-      const docs = hosts.size
-        ? h('div', { class: 'gpu-lane-docs' }, ...[...hosts].map(([host, href]) => externalLink(href, host)))
-        : h('span', { class: 'hint' }, '—');
-
-      return h('tr', {},
-        h('td', {}, h('strong', {}, dashes(pick(lane, 'display') || pick(lane, 'id')))),
-        h('td', {}, chip(asString(pick(lane, 'shape')) || '—')),
-        h('td', { class: 'mono' }, dashes(pick(lane, 'inbound'))),
-        h('td', { class: 'mono' }, dashes(pick(lane, 'submission'))),
-        h('td', {}, why),
-        h('td', {}, docs));
-    });
-    card.append(dataTable([
-      { label: 'Platform' },
-      { label: 'Shape' },
-      { label: 'Inbound' },
-      { label: 'Submission' },
-      { label: 'Requests / batch' },
-      { label: 'Sources' },
-    ], rows, 'tbl-lanes'));
-    const headlines = lanes
-      .map((lane) => ({ lane, text: asString(pick(lane, 'headline')).trim() }))
-      .filter(({ text }) => text);
-    if (headlines.length) {
-      card.append(noteList('In one sentence', headlines.map(({ lane, text }) =>
-        `${dashes(pick(lane, 'display') || pick(lane, 'id'))}: ${text}`)));
     }
+    const deployments = view.rentals
+      ? listOf(pick(view.rentals, 'deployments')).length
+      : null;
+    return [['deployments', n(deployments, 'deployment', 'deployments')]];
   }
 
-  /**
-   * Per-platform lane cards: "Lane endpoints" — one card per platform, showing readiness, accounts,
-   * warnings. Fetched independently of the inventory, so a lane that is down cannot blank the page.
-   *
-   * The Kaggle status route answers:
-   *   { ready, accounts: [{ account, host, health, failure_count, warnings[] }] }
-   */
-  function readinessLabel(status) {
-    // Derive a human-readable readiness from the status. Green is only when the status itself says
-    // healthy or ready; otherwise we say the account count in words.
-    if (status.ready === true) return { cls: 'chip-green', text: 'ready' };
-    if (status.ready === false) return { cls: 'chip-neutral', text: 'not ready' };
-    // No `ready` field: say the account count in words rather than invent a verdict.
-    const count = (status.accounts || []).length;
-    if (count === 0) return { cls: 'chip-neutral', text: 'no accounts' };
-    return { cls: 'chip-neutral', text: `${count} account${count === 1 ? '' : 's'}` };
+  /** One lane's policy row from GET /api/lanes: the refusal lines, the sources, the headline. */
+  function lanePolicy(platform) {
+    if (view.lanesError) return { missing: true, reason: 'GET /api/lanes failed' };
+    if (!view.lanes) return { missing: true, reason: 'not read yet' };
+    const lanes = listOf(pick(view.lanes, 'lanes'));
+    const lane = lanes.find((entry) => asString(pick(entry, 'id')).toLowerCase() === platform) ?? null;
+    if (!lane) return { missing: true, reason: 'no row in the lane catalogue' };
+    const refusals = objectOf(pick(lane, 'refusals'));
+    const reasons = [
+      ...listOf(pick(refusals, 'synchronous')).map((r) => ({ r, traffic: 'requests' })),
+      ...listOf(pick(refusals, 'batch')).map((r) => ({ r, traffic: 'batch' })),
+    ];
+    const seen = new Set();
+    const lines = [];
+    for (const item of reasons) {
+      const message = asString(pick(item.r, 'message')).trim();
+      const key = `${item.traffic}\u0000${message}`;
+      if (!message || seen.has(key)) continue;
+      seen.add(key);
+      lines.push(item);
+    }
+    // One link per distinct host, so a lane that cites five pages on one host does not repeat it.
+    const hosts = new Map();
+    for (const url of listOf(pick(lane, 'sources'))) {
+      const href = safeHref(url);
+      if (!href) continue;
+      let host = href;
+      try { host = new URL(href).host.replace(/^www\./, ''); } catch { /* keep the url as the label */ }
+      if (!hosts.has(host)) hosts.set(host, href);
+    }
+    return {
+      missing: false,
+      display: dashes(pick(lane, 'display') || pick(lane, 'id')),
+      shape: asString(pick(lane, 'shape')).trim(),
+      inbound: asString(pick(lane, 'inbound')).trim(),
+      submission: asString(pick(lane, 'submission')).trim(),
+      lines,
+      usable: lines.length === 0,
+      docs: hosts,
+      headline: asString(pick(lane, 'headline')).trim(),
+    };
   }
 
+  /** The one live status fact a lane tile may show per platform, in the lane's own vocabulary. */
+  function laneTileChip(platform) {
+    if (platform === 'kaggle') {
+      if (view.laneStatus.kaggle) return readinessChip(view.laneStatus.kaggle);
+      return view.laneStatusError.kaggle ? chip('status unknown', 'chip-neutral') : chip('status unknown', 'chip-neutral');
+    }
+    // Colab has no `ready` word: its credential state is the lane's own oauth state, quoted.
+    if (platform === 'colab') {
+      const status = view.laneStatus.colab;
+      if (view.laneStatusError.colab) return chip('status unknown', 'chip-neutral');
+      const oauth = objectOf(pick(status, 'oauth'));
+      const state = asString(pick(oauth, 'state')).trim();
+      if (state) return chip('oauth: ' + state, state === 'ready' ? 'chip-green' : 'chip-neutral');
+      return status ? chip('status known', 'chip-neutral') : chip('status unknown', 'chip-neutral');
+    }
+    // Modal answers 404 on its status route: say so, in the lane's own shape, not as a failure.
+    if (view.laneStatusError.modal) {
+      const err = view.laneStatusError.modal;
+      if (err?.status === 404 || err?.code === 'http-404') return chip('no lane status route', 'chip-neutral');
+      return chip('status unknown', 'chip-neutral');
+    }
+    return chip('status unknown', 'chip-neutral');
+  }
+
+  /** Kaggle's account rows keep the old lane card's shape: label, host, health, failures, probe. */
   function laneAccountRow(acc) {
-    const label = asString(pick(acc, 'account', 'label')).trim() || '(unnamed)';
-    const host = asString(pick(acc, 'host')).trim();
-    const health = asString(pick(acc, 'health')).trim();
-    const probeError = asString(pick(acc, 'last_probe_error')).trim();
-    const failures = asNumber(pick(acc, 'failure_count', 'failures'));
-
+    if (typeof acc === 'string' || typeof acc === 'number') {
+      return h('li', {}, h('span', { class: 'mono' }, asString(acc).trim() || '(unnamed)'));
+    }
+    const box = objectOf(acc);
+    const label = asString(pick(box, 'account', 'label')).trim() || '(unnamed)';
+    const host = asString(pick(box, 'host')).trim();
+    const health = asString(pick(box, 'health')).trim();
+    const probeError = asString(pick(box, 'last_probe_error')).trim();
+    const failures = asNumber(pick(box, 'failure_count', 'failures'));
     const parts = [h('span', { class: 'mono' }, label)];
     if (host) parts.push(h('span', { class: 'hint' }, ` · ${host}`));
     if (health) parts.push(h('span', { class: 'hint' }, ` · ${health}`));
@@ -876,95 +1119,883 @@ async function renderInventory(mount, ctx) {
     return h('li', {}, ...parts);
   }
 
-  /* The one lane card left. Molab, Saturn Cloud and Cerebrium had their own shapes here — a warm
-     host and minutes left, a budget that is null until an operator records usage, a project and an
-     app, and an attach form each. They are gone from the panel, so this renders the Kaggle shape and
-     nothing it cannot be asked for. */
-  function paintLaneCards() {
-    laneCardsBox.replaceChildren();
-    if (!view.laneStatuses) return;
+  /**
+   * The Lanes section: one compact card per platform lane. Status chip, workload words, the
+   * counts the toolbar quotes, the lane's own endpoint, its policy row, and — for Kaggle — the
+   * attached accounts and warnings the old lane card carried.
+   */
+  function paintLanes() {
+    laneTilesBox.replaceChildren();
+    for (const platform of LANE_PLATFORMS) {
+      const title = platform === 'kaggle' ? 'Kaggle' : platform === 'colab' ? 'Colab' : 'Modal';
+      const tile = h('div', { class: 'gpu-lane-tile', 'data-lane': platform });
+      const head = h('div', { class: 'gpu-lane-tile-head' },
+        h('span', { class: 'gpu-lane-tile-name' }, platform.toUpperCase()),
+        laneTileChip(platform));
+      tile.append(head);
 
-    const card = section('Lane endpoint');
-    card.append(hint('The lane answers on its own route, so a failure here leaves the rentals above '
-      + 'untouched.'));
+      // Workload words: each lane's own, as its status reports them. Static tags — there is
+      // nothing to press, and an inert control that looks pressable is a dead affordance.
+      const status = view.laneStatus[platform];
+      const labels = [];
+      if (platform === 'kaggle') labels.push(asString(pick(status, 'kind')).trim() || 'fine-tune');
+      else if (platform === 'colab') {
+        const kinds = colabWorkloads(status);
+        labels.push(...(kinds.length ? kinds : ['workloads unknown']));
+      } else labels.push('serving (deployments)');
+      const workloads = h('div', { class: 'gpu-workloads' },
+        ...labels.map((label) => chip(label, 'chip-neutral gpu-workload',
+          'Workload this platform currently drives, as its lane reports it')));
+      tile.append(h('div', { class: 'gpu-workloads-line' },
+        h('span', { class: 'gpu-inline-label' }, 'workloads'), workloads));
 
-    const cards = [];
-    for (let i = 0; i < LANE_PLATFORMS.length; i++) {
-      const platform = LANE_PLATFORMS[i];
-      const entry = view.laneStatuses[i];
-      const statusLine = h('p', { class: 'hint mono' }, `GET /api/gpu/lanes/${platform}/status`);
+      // The counts the toolbar quotes: runs, sessions, deployments. Unread stays an em dash.
+      tile.append(h('div', { class: 'gpu-lane-counts' },
+        ...laneCounts(platform).map(([label, value]) =>
+          h('span', { class: 'hint mono gpu-lane-count' }, label + ' ' + value))));
 
-      if (!entry || !entry.ok) {
-        const err = entry ? entry.error : new Error('no data');
-        cards.push(h('section', { class: 'card gpu-section' },
-          h('h2', {}, `${platform} (endpoint unavailable)`),
-          statusLine,
-          failedEndpoint(`GET /api/gpu/lanes/${platform}/status`, err)));
-        continue;
-      }
+      // The endpoint the lane answers on, quoted in mono the way the old lane card did.
+      tile.append(h('p', { class: 'hint mono gpu-lane-endpoint' }, laneStatusPath(platform).replace(/^\//, 'GET ')));
 
-      const status = objectOf(entry.data) ?? {};
-      const accounts = listOf(pick(status, 'accounts')).map(objectOf).filter(Boolean);
-      // Kaggle answers in `notes` with the platform's own wording, and in `detail` with what is
-      // missing. This screen quotes the lane; it never writes a readiness sentence of its own.
-      const detail = asString(pick(status, 'detail')).trim();
-      const note = asString(pick(status, 'notes', 'note')).trim();
-      const warnings = listOf(pick(status, 'warnings')).map(objectOf).filter(Boolean);
-      const ready = readinessLabel(status);
-
-      const parts = [];
-      parts.push(h('div', { class: 'gpu-lane-status' }, chip(ready.text, ready.cls)));
-      if (detail) parts.push(h('p', { class: 'hint' }, detail));
-      if (note) parts.push(h('p', { class: 'hint' }, note));
-
-      if (warnings.length) {
-        const warningLines = [];
-        for (const w of warnings) {
-          const code = asString(pick(w, 'code')).trim();
-          const msg = asString(pick(w, 'message', 'reason', 'text')).trim();
-          warningLines.push(code ? `${code}: ${msg}` : msg);
-        }
-        parts.push(h('ul', { class: 'gpu-warnings' },
-          ...warningLines.map((l) => h('li', {}, l))));
-      }
-
-      if (accounts.length) {
-        parts.push(h('ul', { class: 'gpu-lane-accounts' }, ...accounts.map(laneAccountRow)));
+      // The policy row from /api/lanes: shape, inbound, submission, refusals, sources, headline.
+      const policy = lanePolicy(platform);
+      if (policy.missing) {
+        tile.append(h('p', { class: 'hint' },
+          policy.reason === 'not read yet'
+            ? 'The lane catalogue has not been read yet.'
+            : `${policy.reason === 'no row in the lane catalogue' ? 'GET /api/lanes names no row for ' + title.toLowerCase() : title + ': ' + policy.reason}, so nothing is claimed about its policy`));
       } else {
-        parts.push(h('p', { class: 'hint' },
-          'The conductor has no account attached for this platform.'));
-        parts.push(h('p', { class: 'hint' },
-          'This lane runs through the kaggle CLI on the host and has no attach route: install it '
-          + 'and sign in before submitting a kernel.'));
-      }
+        const rows = [
+          ['shape', policy.shape || '—'],
+          ['inbound', policy.inbound || '—'],
+          ['submission', policy.submission || '—'],
+        ];
+        const policyBox = h('div', { class: 'gpu-fact-block gpu-lane-policy' },
+          h('div', { class: 'gpu-inline-label' }, 'policy'),
+          kv(rows));
+        tile.append(policyBox);
+        if (policy.lines.length) {
+          tile.append(h('div', { class: 'gpu-lane-why' },
+            ...policy.lines.map(({ r, traffic }) => {
+              const clause = asString(pick(r, 'clause')).trim();
+              const source = asString(pick(r, 'source')).trim();
+              const code = asString(pick(r, 'code')).trim();
+              // The code goes in the title, not on the line: it is what the docs and the logs
+              // name the refusal by, and it would be noise next to the sentence a human needs.
+              return h('p', { class: 'gpu-lane-refusal' },
+                h('span', { class: 'gpu-lane-traffic', title: code || null }, traffic),
+                ' ',
+                asString(pick(r, 'message')),
+                clause ? h('q', { class: 'gpu-lane-clause' }, clause) : null,
+                source ? h('span', { class: 'hint' }, ' · ', externalLink(source, 'source')) : null);
+            })));
+        } else {
+          tile.append(h('span', { class: 'gpu-lane-ok' }, 'usable'));
+        }
+        if (policy.docs.size) {
+          tile.append(h('div', { class: 'gpu-lane-docs' },
+            ...[...policy.docs].map(([host, href]) => externalLink(href, host))));
+        }
+        if (policy.headline) {
+          tile.append(h('p', { class: 'hint gpu-lane-headline' }, `${policy.display}: ${policy.headline}`));
+        }
 
-      const actionsRow = h('div', { class: 'gpu-actions gpu-actions-tight' },
-        ghostButton('Refresh', () => refreshSingleLane(platform),
-          `Re-fetch ${platform} lane status only`));
-      cards.push(h('section', { class: 'card gpu-section' },
-        h('h2', {}, platform),
-        statusLine, ...parts,
-        actionsRow));
+        // Kaggle only: the attached accounts and the lane's own warnings and note, carried over
+        // from the old lane card. Colab and Modal keep their live detail in their own section.
+        if (platform === 'kaggle') {
+          const kStatus = view.laneStatus.kaggle ?? {};
+          const kErr = view.laneStatusError.kaggle;
+          if (kErr) {
+            tile.append(h('p', { class: 'hint' },
+              'The kaggle lane status has not been read, so its accounts stay unknown.'));
+          } else if (status) {
+            const accounts = listOf(pick(status, 'accounts'));
+            const warnings = listOf(pick(status, 'warnings')).map(objectOf).filter(Boolean);
+            const detail = asString(pick(status, 'detail')).trim();
+            const note = asString(pick(status, 'notes', 'note')).trim();
+            if (detail) tile.append(h('p', { class: 'hint' }, detail));
+            if (note) tile.append(h('p', { class: 'hint' }, note));
+            if (warnings.length) {
+              const warningLines = [];
+              for (const w of warnings) {
+                const code = asString(pick(w, 'code')).trim();
+                const msg = asString(pick(w, 'message', 'reason', 'text')).trim();
+                warningLines.push(code ? `${code}: ${msg}` : msg);
+              }
+              tile.append(h('ul', { class: 'gpu-warnings' },
+                ...warningLines.map((l) => h('li', {}, l))));
+            }
+            if (accounts.length) {
+              tile.append(h('div', { class: 'gpu-fact-block' },
+                h('div', { class: 'gpu-inline-label' }, 'accounts'),
+                h('ul', { class: 'gpu-lane-accounts' }, ...accounts.map(laneAccountRow))));
+            } else {
+              tile.append(h('p', { class: 'hint' },
+                'The conductor has no account attached for this lane. Attach a kaggle rental '
+                + 'account and store its KGAT token in the vault; the lane submits fine-tune '
+                + 'jobs through Kaggle\'s hosted MCP API.'));
+            }
+          }
+        }
+      }
+      laneTilesBox.append(tile);
     }
-    card.append(...cards);
-    laneCardsBox.append(card);
   }
 
-  async function refreshSingleLane(platform) {
+  // --- draft preservation: the 15 s poll repaints the forms, and a repaint must never wipe a
+  // half-written submission. The baseline is captured at render time, so pre-filled values (a
+  // readonly account name, a default workload) do not arm the leave guard on their own.
+  function wireDraft(form, formName) {
+    const readField = (el) => (el.type === 'checkbox' ? Boolean(el.checked) : String(el.value ?? ''));
+    const initial = {};
+    for (const el of form.querySelectorAll('[data-field]')) {
+      initial[el.dataset.field] = readField(el);
+    }
+    const capture = () => {
+      const next = {};
+      for (const el of form.querySelectorAll('[data-field]')) {
+        next[el.dataset.field] = readField(el);
+      }
+      const edited = Object.entries(next).some(([field, value]) => value !== initial[field]);
+      view.drafts[formName] = edited ? next : null;
+      syncLeaveGuard();
+    };
+    // Listen on the controls as well as the form: events bubble in a real browser, but the
+    // panel's no-jsdom tests dispatch on the control itself.
+    form.addEventListener('input', capture);
+    for (const el of form.querySelectorAll('[data-field]')) {
+      el.addEventListener('input', capture);
+      el.addEventListener('change', capture);
+    }
+    const saved = view.drafts[formName];
+    if (!saved) return;
+    for (const el of form.querySelectorAll('[data-field]')) {
+      const value = saved[el.dataset.field];
+      if (value === undefined) continue;
+      if (el.type === 'checkbox') el.checked = Boolean(value);
+      else el.value = String(value);
+    }
+  }
+
+  function clearDraft(formName) {
+    delete view.drafts[formName];
+    syncLeaveGuard();
+  }
+
+  // The guard arms only while some form carries an edit, and disarms the moment the operator
+  // clears the form or a submit succeeds: leaving with typed input asks, leaving without does not.
+  function syncLeaveGuard() {
+    const hasDraft = Object.values(view.drafts).some((draft) => draft && Object.values(draft)
+      .some((value) => value !== '' && value !== false));
+    if (hasDraft && !view.guardArmed) {
+      view.guardArmed = true;
+      view.guardFn = () => ctx.confirm?.({
+        title: 'Leave without submitting?',
+        message: 'You have unsaved GPU form input. Leaving this page will discard it.',
+        confirmLabel: 'Leave and discard',
+        cancelLabel: 'Stay on this page',
+        danger: true,
+      });
+      ctx.leaveGuard = view.guardFn;
+    } else if (!hasDraft && view.guardArmed) {
+      view.guardArmed = false;
+      if (ctx.leaveGuard === view.guardFn) ctx.leaveGuard = null;
+      view.guardFn = null;
+    }
+  }
+
+  // --- kaggle section --------------------------------------------------------------------
+
+  function paintKaggle() {
+    kaggleCard.replaceChildren(h('h2', {}, 'Kaggle'));
+    const status = view.laneStatus.kaggle;
+    const err = view.laneStatusError.kaggle;
+
+    if (err) {
+      kaggleCard.append(hint('GET ' + laneStatusPath('kaggle') + ' failed. Everything else this card '
+        + 'could say stays unknown: nothing is assumed from the failure.'));
+      kaggleCard.append(errorBlock(err));
+    } else if (status) {
+      const accountNames = listOf(pick(status, 'accounts'))
+        .map((a) => (objectOf(a) ? asString(pick(a, 'account', 'id')) : asString(a)).trim())
+        .filter(Boolean);
+      // One structured readout: the credential beside the endpoint it came from. Readiness is
+      // the tile's chip; the card carries the credential and the lane's note, not a second copy.
+      const credential = pick(status, 'credential_configured');
+      const credentialWord = credential === true ? 'yes' : credential === false ? 'no' : dashes(credential);
+      const note = asString(pick(status, 'notes')).trim();
+      if (credentialWord !== '—' || note !== '—') {
+        const rows = [];
+        if (note !== '—') rows.push(['note', note]);
+        if (credentialWord !== '—') rows.push(['credential', credentialWord]);
+        if (rows.length) kaggleCard.append(h('div', { class: 'gpu-fact-block' },
+          h('div', { class: 'gpu-inline-label' }, 'lane'), kv(rows)));
+      }
+
+      // The job contract is the lane's own list of what a run needs, quoted as it was sent.
+      const contract = objectOf(pick(status, 'job_contract'));
+      const entries = Object.entries(contract ?? {});
+      if (entries.length) {
+        kaggleCard.append(h('div', { class: 'gpu-kaggle-contract' },
+          h('div', { class: 'gpu-inline-label' }, 'run contract'),
+          kv(entries.map(([k, v]) => [k, dashes(v)]))));
+      }
+
+      const sources = objectOf(pick(status, 'sources'));
+      if (sources) {
+        const docs = Object.entries(sources)
+          .map(([label, url]) => externalLink(url, label))
+          .filter(Boolean);
+        if (docs.length) kaggleCard.append(h('div', { class: 'gpu-lane-docs' }, ...docs));
+      }
+
+      // The submit form exists only because POST /api/gpu/lanes/kaggle/run exists. When the lane
+      // says no credential is configured it still renders: the backend refuses a submit with its
+      // own sentence, which this page quotes rather than pre-empts.
+      paintKaggleForm(accountNames);
+    } else {
+      // No status body and no error: an unknown state, never a verdict.
+      kaggleCard.append(h('p', { class: 'hint' }, 'No status reported. Nothing is assumed.'));
+    }
+
+    paintKaggleRuns();
+  }
+
+  function paintKaggleForm(accountNames) {
+    kaggleCard.append(h('h3', {}, 'Submit a fine-tune run'));
+
+    const errorsBox = h('div', { class: 'form-errors' });
+    errorsBox.setAttribute('role', 'alert');
+    errorsBox.hidden = true;
+
+    let accountControl = null;
+    if (accountNames.length === 1) {
+      accountControl = h('input', { type: 'text', value: accountNames[0] });
+      accountControl.setAttribute('readonly', '');
+    } else if (accountNames.length > 1) {
+      accountControl = h('select', {},
+        ...accountNames.map((name) => h('option', { value: name }, name)));
+    } else {
+      accountControl = h('input', { type: 'text', placeholder: 'kaggle account name' });
+    }
+    fieldData(accountControl, 'account');
+
+    // Identity on one grid row, the long fields on their own, the two optional knobs on the last:
+    // the same .grid-fields rhythm the provider and key forms use, instead of one column of
+    // full-width boxes with a sentence under each.
+    const account = jobFieldRow('Account', accountControl, null, 'account');
+    const username = jobFieldRow('Kaggle username', h('input', { type: 'text', placeholder: 'your kaggle username' }), null, 'username');
+    const model = jobFieldRow('Model', h('input', { type: 'text', placeholder: 'e.g. Qwen/Qwen3-32B' }), null, 'model');
+    const accelerator = jobFieldRow('Accelerator', h('input', { type: 'text', placeholder: 'e.g. NVIDIA_TESLA_T4, empty is CPU' }),
+      null, 'accelerator');
+    const datasets = jobFieldRow('Dataset sources', h('input', { type: 'text', placeholder: 'owner/dataset, owner/other' }),
+      'At least one; an empty list is refused.', 'dataset_sources', { wide: true });
+    const script = jobFieldRow('Training script', h('textarea', { rows: 4, placeholder: 'python source, uploaded verbatim' }),
+      'Uploaded verbatim; mount these datasets and write checkpoints under /kaggle/working.', 'script', { wide: true });
+    const deadline = jobFieldRow('Deadline (seconds)', h('input', { type: 'number', min: 1, max: String(KAGGLE_DEADLINE_CAP_SECS) }),
+      'Empty means the 12 h default (43200); more is refused, never clamped.', 'deadline_secs');
+
+    const internet = h('input', { type: 'checkbox' });
+    internet.checked = true;
+    fieldData(internet, 'enable_internet');
+    const internetRow = h('div', { class: 'field gpu-field gpu-check-field' },
+      h('label', {}, internet, ' enable internet'),
+      h('p', { class: 'hint' }, 'Sent as set here.'));
+
+    const submitBtn = button('Submit run', () => void submitKaggle(),
+      { className: 'btn btn-primary', title: 'POST /api/gpu/lanes/kaggle/run' });
+    const form = h('form', { class: 'gpu-kaggle-form' },
+      h('div', { class: 'grid-fields' },
+        account, username, model, accelerator, datasets, script),
+      h('div', { class: 'gpu-knobs' }, deadline, internetRow),
+      errorsBox,
+      h('div', { class: 'form-actions' }, submitBtn));
+    form.addEventListener('submit', (event) => {
+      event?.preventDefault?.();
+      void submitKaggle();
+    });
+    wireDraft(form, 'kaggle');
+    kaggleCard.append(form);
+
+    async function submitKaggle() {
+      clearFieldErrors(form);
+      const spec = kaggleSpecFromForm(form, accountNames);
+      const problems = kaggleValidate(spec);
+      if (problems.length) {
+        applyFieldErrors(form, fieldProblems(problems));
+        return;
+      }
+      submitBtn.disabled = true;
+      try {
+        const reply = objectOf(await api.post('/api/gpu/lanes/kaggle/run', spec)) ?? {};
+        const runId = asString(pick(reply, 'run_id', 'runId')).trim();
+        const state = asString(pick(reply, 'state')).trim();
+        const slug = asString(pick(reply, 'slug')).trim();
+        ctx.toast?.success?.('Submitted kaggle run ' + (runId || '(no id)') + ' — state '
+          + (state || 'unknown') + (slug ? ', slug ' + slug : ''));
+        await refresh(true);
+        if (runId) void pollRun(runId);
+        clearDraft('kaggle');
+      } catch (err) {
+        ctx.toast?.error?.(errorMessage(err), err);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    }
+  }
+
+  function paintKaggleRuns() {
+    kaggleCard.append(h('h3', {}, 'Kaggle runs'));
+
+    if (view.runsError) {
+      kaggleCard.append(hint('GET /api/gpu/lanes/kaggle/runs failed.'));
+      kaggleCard.append(errorBlock(view.runsError));
+      return;
+    }
+    if (!view.runs) {
+      kaggleCard.append(hint('The runs list has not been read yet.'));
+      return;
+    }
+    const runs = listOf(pick(view.runs, 'runs')).map(objectOf).filter(Boolean);
+    if (!runs.length) {
+      // An empty registry is an answer, not an error: the lane has been asked and holds nothing.
+      kaggleCard.append(h('div', { class: 'gpu-blank' },
+        emptyState('No kaggle runs', 'Nothing has been submitted through this conductor yet. '
+          + 'The list only shows runs this process knows about.')));
+      return;
+    }
+    kaggleCard.append(dataTable([
+      { label: 'Run' },
+      { label: 'State' },
+      { label: 'Model' },
+      { label: 'Slug' },
+      { label: 'Submitted', num: true },
+      { label: '' },
+    ], runs.map((run) => kaggleRunRow(run)), 'tbl-kaggle-runs'));
+  }
+
+  function kaggleRunRow(run) {
+    const runId = asString(pick(run, 'run_id', 'runId')).trim();
+    const state = asString(pick(run, 'state')).trim();
+    const model = dashes(pick(run, 'model'));
+    const slug = dashes(pick(run, 'slug'));
+    const submitted = pick(run, 'submitted_at', 'submittedAt');
+
+    // The list route reports submitted_at as a string; the poll route as epoch seconds. Both
+    // render — the epoch value as an age, the string verbatim.
+    let submittedLabel = '—';
+    let submittedTitle = '';
+    const asInt = asNumber(submitted);
+    if (asInt !== null) {
+      submittedLabel = formatAge(asInt * 1000);
+      submittedTitle = String(submitted);
+    } else {
+      const text = asString(submitted).trim();
+      if (text) {
+        submittedLabel = text;
+        submittedTitle = text;
+      }
+    }
+
+    const pollBtn = ghostButton('Poll', () => void pollRun(runId),
+      'Read the run\u2019s state from the lane (GET /api/gpu/lanes/kaggle/run/{id})');
+    const cancelBtn = ghostButton('Cancel', () => void cancelRun(runId),
+      'Ask the lane to cancel this run (POST …/run/{id}/cancel; it needs a session id from a poll first)');
+    if (runId) {
+      pollBtn.setAttribute('aria-label', 'Poll kaggle run ' + runId);
+      cancelBtn.setAttribute('aria-label', 'Cancel kaggle run ' + runId);
+    }
+
+    const row = h('tr', {},
+      h('td', {}, h('span', { class: 'mono', title: runId }, truncateMiddle(runId, 10, 6))),
+      h('td', {}, stateChip(state)),
+      h('td', {}, h('span', {}, model)),
+      h('td', {}, h('span', { class: 'mono' }, slug)),
+      h('td', { class: 'num' }, h('span', { title: submittedTitle || null }, submittedLabel)),
+      h('td', { class: 'actions' }, pollBtn, cancelBtn));
+    if (runId) row.dataset.runId = runId;
+    return row;
+  }
+
+  async function pollRun(runId) {
+    const id = asString(runId).trim();
+    if (!id || view.pollBusy[id]) return;
+    view.pollBusy[id] = true;
     try {
-      const data = await api.get(`/api/gpu/lanes/${platform}/status`);
-      // Update the slot in view.laneStatuses
-      const idx = LANE_PLATFORMS.indexOf(platform);
-      if (idx >= 0 && view.laneStatuses && view.laneStatuses[idx]) {
-        view.laneStatuses[idx] = { ok: true, data };
-      }
-      paintLaneCards();
+      const run = objectOf(await api.get('/api/gpu/lanes/kaggle/run/' + encodeURIComponent(id))) ?? {};
+      const state = asString(pick(run, 'state')).trim();
+      const detail = asString(pick(run, 'detail')).trim();
+      const hasSession = asString(pick(run, 'kernel_session_id')).trim() !== '';
+      ctx.toast?.info?.('Kaggle run ' + id + ' is ' + (state || 'in an unknown state')
+        + (detail ? ' — ' + detail : '')
+        + (hasSession ? '' : ' (no session id yet; a cancel before one exists is refused)'));
+      await refresh(true);
     } catch (err) {
-      const idx = LANE_PLATFORMS.indexOf(platform);
-      if (idx >= 0 && view.laneStatuses && view.laneStatuses[idx]) {
-        view.laneStatuses[idx] = { ok: false, error: err };
+      ctx.toast?.error?.(errorMessage(err), err);
+    } finally {
+      delete view.pollBusy[id];
+    }
+  }
+
+  async function cancelRun(runId) {
+    const id = asString(runId).trim();
+    if (!id || view.pollBusy[id]) return;
+    const ok = await ctx.confirm?.({
+      title: 'Cancel kaggle run',
+      message: 'Ask the lane to cancel run ' + id + '?',
+      warnLines: ['The lane refuses a cancel before the run has a session id; poll the run once first.'],
+      confirmLabel: 'Cancel run',
+      danger: true,
+    });
+    if (!ok) return;
+    view.pollBusy[id] = true;
+    try {
+      const reply = objectOf(await api.post('/api/gpu/lanes/kaggle/run/' + encodeURIComponent(id) + '/cancel', {})) ?? {};
+      const state = asString(pick(reply, 'state')).trim();
+      const cancelled = pick(reply, 'cancelled');
+      ctx.toast?.success?.('Cancel answered for run ' + id + ' — state ' + (state || 'unknown')
+        + (cancelled === true ? ' (cancelled)' : ''));
+      await refresh(true);
+    } catch (err) {
+      // The 409 before the first poll arrives here as the lane's own sentence, quoted verbatim.
+      ctx.toast?.error?.(errorMessage(err), err);
+    } finally {
+      delete view.pollBusy[id];
+    }
+  }
+
+  // --- colab section -----------------------------------------------------------------------
+
+  function paintColab() {
+    colabCard.replaceChildren(h('h2', {}, 'Colab'));
+    const status = view.laneStatus.colab;
+    const err = view.laneStatusError.colab;
+
+    if (err) {
+      // A missing or failing backend is named for what it is, with the real error attached.
+      const missing = err?.status === 404 || err?.code === 'http-404';
+      if (missing) {
+        colabCard.append(h('div', { class: 'gpu-blank' },
+          emptyState('Backend not yet available',
+            'GET /api/gpu/lanes/colab answered 404 — the conductor has no Colab lane yet. '
+            + 'This card stays here so the gap is visible instead of silent.')));
+      } else {
+        colabCard.append(hint('GET /api/gpu/lanes/colab failed. Everything else this card could say '
+          + 'stays unknown: nothing is assumed from the failure.'));
       }
-      paintLaneCards();
+      colabCard.append(errorBlock(err));
+      return;
+    }
+    if (!status) {
+      colabCard.append(h('p', { class: 'hint' }, 'No status reported. Nothing is assumed.'));
+      return;
+    }
+
+    // --- oauth, billing, capabilities ------------------------------------------------------
+    // The lane's fact readout: values in .kv rows. Readiness is the tile's chip; the card
+    // carries the credential state and the capabilities, each beside the fact it came from.
+    const oauth = objectOf(pick(status, 'oauth'));
+    const oauthState = asString(pick(oauth, 'state')).trim();
+    const billing = objectOf(pick(status, 'billing'));
+    const laneRows = [];
+    if (oauthState) laneRows.push(['oauth', chip(oauthState, oauthState === 'ready' ? 'chip-green' : 'chip-neutral')]);
+    if (billing) {
+      laneRows.push(['billing', h('span', { class: 'mono' }, dashes(pick(billing, 'model')) + ' · compute units remaining '
+        + dashes(pick(billing, 'compute_units_remaining')))]);
+    }
+    const capabilities = objectOf(pick(status, 'capabilities'));
+    const capRows = capabilities
+      ? Object.entries(capabilities)
+        .filter(([k]) => k !== 'serving')
+        .map(([k, v]) => [k, v === true ? 'yes' : v === false ? 'no' : dashes(v)])
+      : [];
+    colabCard.append(h('div', { class: 'gpu-lane-readout' },
+      h('div', { class: 'gpu-fact-block' },
+        h('div', { class: 'gpu-inline-label' }, 'lane'),
+        laneRows.length ? kv(laneRows) : hint('No lane facts reported.')),
+      h('div', { class: 'gpu-fact-block' },
+        h('div', { class: 'gpu-inline-label' }, 'capabilities'),
+        capRows.length ? kv(capRows) : hint('No capabilities reported.'))));
+
+    // --- the one caveat: no credential ------------------------------------------------------
+    // The oauth help, the missing-scope line and the lane's own 401 for the two list routes all
+    // say the same thing. They are quoted once here, in the panel's amber caveat treatment, and
+    // the sections below say what is unlisted rather than repeating the sentence.
+    const oauthHelp = asString(pick(oauth, 'help')).trim();
+    const requiredScope = asString(pick(oauth, 'required_scope')).trim();
+    const oauthDetail = asString(pick(oauth, 'detail')).trim();
+    const listProblem = credentialProblem(view.runtimesError) ?? credentialProblem(view.sessionsError);
+    const billingNote = asString(pick(billing, 'note')).trim();
+    const credentialLine = listProblem
+      ? errorMessage(listProblem)
+      : [oauthHelp, requiredScope ? 'The credential lacks the scope the lane needs: ' + requiredScope + '.' : '',
+        oauthDetail].filter(Boolean).join(' ');
+    if (credentialLine || billingNote) {
+      const caveat = h('div', { class: 'gpu-caveat' });
+      if (credentialLine) caveat.append(h('p', { class: 'hint' }, credentialLine));
+      if (billingNote) caveat.append(h('p', { class: 'hint' }, billingNote));
+      colabCard.append(caveat);
+    }
+
+    // --- inference: a runtime can host a server; the lane itself cannot be routed to ---------
+    //
+    // The operator's use of Colab is not jobs-only: a GPU runtime can HOST an inference server
+    // (vLLM/Ollama in the runtime's own environment). The session-issued URL is reachable only
+    // through that session's proxy token, so Manarouter routes to it only after the operator
+    // records the endpoint as a provider base_url — the same pattern as the Modal
+    // "bundle -> manual deploy -> paste base_url" flow. The refusal line below is read live
+    // from the serving document: nothing in this block is hardcoded from the backend's answer.
+    paintColabInference();
+
+    // --- runtimes + jobs ---------------------------------------------------------------------
+    paintColabRuntimes(Boolean(listProblem));
+    paintColabSessions(Boolean(listProblem));
+  }
+
+  function paintColabInference() {
+    colabCard.append(h('h3', {}, 'Inference'));
+    colabCard.append(h('div', { class: 'gpu-inference' },
+      h('p', { class: 'hint' },
+        'A Colab runtime can host an inference server — vLLM or Ollama running in the runtime\'s '
+        + 'own environment — and the session\'s proxy URL is reachable only through that session. '
+        + 'The lane itself cannot accept routed traffic: it creates runtimes, it does not serve '
+        + 'requests behind one.'),
+      servingLine(),
+      h('p', { class: 'hint' },
+        'To serve through the relay, record the session URL as a provider base_url — the same '
+        + 'pattern as a Modal deploy bundle — at ',
+        h('a', { href: '#/providers' }, 'Providers'),
+        '. The relay routes to it once the endpoint is recorded; nothing here auto-routes.')));
+  }
+
+  /** The serving refusal, read live: the reason and explanation come from the backend's document. */
+  function servingLine() {
+    const serving = view.servingFacts;
+    if (serving) {
+      const reason = asString(pick(serving, 'reason')).trim();
+      const explanation = asString(pick(serving, 'explanation')).trim();
+      const wouldChange = asString(pick(serving, 'would_change_when')).trim();
+      const supported = pick(serving, 'supported');
+      if (supported === false || reason) {
+        const parts = [
+          'GET /api/gpu/lanes/colab/serving reports ',
+          reason ? `${reason}` : 'a refusal',
+          explanation ? ' — ' + explanation : '',
+        ];
+        if (wouldChange) parts.push(' It would change when ' + wouldChange + '.');
+        return h('p', { class: 'hint' }, parts.join(''));
+      }
+      // The document answered and does not refuse: say what it said, in its own words.
+      return h('p', { class: 'hint' },
+        'GET /api/gpu/lanes/colab/serving reports serving as '
+        + (supported === true ? 'supported' : dashes(supported))
+        + (explanation ? ': ' + explanation : '. Nothing more is claimed.'));
+    }
+    if (view.servingFactsError) {
+      return h('p', { class: 'hint' },
+        'GET /api/gpu/lanes/colab/serving failed, so the lane\'s serving refusal stays unknown: '
+        + errorMessage(view.servingFactsError));
+    }
+    return h('p', { class: 'hint' },
+      'The serving document has not been read yet, so the lane\'s refusal stays unknown.');
+  }
+
+  function paintColabRuntimes(credentialMissing) {
+    colabCard.append(h('h3', {}, 'Runtimes'));
+    colabCard.append(hint('Created only by an explicit operator action, never to satisfy a job. This '
+      + 'card lists what exists; create and delete stay deliberate REST calls.'));
+
+    if (view.runtimesError) {
+      if (credentialMissing && credentialProblem(view.runtimesError)) {
+        // Already quoted once in the card's caveat: naming the failed route twice is noise.
+        colabCard.append(h('div', { class: 'gpu-blank' },
+          emptyState('Runtimes unlisted', 'GET /api/gpu/lanes/colab/runtimes needs the credential above, '
+            + 'so no runtime list could be read.')));
+      } else {
+        colabCard.append(hint('GET /api/gpu/lanes/colab/runtimes failed.'));
+        colabCard.append(errorBlock(view.runtimesError));
+      }
+    } else if (!view.runtimes) {
+      colabCard.append(hint('The runtime list has not been read yet.'));
+    } else {
+      const runtimes = listOf(pick(view.runtimes, 'runtimes')).map(objectOf).filter(Boolean);
+      if (!runtimes.length) {
+        colabCard.append(h('div', { class: 'gpu-blank' },
+          emptyState('No colab runtimes', 'The lane lists none. A runtime is created only by an '
+            + 'explicit operator action; nothing here auto-creates one.')));
+      } else {
+        colabCard.append(dataTable([
+          { label: 'Runtime' },
+          { label: 'State' },
+          { label: 'GPU' },
+          { label: 'Connected' },
+          { label: '' },
+        ], runtimes.map((r) => colabRuntimeRow(r)), 'tbl-colab-runtimes'));
+      }
+    }
+  }
+
+  function colabRuntimeRow(runtime) {
+    const id2 = asString(pick(runtime, 'id')).trim();
+    const name = dashes(pick(runtime, 'name'));
+    const state = asString(pick(runtime, 'state')).trim();
+    const connected = pick(runtime, 'connected');
+    const spec = objectOf(pick(runtime, 'spec'));
+    const gpuWord = spec ? [asString(pick(spec, 'accelerator')), asString(pick(spec, 'shape'))].map((w) => w.trim()).filter(Boolean).join(' ') : '';
+    const openBtn = ghostButton('Open', () => void openRuntime(id2),
+      'Fetch one runtime (GET /api/gpu/lanes/colab/runtimes/{id})');
+    const deleteBtn = ghostButton('Delete', () => void deleteRuntime(id2),
+      'Delete the runtime (DELETE /api/gpu/lanes/colab/runtimes/{id})');
+    if (id2) {
+      openBtn.setAttribute('aria-label', 'Open colab runtime ' + id2);
+      deleteBtn.setAttribute('aria-label', 'Delete colab runtime ' + id2);
+    }
+    const row = h('tr', {},
+      h('td', {}, h('span', { class: 'mono', title: name }, truncateMiddle(name, 14, 6))),
+      h('td', {}, chip(dashes(state), colabStateClass(state))),
+      h('td', {}, gpuWord ? h('span', { class: 'mono' }, gpuWord) : dashes(null)),
+      h('td', {}, connected === true ? 'yes' : connected === false ? 'no' : '—'),
+      h('td', { class: 'actions' }, openBtn, deleteBtn));
+    if (id2) row.dataset.runtimeId = id2;
+    return row;
+  }
+
+  function paintColabSessions(credentialMissing) {
+    colabCard.append(h('h3', {}, 'Colab jobs'));
+
+    if (view.sessionsError) {
+      if (credentialMissing && credentialProblem(view.sessionsError)) {
+        colabCard.append(h('div', { class: 'gpu-blank' },
+          emptyState('Jobs unlisted', 'GET /api/gpu/lanes/colab/sessions needs the credential above, '
+            + 'so the registry could not be read.')));
+      } else {
+        colabCard.append(hint('GET /api/gpu/lanes/colab/sessions failed.'));
+        colabCard.append(errorBlock(view.sessionsError));
+      }
+    } else if (!view.sessions) {
+      colabCard.append(hint('The job registry has not been read yet.'));
+    } else {
+      const sessions = listOf(pick(view.sessions, 'sessions', 'jobs')).map(objectOf).filter(Boolean);
+      if (!sessions.length) {
+        colabCard.append(h('div', { class: 'gpu-blank' },
+          emptyState('No colab jobs', 'Nothing has been submitted through this conductor yet. The '
+            + 'registry is this process’s own state only.')));
+      } else {
+        colabCard.append(dataTable([
+          { label: 'Job' },
+          { label: 'State' },
+          { label: 'Workload' },
+          { label: 'Runtime' },
+          { label: 'Created', num: true },
+          { label: '' },
+        ], sessions.map((job) => colabJobRow(job)), 'tbl-colab-jobs'));
+      }
+    }
+
+    paintColabSubmit();
+  }
+
+  function colabJobRow(job) {
+    const id = asString(pick(job, 'id')).trim();
+    const state = asString(pick(job, 'state')).trim();
+    const workload = dashes(pick(job, 'workload'));
+    const runtime = dashes(pick(job, 'runtime'));
+    const created = pick(job, 'created_at');
+    const createdMs = asNumber(created);
+    const createdLabel = createdMs !== null ? formatAge(createdMs) : dashes(created);
+    const viewBtn = ghostButton('View', () => void openColabJob(id),
+      'Fetch one job with its event log (GET /api/gpu/lanes/colab/sessions/{id})');
+    const cancelBtn = ghostButton('Cancel', () => void cancelColabJob(id),
+      'Forget the job and best-effort interrupt its kernel (DELETE /api/gpu/lanes/colab/sessions/{id})');
+    if (id) {
+      viewBtn.setAttribute('aria-label', 'View colab job ' + id);
+      cancelBtn.setAttribute('aria-label', 'Cancel colab job ' + id);
+    }
+    const row = h('tr', {},
+      h('td', {}, h('span', { class: 'mono', title: id }, truncateMiddle(id, 10, 6))),
+      h('td', {}, chip(state === '—' ? '—' : state, colabJobStateClass(state))),
+      h('td', {}, h('span', {}, workload)),
+      h('td', {}, h('span', { class: 'mono', title: runtime }, truncateMiddle(runtime, 12, 4))),
+      h('td', { class: 'num' }, createdLabel),
+      h('td', { class: 'actions' }, viewBtn, cancelBtn));
+    if (id) row.dataset.jobId = id;
+    return row;
+  }
+
+  function paintColabSubmit() {
+    const status = view.laneStatus.colab;
+    const capabilities = objectOf(pick(status, 'capabilities'));
+    const kinds = colabWorkloads(status);
+
+    colabCard.append(h('h3', {}, 'Start a colab job'));
+
+    // The submit form renders whenever the lane names a job workload, but only enabled when the
+    // lane says a job capability exists. The runtime field stays an honest text input: the panel
+    // deliberately has no runtime picker, because a job can only start on a runtime that is
+    // already connected, and the lane refuses anything else with its own sentence.
+    const jobCapable = capabilities ? capabilities.job_finetune === true || capabilities.job_custom === true : true;
+    if (!jobCapable || !kinds.length) {
+      colabCard.append(hint('The lane does not name a drivable workload yet, so the form stays inert; '
+        + 'nothing is invented.'));
+    }
+
+    const errorsBox = h('div', { class: 'form-errors' });
+    errorsBox.setAttribute('role', 'alert');
+    errorsBox.hidden = true;
+
+    const workloadSel = h('select', {},
+      ...kinds.map((kind) => h('option', { value: kind }, kind)));
+    if (!kinds.length) {
+      workloadSel.disabled = true;
+      workloadSel.append(h('option', { value: '' }, 'workloads unknown'));
+    }
+    fieldData(workloadSel, 'workload');
+    const runtimeIn = h('input', { type: 'text', placeholder: 'runtimes/… (a connected runtime id)' });
+    fieldData(runtimeIn, 'runtime');
+    const runtimeRow = jobFieldRow('Runtime', runtimeIn,
+      'An already-connected Google runtime name; anything else is refused.', 'runtime', { wide: true });
+    const finetuneId = jobFieldRow('Fine-tune id', h('input', { type: 'text' }), null, 'finetune_id');
+    const script = jobFieldRow('Script', h('textarea', { rows: 5, placeholder: 'python source (custom workload only)' }),
+      'Required for custom; finetune takes its script from the recipe id.', 'script', { wide: true });
+    const outputs = jobFieldRow('Output paths', h('input', { type: 'text', placeholder: 'comma-separated, relative to the runtime home' }),
+      'At most 32, relative to the runtime home.', 'output_paths');
+    const labelIn = h('input', { type: 'text', placeholder: 'a display name for the registry' });
+    fieldData(labelIn, 'label');
+    const labelRow = jobFieldRow('Label', labelIn, null, 'label');
+
+    const submitBtn = button('Start job', () => void submitColab(),
+      { className: 'btn btn-primary', title: 'POST /api/gpu/lanes/colab/sessions' });
+    const form = h('form', { class: 'gpu-colab-form' },
+      h('div', { class: 'grid-fields' },
+        jobFieldRow('Workload', workloadSel, null, 'workload'),
+        finetuneId, labelRow, outputs, runtimeRow, script),
+      errorsBox,
+      h('div', { class: 'form-actions' }, submitBtn));
+    form.addEventListener('submit', (event) => {
+      event?.preventDefault?.();
+      void submitColab();
+    });
+    if (!jobCapable || !kinds.length) {
+      submitBtn.disabled = true;
+      submitBtn.setAttribute('disabled', '');
+    }
+    wireDraft(form, 'colab');
+    colabCard.append(form);
+
+    async function submitColab() {
+      if (!jobCapable || !kinds.length) return;
+      clearFieldErrors(form);
+      const request = colabRequestFromForm(form);
+      const problems = colabValidate(request);
+      if (problems.length) {
+        applyFieldErrors(form, fieldProblems(problems));
+        return;
+      }
+      submitBtn.disabled = true;
+      try {
+        const reply = objectOf(await api.post('/api/gpu/lanes/colab/sessions', request)) ?? {};
+        const jobId = asString(pick(reply, 'id')).trim();
+        const state = asString(pick(reply, 'state')).trim();
+        ctx.toast?.success?.('Started colab job ' + (jobId || '(no id)') + ' — state ' + (state || 'unknown'));
+        await refresh(true);
+        if (jobId) void pollColabJob(jobId);
+        clearDraft('colab');
+      } catch (err) {
+        ctx.toast?.error?.(errorMessage(err), err);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    }
+  }
+
+  async function openRuntime(runtimeId) {
+    const id = asString(runtimeId).trim();
+    if (!id) return;
+    try {
+      const runtime = objectOf(await api.get('/api/gpu/lanes/colab/runtimes/' + encodeURIComponent(id))) ?? {};
+      const state = asString(pick(runtime, 'state')).trim();
+      const connected = pick(runtime, 'connected');
+      ctx.toast?.info?.('Runtime ' + id + ' is ' + (state || 'in an unknown state')
+        + (connected === true ? ', connected' : connected === false ? ', not connected' : ''));
+      await refresh(true);
+    } catch (err) {
+      ctx.toast?.error?.(errorMessage(err), err);
+    }
+  }
+
+  async function deleteRuntime(runtimeId) {
+    const id = asString(runtimeId).trim();
+    if (!id) return;
+    const ok = await ctx.confirm?.({
+      title: 'Delete colab runtime',
+      message: 'Delete runtime ' + id + '?',
+      warnLines: ['A runtime bills Colab compute units while it exists; deleting stops that. This lane never auto-creates one.'],
+      confirmLabel: 'Delete runtime',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.del('/api/gpu/lanes/colab/runtimes/' + encodeURIComponent(id));
+      ctx.toast?.success?.('Runtime ' + id + ' deleted.');
+      await refresh(true);
+    } catch (err) {
+      ctx.toast?.error?.(errorMessage(err), err);
+    }
+  }
+
+  async function openColabJob(jobId) {
+    const id = asString(jobId).trim();
+    if (!id) return;
+    try {
+      const job = objectOf(await api.get('/api/gpu/lanes/colab/sessions/' + encodeURIComponent(id))) ?? {};
+      const state = asString(pick(job, 'state')).trim();
+      const error = asString(pick(job, 'error')).trim();
+      ctx.toast?.info?.('Colab job ' + id + ' is ' + (state || 'in an unknown state')
+        + (error ? ' — ' + error : ''));
+      await refresh(true);
+    } catch (err) {
+      ctx.toast?.error?.(errorMessage(err), err);
+    }
+  }
+
+  async function cancelColabJob(jobId) {
+    const id = asString(jobId).trim();
+    if (!id || view.pollBusy['colab:' + id]) return;
+    const ok = await ctx.confirm?.({
+      title: 'Cancel colab job',
+      message: 'Forget job ' + id + '?',
+      warnLines: ['This deletes the registry record and best-effort interrupts the kernel; outputs already fetched stay.'],
+      confirmLabel: 'Cancel job',
+      danger: true,
+    });
+    if (!ok) return;
+    view.pollBusy['colab:' + id] = true;
+    try {
+      await api.del('/api/gpu/lanes/colab/sessions/' + encodeURIComponent(id));
+      ctx.toast?.success?.('Colab job ' + id + ' cancelled.');
+      await refresh(true);
+    } catch (err) {
+      ctx.toast?.error?.(errorMessage(err), err);
+    } finally {
+      delete view.pollBusy['colab:' + id];
+    }
+  }
+
+  async function pollColabJob(jobId) {
+    const id = asString(jobId).trim();
+    if (!id || view.pollBusy['colab:' + id]) return;
+    view.pollBusy['colab:' + id] = true;
+    try {
+      const job = objectOf(await api.get('/api/gpu/lanes/colab/sessions/' + encodeURIComponent(id))) ?? {};
+      const state = asString(pick(job, 'state')).trim();
+      const error = asString(pick(job, 'error')).trim();
+      ctx.toast?.info?.('Colab job ' + id + ' is ' + (state || 'in an unknown state')
+        + (error ? ' — ' + error : ''));
+      await refresh(true);
+    } catch (err) {
+      ctx.toast?.error?.(errorMessage(err), err);
+    } finally {
+      delete view.pollBusy['colab:' + id];
     }
   }
 
@@ -1328,22 +2359,27 @@ async function renderInventory(mount, ctx) {
     return deployments[0];
   }
 
-  function paintDeployments() {
-    deploymentsBox.replaceChildren();
-    // No title: the toolbar that carries "Your rentals" sits inside this same frame.
-    const card = h('div', { class: 'gpu-section' });
+  // The Modal card's record list. Modal has no lane status route (its 404 is named in the lane
+  // tile), and it owns no job-submission route: the only write is /api/gpu/apply, which records a
+  // deployment, and the full flow lives behind the deploy window on this same page. The card
+  // summarises what is already recorded — the records table, the bundle and its honesty line,
+  // and the launch preview — and invents no submit/cancel verbs.
+  function paintModalRecords() {
+    modalRecordsBox.replaceChildren();
+    if (view.laneStatusError.modal && !(view.laneStatusError.modal?.status === 404
+      || view.laneStatusError.modal?.code === 'http-404')) {
+      modalRecordsBox.append(errorBlock(view.laneStatusError.modal));
+    }
     if (view.rentalsError) {
-      card.append(h('div', { class: 'gpu-list-pad' }, failedEndpoint('GET /api/gpu/rentals', view.rentalsError)));
-      deploymentsBox.append(card);
+      modalRecordsBox.append(failedEndpoint('GET /api/gpu/rentals', view.rentalsError));
       return;
     }
     const deployments = listOf(pick(view.rentals, 'deployments')).map(normaliseDeployment);
     if (!deployments.length) {
-      card.append(h('div', { class: 'gpu-list-pad' }, emptyState('No GPU rentals yet.',
+      modalRecordsBox.append(emptyState('No GPU rentals yet.',
         'A rental is a GPU on a host, configured as a provider so the relay can route to it. Pick '
-        + 'the platform, the account, the model and the card, and the panel writes the app file and '
-        + 'the command that deploys it.')));
-      deploymentsBox.append(card);
+        + 'the platform, the account, the model and the card, and the panel writes the app file '
+        + 'and the command that deploys it.'));
       return;
     }
     const problemText = (entry) => {
@@ -1429,10 +2465,10 @@ async function renderInventory(mount, ctx) {
 
       return row;
     });
-    card.append(hint('One row per rental: one model on its own card, with its own mode and sizing. '
+    modalRecordsBox.append(hint('One row per rental: one model on its own card, with its own mode and sizing. '
       + 'The card belongs to that row, never to the page. Select a row to see the app file and the '
       + 'command that deploys it; changing a card means a new deployment record, not a page-wide setting.'));
-    card.append(dataTable([
+    modalRecordsBox.append(dataTable([
       { label: 'Provider' },
       { label: 'Account' },
       { label: 'Model' },
@@ -1450,11 +2486,11 @@ async function renderInventory(mount, ctx) {
       .map((entry) => (typeof entry === 'string' ? entry.trim() : messageOf(entry)))
       .filter((entry) => entry && entry !== '—');
     if (recordErrors.length) {
-      card.append(h('div', { class: 'gpu-failed gpu-record-errors' },
+      modalRecordsBox.append(h('div', { class: 'gpu-failed gpu-record-errors' },
         h('h3', {}, 'Deployment records that could not be read'),
         h('ul', {}, ...recordErrors.map((entry) => h('li', {}, entry)))));
     }
-    card.append(hint('Sessions and KV pool are estimates, marked with ~. The vLLM startup line '
+    modalRecordsBox.append(hint('Sessions and KV pool are estimates, marked with ~. The vLLM startup line '
       + '("GPU KV cache size: N tokens") is authoritative; these are the defaults written into the '
       + 'provider and can be overridden.'));
 
@@ -1481,14 +2517,24 @@ async function renderInventory(mount, ctx) {
       'Preview only: shows how the configured deployments would be ordered into launch waves. '
       + 'Does not start any deployment.'));
     planBox.append(planControls);
-
-    deploymentsBox.append(card);
   }
 
   function select(providerId) {
     view.selectedDeploymentId = providerId;
-    paintDeployments();
+    paintModalRecords();
     paintBundle();
+  }
+
+  /** The toolbar's job counts: one line, the same numbers the lane tiles quote. */
+  function paintJobStats() {
+    const n = (v) => (v == null ? '—' : String(v));
+    const runCount = view.runs ? listOf(pick(view.runs, 'runs')).length : null;
+    const jobCount = view.sessions ? listOf(pick(view.sessions, 'sessions', 'jobs')).length : null;
+    const deployCount = view.rentals ? listOf(pick(view.rentals, 'deployments')).length : null;
+    jobStatsEl.replaceChildren(
+      h('span', { class: 'hint mono gpu-job-stat' }, 'kaggle runs ' + n(runCount)),
+      h('span', { class: 'hint mono gpu-job-stat' }, 'colab jobs ' + n(jobCount)),
+      h('span', { class: 'hint mono gpu-job-stat' }, 'modal deployments ' + n(deployCount)));
   }
 
   function paintBundle() {
@@ -1616,15 +2662,17 @@ async function renderInventory(mount, ctx) {
       // answer when it is asked for, so the line exists only when an endpoint failed.
       setStatus('');
     }
+    paintJobStats();
     paintPlans();
     // A failure inside the disclosure must not be hidden behind a closed summary.
     if (view.catalogError || view.lanesError) advanced.open = true;
     paintAccounts();
-    paintDeployments();
+    paintModalRecords();
     paintBundle();
     paintCatalog();
     paintLanes();
-    paintLaneCards();
+    paintKaggle();
+    paintColab();
     paintPlan();
   }
 

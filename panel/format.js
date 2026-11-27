@@ -530,8 +530,8 @@ export function formatWindowLimits(qw) {
 
 // ---------- quota rendering (Feature 1) ----------
 
-/** The three window families the panel shows, in the order it shows them. */
-export const QUOTA_FAMILIES = ['5h', '1w', '30d'];
+/** The window families the panel shows, in the order it shows them. */
+export const QUOTA_FAMILIES = ['5h', '5d', '1w', '30d'];
 
 /**
  * How many chunks of `chunks` a remaining fraction paints, and whether the last one is half.
@@ -710,8 +710,10 @@ export function quotaWindows(windows) {
     .map((window, index) => ({ window, index, usage: formatQuotaUsage(window) }))
     .filter(({ usage }) => usage.kind !== 'unavailable')
     .sort((a, b) => {
-      const rankA = order.get(quotaFamilyLabel(a.window.family)) ?? unranked;
-      const rankB = order.get(quotaFamilyLabel(b.window.family)) ?? unranked;
+      const labelA = a.window.window_label || quotaFamilyLabel(a.window.family);
+      const labelB = b.window.window_label || quotaFamilyLabel(b.window.family);
+      const rankA = order.get(labelA) ?? unranked;
+      const rankB = order.get(labelB) ?? unranked;
       return rankA === rankB ? a.index - b.index : rankA - rankB;
     })
     .map(({ window }) => window);

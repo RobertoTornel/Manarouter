@@ -1237,6 +1237,8 @@ async fn import_one(
             proxy: None,
             placeholders: Default::default(),
             credit_usd: None,
+            billing_plan: None,
+            model_billing: Default::default(),
             extra: Default::default(),
         });
     }

@@ -101,6 +101,10 @@ pub const GEMINI_CLI_SCOPES: &[&str] = &[
 pub const ANTIGRAVITY_EXTRA_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/cclog",
     "https://www.googleapis.com/auth/experimentsandconfigs",
+    // The CLI appends `openid` to every Google scope set after filtering out `auth/aicode`.
+    // A grant without it is missing the identity assertion the Cloud Code backend reads when it
+    // decides which project a caller may address.
+    "openid",
 ];
 
 /// The Antigravity IDE OAuth client identifier.
@@ -116,9 +120,10 @@ pub const ANTIGRAVITY_CLIENT_ID: &str = concat!(
 /// documentation and `docs/12-oauth-antigravity.md`.
 pub const ANTIGRAVITY_CLIENT_SECRET: &str = concat!("GOCSPX-K58FWR486", "LdLJ1mLB8sXC4z6qDAf");
 
-/// The Antigravity IDE redirect. Note `localhost`, not `127.0.0.1` — the opposite of the gemini-cli
-/// flow, in a fixed port, because the provider has this exact string registered.
-pub const ANTIGRAVITY_REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
+/// The Antigravity IDE redirect. The CLI's login is out-of-band: the browser lands on this
+/// Google-owned page, which displays the authorization code, and the operator pastes it back. The
+/// provider registered this exact string for the shared client, so no local port is bound.
+pub const ANTIGRAVITY_REDIRECT_URI: &str = "https://antigravity.google/oauth-callback";
 
 /// OpenAI's Codex CLI client id.
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -411,12 +416,16 @@ mod tests {
         // These are compared byte for byte by the provider. `localhost` and `127.0.0.1` are not
         // interchangeable even though they resolve to the same address, and a mismatch is reported
         // as an invalid redirect rather than as a wrong host.
-        assert!(ANTIGRAVITY_REDIRECT_URI.starts_with("http://localhost:51121/"));
+        // The Antigravity IDE flow is out-of-band on the provider's own page — the CLI never
+        // binds a local port — so its redirect is the full HTTPS URL, not a loopback.
+        assert_eq!(
+            ANTIGRAVITY_REDIRECT_URI,
+            "https://antigravity.google/oauth-callback"
+        );
         assert!(CODEX_REDIRECT_URI.starts_with("http://127.0.0.1:1455/"));
-        // The two Google flows disagree on the host spelling, and each is right for its own client.
-        // A shared helper that "tidied" them into one form would break one of the two registrations.
+        // The gemini-cli flow builds its redirect from the bound ephemeral port; a helper that
+        // "tidied" it into a fixed form would break its registration.
         assert!(gemini_cli_loopback_redirect(1455).starts_with("http://127.0.0.1:"));
-        assert!(ANTIGRAVITY_REDIRECT_URI.contains("//localhost:"));
     }
 
     #[test]

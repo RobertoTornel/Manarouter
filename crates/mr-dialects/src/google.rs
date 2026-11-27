@@ -53,6 +53,44 @@ use crate::{Result, TranslateCtx, TranslateError, TranslatedRequest};
 /// model. `force_stream` marks that the path was built as `streamGenerateContent`, which is the
 /// relay's only signal that the answer will be SSE: the Gemini body carries no `stream` flag
 /// (the endpoint variant decides), so a `client_streaming` request whose body never asked for a
+/// The client identity an Antigravity request carries in its envelope.
+///
+/// Cloud Code identifies the caller twice: once as a header and once as the `userAgent` field of
+/// the envelope. The CLI sends the same `codeassistclient.userAgent` string in both places, of the
+/// shape `antigravity/cli/<version> (aidev_client; os_type=..; arch=..; auth_method=consumer)`.
+///
+/// This is not cosmetic. A request carrying a product name the backend does not recognise as a
+/// cloud-code client is answered `404 NOT_FOUND` — "requested entity was not found" — which reads
+/// like a missing model and is in fact a missing client. That is why the version is resolved from
+/// the release feed rather than pinned: the identity has to look like a build that exists.
+pub fn antigravity_user_agent() -> String {
+    let (os_type, arch) = if cfg!(target_os = "macos") {
+        (
+            "darwin",
+            if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "amd64"
+            },
+        )
+    } else if cfg!(target_os = "windows") {
+        ("windows", "amd64")
+    } else {
+        (
+            "linux",
+            if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "amd64"
+            },
+        )
+    };
+    format!(
+        "antigravity/cli/{} (aidev_client; os_type={os_type}; arch={arch}; auth_method=consumer)",
+        mr_core::quota::antigravity::cli_version()
+    )
+}
+
 /// stream would otherwise look identical to a plain JSON round trip.
 pub fn from_pivot_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<TranslatedRequest> {
     let mut pivot = to_pivot_request(ctx, body)?;
@@ -72,7 +110,14 @@ pub fn from_pivot_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Transla
             let mut envelope = Map::new();
             envelope.insert("model".into(), json!(model));
             envelope.insert("request".into(), Value::Object(gemini));
-            envelope.insert("userAgent".into(), json!("antigravity"));
+            // The CLI sends the same `codeassistclient.userAgent` string here that it sets as
+            // the `User-Agent` header, not a bare product name. A literal "antigravity" is a
+            // client the upstream has never seen, and the request is refused as an entity it
+            // cannot route (404 NOT_FOUND) rather than as anything about quota.
+            envelope.insert(
+                "userAgent".into(),
+                json!(crate::google::antigravity_user_agent()),
+            );
             envelope.insert("requestId".into(), json!(mr_core::ids::new_id()));
             // `project` comes from account-specific Cloud Code onboarding and is not client input.
             // The relay adds this value from the encrypted OAuth token metadata before dispatch.
@@ -1686,6 +1731,19 @@ mod tests {
         assert_eq!(doc["model"], "gemini-2.5-pro");
         assert_eq!(doc["request"]["contents"][0]["parts"][0]["text"], "hi");
         assert!(doc["requestId"].is_string());
+        // The envelope names the client, and it has to name the one the backend knows. A bare
+        // product word ("antigravity") is a client Cloud Code has never onboarded, and it answers
+        // that with 404 NOT_FOUND — indistinguishable from a model with no serving path, which is
+        // exactly how this was misdiagnosed for a day. The CLI sends its full identity string.
+        let agent = doc["userAgent"].as_str().expect("userAgent is a string");
+        assert!(
+            agent.starts_with("antigravity/cli/"),
+            "the envelope must carry the CLI identity, got {agent:?}"
+        );
+        assert!(
+            agent.contains("auth_method=consumer"),
+            "the identity must name the auth method the credential actually used: {agent:?}"
+        );
     }
 
     #[test]

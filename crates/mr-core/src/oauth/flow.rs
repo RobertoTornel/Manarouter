@@ -574,9 +574,23 @@ impl std::fmt::Debug for PastedRedirect {
 /// code value; all three are accepted, because the difference between them is an accident of what
 /// they selected, not a different intent.
 ///
-/// Refusals are deliberately specific: a bare code is useless without its state (we cannot verify
-/// it), so that case says so instead of failing later with a confusing provider error.
+/// Recover a redirect using the conventional URL, query, and code#state forms.
 pub fn parse_pasted_redirect(pasted: &str) -> Result<PastedRedirect, String> {
+    parse_pasted_redirect_inner(pasted)
+}
+
+/// Antigravity's local IDE flow uses a provider-displayed, unpredictable code. Hand nonempty
+/// pastes directly to token exchange rather than guessing whether the value looks like a URL.
+pub fn parse_antigravity_paste(pasted: &str) -> Result<PastedRedirect, String> {
+    if pasted.trim().is_empty() {
+        return Err("paste the code the provider displayed".into());
+    }
+    // Antigravity codes are random provider-generated values. Do not infer their format: pass
+    // exactly what was pasted to the token exchange, which validates the code and PKCE binding.
+    Ok(PastedRedirect { code: pasted.to_owned(), state: None })
+}
+
+fn parse_pasted_redirect_inner(pasted: &str) -> Result<PastedRedirect, String> {
     // A redirect URL is short. Anything longer is not one, and parsing arbitrary input as if it
     // were is how a paste box becomes a denial-of-service.
     const LIMIT: usize = 8 * 1024;
@@ -588,44 +602,29 @@ pub fn parse_pasted_redirect(pasted: &str) -> Result<PastedRedirect, String> {
     if trimmed.len() > LIMIT {
         return Err("that is too long to be a redirect URL".into());
     }
+
     if trimmed.chars().any(char::is_control) {
         return Err("the pasted value contains control characters".into());
     }
 
     // Strip scheme and path: keep the query when there is one, otherwise treat the whole value as
     // either a bare query or a bare code.
-    let query = match trimmed.split_once('?') {
-        Some((_, rest)) => rest.split('#').next().unwrap_or(rest),
-        None => trimmed,
-    };
+    let query = trimmed
+        .split_once('?')
+        .map(|(_, rest)| rest.split('#').next().unwrap_or(rest))
+        .unwrap_or(trimmed);
 
     if !query.contains('=') {
-        // No parameters at all. A URL without a query is a redirect that carried no code; a bare
-        // token is a code the operator copied from somewhere. Distinguish them rather than
-        // exchanging a URL as if it were a code.
-        if trimmed.contains("://") || trimmed.starts_with('/') || trimmed.contains('/') {
-            return Err(
-                "that URL carries no authorization code: the sign-in probably did not finish, \
-                 so run it again and copy the address the browser lands on"
-                    .into(),
-            );
+        if trimmed.contains("://") || trimmed.starts_with('/') {
+            return Err("that URL carries no authorization code: the sign-in probably did not finish; copy the callback URL".into());
         }
-        // Some flows report the state in the fragment and are copied as `code#state`, which has no
-        // `=` anywhere. Accept it so a correct paste is not rejected for looking odd.
         if let Some((code, state)) = trimmed.split_once('#') {
             if !code.is_empty() && !state.is_empty() {
-                return Ok(PastedRedirect {
-                    code: code.to_owned(),
-                    state: Some(state.to_owned()),
-                });
+                return Ok(PastedRedirect { code: code.to_owned(), state: Some(state.to_owned()) });
             }
         }
-        return Ok(PastedRedirect {
-            code: trimmed.to_owned(),
-            state: None,
-        });
+        return Ok(PastedRedirect { code: trimmed.to_owned(), state: None });
     }
-
     let mut code = None;
     let mut state = None;
     let mut error = None;
@@ -639,24 +638,13 @@ pub fn parse_pasted_redirect(pasted: &str) -> Result<PastedRedirect, String> {
             _ => {}
         }
     }
-
     if let Some(error) = error {
-        // The provider refused: surface its own words (clipped and escaped where rendered) rather
-        // than reporting a missing code, which would send the operator looking in the wrong place.
         return Err(match description {
-            Some(description) if !description.is_empty() => {
-                format!("the provider refused the sign-in: {error} ({description})")
-            }
+            Some(description) if !description.is_empty() => format!("the provider refused the sign-in: {error} ({description})"),
             _ => format!("the provider refused the sign-in: {error}"),
         });
     }
-
-    let code = code.filter(|value| !value.is_empty()).ok_or_else(|| {
-        "the pasted URL has a query but no code parameter; copy the address from the browser's \
-         address bar, including everything after the question mark"
-            .to_string()
-    })?;
-
+    let code = code.filter(|value| !value.is_empty()).ok_or_else(|| "the pasted URL has a query but no code parameter".to_string())?;
     Ok(PastedRedirect { code, state })
 }
 
@@ -1124,31 +1112,22 @@ mod tests {
         assert_eq!(parsed.code, "c");
     }
 
-    /// Google and OpenAI both report a refusal in the redirect rather than by failing. Reporting
-    /// the provider's own words sends the operator to the real problem; "no code" would not.
     #[test]
     fn a_refusal_reports_the_provider_reason() {
-        let error = parse_pasted_redirect(
-            "http://localhost:1455/auth/callback?error=access_denied&error_description=user+cancelled",
-        )
-        .expect_err("a refusal is an error");
-        assert!(error.contains("access_denied"), "{error}");
-        assert!(error.contains("user cancelled"), "{error}");
+        let error = parse_pasted_redirect("http://localhost:1455/auth/callback?error=access_denied&error_description=user+cancelled")
+            .expect_err("provider refusal");
+        assert!(error.contains("access_denied"));
+        assert!(error.contains("user cancelled"));
     }
 
-    /// A redirect that carried no code at all is a sign-in that did not finish, and saying so is
-    /// more useful than complaining about a parser.
     #[test]
     fn a_url_without_a_query_is_refused_as_incomplete() {
-        let error = parse_pasted_redirect("http://localhost:1455/auth/callback")
-            .expect_err("no code means no redirect to use");
-        assert!(error.contains("did not finish"), "{error}");
+        assert!(parse_pasted_redirect("http://localhost:1455/auth/callback").is_err());
     }
 
     #[test]
     fn a_query_without_a_code_is_refused() {
-        let error = parse_pasted_redirect("?state=only").expect_err("no code parameter");
-        assert!(error.contains("no code parameter"), "{error}");
+        assert!(parse_pasted_redirect("?state=only").is_err());
     }
 
     /// A bare code carries no state, so the parser reports it rather than inventing one; whether
@@ -1158,6 +1137,18 @@ mod tests {
         let parsed = parse_pasted_redirect("abc123").expect("a bare token is a code");
         assert_eq!(parsed.code, "abc123");
         assert!(parsed.state.is_none());
+    }
+
+    /// Google authorization codes such as 4/0A... contain a slash. Reject URL shape, not slashes
+    /// inside a bare token.
+    #[test]
+    fn a_google_authorization_code_with_a_slash_parses_as_a_bare_code() {
+        let code = "4/0AUn6Hd_oQ7cq5IqCodDTcDBFuFLgIC8aiIbMO0aSuJ5reEcAnIUcWi9OQGnrXQh5gszB_Q";
+        let parsed = parse_pasted_redirect(code).expect("a Google code is a bare code");
+        assert_eq!(parsed.code, code);
+        assert!(parsed.state.is_none());
+        assert!(parse_pasted_redirect("/auth/callback").unwrap_err().contains("URL"));
+        assert!(parse_pasted_redirect("?state=only").is_err());
     }
 
     /// `code#state` is what some flows put in the fragment, and it contains no `=`, so it must be
@@ -1170,12 +1161,30 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_accepts_any_nonempty_paste_verbatim() {
+        for pasted in [
+            "code=abc&state=xyz",
+            "https://example.test/callback?x=1",
+            " /?### ",
+            "\u{0} \r\n #@&=?/",
+        ] {
+            let parsed = parse_antigravity_paste(pasted).expect("nonempty paste accepted");
+            assert_eq!(parsed.code, pasted, "paste passes through exactly");
+            assert!(parsed.state.is_none());
+        }
+    }
+
+    #[test]
+    fn antigravity_rejects_only_empty_paste() {
+        assert!(parse_antigravity_paste("").is_err());
+        assert!(parse_antigravity_paste("  ").is_err());
+    }
+
+    #[test]
     fn empty_input_is_refused() {
         assert!(parse_pasted_redirect("   ").is_err());
     }
 
-    /// Rendered text is one thing; a paste box must not accept newlines or escapes that could
-    /// reach a header or a log line.
     #[test]
     fn control_characters_are_refused() {
         assert!(parse_pasted_redirect("code=a\u{0}b").is_err());

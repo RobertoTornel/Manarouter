@@ -7,7 +7,7 @@
 //! |--------------------|----------------------|-----------------------------------|
 //! | `openai-codex`     | [`codex::Codex`]     | loopback authorization code + PKCE (S256) |
 //! | `github-copilot`   | [`copilot::Copilot`] | GitHub device code                |
-//! | `antigravity`      | [`antigravity::Antigravity`] | loopback authorization code (T2 experimental, T1 selectable) |
+//! | `antigravity`      | [`antigravity::Antigravity`] | out-of-band paste code + PKCE (T2 experimental, T1 selectable) |
 //! | `cursor`           | [`cursor::Cursor`]   | browser-completion page + poll     |
 //! | `zcode`            | [`zcode::Zcode`]     | brokered CLI login: created, then polled until the browser finishes |
 //! | `mistral-vibe-api` | [`mistral_api::MistralApi`] | browser sign-in on Mistral's own page, exchanged for the platform API key |
@@ -95,11 +95,7 @@ pub(crate) fn oauth_error(detail: impl fmt::Display) -> Error {
 pub(crate) fn oauth_verification_error(detail: impl fmt::Display, url: &str) -> Error {
     const MAX_URL_CHARS: usize = 200;
     let url: String = url.trim().chars().take(MAX_URL_CHARS).collect();
-    let head = url
-        .split([';', ' '])
-        .next()
-        .unwrap_or_default()
-        .to_owned();
+    let head = url.split([';', ' ']).next().unwrap_or_default().to_owned();
     if head.is_empty() {
         return oauth_error(detail);
     }
@@ -131,9 +127,11 @@ pub fn login_verification_url(error: &Error) -> Option<String> {
 /// context, while the `]`-terminated URL plus scheme check keeps a match unambiguous.
 pub fn login_verification_url_from_text(message: &str) -> Option<String> {
     const MARKER: &str = "oauth[verification-required;";
-    let rest = message
-        .strip_prefix(MARKER)
-        .or_else(|| message.find(MARKER).and_then(|at| message.get(at + MARKER.len()..)))?;
+    let rest = message.strip_prefix(MARKER).or_else(|| {
+        message
+            .find(MARKER)
+            .and_then(|at| message.get(at + MARKER.len()..))
+    })?;
     let (url, _) = rest.split_once(']')?;
     let url = url.trim();
     (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_owned())
@@ -990,7 +988,15 @@ mod tests {
     fn fingerprint_headers_are_valid_http_and_present_in_the_catalogue() {
         for p in platforms() {
             let pairs = p.fingerprint_headers();
-            assert!(!pairs.is_empty(), "{}: no fingerprint headers", p.id());
+            // An empty list is a statement, not an omission: it says the client this platform
+            // impersonates adds no static header beyond the ones the catalogue already carries and
+            // the credential it mints. Antigravity is that case — the CLI's header writer sets only
+            // `User-Agent`, an optional `X-Goog-Request-Reason`, and a POST content type, and the
+            // catalogue owns the first. Every other platform must still declare its fingerprint,
+            // because for them the header is the identity.
+            if p.id() != "antigravity" {
+                assert!(!pairs.is_empty(), "{}: no fingerprint headers", p.id());
+            }
             let template = catalog()
                 .all()
                 .iter()
@@ -1096,7 +1102,7 @@ mod tests {
         let antigravity = platform("antigravity").unwrap();
         assert!(
             !antigravity.supports_device_flow(),
-            "Antigravity begins with loopback and implements no device flow"
+            "Antigravity is finished by pasting the provider's out-of-band code and implements no device flow"
         );
         assert!(
             sessions
@@ -1328,7 +1334,10 @@ mod tests {
     fn verification_marker_takes_the_url_head_and_drops_unbrowsable_schemes() {
         // A semicolon or space ends the URL in the bracket; the head is what decodes.
         let err = oauth_verification_error("refused", "https://x.test/a;b https://y.test/c");
-        assert_eq!(login_verification_url(&err).as_deref(), Some("https://x.test/a"));
+        assert_eq!(
+            login_verification_url(&err).as_deref(),
+            Some("https://x.test/a")
+        );
 
         // A URL with no scheme is not a page a browser can open: degrade to a plain error.
         let plain = oauth_verification_error("refused", "not-a-url");
@@ -1340,7 +1349,11 @@ mod tests {
         // An empty URL has nothing to point at: plain error, not a marker with an empty link.
         let empty = oauth_verification_error("refused", "   ");
         assert_eq!(login_verification_url(&empty), None);
-        assert!(!empty.to_string().contains("verification-required"), "{}", empty);
+        assert!(
+            !empty.to_string().contains("verification-required"),
+            "{}",
+            empty
+        );
     }
 
     /// The 200-character ceiling: a flood cannot ride the structured channel into the panel.
@@ -1364,7 +1377,10 @@ mod tests {
             Some("https://accounts.test/v?x=1")
         );
         // Plain text has no marker and no link.
-        assert_eq!(login_verification_url_from_text("oauth: plain refusal"), None);
+        assert_eq!(
+            login_verification_url_from_text("oauth: plain refusal"),
+            None
+        );
         assert_eq!(login_verification_url_from_text(""), None);
         // A marker whose bracketed URL never closes has nothing to return.
         assert_eq!(
@@ -1387,6 +1403,9 @@ mod tests {
         );
         assert_eq!(login_verification_url(&classified), None);
 
-        assert_eq!(login_verification_url(&Error::Store("db gone".into())), None);
+        assert_eq!(
+            login_verification_url(&Error::Store("db gone".into())),
+            None
+        );
     }
 }

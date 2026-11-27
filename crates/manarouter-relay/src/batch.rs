@@ -3062,7 +3062,6 @@ mod tests {
         let file = lane
             .put_file(input_body(items), Some("input.jsonl".to_owned()), None)
             .await
-            .ok()
             .expect("the input file is accepted");
         let input_file_id = file["id"]
             .as_str()
@@ -3077,7 +3076,6 @@ mod tests {
                 metadata: None,
             })
             .await
-            .ok()
             .expect("the batch is accepted");
         assert_eq!(view["object"], "batch");
         // Submission is a queue operation: it returns before anything has run.
@@ -3201,7 +3199,6 @@ mod tests {
     #[test]
     fn parse_input_keeps_the_items_and_tolerates_a_windows_file() {
         let items = parse_input(&input_body(&[("a", "m1"), ("b", "m2")]))
-            .ok()
             .expect("two well-formed lines are accepted");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].custom_id, "a");
@@ -3218,7 +3215,6 @@ mod tests {
         );
         assert_eq!(
             parse_input(windows.as_bytes())
-                .ok()
                 .expect("crlf is accepted")
                 .len(),
             2
@@ -4004,7 +4000,6 @@ mod tests {
         let file = lane
             .put_file(body.clone(), Some("input.jsonl".to_owned()), None)
             .await
-            .ok()
             .expect("the upload is accepted");
         let file_id = file["id"]
             .as_str()
@@ -4069,7 +4064,6 @@ mod tests {
                 Some("batch".to_owned()),
             )
             .await
-            .ok()
             .expect("the upload is accepted");
         let second_id = second["id"].as_str().expect("an id").to_owned();
         let page = lane.files_view(1);
@@ -4125,7 +4119,6 @@ mod tests {
         let duplicate = lane
             .put_file(input_body(&[("dup", "m"), ("dup", "m")]), None, None)
             .await
-            .ok()
             .expect("the upload is accepted");
         let duplicate_id = duplicate["id"].as_str().expect("an id").to_owned();
         let repeated = refusal_of_submit(
@@ -4144,7 +4137,6 @@ mod tests {
         let view = lane
             .submit(spec(&second_id, CHAT_COMPLETIONS_PATH, "24h"))
             .await
-            .ok()
             .expect("the batch is accepted");
         let id = view["id"].as_str().expect("an id").to_owned();
         assert_eq!(view["status"], "validating");
@@ -4215,7 +4207,7 @@ mod tests {
         let form = Multipart::from_request(request, &())
             .await
             .expect("the body is a valid form");
-        let (bytes, filename, purpose) = read_upload_form(form).await.ok().expect("the form reads");
+        let (bytes, filename, purpose) = read_upload_form(form).await.expect("the form reads");
         assert_eq!(bytes, b"{\"a\":1}\n");
         assert_eq!(filename.as_deref(), Some("in.jsonl"));
         assert_eq!(purpose.as_deref(), Some("batch"));
@@ -4241,7 +4233,6 @@ mod tests {
         let file = lane
             .put_file(input_body(items), Some("input.jsonl".to_owned()), None)
             .await
-            .ok()
             .expect("the input file is accepted");
         let input_file_id = file["id"]
             .as_str()
@@ -4256,7 +4247,6 @@ mod tests {
                 max_cost_usd: Some(cap),
             })
             .await
-            .ok()
             .expect("the batch is accepted");
         // The cap is echoed from the first response, not only once it has been spent.
         assert_eq!(view["max_cost_usd"], json!(cap));

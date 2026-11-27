@@ -112,9 +112,11 @@ account, and an account's own non-empty list replaces the provider's for that ac
 `Provider::effective_windows` is the one place that decides that — the snapshot compiler resolves
 it onto `AccountPlan.quota`, and the relay never re-decides it.
 
-**Declared windows now bound the request path.** There is no provider, dialect or model name
-anywhere in this: the accounting module (`crates/mr-core/src/account_quota.rs`) only knows
-windows, events and instants.
+**Declared windows bound the request path.** The accounting module
+(`crates/mr-core/src/account_quota.rs`) knows windows, events and instants — no provider or
+dialect name anywhere in it. One deliberate exception carries a model name: the **spend pool**
+described below, which exists because a provider reports one aggregate number for a plan whose
+limits are actually per pool.
 
 - The relay records one `account_spend` row per dialled request, before the request goes out, so
   a refused request still counts against a request budget. Token columns stay `NULL` until the
@@ -133,6 +135,49 @@ windows, events and instants.
 The quota view reports declared windows as well as fetched ones: an account whose only quota is a
 declared window gets a row (with a synthetic window from its own numbers) even when no fetcher
 exists for its dialect.
+
+### Spend pools: one account, several allowances
+
+Some plans do not have one allowance, they have several that never touch. On Antigravity,
+Claude and Sonnet share the `"claude"` pool, Gemini uses the `"gemini"` pool, and every other
+model uses the `"other"` pool. Each pool has its own 5-day and 1-week rolling window. Spending
+Gemini therefore does not spend Claude, and parking the account the moment Gemini is full would
+idle a Claude tier that still has allowance.
+
+Each pool window is declared separately. The `window_label` is the exact short label the pooled
+row carries, so a 5-day pooled row is not displayed as the generic 1-week family it also falls
+inside.
+
+```json
+{
+  "quota": [
+    { "name": "5d", "kind": "rolling", "seconds": 432000, "limit_requests": 250, "pool": "claude" },
+    { "name": "1w", "kind": "rolling", "seconds": 604800, "limit_requests": 1000, "pool": "claude" },
+    { "name": "5d", "kind": "rolling", "seconds": 432000, "limit_requests": 2500, "pool": "other" },
+    { "name": "1w", "kind": "rolling", "seconds": 604800, "limit_requests": 1000, "pool": "other" }
+  ]
+}
+```
+
+The Claude and Other limits above retain the operator's existing 250/1000 and 2500/1000 request
+caps. No Gemini cap is declared here: inventing one would be a policy decision, not part of the
+window structure.
+
+Which pool a request spends is decided by the model it was dialled with, at dial time, and stored
+on the `account_spend` row. The upstream cannot supply this attribution — its own report carries
+one aggregate window per period and cannot say which pool a row describes — so pooled windows are
+enforced from the local ledger alone, and the provider's fetched report stays on the live-signal
+path where the rest of the account's windows live.
+
+Two rules keep the enforcement honest in both failure directions:
+
+- **A row with no model counts against every pool.** Rows written before the model column existed,
+  or by a path that could not name the model, belong to a pool nobody can know. Charging every
+  pool may park an account a little early; charging none would spend allowance the operator did
+  not authorize. Over-parking recovers at the window reset; over-spending does not.
+- **A pool verdict precedes the account-wide one.** A model whose pool is full parks even when the
+  account's other windows are empty; a model whose pool is empty serves even when a sibling
+  pool is spent.
 
 ### The three window kinds
 
@@ -571,7 +616,7 @@ the number in words, the bar and the reset countdown together, and every one of 
 from the same snapshot.
 
 - **Only a window the provider quantified is drawn.** The panel renders the windows that are in the
-  snapshot, in `5h`, `1w`, `30d` order, one row each. A provider that reports a single weekly window
+  snapshot, in `5h`, `5d`, `1w`, `30d` order, one row each. A provider that reports a single weekly window
   gets a single row; the page never pads itself with placeholder rows for families that provider did
   not mention. This is presentation only — `/api/quota` still carries every window it was told
   about.

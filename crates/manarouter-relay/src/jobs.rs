@@ -74,7 +74,7 @@ fn now_ms() -> u64 {
 fn truncate(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
     if s.chars().count() > max {
-        out.push_str("…");
+        out.push('…');
     }
     out
 }
@@ -626,7 +626,7 @@ fn build_job_client() -> Result<JobClient, String> {
 
 fn job_client() -> Result<&'static JobClient, String> {
     static CLIENT: OnceLock<Result<JobClient, String>> = OnceLock::new();
-    match CLIENT.get_or_init(|| build_job_client()) {
+    match CLIENT.get_or_init(build_job_client) {
         Ok(c) => Ok(c),
         Err(e) => Err(e.clone()),
     }
