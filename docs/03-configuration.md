@@ -664,6 +664,13 @@ window, or a step whose every account is parked as `quota-exhausted` fails over 
 because waiting restores neither a balance nor a window. With any other strategy, an available later
 step still takes over immediately from a throttled or exhausted one.
 
+**The `RESOURCE_EXHAUSTED` code is not a verdict by itself.** Google and Vertex answer it for a
+genuinely spent window and for a short per-minute limit with the same status and the same body, so
+the status decides: a `429` is a throttle, held and re-probed like any other 429, while the same
+code on a `402` or a `403` is a refusal that fails over. Reading the code alone classified the
+common throttle as spend and surfaced it within a few hundred milliseconds, when the next probe
+would probably have been answered.
+
 ```json
 {
   "rateLimitRetry": {
@@ -680,6 +687,7 @@ step still takes over immediately from a throttled or exhausted one.
 | `max_wait_ms` | `10000` | Budget, in milliseconds, to keep waiting for an **unstated** recovery before the `429` is surfaced. |
 | `max_stated_wait_ms` | `120000` | Ceiling, in milliseconds, for a **stated** recovery (`Retry-After`). A provider that says "retry after 35s" is honored up to this cap even when that exceeds `max_wait_ms` — the relay sleeps to the stated recovery instead of surfacing the moment the default budget runs out. |
 | `poll_interval_ms` | `2000` | How long to sleep between retries while waiting for an unstated recovery. |
+| `max_total_hold_ms` | `120000` | Ceiling, in milliseconds, on how long one request may stay parked on a persistent `429`, including the repeated holds a priority step takes. When it is reached the hold ends and the step is reported failed, so a permanently throttled provider surfaces instead of hanging the request. |
 
 Concurrent requests are spread across a provider's accounts: account selection prefers the
 least-busy account (fewest in-flight requests), so a burst of requests across an `N`-account provider

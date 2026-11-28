@@ -427,11 +427,17 @@ own** — distinguishable from a forwarded one, which [the API reference](18-api
 describes. An unknown recovery is still tried, because it may be imminent.
 
 Before any client-visible 429 exists, the relay tries to absorb it: every upstream 429 (including
-Google/Vertex's `RESOURCE_EXHAUSTED` spelling) is waited out and retried on the same provider for up
-to the `rateLimitRetry.max_wait_ms` budget, so a transient throttle never surfaces to the client and
-never spends the next combo step on a limit the whole provider shares. Only after the budget is spent
-does the refusal surface, and a 429 classified as quota exhaustion (not a plain throttle) may then
-fail the combo over to the next provider. See the `rateLimitRetry` section in
+Google/Vertex's `RESOURCE_EXHAUSTED` spelling) is waited out and retried on the same provider, so a
+transient throttle never surfaces to the client and never spends the next combo step on a limit the
+whole provider shares. Only after the budget is spent does the refusal surface, and a 429 classified
+as quota exhaustion (not a plain throttle) may then fail the combo over to the next provider.
+
+The `RESOURCE_EXHAUSTED` spelling is ambiguous — Google answers it for a spent window and for an
+ordinary per-minute limit alike — so the *status* decides. A `429` is held and re-probed inside the
+budget; the same code on a `402` or a `403` is a real refusal and fails over at once. The hold is
+also capped by `rateLimitRetry.max_total_hold_ms` (120 s by default), because a hold the client
+cannot see reads as a hang: a DSH turn that waited roughly 90–180 s came back with an empty body
+while the relay sat out its budget. See the `rateLimitRetry` section in
 [03-configuration.md](03-configuration.md).
 
 A **priority** combo makes that exhaustion explicit: its order is absolute, so a throttled or
