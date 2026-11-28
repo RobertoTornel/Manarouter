@@ -179,6 +179,14 @@ T1 uses a client Google publishes for this purpose. T2 uses credentials extracte
 application. That difference is a real one and the operator choosing T2 should understand it. See
 [Security](../21-security.md).
 
+## A spent step is held, not surfaced
+
+A `429 RESOURCE_EXHAUSTED` on a step with nothing to fail over to — a single-step combo, or one whose
+later steps are all parked — is held and retried inside `rate_limit_retry.max_total_hold_ms` rather
+than surfaced at once. Google's windows recover on their own schedule, so the next retry often does
+not see the refusal at all; the ceiling still bounds the wait, so a permanently spent account surfaces
+its refusal instead of hanging. A step that *does* have a later step still fails over immediately.
+
 ## See also
 
 - [OAuth: Antigravity](../12-oauth-antigravity.md) — the flow, the two tiers, and PKCE.
