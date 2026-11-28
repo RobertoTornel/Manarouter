@@ -3223,10 +3223,13 @@ async fn dispatch_routed(
                         ..
                     } => {
                         // A priority combo exhausts its step before failing over, because its
-                        // windows recover on their own schedule. A single-step combo has nothing
-                        // to fail over to: holding until the ceiling only delays the surfaced
-                        // refusal, so surface it immediately.
-                        if priority_exhausts_step && later_available {
+                        // windows recover on their own schedule. A step with nothing to fail over
+                        // to (single-step combo, or every later step parked) is the same case:
+                        // Google/Vertex windows recover, so hold and retry within the budget
+                        // instead of surfacing a refusal the next retry may not see. The total
+                        // hold ceiling still bounds the wait, so a genuinely spent account
+                        // surfaces its refusal rather than hanging.
+                        if priority_exhausts_step || !later_available {
                             absorbing = true;
                         } else {
                             tracing::info!(
@@ -5354,6 +5357,19 @@ async fn attempt_step(
                 reason = select::CooldownReason::QuotaExhausted;
                 named_wait = Some(UNROUTABLE_MODEL_PARK_MS);
             }
+            // A Modal/vLLM rental whose workspace was disabled (404, `modal-http: workspace …
+            // is disabled`) is an account-local death: the instance is gone, but sibling accounts
+            // on the same provider may still serve. Park this account and fail over — the hot
+            // swap — instead of treating it as a malformed request.
+            let workspace_disabled = response.status == StatusCode::NOT_FOUND
+                && response
+                    .body
+                    .first_frame_bytes()
+                    .is_some_and(modal_workspace_disabled);
+            if workspace_disabled {
+                reason = select::CooldownReason::QuotaExhausted;
+                named_wait = Some(MODAL_WORKSPACE_DISABLED_PARK_MS);
+            }
             // Google/Vertex-style RESOURCE_EXHAUSTED: fail over to the next account, and when
             // every account of the provider is exhausted, advance to the next combo step. It is
             // not a throttle that a request should sit on — each account's window resets on its
@@ -6451,6 +6467,11 @@ const SPENT_BALANCE_PARK_MS: u64 = 3_600_000;
 /// from the serving path does not come back on a quota schedule, and re-probing costs every
 /// request a round trip. A catalog refresh that shows it served again ends the hold early.
 const UNROUTABLE_MODEL_PARK_MS: u64 = 86_400_000;
+/// How long a Modal/vLLM rental whose workspace was disabled is parked. The workspace can be
+/// re-enabled by an operator at any time, so this is a backoff, not a retirement: the account
+/// returns to rotation after the park, and a healthy sibling serves in the meantime.
+const MODAL_WORKSPACE_DISABLED_PARK_MS: u64 = 600_000;
+
 /// A concurrency refusal clears the moment one in-flight request finishes: the account's
 /// slot count, not a clock. The sibling accounts share the provider's limit only when the
 /// provider counts them together, and the load-aware picker already prefers the least-busy
@@ -6465,6 +6486,16 @@ const CONCURRENCY_RETRY_MS: u64 = 1_500;
 /// locked, unpaid account answered `{"detail":"User is locked. Reason: Exhausted balance. …"}` and
 /// because that sentence was invisible the 403 was classified as a failed credential — the wrong
 /// reason, a fifteen-minute park, and a retry that could never succeed.
+/// A Modal/vLLM rental responses a disabled workspace with 404 and a body naming the
+/// workspace (`modal-http: workspace … is disabled`). That is a statement about the rental
+/// instance, not about the request, so it must hot-swap to a sibling account rather than
+/// behave like a malformed request.
+fn modal_workspace_disabled(body: &impl AsRef<[u8]>) -> bool {
+    let text = String::from_utf8_lossy(body.as_ref());
+    let text = text.to_ascii_lowercase();
+    text.contains("workspace") && text.contains("is disabled")
+}
+
 fn refusal_text(value: &serde_json::Value) -> &str {
     let error = value.get("error").unwrap_or(value);
     [
@@ -11514,6 +11545,24 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     }
 
     #[test]
+    fn a_modal_disabled_workspace_is_recognised() {
+        // The exact body the Modal/vLLM endpoint returns for a rental whose workspace was
+        // disabled, captured live 2026-11-28.
+        assert!(modal_workspace_disabled(
+            b"modal-http: workspace ac-aI9e7P1kOffwkHuOxuwg10 is disabled"
+        ));
+        // A JSON-wrapped variant still names the workspace.
+        assert!(modal_workspace_disabled(
+            br#"{"error":{"message":"modal-http: workspace mana-2 is disabled"}}"#
+        ));
+        // Ordinary Modal errors are not workspace deaths.
+        assert!(!modal_workspace_disabled(b"modal-http: 429 too many requests"));
+        assert!(!modal_workspace_disabled(b"workspace not found"));
+        assert!(!modal_workspace_disabled(br#"{"error":{"message":"out of memory"}}"#));
+        assert!(!modal_workspace_disabled(b""));
+    }
+
+    #[test]
     fn a_codex_usage_limit_is_a_spent_window_and_its_reset_is_honoured() {
         // The exact body Codex returns, captured from a free account whose window was spent. Before
         // this, the 429 was classified as a throttle: the account came back after a minute only to
@@ -14429,10 +14478,12 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert_eq!(second_seen.lock().unwrap().len(), 1, "failover happened");
     }
 
-    /// Google/Vertex-style `429 RESOURCE_EXHAUSTED` is a throttle in a quota costume: it must be
-    /// absorbed like any other 429 instead of surfacing to the client.
+    /// Google/Vertex-style `429 RESOURCE_EXHAUSTED` on a step with nothing to fail over to is
+    /// held and retried within the silent-retry budget: the step's windows recover on their own
+    /// schedule, so the request should recover rather than surface a refusal the next retry may
+    /// not see. The total-hold ceiling still bounds the wait.
     #[tokio::test]
-    async fn a_resource_exhausted_429_fails_over_instead_of_being_held() {
+    async fn a_single_step_resource_exhausted_429_is_held_and_retried_within_budget() {
         let (url, seen) = mock_upstream_custom(|attempt, _body| {
             if attempt < 2 {
                 (
@@ -14501,13 +14552,82 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         .await;
         assert_eq!(
             resp.status(),
-            StatusCode::TOO_MANY_REQUESTS,
-            "RESOURCE_EXHAUSTED fails over; with a single account the refusal surfaces"
+            StatusCode::OK,
+            "the step recovered on the retry, so the hold paid off"
         );
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            1,
-            "no silent holding on RESOURCE_EXHAUSTED — one try, then failover"
+        assert!(
+            seen.lock().unwrap().len() >= 2,
+            "the refusal was held and retried at least once before the recovery"
+        );
+    }
+
+    /// But the hold is bounded: a permanently spent step surfaces its refusal once the total hold
+    /// ceiling is reached, instead of retrying forever.
+    #[tokio::test]
+    async fn a_permanently_exhausted_single_step_surfaces_after_the_hold_ceiling() {
+        let (url, seen) = mock_upstream_custom(|_attempt, _body| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}"#,
+            )
+        })
+        .await;
+        let mut provider = keyless_provider();
+        provider.auth = AuthKind::Bearer;
+        provider.base_url = url;
+        let config = mr_core::config::Config {
+            providers: vec![provider],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: true,
+                max_wait_ms: 300,
+                max_stated_wait_ms: 300,
+                poll_interval_ms: 100,
+                max_total_hold_ms: 1_000,
+            },
+            ..Default::default()
+        };
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(mr_core::secret::Vault::open(dir.path()).unwrap());
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault,
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+        };
+        let resp = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            HeaderMap::new(),
+            AxumBody::from(
+                r#"{"model":"local/m","messages":[{"role":"user","content":"hi"}]}"#.to_owned(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            seen.lock().unwrap().len() >= 2,
+            "several silent retries were attempted before the ceiling"
         );
     }
 
@@ -16129,6 +16249,97 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert!(
             sent["tools"].is_array(),
             "tools stay attached; only the unsupported choice is dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disabled_modal_workspace_hot_swaps_to_a_sibling_account() {
+        // The exact live failure 2026-11-28: a Modal rental whose workspace was disabled answers
+        // 404 `modal-http: workspace … is disabled`. That is account-local, so the relay must
+        // park the account and try the next one. Before the fix, the 404 was classified as a
+        // malformed request (InvalidRequest) and the request failed without ever trying the
+        // sibling.
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let counter = Arc::clone(&calls);
+        let app = Router::new().fallback(any(move |_body: Bytes| {
+            let counter = Arc::clone(&counter);
+            async move {
+                let mut n = counter.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    (
+                        StatusCode::NOT_FOUND,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":{"message":"modal-http: workspace ac-aI9e7P1kOffwkHuOxuwg10 is disabled"}}"#,
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                    )
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}");
+
+        let mut provider = provider_serving("p", &url, "m", &[InputModality::Text]);
+        let mut second = mr_core::model::Account::new("p2");
+        second.secret_ref = Some("test-credential".to_owned());
+        provider.accounts.push(second);
+
+        let config = mr_core::config::Config {
+            providers: vec![provider],
+            ..Default::default()
+        };
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+        };
+
+        let request_body = r#"{"model":"p/m","messages":[{"role":"user","content":"hello"}]}"#;
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(request_body.to_owned()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            *calls.lock().unwrap() >= 2,
+            "the disabled account was parked and a sibling was tried (hot swap)"
         );
     }
 

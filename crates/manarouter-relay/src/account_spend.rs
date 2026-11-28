@@ -286,6 +286,35 @@ pub fn account_cannot_serve(
         .any(|known| known.eq_ignore_ascii_case(bare))
 }
 
+/// Whether a window is a *named plan allowance* rather than a statement about the whole account.
+///
+/// The payload says so itself: Mistral's budget row carries `display_name` and describes the monthly
+/// Vibe Code allowance. A row that names a plan line is about that plan's consumption, not about the
+/// account's ability to serve a model outside it — the free models on the same credential are metered
+/// elsewhere. Anonymous windows (no name) keep their model-wide reading, which is what the
+/// shared-pool inference needs.
+fn names_a_plan_allowance(window: &serde_json::Value, row: &serde_json::Value) -> bool {
+    // Per-model detail rows make the window authoritative for the model it names, whatever it is
+    // called: antigravity's named windows carry exactly those. A named window with no detail rows
+    // anywhere is a plan line, and a plan line is not a statement about the account's other models.
+    let has_details = row
+        .get("details")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|details| !details.is_empty())
+        || window
+            .get("details")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|details| !details.is_empty());
+    if has_details {
+        return false;
+    }
+    window
+        .get("display_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .is_some_and(|name| !name.is_empty())
+}
+
 /// When the provider's own quota report says this account has nothing left **for this model**, and
 /// when that state ends.
 ///
@@ -324,6 +353,17 @@ pub fn model_spent_until(
     let value: serde_json::Value = serde_json::from_str(&row.payload).ok()?;
     let windows = value.get("windows")?.as_array()?;
     if windows.is_empty() {
+        return None;
+    }
+    // A single window the upstream describes as a named plan allowance does not speak for every
+    // model on the account. Mistral Vibe is the case that forced this: `/v1/billing/budget` reports
+    // the *monthly Vibe Code allowance* (its own client reads it that way, and a 403 there only
+    // costs a footer line), while the `-vibe-free` models draw on a separate bucket entirely.
+    // Treating that one spent allowance as "every model is spent" took the only account with quota
+    // out of rotation for every model it served, so the request failed with a 402 about a
+    // subscription the account actually has. A window only earns model-wide authority when it is
+    // unnamed, or when it describes the whole pool rather than one plan line.
+    if windows.len() == 1 && names_a_plan_allowance(&windows[0], &value) {
         return None;
     }
     // The model's own detail row, when the provider names per-model consumption. Matching is
@@ -1155,6 +1195,43 @@ mod tests {
             ),
             None,
             "with two windows the spent one cannot speak for a model the other may serve"
+        );
+    }
+
+    #[test]
+    fn a_named_plan_allowance_does_not_park_models_outside_that_plan() {
+        // The exact live Mistral Vibe shape (2026-11-28): one window the upstream itself names as a
+        // plan line (`display_name`), reporting the monthly Vibe Code allowance fully spent, with no
+        // per-model detail rows at all. The `-vibe-free` models draw on a separate bucket, and the
+        // CLI never gates a request on this number — so parking every model here took the only
+        // account with quota out of rotation and answered 402 "You need a subscription" for a model
+        // the account serves.
+        let app = test_app_with_quota_row(
+            r#"{"windows":[{"family":"1w","display_name":"EDU","used":127.5,"total":127.5,"remaining":0.0,"remaining_percentage":0.0,"reset_at":9999999999999,"unlimited":false,"fraction_reported":true}],"details":[]}"#,
+        );
+        assert_eq!(
+            model_spent_until(
+                app.quota_store(),
+                "p",
+                &app.account,
+                "zai-glm-5-3-flash-vibe-free",
+                app.now()
+            ),
+            None,
+            "a named plan allowance is not evidence about a model outside the plan"
+        );
+    }
+
+    #[test]
+    fn an_anonymous_single_window_still_parks_every_model() {
+        // The shared-pool reading is unchanged: a window the upstream did not name, with no per-model
+        // rows, is the account's whole pool.
+        let app = test_app_with_quota_row(
+            r#"{"windows":[{"family":"1w","used":1000.0,"total":1000.0,"remaining":0.0,"reset_at":9999999999999,"unlimited":false,"fraction_reported":true}]}"#,
+        );
+        assert_eq!(
+            model_spent_until(app.quota_store(), "p", &app.account, "any-model", app.now()),
+            Some(9_999_999_999_999)
         );
     }
 
