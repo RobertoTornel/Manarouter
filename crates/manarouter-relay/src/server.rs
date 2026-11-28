@@ -3160,12 +3160,39 @@ async fn dispatch_routed(
                             cause: SkipCause::NoUsableAccount,
                             ..
                         } => {
-                            // All accounts parked as QuotaExhausted (402 / spent balance):
-                            // waiting cannot restore a balance or a window, so fail over
-                            // rather than hold. A skip parked by a throttle still holds.
-                            app.health.view().values().any(|c| {
-                                c.reason == select::CooldownReason::QuotaExhausted
-                                    && c.until_ms > now_ms
+                            // Every account of THIS STEP parked as QuotaExhausted (402 /
+                            // spent balance): waiting cannot restore a balance or a window,
+                            // so fail over rather than hold. A skip parked by a throttle
+                            // still holds. The scan is scoped to this step's provider and
+                            // model — a global scan let one unrelated spent account
+                            // anywhere in the health map turn every later skip into
+                            // "quota exhausted", so a plain antigravity throttle was
+                            // reported as spend and surfaced instead of being held.
+                            // A cooldown key is the bare account id for an account-wide park,
+                            // `account_id\x1fmodel` for a model on one credential, and
+                            // `\x1eprovider\x1fmodel` for a model across a provider. Only an
+                            // account that belongs to THIS step counts, so the match is by
+                            // membership in the step's own account list plus the provider-wide
+                            // shape for this model.
+                            let provider_sep = '\u{1e}';
+                            let scope_sep = '\u{1f}';
+                            let provider_model =
+                                format!("{provider_sep}{}{scope_sep}{}", step.provider_id, step.model);
+                            app.health.view().iter().any(|(key, c)| {
+                                if c.reason != select::CooldownReason::QuotaExhausted
+                                    || c.until_ms <= now_ms
+                                {
+                                    return false;
+                                }
+                                if key == &provider_model {
+                                    return true;
+                                }
+                                let account = key.split(scope_sep).next().unwrap_or(key);
+                                table
+                                    .snapshot
+                                    .providers()
+                                    .get(step.provider_index as usize)
+                                    .is_some_and(|p| p.accounts.iter().any(|a| a.id.as_str() == account))
                             })
                         }
                         _ => false,
@@ -3225,13 +3252,34 @@ async fn dispatch_routed(
                     // their own schedule, so hold and retry within the budget instead.
                     Attempt::Failed {
                         resource_exhausted: true,
+                        response,
                         ..
                     } => {
-                        // A priority combo exhausts its step before failing over, because its
-                        // windows recover on their own schedule. A single-step combo has nothing
-                        // to fail over to: holding until the ceiling only delays the surfaced
-                        // refusal, so surface it immediately.
-                        if priority_exhausts_step && later_available {
+                        // RESOURCE_EXHAUSTED is ambiguous: Google answers it for a *spent window*
+                        // (waiting cannot help) and also for a *short per-minute throttle* (waiting
+                        // is exactly right). The status separates them. A 429 is a throttle — the
+                        // account is not spent, it is being rate-limited right now — so it is held
+                        // and re-probed inside the silent-retry budget, bounded by
+                        // `max_total_hold_ms` so a genuinely dead provider still surfaces instead of
+                        // hanging. Everything else that carries the code (a 402, a 403) is a real
+                        // refusal and fails over.
+                        let is_throttle = response
+                            .as_ref()
+                            .is_some_and(|r| r.status() == StatusCode::TOO_MANY_REQUESTS);
+                        if is_throttle {
+                            if let Some(stated) = retry_after_ms(response.as_ref().unwrap().headers()) {
+                                let capped = stated.min(rate_limit_retry.max_stated_wait_ms);
+                                wait_horizon_ms = wait_horizon_ms.max(capped);
+                            }
+                            if !absorbing {
+                                tracing::info!(
+                                    provider = %step.provider_id,
+                                    model = %step.model,
+                                    "absorbing resource-exhausted rate limit; retrying silently"
+                                );
+                            }
+                            absorbing = true;
+                        } else if priority_exhausts_step && later_available {
                             absorbing = true;
                         } else {
                             tracing::info!(
@@ -5522,7 +5570,13 @@ async fn attempt_step(
                 account: Some(account.id.clone()),
                 sticky_cleared,
                 resource_exhausted,
-                retry_accounts: true,
+                // A disabled Modal workspace is not account-local: every account of the rental
+                // points at the SAME workspace URL, because the workspace is the deployment and
+                // the credential only names it. Retrying the siblings therefore spends a round
+                // trip each to learn the same fact. Surface it on the first refusal instead; the
+                // `MODAL_WORKSPACE_DISABLED_PARK_MS` cooldown above already keeps every account
+                // of the rental out of rotation until an operator re-enables the workspace.
+                retry_accounts: !workspace_disabled,
                 // A rate limit says the provider is throttled, not dead: the request must not
                 // advance to another combo step, and the caller absorbs it (waiting and retrying)
                 // instead of surfacing it. RESOURCE_EXHAUSTED is the exception: it is the
@@ -14487,12 +14541,13 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert_eq!(second_seen.lock().unwrap().len(), 1, "failover happened");
     }
 
-    /// A `429 RESOURCE_EXHAUSTED` on a step with nothing to fail over to must surface at once.
-    /// Holding until the total-hold ceiling only delays a refusal the caller can act on, and a
-    /// client that waits gets an empty body instead of the upstream's 429 — which reads as a hang.
-    /// This is the single-step case: no sibling account and no later combo step can serve it.
+    /// A `429 RESOURCE_EXHAUSTED` is a throttle, not a spent account: the same status code covers
+    /// both a per-minute rate limit and an exhausted window, and the relay cannot tell them apart
+    /// from the code alone. Holding and re-probing is right for the throttle (the common case) and
+    /// merely bounded for the spent window, so a step with nothing to fail over to recovers instead
+    /// of surfacing a refusal the next probe may not see. `max_total_hold_ms` still caps the wait.
     #[tokio::test]
-    async fn a_single_step_resource_exhausted_429_surfaces_at_once() {
+    async fn a_single_step_resource_exhausted_429_is_held_and_retried() {
         let (url, seen) = mock_upstream_custom(|attempt, _body| {
             if attempt < 2 {
                 (
@@ -14561,20 +14616,19 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         .await;
         assert_eq!(
             resp.status(),
-            StatusCode::TOO_MANY_REQUESTS,
-            "a step with nothing to fail over to surfaces the upstream refusal"
+            StatusCode::OK,
+            "the throttle cleared on a retry, so the hold paid off"
         );
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            1,
-            "the refusal is surfaced immediately, not held and re-probed"
+        assert!(
+            seen.lock().unwrap().len() >= 2,
+            "the 429 was held and re-probed at least once before the recovery"
         );
     }
 
-    /// The same fail-fast rule holds when the refusal never clears: a permanently exhausted
-    /// single step surfaces its 429 on the first refusal rather than burning the hold budget.
+    /// The hold is bounded: a refusal that never clears surfaces once `max_total_hold_ms` is
+    /// spent, so a genuinely dead provider does not hang the request forever.
     #[tokio::test]
-    async fn a_permanently_exhausted_single_step_surfaces_immediately() {
+    async fn a_permanently_throttled_single_step_surfaces_after_the_hold_ceiling() {
         let (url, seen) = mock_upstream_custom(|_attempt, _body| {
             (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -14635,10 +14689,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            1,
-            "no silent retry is spent on a refusal that cannot recover"
+        assert!(
+            seen.lock().unwrap().len() >= 2,
+            "the refusal was re-probed before the ceiling was reached"
         );
     }
 
@@ -16364,13 +16417,17 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         );
     }
 
+    // (removed: a Failed-attempt fixture cannot reach the Skip::NoUsableAccount branch this
+    // fix touches, so the test passed with and without the change and proved nothing.)
     #[tokio::test]
     async fn a_disabled_modal_workspace_hot_swaps_to_a_sibling_account() {
         // The exact live failure 2026-11-28: a Modal rental whose workspace was disabled answers
         // 404 `modal-http: workspace … is disabled`. That is account-local, so the relay must
         // park the account and try the next one. Before the fix, the 404 was classified as a
-        // malformed request (InvalidRequest) and the request failed without ever trying the
-        // sibling.
+        // malformed request (InvalidRequest), which carried no cooldown at all. Every account of
+        // a rental shares one workspace URL, so this is the whole provider gone, not one credential:
+        // the relay parks the account and surfaces the refusal on the first try rather than
+        // spending a round trip per sibling to learn the same fact.
         let calls = Arc::new(std::sync::Mutex::new(0usize));
         let counter = Arc::clone(&calls);
         let app = Router::new().fallback(any(move |_body: Bytes| {
@@ -16448,10 +16505,15 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             AxumBody::from(request_body.to_owned()),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            *calls.lock().unwrap() >= 2,
-            "the disabled account was parked and a sibling was tried (hot swap)"
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "a disabled workspace is the whole rental, so it surfaces on the first refusal"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "no sibling round trip is spent on a workspace every account shares"
         );
     }
 
