@@ -414,7 +414,7 @@ fn client_profile(account: &QuotaAccount) -> String {
 fn user_agent(profile: &str) -> String {
     if profile == "cli" {
         format!(
-            "antigravity/cli/{} (aidev_client; os_type=darwin; arch=arm64; auth_method=consumer)",
+            "antigravity/cli/{} (aidev_client; os_type=darwin; arch=arm64; cl=1030252320; auth_method=consumer)",
             cli_version()
         )
     } else {
