@@ -3228,13 +3228,10 @@ async fn dispatch_routed(
                         ..
                     } => {
                         // A priority combo exhausts its step before failing over, because its
-                        // windows recover on their own schedule. A step with nothing to fail over
-                        // to (single-step combo, or every later step parked) is the same case:
-                        // Google/Vertex windows recover, so hold and retry within the budget
-                        // instead of surfacing a refusal the next retry may not see. The total
-                        // hold ceiling still bounds the wait, so a genuinely spent account
-                        // surfaces its refusal rather than hanging.
-                        if priority_exhausts_step || !later_available {
+                        // windows recover on their own schedule. A single-step combo has nothing
+                        // to fail over to: holding until the ceiling only delays the surfaced
+                        // refusal, so surface it immediately.
+                        if priority_exhausts_step && later_available {
                             absorbing = true;
                         } else {
                             tracing::info!(
@@ -14490,12 +14487,12 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert_eq!(second_seen.lock().unwrap().len(), 1, "failover happened");
     }
 
-    /// Google/Vertex-style `429 RESOURCE_EXHAUSTED` on a step with nothing to fail over to is
-    /// held and retried within the silent-retry budget: the step's windows recover on their own
-    /// schedule, so the request should recover rather than surface a refusal the next retry may
-    /// not see. The total-hold ceiling still bounds the wait.
+    /// A `429 RESOURCE_EXHAUSTED` on a step with nothing to fail over to must surface at once.
+    /// Holding until the total-hold ceiling only delays a refusal the caller can act on, and a
+    /// client that waits gets an empty body instead of the upstream's 429 — which reads as a hang.
+    /// This is the single-step case: no sibling account and no later combo step can serve it.
     #[tokio::test]
-    async fn a_single_step_resource_exhausted_429_is_held_and_retried_within_budget() {
+    async fn a_single_step_resource_exhausted_429_surfaces_at_once() {
         let (url, seen) = mock_upstream_custom(|attempt, _body| {
             if attempt < 2 {
                 (
@@ -14564,19 +14561,20 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         .await;
         assert_eq!(
             resp.status(),
-            StatusCode::OK,
-            "the step recovered on the retry, so the hold paid off"
+            StatusCode::TOO_MANY_REQUESTS,
+            "a step with nothing to fail over to surfaces the upstream refusal"
         );
-        assert!(
-            seen.lock().unwrap().len() >= 2,
-            "the refusal was held and retried at least once before the recovery"
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the refusal is surfaced immediately, not held and re-probed"
         );
     }
 
-    /// But the hold is bounded: a permanently spent step surfaces its refusal once the total hold
-    /// ceiling is reached, instead of retrying forever.
+    /// The same fail-fast rule holds when the refusal never clears: a permanently exhausted
+    /// single step surfaces its 429 on the first refusal rather than burning the hold budget.
     #[tokio::test]
-    async fn a_permanently_exhausted_single_step_surfaces_after_the_hold_ceiling() {
+    async fn a_permanently_exhausted_single_step_surfaces_immediately() {
         let (url, seen) = mock_upstream_custom(|_attempt, _body| {
             (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -14637,9 +14635,10 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(
-            seen.lock().unwrap().len() >= 2,
-            "several silent retries were attempted before the ceiling"
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "no silent retry is spent on a refusal that cannot recover"
         );
     }
 
