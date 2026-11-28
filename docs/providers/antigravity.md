@@ -179,13 +179,32 @@ T1 uses a client Google publishes for this purpose. T2 uses credentials extracte
 application. That difference is a real one and the operator choosing T2 should understand it. See
 [Security](../21-security.md).
 
-## A spent step is held, not surfaced
+## The status decides, not the `RESOURCE_EXHAUSTED` code
 
-A `429 RESOURCE_EXHAUSTED` on a step with nothing to fail over to — a single-step combo, or one whose
-later steps are all parked — is held and retried inside `rate_limit_retry.max_total_hold_ms` rather
-than surfaced at once. Google's windows recover on their own schedule, so the next retry often does
-not see the refusal at all; the ceiling still bounds the wait, so a permanently spent account surfaces
-its refusal instead of hanging. A step that *does* have a later step still fails over immediately.
+`RESOURCE_EXHAUSTED` names a condition, not a duration. Antigravity answers a spent window and an
+ordinary per-minute limit with the same body:
+
+```json
+{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}
+```
+
+Reading the code alone decided the wrong thing for the common case. The relay classified it as spend
+(`QuotaExhausted`), so a step with nothing behind it surfaced the refusal almost immediately — about
+300 ms after the first attempt — while the account was healthy and would have answered the next
+probe.
+
+The status separates them now. A `429` is a throttle: the account is fine and needs to be retried
+shortly, so the refusal is held and re-probed inside the silent-retry budget (`rateLimitRetry`,
+bounded by `max_total_hold_ms`, 120 s by default), and the request recovers instead of surfacing
+something the next probe would not have seen. Anything else carrying the code — a `402 Payment
+Required`, a `403` — is a real refusal and fails over at once, because waiting restores neither a
+balance nor a permission. A step that *does* have a later step still fails over immediately.
+
+The hold is bounded on purpose, and the bound is the other half of the same decision. A hold the
+client cannot see is indistinguishable from a hang: a DSH turn hung for roughly 90–180 s and came
+back with an empty body, because the relay was sitting out its budget and nothing reached the client
+while it waited. So the budget ends, the failure then advances the combo, and a throttle that never
+clears costs one bounded wait rather than an unbounded one.
 
 ## See also
 

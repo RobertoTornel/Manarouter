@@ -39,7 +39,7 @@ What Modal itself returns during a cold start is **not verified here**. Modal's 
 
 Do not tune `cold_start_ttfb_timeout_ms` expecting it to suppress a 503; it cannot, because the connection is already closed by then. Determine which behaviour your own deployment exhibits before relying on either.
 
-## A disabled workspace is an account-local death
+## A disabled workspace is the whole rental, not one credential
 
 A rental whose Modal workspace was disabled answers `404` with a plain-text body:
 
@@ -47,13 +47,25 @@ A rental whose Modal workspace was disabled answers `404` with a plain-text body
 modal-http: workspace ac-aI9e7P1kOffwkHuOxuwg10 is disabled
 ```
 
-That is a statement about the *rental instance*, not about the request, so the relay treats it as
-`QuotaExhausted` and parks the account for ten minutes (`MODAL_WORKSPACE_DISABLED_PARK_MS`),
-then hot-swaps to the next account of the same provider. A 404 would otherwise classify as
+Two facts decide how the relay reads it. The first is that a 404 would otherwise classify as
 `InvalidRequest` — "the request is malformed" — which cools nothing and fails the request without
-ever dialling a sibling. The body is matched on both halves (`workspace` and `is disabled`), so an
-ordinary Modal 404 or a 429 does not trip it. Verified live 2026-11-28: four accounts each answered
-this 404, each was parked, and the step then failed over.
+ever dialling a sibling. The second is that the workspace *is* the deployment: an account in this
+project cannot carry its own `base_url`, so every account of a `modal-vllm` provider points at the
+one URL and only the proxy token differs. A disabled workspace is not one bad credential among
+several; it is the deployment being gone, and a sibling round trip can only relearn it.
+
+So the account is parked for ten minutes (`MODAL_WORKSPACE_DISABLED_PARK_MS`) as `QuotaExhausted`,
+and the refusal is surfaced on the first round trip instead of sweeping the siblings. Verified live
+2026-11-28: four accounts each answered this 404, each was parked, and the step then failed over —
+roughly 21 s of round trips to establish what the first answer had already said.
+
+The park belongs to the account that answered, so a four-account rental takes one request per account
+to park completely; the saving is that each of those requests pays one round trip rather than four.
+The cooldown is a park, not a retirement, because a workspace is re-enabled by a person: after ten
+minutes the account is tried again at the cost of one refused request, so an operator who fixes the
+workspace is back in rotation without a restart, and one who does not has lost nothing but the probe.
+The body is matched on both halves (`workspace` and `is disabled`), so an ordinary Modal 404 or a
+429 does not trip it.
 
 ## Operator validation
 
