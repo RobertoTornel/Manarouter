@@ -1377,6 +1377,33 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .model-editor-chip.active { background: var(--pink-dim); border-color: var(--pink); color: var(--tx1); }
 .model-editor-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 
+/* The per-model "Request overrides" disclosure (panel/model-overrides.js). It is an escape hatch
+ * for a provider-specific knob, so it stays folded away — and every other override editor keeps the
+ * same shape whether it sits in the Providers editor or the Models drawer. */
+.model-overrides { margin-top: 8px; }
+.model-overrides > summary {
+  cursor: pointer;
+  display: inline-block;
+  color: var(--tx2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  list-style: none;
+}
+.model-overrides > summary::-webkit-details-marker { display: none; }
+.model-overrides > summary::before {
+  content: "+";
+  display: inline-block;
+  width: 12px;
+  color: var(--tx3);
+}
+.model-overrides[open] > summary::before { content: "−"; }
+.model-overrides > summary:hover { color: var(--tx1); }
+.model-overrides > .hint { margin: 4px 0 6px; max-width: 76ch; line-height: 1.55; }
+.model-overrides textarea.input { min-height: 72px; width: 100%; }
+
 /* ---------- drawer (combo detail) ---------- */
 
 .drawer {
@@ -1657,3 +1684,49 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .checkbox-row input:disabled + span {
   opacity: 0.6;
 }
+
+/* --- degraded-configuration banner (panel/config-fixes.js) --------------------------------
+   Shown only while the configuration has problems, and it is the recovery surface when the
+   control plane started against an unloadable file: the panel is serving the error instead of a
+   working configuration, so this block has to be readable and its buttons obvious. Amber rather
+   than red — the router is up and the operator can fix this from here. */
+.config-fixes-slot:empty { display: none; }
+
+.config-fixes {
+  border-left: 3px solid var(--amber, #d9a441);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.config-fixes-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.config-fixes-head h2 { margin: 0; font-size: 1rem; }
+
+.config-fixes-path {
+  font-size: 0.78rem;
+  opacity: 0.75;
+  word-break: break-all;
+  margin: 0;
+}
+
+.config-fixes-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+
+.config-fixes-item {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.config-fixes-detail { line-height: 1.45; word-break: break-word; }
+
+.config-fixes-action { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.config-fixes-note { font-size: 0.8rem; opacity: 0.8; }
+.config-fixes-status { font-size: 0.8rem; }
+.config-fixes-status.kv-ok { color: var(--green, #4caf7d); }
+.config-fixes-status.kv-err { color: var(--red, #e05c5c); }
+
+.config-fixes-foot { display: flex; justify-content: flex-end; }
+

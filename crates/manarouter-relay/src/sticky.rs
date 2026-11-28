@@ -226,6 +226,7 @@ mod tests {
             max_output_tokens: None,
             context_length: None,
             accounts: None,
+            request_overrides: None,
         }
     }
 

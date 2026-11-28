@@ -154,7 +154,7 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"MROUTES1";
 /// attach. The format itself is unchanged — the version bump exists to force
 /// a rebuild after an upgrade, otherwise the digest-stable cache would keep
 /// serving a frame the new logic would compile differently.
-pub const SNAPSHOT_VERSION: u32 = 29;
+pub const SNAPSHOT_VERSION: u32 = 30;
 
 /// Current on-disk database schema version.
 ///

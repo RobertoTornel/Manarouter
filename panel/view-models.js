@@ -8,6 +8,7 @@ import { h, chip, emptyState, errorBlock, field, toggle, copyButton, icon } from
 import {
   formatCompact, formatAge, extractList, REASONING_LEVELS, providerLevels, declaredLevels, modelLevels,
 } from './format.js';
+import { buildRequestOverridesEditor } from './model-overrides.js';
 
 const SOURCES = ['synced', 'manual', 'inferred'];
 const INPUT_MODALITIES = ['text', 'image', 'audio', 'video', 'pdf', 'file'];
@@ -700,6 +701,9 @@ export async function renderModels(mount, ctx) {
     return null;
   }
 
+  // Re-paint an open drawer from the reloaded rows. It rebuilds the panel in place rather than
+  // re-opening the row: openDetail() toggles, so calling it here would close the drawer the operator
+  // is reading, and the save that triggered the reload would look like it had failed.
   function refreshDrawer() {
     if (!selectedKey) return;
     const found = findModel(selectedKey);
@@ -707,7 +711,9 @@ export async function renderModels(mount, ctx) {
       closeDetail({ restoreFocus: false });
       return;
     }
-    renderDetail(found.p, found.m);
+    if (!detailRow) return;
+    const cell = detailRow.children[0];
+    if (cell) cell.replaceChildren(buildInlineModelDetail(found.p, found.m));
   }
 
   // ------------------------------------------------------------------ filters and rows
@@ -1145,6 +1151,7 @@ export async function renderModels(mount, ctx) {
       ...defaultChoices.map((level) => h('option', { value: level }, level)));
     defaultSelect.value = defaultLevel;
     const save = h('button', { class: 'btn btn-sm', type: 'button' }, 'Save metadata');
+    const overrides = buildRequestOverridesEditor(m.request_overrides, { modelId: m.id });
 
     const editor = h('div', { class: 'model-metadata model-metadata-open' },
       h('p', { class: 'hint' },
@@ -1176,6 +1183,7 @@ export async function renderModels(mount, ctx) {
         modalityInputs.push(control.input);
         return control.row;
       })),
+      overrides.details,
       save);
     save.addEventListener('click', async () => {
       const nextLevels = levelInputs.filter((input) => input.checked).map((input) => input.value);
@@ -1186,14 +1194,21 @@ export async function renderModels(mount, ctx) {
         ctx.toast.error('Metadata was not saved: choose only listed reasoning levels and input modalities.');
         return;
       }
+      // A bad override is refused here, with the field marked, instead of coming back as a 400 that
+      // names the whole model entry.
+      const parsedOverrides = overrides.read();
+      if (!parsedOverrides.ok) {
+        ctx.toast.error('Metadata was not saved: the request overrides are not a JSON object.');
+        return;
+      }
+      const next = { ...m, reasoning_levels: nextLevels, default_reasoning_level: defaultSelect.value || null, input_modalities: nextModalities };
+      // Blank means "no overrides": drop the field rather than send an empty object, which the
+      // backend refuses because it would add nothing on the wire.
+      if (parsedOverrides.value) next.request_overrides = parsedOverrides.value;
+      else delete next.request_overrides;
       save.disabled = true;
       try {
-        await api.post('/api/providers/' + encodeURIComponent(p.id) + '/models', {
-          ...m,
-          reasoning_levels: nextLevels,
-          default_reasoning_level: defaultSelect.value || null,
-          input_modalities: nextModalities,
-        });
+        await api.post('/api/providers/' + encodeURIComponent(p.id) + '/models', next);
         ctx.toast.success('Metadata saved for ' + m.id + '.');
         await reload();
       } catch (err) {

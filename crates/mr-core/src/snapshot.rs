@@ -254,7 +254,7 @@ static UNKNOWN_MODEL: std::sync::LazyLock<ModelEntry> = std::sync::LazyLock::new
     reasoning_wire: None,
     input_price_per_mtok: None,
     output_price_per_mtok: None,
-    pricing: None,
+    pricing: None, request_overrides: None,
     synced_at: None,
     hidden: false,
 });
@@ -383,6 +383,11 @@ pub struct StepPlan {
     /// time. `Some(vec![])` is a real state: the selectors matched only accounts that are disabled,
     /// and the step is unusable rather than silently widened back to all of them.
     pub accounts: Option<Vec<AccountId>>,
+    /// Hand-authored request fields to merge into the outgoing body for this model, copied from
+    /// [`ModelEntry::request_overrides`] at compile time. Encoded to a JSON string so a `StepPlan`
+    /// stays self-contained and cheap to clone: the relay parses it once per request only when it
+    /// is present.
+    pub request_overrides: Option<String>,
 }
 
 impl StepPlan {
@@ -2045,6 +2050,14 @@ fn plan_step(
         // A direct `provider/model` resolution has no authored step and therefore no selection;
         // `add_authored` fills this in for a combo step.
         accounts: None,
+        // Hand-authored request fields survive into the plan as an encoded string so the relay
+        // merges them without holding a reference to the model entry that produced them. Only an
+        // object is useful: a scalar override has no key to merge under, so anything else is
+        // dropped here and reported by the validator rather than silently ignored on the wire.
+        request_overrides: model
+            .request_overrides
+            .as_ref()
+            .and_then(|map| serde_json::to_string(&map).ok()),
         context_length: model.context_length.or_else(|| {
             crate::catalog::catalog()
                 .model_context_length(provider.id.as_str(), &model.id)
@@ -2734,6 +2747,10 @@ fn encode_step(encoder: &mut Encoder, step: &StepPlan) {
             }
         }
     }
+    // The already-encoded request overrides, as a plain string id: the relay parses it once per
+    // request only when it is present, so the frame carries the operator's JSON verbatim.
+    let overrides = encoder.opt_str_id(step.request_overrides.as_deref());
+    encoder.put_u32(overrides);
 }
 
 /// Encode an optional price table.
@@ -2857,6 +2874,7 @@ fn decode_step(
     } else {
         None
     };
+    let request_overrides = reader.opt_string(strings)?;
     Ok(StepPlan {
         provider_index,
         provider_id: provider.id.clone(),
@@ -2877,6 +2895,7 @@ fn decode_step(
         max_output_tokens,
         context_length,
         accounts,
+        request_overrides,
     })
 }
 
@@ -3978,7 +3997,7 @@ mod tests {
             reasoning_wire: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
-            pricing: None,
+            pricing: None, request_overrides: None,
             synced_at: None,
             hidden: false,
         }

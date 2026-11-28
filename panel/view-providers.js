@@ -21,6 +21,7 @@ import {
 import {
   placeholderNamesIn, NAME_PATTERN as PLACEHOLDER_NAME, VALUE_PATTERN as PLACEHOLDER_VALUE,
 } from './placeholders.js';
+import { buildRequestOverridesEditor } from './model-overrides.js';
 
 // Input modalities an operator can declare per model. Empty means every modality is on by
 // default (the request is tried and the upstream decides); an explicit list is how an operator
@@ -2098,6 +2099,8 @@ export async function renderProviders(mount, ctx) {
       modalityRow.append(btn);
     }
 
+    const overrides = buildRequestOverridesEditor(m.request_overrides, { modelId: m.id });
+
     const save = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save model');
     const cancel = h('button', { class: 'btn', type: 'button' }, 'Cancel');
     const closeEditor = () => {
@@ -2135,6 +2138,10 @@ export async function renderProviders(mount, ctx) {
       if (!inPrice.ok) return;
       const outPrice = readNumber(outputPrice, 'Output price');
       if (!outPrice.ok) return;
+      // Refused before anything is sent: an override that cannot be merged is a request that
+      // looks configured and is not, which is exactly what this field exists to avoid.
+      const parsedOverrides = overrides.read();
+      if (!parsedOverrides.ok) return;
 
       const next = { ...m };
       const label = labelInput.value.trim();
@@ -2147,6 +2154,10 @@ export async function renderProviders(mount, ctx) {
       if (orderedLevels.length) next.reasoning_levels = orderedLevels; else delete next.reasoning_levels;
       const orderedModalities = INPUT_MODALITIES.filter((modality) => chosenModalities.has(modality));
       if (orderedModalities.length) next.input_modalities = orderedModalities; else delete next.input_modalities;
+      // Blank means "no overrides": the field is dropped rather than sent as an empty object,
+      // which the backend refuses precisely because it would add nothing on the wire.
+      if (parsedOverrides.value) next.request_overrides = parsedOverrides.value;
+      else delete next.request_overrides;
 
       const samePrice = (input, old) => {
         const typed = input.value.trim() === '' ? null : Number(input.value);
@@ -2198,6 +2209,7 @@ export async function renderProviders(mount, ctx) {
         h('span', { class: 'model-editor-label' }, 'Input modalities'),
         modalityRow,
         h('p', { class: 'hint' }, 'None selected means automatic. Empty is normal.')),
+      h('div', { class: 'model-editor-group' }, overrides.details),
       h('div', { class: 'model-editor-actions' }, cancel, save)));
     return tr;
   }
