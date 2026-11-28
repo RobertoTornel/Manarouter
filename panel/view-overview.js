@@ -5,6 +5,7 @@ import { api } from './api.js';
 import { h, chip, spinner } from './dom.js';
 import { formatUptime, formatAge, truncateMiddle, relayProbeUrl, extractList, formatCompact } from './format.js';
 import { comboRoutePreview, recentCombos } from './combo-live.js';
+import { buildConfigFixes, loadConfigProblems } from './config-fixes.js';
 
 export async function renderOverview(mount, ctx) {
   const alive = { on: true };
@@ -19,6 +20,21 @@ export async function renderOverview(mount, ctx) {
   const relayCard = h('section', { class: 'card overview-infra-card', 'aria-label': 'Data Plane Relay' });
   const conductorCard = h('section', { class: 'card overview-infra-card', 'aria-label': 'Control Plane Conductor' });
   coreGrid.append(relayCard, conductorCard);
+
+  // The degraded-configuration banner, above the infrastructure cards: when the configuration
+  // will not load, that fact is the most important thing on this page and belongs at its top.
+  const fixesSlot = h('div', { class: 'config-fixes-slot' });
+
+  /** Re-read the problems and repaint the banner. Called on load and after every repair. */
+  async function refreshConfigFixes() {
+    if (!alive.on) return;
+    const state = await loadConfigProblems();
+    const block = buildConfigFixes(state, {
+      reload: () => refreshConfigFixes(),
+      onEditRaw: () => { window.location.hash = '#/settings'; },
+    });
+    fixesSlot.replaceChildren(...(block ? [block] : []));
+  }
 
   // 3. Routing Presets / Combos Grid
   const combosCard = h('section', { class: 'card overview-combos-card', 'aria-label': 'Routing Presets' });
@@ -40,7 +56,7 @@ export async function renderOverview(mount, ctx) {
   const activityTableWrap = h('div', { class: 'table-scroll overview-activity-scroll' });
   activityCard.append(activityHead, activityTableWrap);
 
-  root.append(statGrid, coreGrid, combosCard, activityCard);
+  root.append(fixesSlot, statGrid, coreGrid, combosCard, activityCard);
 
   let cachedProviders = [];
   let cachedCombos = [];
@@ -388,5 +404,6 @@ export async function renderOverview(mount, ctx) {
   // Initial load
   await Promise.all([ctx.loadProviders().catch(() => []), ctx.refreshPorts()]);
   await refreshData();
+  await refreshConfigFixes();
   void probeRelay();
 }

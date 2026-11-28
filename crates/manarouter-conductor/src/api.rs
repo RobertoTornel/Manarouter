@@ -149,6 +149,8 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         // --- configuration ---
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/config/validate", get(config_validate))
+        .route("/api/config/problems", get(config_problems))
+        .route("/api/config/fix", post(apply_config_fix))
         .route("/api/config/raw", get(get_config_raw).put(put_config_raw))
         .route("/api/ports", get(get_ports).put(put_ports))
         .route("/api/restart", post(request_restart))
@@ -210,6 +212,16 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
 /// Refusing an untrusted caller *before* anything else means an external probe learns nothing
 /// about the panel — not whether it exists, not whether a session cookie is valid, nothing — just
 /// a 403 with a constant body.
+/// Paths that stay writable while the panel is degraded.
+///
+/// The degraded lock exists to stop a save that would replace the operator's file with the
+/// defaults. These two are the ways *out* of that state, so locking them would trap the operator:
+/// `POST /api/config/fix` performs a text substitution on the file and re-reads it, and
+/// `POST /api/restart` is how a hand edit is picked up.
+fn exempt_from_degraded_lock(path: &str) -> bool {
+    path == "/api/config/fix" || path == "/api/restart"
+}
+
 async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
     // `ConnectInfo` is only present when the server wraps the service with
     // `into_make_service_with_connect_info` (production). Tests drive the router directly, so
@@ -230,6 +242,38 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
 
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
+
+    // --- the degraded-configuration lock. ---
+    //
+    // A panel that started with an unloadable configuration holds the *defaults* in memory, not
+    // the operator's document: the real file never parsed, so there is nothing to have loaded.
+    // Letting an ordinary save through in that state does not edit the configuration, it replaces
+    // it — a PUT of the panel's idea of the config wrote an empty provider list over a real one
+    // (measured: providers 60 to 0). Every wholesale writer is therefore refused while degraded,
+    // and the two recovery paths are exempt: the fix endpoint, which edits the file as text and
+    // re-reads it, and the restart endpoint, which is how the operator picks up a hand edit.
+    //
+    // Reads stay open, because the whole point of starting degraded is to let the panel show what
+    // is wrong.
+    if state.startup_error().is_some()
+        && matches!(
+            method,
+            Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+        )
+        && path.starts_with("/api")
+        && !is_relay_path(&path)
+        && !exempt_from_degraded_lock(&path)
+    {
+        return ApiError::new(
+            StatusCode::LOCKED,
+            "config_locked",
+            "this panel started with a configuration that would not load, so it is holding the \
+             defaults rather than your file; saving now would overwrite your configuration with \
+             an empty one. Apply a suggested fix, edit the file by hand, or restart the control \
+             plane once the file is valid.",
+        )
+        .into_response();
+    }
 
     if matches!(
         method,
@@ -1326,6 +1370,106 @@ async fn change_password(
 
 async fn get_config(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(Json(redact_config(&state.current_config().await)?))
+}
+
+/// The problems standing between this panel and a working configuration, with suggested fixes.
+///
+/// Two states produce this. When the panel started degraded there is a startup error and no parsed
+/// document at all, so the error text is turned into an actionable list by
+/// [`mr_core::config::Config::problems_from_error`]. When the panel is running normally, the loaded
+/// document is asked for its validation complaints.
+///
+/// This is a *read*: nothing here writes. Applying a fix is a separate call, so the panel can show
+/// the list, let the operator read it, and only then change the file.
+async fn config_problems(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let path = state.config_path.clone();
+    let (problems, degraded) = match state.startup_error() {
+        Some(error) => {
+            // The startup error is a rendered sentence, not an `Error`, so the parse-failure
+            // recogniser is fed the same text the operator sees. A shape it does not know is
+            // reported verbatim rather than dropped.
+            let error = mr_core::Error::Config(error);
+            (mr_core::config::Config::problems_from_error(&error), true)
+        }
+        None => (state.current_config().await.problems(), false),
+    };
+    Ok(Json(json!({
+        "problems": problems,
+        "degraded": degraded,
+        "path": path.display().to_string(),
+    })))
+}
+
+/// Apply one suggested fix to the configuration on disk.
+///
+/// The body names the problem by its `code` and, when it has one, the `find` literal and `value`
+/// it carries; the server re-derives nothing from the panel beyond those two strings, and
+/// [`mr_core::config::Config::apply_fix`] refuses anything ambiguous or that would not parse. A
+/// fix with no value is refused with the sentence telling the operator to edit by hand.
+///
+/// The repaired document is parsed, backed up and written by `apply_fix`; this handler then
+/// commits it through the ordinary config path so the running panel and the relay pick it up the
+/// same way any other save does, and clears the degraded flag once nothing is left to fix.
+async fn apply_config_fix(
+    State(state): State<AppState>,
+    JsonBody(body): JsonBody,
+) -> ApiResult<Json<Value>> {
+    let find = body.get("find").and_then(Value::as_str).map(str::to_owned);
+    let value = body.get("value").cloned();
+    let code = body
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown_variant")
+        .to_owned();
+    let detail = body
+        .get("detail")
+        .and_then(Value::as_str)
+        .unwrap_or("a suggested fix")
+        .to_owned();
+
+    let (Some(find), Some(value)) = (find, value) else {
+        return Err(ApiError::bad(
+            "no_fix",
+            "that problem has no suggested fix; edit the configuration by hand",
+        ));
+    };
+
+    let problem = mr_core::config::ConfigProblem {
+        code,
+        detail,
+        path: None,
+        value: Some(value),
+        fix: None,
+        find: Some(find),
+    };
+
+    // Written to disk first: `apply_fix` is the component that knows how to substitute text and
+    // keep a backup, and a success there is what makes the reload below meaningful.
+    mr_core::config::Config::apply_fix(&state.config_path, &problem)
+        .map_err(|e| ApiError::bad("fix_failed", format!("{e}")))?;
+
+    // Re-read from the file so the fix takes effect through exactly the path an operator edit
+    // would: the same loader, the same validation, the same snapshot compile.
+    let reloaded = mr_core::config::Config::load(&state.config_path)
+        .map_err(|e| ApiError::bad("fix_reload_failed", format!("{e}")))?;
+    state
+        .commit_traced(reloaded)
+        .await
+        .map_err(|e| {
+            ApiError::internal(format!(
+                "the fixed configuration could not be committed: {}",
+                e.message()
+            ))
+        })?;
+
+    let remaining = state.current_config().await.problems();
+    if remaining.is_empty() {
+        state.clear_startup_error();
+    }
+    Ok(Json(json!({
+        "applied": true,
+        "remaining": remaining,
+    })))
 }
 
 async fn get_config_raw(State(state): State<AppState>) -> ApiResult<Response> {
@@ -2820,7 +2964,7 @@ async fn sync_models(
                     reasoning_wire: None,
                     input_price_per_mtok: None,
                     output_price_per_mtok: None,
-                    pricing: None,
+                    pricing: None, request_overrides: None,
                     synced_at: Some(now),
                     hidden: false,
                 });
@@ -3491,6 +3635,23 @@ fn resolve_doc(dir: Option<&FsPath>, name: &str) -> ApiResult<std::path::PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The degraded lock must open for exactly the two ways out, and close for everything else.
+    ///
+    /// The bug this exists for: a degraded panel accepted `PUT /api/config` and wrote its
+    /// in-memory *defaults* over a real 60-provider file (measured: providers 60 to 0). The
+    /// configuration was not edited, it was replaced. These two paths are the recovery surface and
+    /// must stay usable; every other writer is refused while the panel is holding defaults.
+    #[test]
+    fn the_degraded_lock_exempts_only_the_recovery_paths() {
+        assert!(exempt_from_degraded_lock("/api/config/fix"));
+        assert!(exempt_from_degraded_lock("/api/restart"));
+        assert!(!exempt_from_degraded_lock("/api/config"));
+        assert!(!exempt_from_degraded_lock("/api/config/raw"));
+        assert!(!exempt_from_degraded_lock("/api/providers"));
+        assert!(!exempt_from_degraded_lock("/api/keys"));
+    }
+
 
     /// The panel's own payload for a new provider: no accounts yet, to be added in the drawer
     /// right after. `create_provider` must accept it, or the documented flow is impossible.
