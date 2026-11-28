@@ -1057,6 +1057,16 @@ pub const COLD_START_COOLDOWN_MS: u64 = 90_000;
 /// still honoured verbatim; growth begins with the second consecutive refusal.
 pub const REPEATED_SHORT_STATED_WAIT_MS: u64 = 10_000;
 
+/// The longest an unstated 429 may park an account for.
+///
+/// A rate limit without a `Retry-After` is burst pressure that clears in seconds, not an outage
+/// the configured default cooldown models. Parking such an account for the default (60 s live)
+/// turns one throttled call into a minute-long outage for every request that arrives while the
+/// park is live, each of which then sits out its own hold budget to learn the same thing. The
+/// park only has to outlive the sibling sweep, so it is clamped to the hold loop's poll interval:
+/// the account returns exactly when the next probe would have dialled it anyway.
+pub const RATE_LIMIT_PARK_MS: u64 = 2_000;
+
 pub fn cooldown_until(
     reason: CooldownReason,
     previous_failures: u32,
@@ -1103,6 +1113,20 @@ pub fn cooldown_until(
         CooldownReason::ColdStart => 1,
         _ if stated.is_some() => 1,
         _ => 1u64 << previous_failures.min(2),
+    };
+
+    // An unstated 429 is a per-minute throttle, not an outage: Google answers it for burst
+    // pressure that clears in seconds while the hold loop is still sleeping its first poll
+    // interval. Parking such an account for the configured default (60s live) turns one
+    // throttled call into a minute-long outage for every other request, each of which then has
+    // to sit out its own hold budget to learn the same thing. The park's only job is to let the
+    // sibling sweep proceed; it must not outlive the throttle it records. Clamp to the same
+    // poll interval the hold loop uses, so the account re-enters rotation when the next probe
+    // would have dialled it anyway — and keep the repetition growth so a provider that keeps
+    // refusing still escalates.
+    let chosen = match reason {
+        CooldownReason::RateLimited if stated.is_none() => chosen.min(RATE_LIMIT_PARK_MS),
+        _ => chosen,
     };
     now.saturating_add(chosen.saturating_mul(growth))
 }
@@ -1183,6 +1207,7 @@ mod tests {
             context_length: None,
             max_output_tokens: None,
             accounts: None,
+            request_overrides: None,
         }
     }
 

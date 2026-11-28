@@ -2028,6 +2028,45 @@ fn apply_reasoning_level(
         .map_err(|_| "the rewritten request body could not be encoded".to_string())
 }
 
+/// Merge a model's hand-authored request fields into the body about to go upstream.
+///
+/// This is the operator's escape hatch for a provider-specific knob this build does not model:
+/// `background` for the Batch-style OpenAI surface, a service tier, a vendor extension. It runs
+/// after translation and after the reasoning fragment, so it is the last word on the body — but it
+/// follows the same two rules every other rewrite follows, and for the same reasons:
+///
+/// * An existing **scalar** under a key the overrides also name is left alone. The client said
+///   something explicit; silently replacing it would make one request mean two different things
+///   depending on the operator's configuration. Objects merge recursively, so an override that
+///   sets `generationConfig.temperature` keeps every other `generationConfig` field the client
+///   (or the dialect translator) put there.
+/// * Nothing is created that the overrides do not name. A model with no overrides sends nothing
+///   extra, which is the state every model is in until an operator writes one.
+///
+/// `Ok(None)` when there was nothing to merge or nothing changed, so the same-dialect fast path
+/// still forwards the original bytes and never pays for a parse it did not need.
+fn apply_request_overrides(outgoing: &[u8], overrides: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+    let Some(overrides) = overrides else {
+        return Ok(None);
+    };
+    let fragment: serde_json::Value = serde_json::from_str(overrides)
+        .map_err(|_| "the compiled request overrides are not valid JSON".to_string())?;
+    if !fragment.is_object() {
+        return Ok(None);
+    }
+    let mut body: serde_json::Value = serde_json::from_slice(outgoing)
+        .map_err(|_| "the request body is not JSON, so request overrides cannot be applied".to_string())?;
+    let Some(object) = body.as_object_mut() else {
+        return Ok(None);
+    };
+    if !merge_reasoning(object, &fragment) {
+        return Ok(None);
+    }
+    serde_json::to_vec(&body)
+        .map(Some)
+        .map_err(|_| "the rewritten request body could not be encoded".to_string())
+}
+
 /// The output cap a request states, in whichever spelling and nesting its dialect uses.
 ///
 /// Only the two placements a real body uses are read: the top level (`max_tokens` for the Anthropic
@@ -2905,6 +2944,10 @@ async fn dispatch_routed(
     // Why the steps were skipped, so a refusal that tried nothing can name the reason instead of
     // assuming a cooldown. Bounded by the number of distinct causes.
     let mut skip_causes: Vec<SkipCause> = Vec::new();
+    // The specific reason behind a skip, when it has one worth quoting (a modality refusal names
+    // the model and the config key). The first is kept: every step of a combo that cannot carry
+    // the media says the same thing, and the first names the model the client asked for.
+    let mut skip_notes: Vec<(SkipCause, String)> = Vec::new();
 
     // What this request is filed under, when it is combo activity at all: the combo it resolved to
     // and the name the client actually sent. A direct model is `None`, so the recording helpers
@@ -3120,13 +3163,29 @@ async fn dispatch_routed(
                     }
                     break 'patience;
                 }
-                if total_hold_started.elapsed().as_millis() as u64
-                    >= rate_limit_retry.max_total_hold_ms
-                {
+                // The hold ceiling is shorter when a later step can serve the request right now.
+                // Waiting on a throttle is only worth it when there is nowhere better to be: with
+                // a healthy sibling available, a hold that outlasts a few poll intervals has
+                // already spent more of the client's time than failing over would have cost.
+                // Measured on antigravity (2026-11-28): every absorbed 429 that did not clear
+                // within the first polls went on to burn the entire two-minute budget and fail
+                // anyway, so the long tail of that ceiling was never once a recovery.
+                //
+                // A step with nothing behind it keeps the full budget: failing it would fail the
+                // request, so waiting is the only answer it has.
+                let hold_ceiling_ms = if later_available {
+                    rate_limit_retry
+                        .max_total_hold_ms
+                        .min(HOLD_CEILING_WITH_SIBLING_MS)
+                } else {
+                    rate_limit_retry.max_total_hold_ms
+                };
+                if total_hold_started.elapsed().as_millis() as u64 >= hold_ceiling_ms {
                     tracing::warn!(
                         provider = %step.provider_id,
                         model = %step.model,
-                        hold_ms = rate_limit_retry.max_total_hold_ms,
+                        hold_ms = hold_ceiling_ms,
+                        sibling_available = later_available,
                         "rate limit hold ceiling reached; stopping silent retry"
                     );
                     break 'patience;
@@ -3431,11 +3490,15 @@ async fn dispatch_routed(
                 sticky_cleared,
                 fallback_target: target,
                 cause,
+                note,
             } => {
                 if sticky_cleared {
                     sticky_index = None;
                 }
                 skip_causes.push(cause);
+                if let Some(note) = note {
+                    skip_notes.push((cause, note));
+                }
                 if target.is_some() {
                     fallback_target = target;
                 }
@@ -3656,6 +3719,23 @@ async fn dispatch_routed(
     match last_failure {
         Some(r) => r,
         None => {
+            // Every step was skipped for the same non-recoverable reason: no step can carry the
+            // media this request contains and no `routing.defaults` entry rescues it. That is a
+            // request problem, not a wait, so it answers 400 with the exact text naming the
+            // offending model and the setting that fixes it — the same message a single-step
+            // request has always received, now produced only after the whole combo declined.
+            if let Some((cause, note)) = skip_notes
+                .iter()
+                .find(|(cause, _)| *cause == SkipCause::UnsupportedModality)
+            {
+                let _ = cause;
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    client_dialect,
+                    "invalid_request_error",
+                    note,
+                );
+            }
             // The wait is named in the message, not only in `Retry-After`. A header is invisible to
             // whoever reads the error body, and "cooling down" without a duration reads as broken:
             // the operator cannot tell a four-second backoff from a four-day one.
@@ -3855,6 +3935,14 @@ enum Attempt {
         fallback_target: Option<String>,
         /// Why the step was skipped, so the terminal refusal can say it.
         cause: SkipCause,
+        /// A specific, already-formatted reason when the cause has one worth quoting.
+        ///
+        /// A modality refusal is the case that needs it: "the request contains an image but
+        /// model `x` does not accept images" names both the offending model and the config key
+        /// that fixes it, and a combo in which *every* step refused the media must report that
+        /// rather than a generic cooldown. `None` for the causes whose `clause()` already says
+        /// everything useful.
+        note: Option<String>,
     },
     /// The step answered with a success; the response is ready for the client.
     Answer(Response),
@@ -4342,6 +4430,7 @@ async fn attempt_step(
             sticky_cleared,
             fallback_target: fallback_target.take(),
             cause: SkipCause::ProviderMissing,
+            note: None,
         };
     };
     // The gate before the loop dropped every incapable step it could see, but a hedged participant
@@ -4353,6 +4442,7 @@ async fn attempt_step(
             sticky_cleared,
             fallback_target: fallback_target.take(),
             cause: SkipCause::UnsupportedCapability,
+            note: None,
         };
     }
 
@@ -4473,6 +4563,7 @@ async fn attempt_step(
             sticky_cleared,
             fallback_target: fallback_target.take(),
             cause: SkipCause::NoUsableAccount,
+            note: None,
         };
     }
 
@@ -4699,6 +4790,22 @@ async fn attempt_step(
                 };
             }
         }
+        // The operator's own fields, merged last so they are the final word on the body. A
+        // model with none is the common case and returns immediately without a parse.
+        match apply_request_overrides(&outgoing, step.request_overrides.as_deref()) {
+            Ok(Some(body)) => outgoing = body.into(),
+            Ok(None) => {}
+            Err(message) => {
+                return Attempt::Fatal {
+                    response: error_response(
+                        StatusCode::BAD_REQUEST,
+                        client_dialect,
+                        "invalid_request_error",
+                        &message,
+                    ),
+                };
+            }
+        }
         // Claude Code's adaptive-only models (the v5.5 family) refuse the manual budget the
         // compiled fragment carries and steer through `output_config.effort` instead. The pass
         // runs on the final body — after translation and fragment merge — so it also covers the
@@ -4793,17 +4900,47 @@ async fn attempt_step(
                     sticky_cleared,
                     fallback_target: fallback_target.take(),
                     cause: SkipCause::UnsupportedModality,
+                    note: None,
                 };
             }
             Ok(None) => {}
             Err(error) => {
-                return Attempt::Fatal {
-                    response: error_response(
-                        StatusCode::BAD_REQUEST,
-                        client_dialect,
-                        "invalid_request_error",
-                        &error.with_model(&step.model).to_string(),
-                    ),
+                // The chosen step cannot carry this request's media and no configured default
+                // rescues it *on this step*. That is a statement about the step, not about the
+                // request: a later combo step may be a vision model that carries it happily. So
+                // the step is skipped exactly like `Ok(Some(_))` above, and the request only
+                // fails once no step is left — a combo exists precisely to survive one step
+                // being wrong for a request.
+                //
+                // `UnsupportedType` is the exception and stays fatal. An unknown content-part
+                // type is a statement about the *body*: no sibling step can classify a spelling
+                // this build does not know, so re-sending it would only reproduce the refusal
+                // while spending a provider round trip that cannot change the answer.
+                if matches!(
+                    &error,
+                    crate::upstream::ModalityError::UnsupportedType { .. }
+                ) {
+                    return Attempt::Fatal {
+                        response: error_response(
+                            StatusCode::BAD_REQUEST,
+                            client_dialect,
+                            "invalid_request_error",
+                            &error.with_model(&step.model).to_string(),
+                        ),
+                    };
+                }
+                let detail = error.with_model(&step.model).to_string();
+                tracing::info!(
+                    provider = %step.provider_id,
+                    model = %step.model,
+                    modality_error = %detail,
+                    "this step cannot carry the request's modality; trying the next step"
+                );
+                return Attempt::Skip {
+                    sticky_cleared,
+                    fallback_target: fallback_target.take(),
+                    cause: SkipCause::UnsupportedModality,
+                    note: Some(detail),
                 };
             }
         }
@@ -4837,6 +4974,7 @@ async fn attempt_step(
             sticky_cleared,
             fallback_target: fallback_target.take(),
             cause: SkipCause::UnbuildableUrl,
+            note: None,
         };
     };
 
@@ -5942,6 +6080,7 @@ async fn run_hedge(
                 fallback_target: target,
                 sticky_cleared: cleared,
                 cause: _,
+                note: _,
             } => {
                 if target.is_some() {
                     fallback_target = target.clone();
@@ -6165,6 +6304,19 @@ const UNSTATED_RATE_LIMIT_COOLDOWN_MS: u64 = 2_000;
 /// and the request can answer at once instead of paying a dead round trip. An *unknown* recovery
 /// is still dialled — it may be imminent, and a cooldown is only a guess.
 const LAST_RESORT_MAX_WAIT_MS: u64 = 5 * 60_000;
+
+/// How long a throttled step is held when a later combo step can serve the request now.
+///
+/// A hold is only worth its cost when there is nowhere better to be. With a healthy sibling
+/// available, the request could be answered in one round trip instead of waiting on a provider
+/// that is refusing; the hold therefore gets long enough to ride out a per-minute throttle that
+/// is already near its end, and no longer. Measured on antigravity (2026-11-28): of the absorbed
+/// 429s that did not clear within the first few polls, none recovered later — every one went on to
+/// spend the full two-minute ceiling and fail, so that tail bought nothing but latency.
+///
+/// A step with no later step keeps the full `max_total_hold_ms`: failing it would fail the
+/// request, so waiting is the only answer it has.
+const HOLD_CEILING_WITH_SIBLING_MS: u64 = 15_000;
 
 /// The step to try when every step of a combo is cooling down.
 ///
@@ -8999,6 +9151,69 @@ mod tests {
     }
 
     #[test]
+    // -----------------------------------------------------------------------------------------
+    // Per-model request overrides
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_request_override_is_merged_into_the_body_about_to_go_upstream() {
+        // The whole point of the field: an operator names a provider-specific knob this build
+        // does not model (`background` on the Batch-style surface) and it reaches the wire.
+        let mut step = step(Dialect::OpenAi, "http://upstream");
+        step.request_overrides = Some(r#"{"background":true,"service_tier":"flex"}"#.to_string());
+
+        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        let rewritten = apply_request_overrides(body, step.request_overrides.as_deref())
+            .unwrap()
+            .expect("an override that adds a field changes the body");
+        let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(value["background"], true);
+        assert_eq!(value["service_tier"], "flex");
+        // Nothing else is disturbed: the rewrite is a merge, not a re-encode.
+        assert_eq!(value["model"], "m");
+        assert_eq!(value["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn a_client_scalar_is_never_overwritten_by_an_override() {
+        // The client is being more specific than an operator-wide default. Replacing its value
+        // would make the same request mean two different things depending on configuration, so
+        // an existing scalar wins — the same rule the reasoning merge follows.
+        let body = br#"{"model":"m","background":false}"#;
+        assert!(
+            apply_request_overrides(body, Some(r#"{"background":true}"#))
+                .unwrap()
+                .is_none(),
+            "the client already stated this key, so nothing may change"
+        );
+    }
+
+    #[test]
+    fn an_override_merges_recursively_and_keeps_sibling_fields() {
+        // A provider-specific object under `generationConfig` has to keep every field the
+        // fragment does not mention, or an override would silently drop the rest of the config.
+        let body = br#"{"model":"m","generationConfig":{"temperature":0.2}}"#;
+        let rewritten = apply_request_overrides(
+            body,
+            Some(r#"{"generationConfig":{"topP":0.9}}"#),
+        )
+        .unwrap()
+        .expect("a new nested key changes the body");
+        let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(value["generationConfig"]["topP"], 0.9);
+        assert_eq!(value["generationConfig"]["temperature"], 0.2);
+    }
+
+    #[test]
+    fn a_model_with_no_overrides_forwards_its_bytes_untouched() {
+        // The common case must stay free: no overrides means no parse and no re-encode, which is
+        // what keeps the same-dialect fast path byte-for-byte.
+        let body = br#"{"model":"m","messages":[]}"#;
+        assert!(apply_request_overrides(body, None).unwrap().is_none());
+        // An empty object merges nothing either, and saying so is cheaper than a rewrite.
+        assert!(apply_request_overrides(body, Some("{}")).unwrap().is_none());
+    }
+
     fn the_relay_fits_a_thinking_budget_under_the_requests_own_max_tokens() {
         // The Antigravity failure this pins: the compiled budget was under the model's ceiling but
         // far over the request's `max_tokens`, and Anthropic answered 400 `max_tokens` must be
@@ -9113,6 +9328,7 @@ mod tests {
             max_output_tokens: None,
             context_length: None,
             accounts: None,
+            request_overrides: None,
         }
     }
 
@@ -9186,7 +9402,7 @@ mod tests {
             reasoning_wire: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
-            pricing: None,
+            pricing: None, request_overrides: None,
             synced_at: None,
             hidden: false,
         }];
@@ -9224,7 +9440,7 @@ mod tests {
             reasoning_wire: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
-            pricing: None,
+            pricing: None, request_overrides: None,
             synced_at: None,
             hidden: false,
         }

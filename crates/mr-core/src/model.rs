@@ -95,6 +95,16 @@ pub struct ModelEntry {
     /// rates a cost estimate needs and the provenance that decides which source wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<PricingPlan>,
+    /// Hand-authored fields to merge into the outgoing request body for this model.
+    ///
+    /// The escape hatch for a provider-specific knob the relay does not model: `background`, a
+    /// service tier, a vendor extension the client cannot name. Merged after translation and
+    /// after the reasoning fragment, with the same two rules every body rewrite follows — an
+    /// existing scalar is the client's own statement and is left alone, and nothing is ever
+    /// created that this fragment does not name. A JSON object is the only useful shape; anything
+    /// else is rejected at compile time rather than silently ignored on the request path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_overrides: Option<serde_json::Map<String, serde_json::Value>>,
     /// When this entry was last reconciled with the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_at: Option<Millis>,
@@ -1188,6 +1198,36 @@ impl Provider {
             if m.id.is_empty() {
                 problems.push("a model entry has an empty id".into());
             }
+            // An override that cannot be merged is worse than none: the operator wrote it
+            // expecting it on the wire, and a silently-skipped field is a request that looks
+            // configured and is not. The merge only accepts an object, so anything else is
+            // reported here rather than dropped at request time.
+            if let Some(overrides) = &m.request_overrides {
+                if overrides.is_empty() {
+                    problems.push(format!(
+                        "model {:?} has an empty request_overrides object, which adds nothing \
+                         on the wire; remove it or add the fields to merge",
+                        m.id
+                    ));
+                }
+                for (key, value) in overrides {
+                    if key.trim().is_empty() {
+                        problems.push(format!(
+                            "model {:?} has a request_overrides key that is empty or whitespace",
+                            m.id
+                        ));
+                    }
+                    // A null has no meaning to the merge: it is neither a scalar to leave alone
+                    // nor an object to descend into, so it would be dropped silently.
+                    if value.is_null() {
+                        problems.push(format!(
+                            "model {:?} sets request_overrides.{key} to null, which merges \
+                             nothing; remove the key instead",
+                            m.id
+                        ));
+                    }
+                }
+            }
         }
         problems.extend(self.reasoning_level_problems());
         // A capability the dialect cannot serve only surfaces as a failed request otherwise:
@@ -2068,6 +2108,7 @@ mod tests {
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             pricing: None,
+            request_overrides: None,
             synced_at: None,
             hidden: false,
         }

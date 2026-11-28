@@ -341,14 +341,22 @@ impl AppState {
     /// configuration read sees the file as-is so the operator can fix it in place and
     /// restart. The in-memory config is the defaults, which is what makes the panel
     /// shell render at all.
-    pub fn degraded(message: impl Into<String>, files: StateFiles) -> Self {
+    ///
+    /// `config` is the defaults plus any one-run port override. Passing it in rather than building
+    /// the defaults here is what lets `--control-port` reach the degraded listener: the whole point
+    /// of the degraded path is that a second instance can be started to inspect a broken file, and
+    /// it cannot do that if it binds the same port as the healthy one.
+    pub fn degraded(
+        message: impl Into<String>,
+        files: StateFiles,
+        config: Config,
+    ) -> Self {
         let StateFiles {
             config_path,
             snapshot_path,
             database_path,
             dirs,
         } = files;
-        let config = Config::default();
         let dir = config_path
             .parent()
             .map(|p| p.to_path_buf())
@@ -399,6 +407,16 @@ impl AppState {
     /// Clear the startup error after a configuration becomes valid.
     pub fn clear_startup_error(&self) {
         *self.startup_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Put this state into the degraded posture, for a test that needs to exercise recovery.
+    ///
+    /// Production reaches this state through [`Self::degraded`], which also swaps the vault and
+    /// the store; a test that only cares about the flag and the reload path sets it here rather
+    /// than rebuilding the whole panel.
+    #[cfg(test)]
+    pub fn set_startup_error(&self, message: String) {
+        *self.startup_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
     }
 
     /// A fully-wired state for a test that needs a real `AppState` but cares about one module.
@@ -511,9 +529,13 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = seen;
 
+        // A degraded panel holds the *defaults*, so a repaired file that happens to equal the
+        // defaults would otherwise be dismissed as a no-op and leave the panel locked and still
+        // reporting an error about a file that is now perfectly valid.
+        let was_degraded = self.startup_error().is_some();
         {
             let current = self.config.read().await;
-            if *current == on_disk {
+            if *current == on_disk && !was_degraded {
                 return false;
             }
         }
@@ -535,6 +557,16 @@ impl AppState {
         // disagree about which configuration is live.
         self.snapshot.install(snapshot);
         *self.config.write().await = on_disk;
+        // A valid file adopted from disk is the end of the degraded state, whatever put us there.
+        // This is the promise `startup_error` documents, and it was not being kept: a panel that
+        // started against a broken file went on reporting that error after the operator fixed the
+        // file by hand, so the banner described a document that no longer existed and every write
+        // stayed locked. Clearing here covers both the hand edit (this path) and the one-click fix
+        // (which commits, and clears in `commit` as well).
+        if was_degraded {
+            self.clear_startup_error();
+            tracing::info!("the configuration on disk is valid again; clearing the degraded state");
+        }
         tracing::info!("configuration reloaded from disk");
         true
     }
@@ -959,6 +991,58 @@ mod tests {
         let mut provider = Provider::new(id, Dialect::OpenAi, "https://api.example.test/v1");
         provider.label = Some(label.to_owned());
         provider
+    }
+
+    #[tokio::test]
+    async fn a_hand_fixed_file_clears_the_degraded_state_without_a_restart() {
+        // The bug this exists for: a panel started against an unloadable file kept reporting that
+        // error after the operator repaired the file by hand. The banner described a document that
+        // no longer existed, and (with the degraded lock) every write stayed refused. Measured
+        // before the fix: still `degraded` 20 seconds after the file became valid.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (state, path) = state_in(dir.path());
+        state.set_startup_error("the configuration would not parse".to_owned());
+        assert!(state.startup_error().is_some());
+
+        with_provider("fixed by hand").save(&path).expect("a valid write");
+
+        assert!(state.reload_from_disk().await, "the valid file is adopted");
+        assert_eq!(
+            state.startup_error(),
+            None,
+            "a valid configuration on disk is the end of the degraded state"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_degraded_panel_adopts_a_file_equal_to_the_defaults() {
+        // A degraded panel holds the *defaults*, so a repaired file that happens to equal them
+        // compares equal to the running copy. Treating that as a no-op would leave the panel
+        // locked and still reporting an error about a file that is now perfectly valid.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (state, path) = state_in(dir.path());
+        state.set_startup_error("the configuration would not parse".to_owned());
+        Config::default().save(&path).expect("write defaults over the broken file");
+
+        assert!(
+            state.reload_from_disk().await,
+            "a repaired file is adopted even when it equals the defaults"
+        );
+        assert_eq!(state.startup_error(), None);
+    }
+
+    #[tokio::test]
+    async fn a_still_broken_file_leaves_the_degraded_state_in_place() {
+        // The other half: clearing must not happen just because a reload was attempted. A file that
+        // still does not parse must leave the panel degraded, or the banner would vanish while the
+        // problem remained and the lock would open over an empty in-memory config.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (state, path) = state_in(dir.path());
+        state.set_startup_error("the configuration would not parse".to_owned());
+        std::fs::write(&path, "{ this is not json").expect("write a broken file");
+
+        assert!(!state.reload_from_disk().await);
+        assert!(state.startup_error().is_some(), "still degraded");
     }
 
     #[tokio::test]

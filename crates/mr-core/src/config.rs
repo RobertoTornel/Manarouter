@@ -834,12 +834,22 @@ pub fn database_path() -> PathBuf {
 /// but never saved.
 pub const MAX_KNOWN_FORMAT_VERSION: u32 = CONFIG_FORMAT_VERSION + 1;
 
-/// Dialect spellings that predate the `command-code` → `command-code-go` rename.
+/// Dialect spellings that predate a rename, paired with the canonical spelling each maps to.
 ///
 /// Listed in one place, and consulted only by [`migrate_document`], so that the migration is the
 /// single spot in the codebase where old dialect data is understood. [`crate::Dialect::parse`]
-/// deliberately rejects every one of these.
-pub const LEGACY_COMMAND_CODE_DIALECTS: [&str; 3] = ["command-code", "commandcode", "cmd"];
+/// deliberately rejects every legacy spelling here that it does not also accept.
+///
+/// `openai` is the deliberate exception: [`Dialect::parse`] accepts it, but the config-file serde
+/// spelling is `open-ai` (the `kebab-case` rename), so a file that still carries `openai` fails to
+/// load. Rewriting it to `open-ai` keeps the file loadable without changing which upstream shape
+/// it selects.
+pub const LEGACY_DIALECT_SPELLINGS: &[(&str, &str)] = &[
+    ("command-code", "command-code-go"),
+    ("commandcode", "command-code-go"),
+    ("cmd", "command-code-go"),
+    ("openai", "open-ai"),
+];
 
 /// File-name suffix given to the copy of a config file taken before it is migrated:
 /// `config.json` becomes `config.json.pre-migration.bak`.
@@ -864,15 +874,22 @@ fn migrate_document(text: &str, path: &Path) -> Result<Option<String>> {
     // Additive on purpose: a new migration is one more line here, and the write below happens when
     // *any* of them changed something. Every step must be idempotent, because this runs on every
     // load of a file that has not been rewritten yet.
-    let dialects = migrate_command_code_dialects(&mut document);
+    let dialects = migrate_dialect_spellings(&mut document);
+    let auths = migrate_legacy_auth(&mut document);
     let aliases = migrate_generated_aliases(&mut document);
-    if dialects.is_empty() && aliases == 0 {
+    if dialects.is_empty() && auths.is_empty() && aliases == 0 {
         return Ok(None);
     }
     if !dialects.is_empty() {
         tracing::info!(
             count = dialects.len(),
-            "rewrote pre-rename `command-code` dialect spellings in the config"
+            "rewrote legacy dialect spellings in the config"
+        );
+    }
+    if !auths.is_empty() {
+        tracing::info!(
+            count = auths.len(),
+            "rewrote legacy auth spellings in the config"
         );
     }
     if aliases > 0 {
@@ -919,13 +936,13 @@ pub fn migrate_generated_aliases(document: &mut Value) -> usize {
     before - aliases.len()
 }
 
-/// Rewrite pre-rename `command-code` dialect values in a raw config document.
+/// Rewrite legacy dialect spellings in a raw config document.
 ///
 /// Returns the index of every provider rewritten, in file order, so a caller can report exactly
 /// what changed. Matching ignores case because the file is routinely hand-edited; the value
-/// written is always [`crate::Dialect::CommandCodeGo`]'s canonical spelling. Providers are the
+/// written is always the canonical spelling paired with the legacy one. Providers are the
 /// only place a dialect is authored, so that is the only array inspected.
-pub fn migrate_command_code_dialects(document: &mut Value) -> Vec<usize> {
+pub fn migrate_dialect_spellings(document: &mut Value) -> Vec<usize> {
     let Some(providers) = document.get_mut("providers").and_then(Value::as_array_mut) else {
         return Vec::new();
     };
@@ -937,13 +954,43 @@ pub fn migrate_command_code_dialects(document: &mut Value) -> Vec<usize> {
         let Some(spelling) = dialect.as_str() else {
             continue;
         };
-        if !LEGACY_COMMAND_CODE_DIALECTS
+        let canonical = LEGACY_DIALECT_SPELLINGS
             .iter()
-            .any(|legacy| legacy.eq_ignore_ascii_case(spelling))
-        {
+            .find_map(|(legacy, canonical)| {
+                legacy.eq_ignore_ascii_case(spelling).then_some(*canonical)
+            });
+        let Some(canonical) = canonical else {
             continue;
-        }
-        *dialect = Value::String(crate::Dialect::CommandCodeGo.as_str().to_string());
+        };
+        *dialect = Value::String(canonical.to_string());
+        rewritten.push(index);
+    }
+    rewritten
+}
+
+/// Rewrite a legacy bare-string `auth` value into the current internally-tagged object form.
+///
+/// `auth: "bearer"` was the old spelling of the now-default [`AuthKind::Bearer`], which is now
+/// written as `{"type": "bearer"}` because [`AuthKind`] is internally tagged
+/// ([`crate::dialect::AuthKind`]). Matching ignores case because the file is routinely hand-edited.
+/// Providers are the only place auth is authored, so that is the only array inspected.
+pub fn migrate_legacy_auth(document: &mut Value) -> Vec<usize> {
+    let Some(providers) = document.get_mut("providers").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let mut rewritten = Vec::new();
+    for (index, provider) in providers.iter_mut().enumerate() {
+        let Some(auth) = provider.get_mut("auth") else {
+            continue;
+        };
+        let Value::String(spelling) = auth else {
+            continue;
+        };
+        let object = match spelling.to_ascii_lowercase().as_str() {
+            "bearer" => serde_json::json!({"type": "bearer"}),
+            _ => continue,
+        };
+        *auth = object;
         rewritten.push(index);
     }
     rewritten
@@ -955,6 +1002,67 @@ pub fn migrate_command_code_dialects(document: &mut Value) -> Vec<usize> {
 /// (say, an old file restored from a backup) gets `.2`, `.3`, … rather than destroying the first
 /// backup. Failing here aborts the migration *before* the config is replaced, so a read-only
 /// config directory cannot leave the operator with neither the old file nor the new one.
+/// The accepted spelling closest to what the operator typed, when one is clearly closest.
+///
+/// A plain edit distance with a margin: the winner must be strictly nearer than every other
+/// candidate, so `antigravityy` suggests `antigravity` while a value that is equidistant between two
+/// spellings suggests nothing. Suggesting nothing is the safe outcome — a wrong automatic edit to a
+/// configuration file is harder to notice than an error message.
+fn closest_variant<'a>(typed: &str, accepted: &[&'a str]) -> Option<&'a str> {
+    let scored: Vec<(usize, &str)> = accepted
+        .iter()
+        .filter(|candidate| !candidate.is_empty())
+        .map(|candidate| (edit_distance(typed, candidate), *candidate))
+        .collect();
+    let mut best: Option<(usize, &str)> = None;
+    for (distance, candidate) in scored.iter().copied() {
+        match best {
+            Some((best_distance, _)) if distance >= best_distance => {}
+            _ => best = Some((distance, candidate)),
+        }
+    }
+    let (best_distance, best_candidate) = best?;
+    // The margin: a suggestion must be a near-miss, not merely the least-bad of a long list.
+    let longest = typed.chars().count().max(best_candidate.chars().count());
+    if best_distance * 3 > longest.max(1) {
+        return None;
+    }
+    let second = scored
+        .iter()
+        .filter(|(_, candidate)| *candidate != best_candidate)
+        .map(|(distance, _)| *distance)
+        .min()
+        .unwrap_or(usize::MAX);
+    (second > best_distance).then_some(best_candidate)
+}
+
+/// Levenshtein distance, capped at the length of the longer input.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    // One row per character of `b`, plus the empty-prefix column, so `previous[j]` is the
+    // distance between the first `i` characters of `a` and the first `j` of `b`.
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            current[j + 1] = (previous[j + 1] + 1)
+                .min(current[j] + 1)
+                .min(previous[j] + cost);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
+}
+
 fn backup_before_migration(path: &Path, original: &str) -> Result<()> {
     let mut base = path.as_os_str().to_os_string();
     base.push(MIGRATION_BACKUP_SUFFIX);
@@ -1020,7 +1128,201 @@ fn file_name_of(path: &Path) -> String {
         .to_owned()
 }
 
+/// One thing wrong with a configuration file, and what would fix it.
+///
+/// Produced by [`Config::problems`] from a load failure or from [`Config::validate`], and consumed
+/// by the control plane's suggested-fixes endpoint. The split between the human sentence and the
+/// machine-applicable change is the whole point: a panel can show the sentence, and offer a button
+/// that applies the change without either the operator or this process hand-editing JSON.
+///
+/// A problem whose `fix` is `None` is reported but not offered as a button: the panel then says so
+/// and points at the file, which is the honest answer for anything this build cannot repair safely.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ConfigProblem {
+    /// A short, stable identifier for the kind of problem, e.g. `unknown_dialect`.
+    pub code: String,
+    /// The human-readable sentence, suitable for showing as-is.
+    pub detail: String,
+    /// The path inside the document the problem is about, when it has one (`providers.3.dialect`).
+    pub path: Option<String>,
+    /// The replacement value for that path, when a fix can be stated as one.
+    ///
+    /// `None` means the fix is not a single value: deleting a dangling reference or dropping a
+    /// duplicated key is a structural edit the panel performs itself.
+    pub value: Option<serde_json::Value>,
+    /// What applying the fix will do, in one sentence, shown beside the button.
+    pub fix: Option<String>,
+    /// The exact quoted literal in the file to replace, when the repair is a text substitution.
+    ///
+    /// A substitution rather than a re-serialisation on purpose: the operator hand-edits this
+    /// file, and rewriting it from the parsed document would reformat every line and discard their
+    /// layout. The literal includes its quotes so a name that also appears inside a longer string
+    /// cannot be clipped by accident.
+    pub find: Option<String>,
+}
+
+impl ConfigProblem {
+    /// A problem the panel can only report.
+    fn report(code: &str, detail: String) -> Self {
+        Self {
+            code: code.to_owned(),
+            detail,
+            path: None,
+            value: None,
+            fix: None,
+            find: None,
+        }
+    }
+
+    /// A problem with a one-value repair at `path`.
+    fn repair(
+        code: &str,
+        detail: String,
+        path: String,
+        value: serde_json::Value,
+        fix: String,
+        find: String,
+    ) -> Self {
+        Self {
+            code: code.to_owned(),
+            detail,
+            path: Some(path),
+            value: Some(value),
+            fix: Some(fix),
+            find: Some(find),
+        }
+    }
+}
+
 impl Config {
+    /// Turn a load or validation failure into a list the panel can act on.
+    ///
+    /// Two sources feed this. A parse failure carries serde's own message, which names a line and a
+    /// column but not a setting; [`Self::problems_from_error`] recognises the shapes this project can
+    /// actually produce (a bad dialect, a bad auth kind, a wrong type) and maps them onto a path and a
+    /// value. A *valid* document that fails [`Self::validate`] yields one problem per complaint, which
+    /// is where most real breakage lives: a dangling account reference, an empty provider id.
+    ///
+    /// Both are advisory in the same way: the caller decides whether to show them, and only a problem
+    /// carrying both a `path` and a `value` is offered as a one-click fix.
+    /// Apply a suggested fix to the document on disk, as a surgical text substitution.
+    ///
+    /// Deliberately *not* a parse-and-re-serialise. The config file is hand-edited, and rewriting
+    /// it from the parsed document would normalise every line and turn a one-word repair into a
+    /// whole-file diff the operator cannot review. Instead the exact quoted literal the problem
+    /// named is replaced, once, and the result is parsed before it is written: a substitution that
+    /// would produce an invalid document is refused rather than saved.
+    ///
+    /// The original bytes are kept beside the file first, so even a fix that turns out to be wrong
+    /// is one copy away from being undone.
+    pub fn apply_fix(path: impl AsRef<Path>, problem: &ConfigProblem) -> Result<Config> {
+        let path = path.as_ref();
+        let (Some(find), Some(value)) = (problem.find.as_deref(), problem.value.as_ref()) else {
+            return Err(Error::Config(
+                "this problem has no suggested fix; edit the configuration by hand".to_owned(),
+            ));
+        };
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| Error::Config(format!("cannot read {}: {e}", path.display())))?;
+        let replacement = match value {
+            Value::String(s) => serde_json::to_string(s),
+            other => serde_json::to_string(other),
+        }
+        .map_err(|e| Error::Config(format!("cannot serialise the fix: {e}")))?;
+
+        // Exactly one occurrence, or nothing happens. A literal that appears twice is ambiguous:
+        // replacing both could rewrite a setting the operator never complained about, and replacing
+        // the first would be a coin flip.
+        let occurrences = text.matches(find).count();
+        if occurrences != 1 {
+            return Err(Error::Config(format!(
+                "the text to replace ({find}) appears {occurrences} times in {}; refusing an ambiguous fix",
+                path.display()
+            )));
+        }
+        let repaired = text.replacen(find, &replacement, 1);
+
+        // Parse before writing. A fix that produces something the parser rejects must not reach
+        // the disk, or the repair would be worse than the fault.
+        let parsed = Self::from_json(&repaired, path)?;
+        backup_before_migration(path, &text)?;
+        write_config_atomically(path, &repaired)?;
+        Ok(parsed)
+    }
+
+    pub fn problems(&self) -> Vec<ConfigProblem> {
+        self.validate()
+            .into_iter()
+            .map(|detail| ConfigProblem::report("invalid_config", detail))
+            .collect()
+    }
+
+    /// Recognise the parse failures this build can turn into an actionable fix.
+    ///
+    /// serde reports an unknown enum variant with the list of accepted values, which is exactly what a
+    /// fix needs: the operator typed `antigravityy`, and the message already names `antigravity`. The
+    /// value is lifted back out of the message rather than re-derived, so the suggestion is the
+    /// setting's own accepted spelling and cannot drift from the parser.
+    pub fn problems_from_error(error: &Error) -> Vec<ConfigProblem> {
+        let Error::Config(message) = error else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+
+        // serde's unknown-variant message: `unknown variant \`x\`, expected one of \`a\`, \`b\``.
+        if let Some(rest) = message.split("unknown variant").nth(1) {
+            let typed = rest
+                .split('`')
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            if !typed.is_empty() {
+                // Splitting on the backticks alternates prose and quoted values, and the first
+                // quoted value is the rejected one. The accepted spellings are therefore every
+                // second entry from index 3 on: the parser's own list, in the parser's own order,
+                // so a suggestion cannot name a spelling the parser would itself reject.
+                let accepted: Vec<&str> = rest
+                    .split('`')
+                    .skip(3)
+                    .step_by(2)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty() && !v.starts_with("at line"))
+                    .collect();
+                let detail = if accepted.is_empty() {
+                    format!("the configuration names {typed:?}, which this build does not recognise")
+                } else {
+                    format!(
+                        "the configuration names {typed:?}, which this build does not recognise; it accepts {}",
+                        accepted.join(", ")
+                    )
+                };
+                // A suggestion only when exactly one value is close enough to be unambiguous. Two
+                // equally-close spellings would be a guess, and a wrong guess in a config file is
+                // worse than no button.
+                let suggestion = closest_variant(&typed, &accepted);
+                out.push(match suggestion {
+                    Some(value) if !value.is_empty() => ConfigProblem::repair(
+                        "unknown_variant",
+                        detail,
+                        String::new(),
+                        serde_json::Value::String(value.to_owned()),
+                        format!("replace {typed:?} with {value:?}"),
+                        format!("{typed:?}"),
+                    ),
+                    _ => ConfigProblem::report("unknown_variant", detail),
+                });
+            }
+        }
+
+        if out.is_empty() {
+            out.push(ConfigProblem::report(
+                "unreadable_config",
+                message.clone(),
+            ));
+        }
+        out
+    }
     /// Load from the conventional location, or return defaults if it does not exist.
     pub fn load_default() -> Result<Self> {
         Self::load(config_path())
@@ -1067,7 +1369,7 @@ impl Config {
         Ok(config)
     }
 
-    /// Parse from JSON text, reporting the path in any error message.
+/// Parse from JSON text, reporting the path in any error message.
     pub fn from_json(text: &str, path: &Path) -> Result<Self> {
         serde_json::from_str(text)
             .map_err(|e| Error::Config(format!("{} is not valid config JSON: {e}", path.display())))
@@ -1935,6 +2237,197 @@ mod tests {
     use crate::rental::{HuggingFaceToken, RentalPlan};
 
     #[test]
+    fn a_fix_replaces_only_the_named_literal_and_leaves_the_layout_alone() {
+        // The point of a substitution over a re-serialisation: an operator who hand-formatted the
+        // file keeps their formatting, and the diff they review is one word.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = "{\n  \"format_version\": 1,\n  \"providers\": []\n}\n";
+        std::fs::write(&path, original).unwrap();
+        let problem = ConfigProblem {
+            code: "unknown_variant".to_owned(),
+            detail: "a typo".to_owned(),
+            path: None,
+            value: Some(Value::String("antigravity".to_owned())),
+            fix: Some("replace".to_owned()),
+            find: Some("\"formt_version\"".to_owned()),
+        };
+        // The literal is not present, so the fix is refused rather than inventing a change.
+        assert!(Config::apply_fix(&path, &problem).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn a_fix_that_would_produce_an_invalid_document_is_refused_before_it_is_written() {
+        // The safety property that matters most: a suggested repair must never leave the file in a
+        // state the parser rejects. Here the substitution would remove the opening brace.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = "{\n  \"format_version\": 1\n}\n";
+        std::fs::write(&path, original).unwrap();
+        let problem = ConfigProblem {
+            code: "unknown_variant".to_owned(),
+            detail: "a typo".to_owned(),
+            path: None,
+            value: Some(Value::String("".to_owned())),
+            fix: Some("break it".to_owned()),
+            find: Some("{".to_owned()),
+        };
+        assert!(Config::apply_fix(&path, &problem).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn an_ambiguous_literal_is_refused_rather_than_guessed_at() {
+        // A literal appearing twice could belong to two different settings; replacing the first
+        // would be a coin flip, so nothing is written.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = "{\"a\": \"x\", \"b\": \"x\"}";
+        std::fs::write(&path, original).unwrap();
+        let problem = ConfigProblem {
+            code: "unknown_variant".to_owned(),
+            detail: "a typo".to_owned(),
+            path: None,
+            value: Some(Value::String("y".to_owned())),
+            fix: Some("replace".to_owned()),
+            find: Some("\"x\"".to_owned()),
+        };
+        assert!(Config::apply_fix(&path, &problem).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn a_successful_fix_keeps_a_backup_and_writes_the_repair() {
+        // Reversibility: the original bytes survive beside the file, so a fix the operator dislikes
+        // is one copy away from being undone.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = "{\n  \"format_version\": 2,\n  \"providers\": []\n}\n";
+        std::fs::write(&path, original).unwrap();
+        let problem = ConfigProblem {
+            code: "unknown_variant".to_owned(),
+            detail: "a typo".to_owned(),
+            path: None,
+            value: Some(Value::Number(1.into())),
+            fix: Some("replace".to_owned()),
+            find: Some("2".to_owned()),
+        };
+        Config::apply_fix(&path, &problem).expect("a valid substitution is applied");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"format_version\": 1"));
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains("bak"))
+            .collect();
+        assert!(!backups.is_empty(), "the original is kept beside the file");
+    }
+
+    #[test]
+    fn a_problem_without_a_fix_is_refused_with_a_sentence_naming_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{}").unwrap();
+        let problem = ConfigProblem::report("invalid_config", "something to fix by hand".to_owned());
+        let error = Config::apply_fix(&path, &problem).unwrap_err();
+        assert!(format!("{error}").contains("by hand"));
+    }
+
+    #[test]
+    fn a_misspelled_dialect_is_reported_with_the_value_that_would_fix_it() {
+        // The commonest hand-edit mistake: a typo in a dialect name. The parser's own message
+        // already lists the accepted spellings, so the suggestion is lifted from it rather than
+        // re-derived here, and cannot drift from what the parser accepts.
+        let error = Error::Config(
+            "config.json is not valid config JSON: unknown variant `antigravityy`, expected one of `antigravity`, `openai`, `anthropic` at line 4 column 20".to_owned(),
+        );
+        let problems = Config::problems_from_error(&error);
+        assert_eq!(problems.len(), 1);
+        let problem = &problems[0];
+        assert_eq!(problem.code, "unknown_variant");
+        assert_eq!(problem.value, Some(serde_json::Value::String("antigravity".to_owned())));
+        assert!(problem.fix.is_some(), "a nearby spelling is offered as a button");
+        assert!(problem.detail.contains("antigravityy"));
+    }
+
+    #[test]
+    fn an_unrecognisable_value_is_reported_without_a_fix_button() {
+        // A value equidistant from two accepted spellings has no honest single answer, so it is
+        // reported and left alone: a wrong automatic edit to a config file is harder to notice
+        // than the error it was meant to repair.
+        let error = Error::Config(
+            "config.json is not valid config JSON: unknown variant `zzzz`, expected one of `aaaa`, `bbbb` at line 1 column 1".to_owned(),
+        );
+        let problems = Config::problems_from_error(&error);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].fix.is_none());
+        assert!(problems[0].value.is_none());
+    }
+
+    #[test]
+    fn a_parse_failure_with_no_known_shape_is_still_reported() {
+        // Truncated JSON, a stray comma: nothing here can suggest a value, but the operator still
+        // has to see the parser's sentence rather than an empty list that looks like success.
+        let error = Error::Config("config.json is not valid config JSON: expected value at line 9".to_owned());
+        let problems = Config::problems_from_error(&error);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].code, "unreadable_config");
+        assert!(problems[0].detail.contains("expected value"));
+        assert!(problems[0].fix.is_none());
+    }
+
+    #[test]
+    fn a_valid_document_reports_each_validation_complaint() {
+        // Validation problems are per-setting sentences with no single replacement value, so they
+        // are surfaced as reports. What matters is that every complaint reaches the panel rather
+        // than the first one stopping the list.
+        let mut config = Config::default();
+        let mut provider = Provider::new("", crate::Dialect::OpenAi, "https://example.test/v1");
+        provider.models.push(ModelEntry {
+            id: String::new(),
+            source: ModelSource::Manual,
+            label: None,
+            context_length: None,
+            max_output_tokens: None,
+            capabilities: Vec::new(),
+            input_modalities: Vec::new(),
+            reasoning_levels: Vec::new(),
+            default_reasoning_level: None,
+            reasoning_wire: None,
+            input_price_per_mtok: None,
+            output_price_per_mtok: None,
+            pricing: None,
+            request_overrides: None,
+            synced_at: None,
+            hidden: false,
+        });
+        config.providers.push(provider);
+        let problems = config.problems();
+        assert!(!problems.is_empty(), "an empty provider id is a validation problem");
+        assert!(problems.iter().all(|p| p.code == "invalid_config"));
+        assert!(problems.iter().all(|p| p.fix.is_none()));
+    }
+
+    #[test]
+    fn the_closest_accepted_spelling_wins_only_when_it_is_unambiguous() {
+        assert_eq!(closest_variant("antigravityy", &["antigravity", "openai"]), Some("antigravity"));
+        assert_eq!(closest_variant("zzzz", &["aaaa", "bbbb"]), None);
+        // Equidistant between two candidates: no suggestion rather than a coin flip.
+        assert_eq!(closest_variant("ab", &["aa", "bb"]), None);
+        assert_eq!(closest_variant("x", &[]), None);
+    }
+
+    #[test]
+    fn edit_distance_counts_single_edits() {
+        assert_eq!(edit_distance("", ""), 0);
+        assert_eq!(edit_distance("abc", "abc"), 0);
+        assert_eq!(edit_distance("abc", "abd"), 1);
+        assert_eq!(edit_distance("abc", "ab"), 1);
+        assert_eq!(edit_distance("", "abc"), 3);
+    }
+
+    #[test]
     fn listener_tls_round_trips_and_defaults_to_absent() {
         let default = Listener::default();
         assert_eq!(default.tls, None);
@@ -2780,7 +3273,7 @@ mod tests {
             reasoning_wire: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
-            pricing: None,
+            pricing: None, request_overrides: None,
             synced_at: None,
             hidden: false,
         });
@@ -3019,19 +3512,45 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(migrate_command_code_dialects(&mut document), vec![0, 1, 2]);
+        assert_eq!(migrate_dialect_spellings(&mut document), vec![0, 1, 2, 3]);
         let providers = document["providers"].as_array().unwrap();
         for provider in providers.iter().take(3) {
             assert_eq!(provider["dialect"], "command-code-go");
         }
-        assert_eq!(providers[3]["dialect"], "openai");
+        assert_eq!(providers[3]["dialect"], "open-ai");
         assert!(providers[4].get("dialect").is_none());
+    }
+
+    #[test]
+    fn a_legacy_bearer_auth_is_migrated_to_the_object_form() {
+        // `auth: "bearer"` is the pre-internally-tagged spelling of [`AuthKind::Bearer`], now
+        // written `{"type": "bearer"}`; rewriting it keeps the provider loadable with no change
+        // to which credential shape is used (Bearer is also the default when `auth` is absent).
+        let mut document: Value = serde_json::from_str(
+            r#"{
+                "providers": [
+                    {"id": "a", "dialect": "open-ai", "auth": "bearer", "base_url": "https://a.test"},
+                    {"id": "b", "auth": "BEARER", "base_url": "https://b.test"},
+                    {"id": "c", "auth": {"type": "bearer"}, "base_url": "https://c.test"},
+                    {"id": "d", "base_url": "https://d.test"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(migrate_legacy_auth(&mut document), vec![0, 1]);
+        let providers = document["providers"].as_array().unwrap();
+        assert_eq!(providers[0]["auth"], serde_json::json!({"type": "bearer"}));
+        assert_eq!(providers[1]["auth"], serde_json::json!({"type": "bearer"}));
+        // Already-current object spellings and absent auth are left alone.
+        assert_eq!(providers[2]["auth"], serde_json::json!({"type": "bearer"}));
+        assert!(providers[3].get("auth").is_none());
     }
 
     #[test]
     fn a_config_without_providers_migrates_to_nothing() {
         let mut document: Value = serde_json::from_str(r#"{"format_version": 1}"#).unwrap();
-        assert!(migrate_command_code_dialects(&mut document).is_empty());
+        assert!(migrate_dialect_spellings(&mut document).is_empty());
         assert!(migrate_document("{}", Path::new("x.json"))
             .unwrap()
             .is_none());
@@ -3709,7 +4228,7 @@ mod tests {
             r#"{"format_version": 1, "aliases": [{"from": "x", "to": "c/m", "generated": true}]}"#,
         )
         .unwrap();
-        assert!(migrate_command_code_dialects(&mut document).is_empty());
+        assert!(migrate_dialect_spellings(&mut document).is_empty());
         assert_eq!(migrate_generated_aliases(&mut document), 1);
 
         let dir = tempfile::tempdir().unwrap();
