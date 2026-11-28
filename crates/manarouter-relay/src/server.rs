@@ -3060,6 +3060,11 @@ async fn dispatch_routed(
             // is telling the truth; surfacing the 429 the moment that outlives a short default
             // budget would defeat silent handling.
             let mut wait_horizon_ms = rate_limit_retry.max_wait_ms;
+            // The unstated-429 poll backoff. A provider that names no reset (antigravity answers a
+            // bare `RESOURCE_EXHAUSTED`) is re-probed on a schedule that grows from the poll
+            // interval toward the per-attempt horizon, instead of being hit at full rate for the
+            // whole ceiling. Zero means "no unstated refusal seen yet".
+            let mut unstated_poll_ms: u64 = 0;
             'patience: loop {
                 // Only a refusal the hold could absorb sits here: a success — or any other
                 // state — leaves immediately, so the failover log below never fires for a
@@ -3307,12 +3312,19 @@ async fn dispatch_routed(
                     }
                     break 'patience;
                 }
-                // With a stated recovery, sleep straight to it; otherwise poll at the configured
-                // interval so an unstated throttle is retried promptly.
+                // With a stated recovery, sleep straight to it. An unstated refusal is polled on a
+                // growing schedule: the first retry is prompt (the poll interval), and each later
+                // one doubles toward the per-attempt horizon, so a provider that names no reset is
+                // probed a handful of times rather than hundreds while the request is held.
                 let sleep_ms = if stated_wait.is_some() {
                     remaining
                 } else {
-                    remaining.min(rate_limit_retry.poll_interval_ms)
+                    if unstated_poll_ms == 0 {
+                        unstated_poll_ms = rate_limit_retry.poll_interval_ms.max(1);
+                    }
+                    let wait = unstated_poll_ms.min(rate_limit_retry.max_wait_ms);
+                    unstated_poll_ms = unstated_poll_ms.saturating_mul(2);
+                    remaining.min(wait)
                 };
                 tracing::debug!(
                     provider = %step.provider_id,
@@ -14836,6 +14848,107 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     /// A stated recovery (`Retry-After`) is honored even when it outlives the default budget: the
     /// relay waits it out (up to `max_stated_wait_ms`) and retries successfully instead of
     /// surfacing the 429 the moment it exceeds `max_wait_ms`.
+    /// An unstated 429 must not be re-probed at the poll interval for the whole hold: the poll
+    /// backs off toward the per-attempt horizon, so a provider that names no reset (antigravity's
+    /// bare `RESOURCE_EXHAUSTED`) is hit a handful of times rather than hundreds, while a throttle
+    /// that clears in seconds is still caught promptly.
+    #[tokio::test]
+    async fn an_unstated_429_backs_off_instead_of_hammering_the_account() {
+        let seen: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let app = Router::new().fallback(any(move |_body: Bytes| {
+            let sink = Arc::clone(&sink);
+            async move {
+                sink.lock().unwrap().push(std::time::Instant::now());
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#,
+                )
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}");
+
+        let mut provider = keyless_provider();
+        provider.auth = AuthKind::Bearer;
+        provider.base_url = url;
+        let config = mr_core::config::Config {
+            providers: vec![provider],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: true,
+                // A 50ms poll with a 5s horizon: hammering would mean ~100 dials inside one
+                // horizon, backing off means a handful.
+                max_wait_ms: 5_000,
+                max_stated_wait_ms: 5_000,
+                poll_interval_ms: 50,
+                max_total_hold_ms: 1_200,
+            },
+            ..Default::default()
+        };
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(mr_core::secret::Vault::open(dir.path()).unwrap());
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault,
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+        };
+
+        let resp = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            HeaderMap::new(),
+            AxumBody::from(
+                r#"{"model":"local/m","messages":[{"role":"user","content":"hi"}]}"#.to_owned(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let stamps = seen.lock().unwrap();
+        assert!(
+            stamps.len() < 20,
+            "an unstated 429 must back off, not hammer: {} dials inside the hold",
+            stamps.len()
+        );
+        // The gaps must grow: the last gap is longer than the first.
+        if stamps.len() >= 3 {
+            let first_gap = stamps[1].duration_since(stamps[0]);
+            let last_gap = stamps[stamps.len() - 1].duration_since(stamps[stamps.len() - 2]);
+            assert!(
+                last_gap > first_gap,
+                "the poll must back off: first gap {first_gap:?}, last gap {last_gap:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_stated_retry_after_is_honoured_even_beyond_the_default_budget() {
         let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
