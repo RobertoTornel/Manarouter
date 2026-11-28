@@ -6,6 +6,36 @@ deeper.
 
 Login is documented in [OAuth: Antigravity](../12-oauth-antigravity.md). This page covers the provider.
 
+## Wire profile captured from the real CLI (2026-11-28)
+
+A MITM capture of `agy` 1.5.18 (Google AI Pro) talking to
+`daily-cloudcode-pa.googleapis.com` recorded the canonical request shape the relay now mirrors.
+
+Generate call (streamed):
+- Path: `POST /v1internal:streamGenerateContent?alt=sse`
+- Headers: exactly Host, User-Agent, Content-Length, Authorization, Content-Type, Accept-Encoding.
+  No `x-goog-api-client`, no `client-metadata`.
+- User-Agent: `antigravity/cli/1.5.18 (aidev_client; os_type=linux; arch=amd64; cl=1030252320; auth_method=consumer)`
+  — `cl=` is the pinned CLI build id.
+- Envelope: `model`, `request`, `userAgent: "antigravity"`, `requestId`,
+  `project`, `requestType: "agent"`.
+- `request.generationConfig` defaults: `maxOutputTokens: 262144` and
+  `thinkingConfig: {includeThoughts: true, thinkingLevel: "MEDIUM"}` (level derived from model tier).
+- `request.systemInstruction` carries `role: "user"`.
+- Control-plane calls seen: `loadCodeAssist`, `fetchAdminControls`, `retrieveUserQuotaSummary`,
+  `fetchUserInfo`, `fetchAvailableModels`, `listExperiments`, `writeTrajectoryAcls`
+  (bodies like `{"project":"aicode-consumers"}` or `{"metadata":{"ideType":"ANTIGRAVITY"}}`).
+
+Consequences for the relay:
+- `requestType` + bare `userAgent` are now emitted for Antigravity.
+- The two extra identity headers previously added were removed.
+- `cl=` is included in the CLI UA.
+- Consecutive same-role turns are merged before generating Gemini `contents`
+  (the CLI coalesces them; raw duplicates cause 400 INVALID_ARGUMENT).
+- `tool_choice: "auto"` is stripped for passthrough OpenAI-wire upstreams other than OpenAI
+  itself: vLLM-family endpoints (Modal/Qwen) reject the explicit spelling with 400 while
+  `auto` is the semantic default anyway.
+
 ## Two tiers, and which one is default
 
 | Tier | Client | Provenance | Status |
