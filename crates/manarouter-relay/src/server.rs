@@ -2245,6 +2245,36 @@ fn normalize_developer_role(outgoing: &mut Vec<u8>) -> bool {
     }
 }
 
+/// Drop `tool_choice: "auto"` from an OpenAI-wire request body.
+///
+/// Some self-hosted OpenAI-compatible endpoints (vLLM without `--enable-auto-tool-choice`
+/// and a tool-call parser) reject `"auto"` with `400`, while accepting a request that simply
+/// omits the field — letting the model decide by its own token stream. The drop is a
+/// same-semantics rewrite: `"auto"` is the default anyway, choice is not forced either way.
+/// Returns true when the body changed.
+fn strip_auto_tool_choice(outgoing: &mut Vec<u8>) -> bool {
+    let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(outgoing) else {
+        return false;
+    };
+    let Some(object) = body.as_object_mut() else {
+        return false;
+    };
+    let Some(choice) = object.get("tool_choice") else {
+        return false;
+    };
+    if choice != &serde_json::Value::String("auto".into()) {
+        return false;
+    }
+    object.remove("tool_choice");
+    match serde_json::to_vec(&body) {
+        Ok(encoded) => {
+            *outgoing = encoded;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn inject_antigravity_project(
     outgoing: &[u8],
     tokens: Option<&mr_core::oauth::TokenSet>,
@@ -4522,6 +4552,23 @@ async fn attempt_step(
     // upstream is spared, because there the role is meaningful and accepted as sent. The rewrite
     // happens only when a role actually changes, so a body without the alias is passed through
     // without a re-encode.
+    // Self-hosted OpenAI-compatible endpoints cannot always take `tool_choice: "auto"`
+    // (vLLM without `--enable-auto-tool-choice`/parse answers 400). Dropping the field is the
+    // same semantics — `auto` IS the default — so it is removed for any passthrough
+    // OpenAI-wire upstream other than OpenAI itself, which accepts and needs the explicit
+    // spelling.
+    // TEMP-DIAG: marker to trace strip path on the live box.
+    if inspect_json && !translated_body && !provider.base_url.as_str().contains("api.openai.com") {
+        let _ = std::fs::write(
+            "/home/mana/.local/state/manarouter/strip_cond_marker",
+            format!("base={} dialect={:?}\n", provider.base_url, step.dialect),
+        );
+        let mut normalized = (*outgoing).to_vec();
+        if strip_auto_tool_choice(&mut normalized) {
+            outgoing = normalized.into();
+            tracing::debug!(provider = %provider.id, "dropped tool_choice=auto for endpoint");
+        }
+    }
     if inspect_json && !translated_body && !provider.base_url.as_str().contains("api.openai.com") {
         let mut normalized = (*outgoing).to_vec();
         if normalize_developer_role(&mut normalized) {
@@ -7547,31 +7594,11 @@ fn upstream_headers(
                 }
             }
         }
-        // The CLI identifies itself in two more headers the backend uses to tier a request:
-        // `x-goog-api-client` (the client family) and `client-metadata` (the UI, OS and
-        // version). The relay's own UA is already the CLI's, so mirror those too: a client
-        // that presents as an unrecognised surface is throttled harder than the CLI the
-        // operator sees working. Operator-configured values win.
-        let cli = mr_core::quota::antigravity::cli_version();
-        match HeaderValue::from_str(&format!("cloud-code/0.1.0 gemini-cli/{}", cli)) {
-            Ok(value) => {
-                map.entry("x-goog-api-client").or_insert(value);
-            }
-            Err(_) => {
-                tracing::warn!("the Antigravity api-client header is not a valid header");
-            }
-        }
-        match HeaderValue::from_str(&format!(
-            "{{\"ui\":\"cli\",\"os\":\"linux\",\"version\":\"{}\"}}",
-            cli
-        )) {
-            Ok(value) => {
-                map.entry("client-metadata").or_insert(value);
-            }
-            Err(_) => {
-                tracing::warn!("the Antigravity client metadata is not a valid header");
-            }
-        }
+        // Wire capture of the real CLI (2026-11-28) shows exactly these headers on the
+        // generate call: Host, User-Agent, Content-Length, Authorization, Content-Type,
+        // Accept-Encoding. No `x-goog-api-client`, no `client-metadata` — earlier additions of
+        // those were extra identity the backend had never matched against, so they are not
+        // sent. The UA itself already carries the `cl=` build token.
     }
 
     map
@@ -10948,10 +10975,10 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     }
 
     #[test]
-    fn antigravity_carries_the_cli_identity_headers() {
-        // The CLI tiers requests by `x-goog-api-client` and `client-metadata`, not just the UA;
-        // a relay that omits them presents as an older surface and is throttled harder. The
-        // headers are added unless the operator configured their own.
+    fn antigravity_matches_the_cli_identity_headers() {
+        // Wire capture of the real CLI generate call (2026-11-28): Host, User-Agent,
+        // Content-Length, Authorization, Content-Type, Accept-Encoding. No
+        // `x-goog-api-client`, no `client-metadata` — the relay must not add either.
         let p = provider_plan();
         let head = scan_request_head(br#"{"model":"m"}"#);
         let out = upstream_headers(
@@ -10964,13 +10991,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             None,
             &[],
         );
-        let api_client = out.get("x-goog-api-client").unwrap().to_str().unwrap();
-        assert!(api_client.contains("cloud-code/0.1.0 gemini-cli/"), "{api_client}");
-        let metadata = out.get("client-metadata").unwrap().to_str().unwrap();
-        assert!(metadata.contains("\"ui\":\"cli\""), "{metadata}");
-        assert!(metadata.contains("\"version\":\""), "{metadata}");
-
-        // Operator-configured values win over the defaults.
+        assert!(out.get("x-goog-api-client").is_none());
+        assert!(out.get("client-metadata").is_none());
+        // Operator-configured values still flow through untouched.
         let mut p2 = provider_plan();
         p2.headers.insert(
             "client-metadata".to_owned(),
@@ -16043,6 +16066,69 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert_eq!(
             sent["messages"][1]["role"], "user",
             "the user message is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_tool_choice_is_stripped_for_an_endpoint_that_cannot_parse_it() {
+        let (url, seen) = counting_upstream(
+            StatusCode::OK,
+            r#"{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+        )
+        .await;
+        let mut provider = provider_serving("p", &url, "m", &[InputModality::Text]);
+        let config = mr_core::config::Config {
+            providers: vec![provider],
+            ..Default::default()
+        };
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+        };
+
+        let request_body = r#"{"model":"p/m","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object"}}}],"tool_choice":"auto"}"#;
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(request_body.to_owned()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let records = seen.lock().unwrap();
+        assert_eq!(records.len(), 1, "exactly one upstream call");
+        let sent: serde_json::Value = serde_json::from_str(&records[0].1).unwrap();
+        assert!(sent.get("tool_choice").is_none(), "tool_choice=auto was stripped");
+        assert!(
+            sent["tools"].is_array(),
+            "tools stay attached; only the unsupported choice is dropped"
         );
     }
 

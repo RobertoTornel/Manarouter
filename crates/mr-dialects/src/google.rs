@@ -85,8 +85,10 @@ pub fn antigravity_user_agent() -> String {
             },
         )
     };
+    // `cl` is the CLI build id the 1.5.18 release presents on the wire; it is part of the
+    // identity the backend fingerprints, so it is pinned with the release, not derived.
     format!(
-        "antigravity/cli/{} (aidev_client; os_type={os_type}; arch={arch}; auth_method=consumer)",
+        "antigravity/cli/{} (aidev_client; os_type={os_type}; arch={arch}; cl=1030252320; auth_method=consumer)",
         mr_core::quota::antigravity::cli_version()
     )
 }
@@ -101,7 +103,13 @@ pub fn from_pivot_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Transla
     let model = pivot.model().unwrap_or(ctx.upstream_model);
     let stream = pivot_wants_stream(&pivot.value) || ctx.client_streaming;
 
-    let gemini = build_body(&pivot);
+    let mut gemini = build_body(&pivot);
+    // The real CLI always sends explicit generation defaults on the antigravity wire (captured
+    // 2026-11-28): maxOutputTokens 262144 plus a thinkingConfig with includeThoughts and a level
+    // derived from the model tier. Mirror them when the client did not set anything.
+    if ctx.upstream_dialect == Dialect::Antigravity {
+        apply_antigravity_generation_defaults(&mut gemini, model);
+    }
 
     let (path, out_body) = match ctx.upstream_dialect {
         // The Cloud Code endpoint names its methods, not its models, and carries the Gemini body
@@ -110,14 +118,13 @@ pub fn from_pivot_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Transla
             let mut envelope = Map::new();
             envelope.insert("model".into(), json!(model));
             envelope.insert("request".into(), Value::Object(gemini));
-            // The CLI sends the same `codeassistclient.userAgent` string here that it sets as
-            // the `User-Agent` header, not a bare product name. A literal "antigravity" is a
-            // client the upstream has never seen, and the request is refused as an entity it
-            // cannot route (404 NOT_FOUND) rather than as anything about quota.
-            envelope.insert(
-                "userAgent".into(),
-                json!(crate::google::antigravity_user_agent()),
-            );
+            // Real CLI capture (2026-11-28): the top-level `userAgent` is the bare product name
+            // `"antigravity"`, not the verbose `User-Agent` header value. The verbose string goes
+            // only on the wire header.
+            envelope.insert("userAgent".into(), json!("antigravity"));
+            // The CLI marks every generate call as an agent request; the backend uses this tag to
+            // pick the agent execution pathway.
+            envelope.insert("requestType".into(), json!("agent"));
             envelope.insert("requestId".into(), json!(mr_core::ids::new_id()));
             // `project` comes from account-specific Cloud Code onboarding and is not client input.
             // The relay adds this value from the encrypted OAuth token metadata before dispatch.
@@ -149,6 +156,70 @@ pub fn from_pivot_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Transla
         force_stream: stream,
         path_override: Some(path),
     })
+}
+
+/// Antigravity thinking level for a model id, matching the CLI's enum spelling.
+fn antigravity_thinking_level(model: &str) -> &'static str {
+    if model.contains("-high") {
+        "HIGH"
+    } else if model.contains("-xhigh") {
+        "XHIGH"
+    } else if model.contains("-max") {
+        "MAX"
+    } else {
+        "MEDIUM"
+    }
+}
+
+/// Fill the antigravity generation defaults the reference client always sends, only where the
+/// client did not already express a value.
+fn apply_antigravity_generation_defaults(gemini: &mut Map<String, Value>, model: &str) {
+    let gc = gemini
+        .entry("generationConfig")
+        .or_insert_with(|| json!({}));
+    let Some(tc) = gc.as_object_mut() else {
+        return;
+    };
+    tc.entry("maxOutputTokens")
+        .or_insert_with(|| json!(262_144));
+    let thinking = tc
+        .entry("thinkingConfig")
+        .or_insert_with(|| json!({}));
+    let Some(thinking) = thinking.as_object_mut() else {
+        return;
+    };
+    thinking.entry("includeThoughts").or_insert_with(|| json!(true));
+    thinking
+        .entry("thinkingLevel")
+        .or_insert_with(|| json!(antigravity_thinking_level(model)));
+}
+
+/// Merge consecutive content entries that share a role.
+///
+/// Gemini's `contents` alternate roles; contiguous same-role blocks are not what the CLI
+/// sends (it coalesces same-role input locally), and sending them raw trips `400
+/// INVALID_ARGUMENT`. Parts of the merged tails are concatenated in order.
+fn merge_same_role(contents: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(contents.len());
+    for content in contents {
+        let role = content.get("role").and_then(Value::as_str).unwrap_or("user");
+        let Some(last) = out.last_mut() else {
+            out.push(content);
+            continue;
+        };
+        let last_role = last.get("role").and_then(Value::as_str).unwrap_or("user");
+        if last_role == role {
+            if let (Some(parts), Some(existing)) = (
+                content.get("parts").and_then(Value::as_array),
+                last.get_mut("parts").and_then(Value::as_array_mut),
+            ) {
+                existing.extend(parts.iter().cloned());
+                continue;
+            }
+        }
+        out.push(content);
+    }
+    out
 }
 
 /// Assemble the Gemini request document from a normalised pivot request.
@@ -220,6 +291,12 @@ fn build_body(pivot: &PivotRequest) -> Map<String, Value> {
             }
         }
     }
+
+    // Consecutive turns of the same role are merged into one content entry. Gemini's contents
+    // are a role-alternating sequence: two contiguous `user` blocks are structurally not the
+    // turns the CLI sends — the CLI coalesces same-role input before the network, and an
+    // unmerged duplicate trips `400 INVALID_ARGUMENT` on real multi-turn conversations.
+    contents = merge_same_role(contents);
 
     if contents.is_empty() {
         // Gemini rejects an empty `contents` outright, so a system-only or wholly empty request
@@ -1364,6 +1441,38 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_same_role_turns_are_merged() {
+        // Gemini's contents alternate roles; contiguous same-role blocks are not what the CLI
+        // sends and trip 400 INVALID_ARGUMENT on real conversations. Two consecutive user turns
+        // become one user content with both texts; two consecutive assistant turns become one
+        // model content.
+        let out = build(json!({
+            "model": "x",
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "user", "content": "second"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "assistant", "content": "a2"},
+                {"role": "user", "content": "third"}
+            ]
+        }));
+        let contents = out["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3, "{contents:?}");
+        assert_eq!(contents[0]["role"], "user");
+        let p0 = contents[0]["parts"].as_array().unwrap();
+        assert_eq!(p0.len(), 2);
+        assert_eq!(p0[0]["text"], "first");
+        assert_eq!(p0[1]["text"], "second");
+        assert_eq!(contents[1]["role"], "model");
+        let p1 = contents[1]["parts"].as_array().unwrap();
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p1[0]["text"], "a1");
+        assert_eq!(p1[1]["text"], "a2");
+        assert_eq!(contents[2]["role"], "user");
+        assert_eq!(contents[2]["parts"][0]["text"], "third");
+    }
+
+    #[test]
     fn assistant_calls_and_tool_results_key_by_function_name() {
         let out = build(json!({
             "model": "x",
@@ -1731,19 +1840,15 @@ mod tests {
         assert_eq!(doc["model"], "gemini-2.5-pro");
         assert_eq!(doc["request"]["contents"][0]["parts"][0]["text"], "hi");
         assert!(doc["requestId"].is_string());
-        // The envelope names the client, and it has to name the one the backend knows. A bare
-        // product word ("antigravity") is a client Cloud Code has never onboarded, and it answers
-        // that with 404 NOT_FOUND — indistinguishable from a model with no serving path, which is
-        // exactly how this was misdiagnosed for a day. The CLI sends its full identity string.
-        let agent = doc["userAgent"].as_str().expect("userAgent is a string");
-        assert!(
-            agent.starts_with("antigravity/cli/"),
-            "the envelope must carry the CLI identity, got {agent:?}"
-        );
-        assert!(
-            agent.contains("auth_method=consumer"),
-            "the identity must name the auth method the credential actually used: {agent:?}"
-        );
+        // Wire capture of the real CLI (2026-11-28): the top-level `userAgent` is the bare
+        // product name, `requestType` marks agent execution, and generation defaults are always
+        // present.
+        assert_eq!(doc["userAgent"], "antigravity");
+        assert_eq!(doc["requestType"], "agent");
+        let gc = &doc["request"]["generationConfig"];
+        assert_eq!(gc["maxOutputTokens"], 262_144);
+        assert_eq!(gc["thinkingConfig"]["includeThoughts"], true);
+        assert_eq!(gc["thinkingConfig"]["thinkingLevel"], "MEDIUM");
     }
 
     #[test]
