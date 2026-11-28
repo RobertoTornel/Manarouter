@@ -39,6 +39,22 @@ What Modal itself returns during a cold start is **not verified here**. Modal's 
 
 Do not tune `cold_start_ttfb_timeout_ms` expecting it to suppress a 503; it cannot, because the connection is already closed by then. Determine which behaviour your own deployment exhibits before relying on either.
 
+## A disabled workspace is an account-local death
+
+A rental whose Modal workspace was disabled answers `404` with a plain-text body:
+
+```text
+modal-http: workspace ac-aI9e7P1kOffwkHuOxuwg10 is disabled
+```
+
+That is a statement about the *rental instance*, not about the request, so the relay treats it as
+`QuotaExhausted` and parks the account for ten minutes (`MODAL_WORKSPACE_DISABLED_PARK_MS`),
+then hot-swaps to the next account of the same provider. A 404 would otherwise classify as
+`InvalidRequest` — "the request is malformed" — which cools nothing and fails the request without
+ever dialling a sibling. The body is matched on both halves (`workspace` and `is disabled`), so an
+ordinary Modal 404 or a 429 does not trip it. Verified live 2026-11-28: four accounts each answered
+this 404, each was parked, and the step then failed over.
+
 ## Operator validation
 
 1. Confirm the Modal deployment URL directly serves `POST /v1/chat/completions` and that its Token ID and Token Secret authenticate as a Proxy Token. Add a `modal-vllm` provider with the deployment's public HTTPS base URL, then add an account secret in the exact `TOKEN_ID.TOKEN_SECRET` form. Never pass the credential on a command line or in chat.

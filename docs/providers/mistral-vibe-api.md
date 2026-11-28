@@ -26,6 +26,22 @@ to `system` for this upstream.
 The dialect id is `mistral-vibe-api`, so a configured model is selected as
 `mistral-vibe-api/<model>`.
 
+### A spent plan allowance is not a spent account
+
+The quota refresher reads Mistral's own billing endpoints (`/v1/billing/subscription` and
+`/v1/billing/budget`, the two the official CLI reads in `vibe/app_server/_billing.py`). The budget
+row is the **monthly Vibe Code allowance**, and it arrives as a single window the upstream itself
+names (`display_name`, e.g. `EDU`) with no per-model detail rows.
+
+That shape used to be read as "the account's whole pool is empty", which parked **every** model on
+the account — including the `-vibe-free` models, which draw on a separate bucket the budget row does
+not describe. The result was a `402` about a subscription the account actually has, on the one
+account that still had quota. A named window with no detail rows is now treated as a *plan line*,
+not as evidence about the account's other models; an anonymous single window keeps the shared-pool
+reading (that is the antigravity shape, where named windows do carry per-model details).
+
+The CLI itself never gates a request on this number: a failed budget read only costs a footer line.
+
 ### Requests must look like Vibe's own
 
 The upstream gates on the client identity, so the relay pins the `user-agent` every
