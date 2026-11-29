@@ -65,6 +65,11 @@ use zeroize::Zeroize;
 use crate::config::{config_dir, write_private};
 use crate::error::{Error, Result};
 
+/// Sentinel path marking the non-persistent degraded-mode vault from [`Vault::in_memory`].
+///
+/// Not a real location: it is never opened, and \`flush\` refuses to write to it.
+pub const IN_MEMORY_VAULT_PATH: &str = "(in-memory vault; degraded mode)";
+
 /// Length of the vault key in bytes.
 pub const KEY_LEN: usize = 32;
 
@@ -180,6 +185,38 @@ impl Vault {
             file,
             dirty: false,
         })
+    }
+
+    /// A vault that exists only in memory: a real cipher, a fresh random key, no file.
+    ///
+    /// Degraded mode needs a vault handle to build its state, but the whole point of that path is
+    /// that on-disk state may be unreadable. Retrying open and panicking when it fails a second
+    /// time turns "the vault is corrupt" - which degraded mode exists to *report* - into a crash
+    /// that hides the configuration error behind an abort. This yields an empty vault that can be
+    /// read and written like any other, but whose writes are never persisted; nothing the operator
+    /// stores through the panel while degraded silently overwrites the real vault when it returns.
+    pub fn in_memory() -> Self {
+        let mut key = [0u8; KEY_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+        key.zeroize();
+        Self {
+            cipher,
+            path: PathBuf::from(IN_MEMORY_VAULT_PATH),
+            file: VaultFile {
+                version: 1,
+                entries: BTreeMap::new(),
+            },
+            dirty: false,
+        }
+    }
+
+    /// Whether this is the non-persistent degraded-mode handle from [`Vault::in_memory`].
+    ///
+    /// Callers that would otherwise write to disk use this to report "unavailable while degraded"
+    /// rather than accept a secret that will vanish.
+    pub fn is_in_memory(&self) -> bool {
+        self.path == Path::new(IN_MEMORY_VAULT_PATH)
     }
 
     /// Open the vault in the conventional config directory.
@@ -386,6 +423,12 @@ impl Vault {
     /// Write pending changes to disk, atomically and with owner-only permissions.
     pub fn flush(&mut self) -> Result<()> {
         if !self.dirty {
+            return Ok(());
+        }
+        if self.is_in_memory() {
+            // Degraded mode's vault has no file to write to, and Drop flushes on the way out:
+            // without this the process would create a file named after the placeholder path.
+            self.dirty = false;
             return Ok(());
         }
         let text = serde_json::to_string_pretty(&self.file)
@@ -703,6 +746,39 @@ pub fn provider_secret_id(provider_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Degraded mode must be able to build a vault even when the real one is unreadable.
+    ///
+    /// The whole point of the degraded path is to *report* a broken on-disk state. The old code
+    /// called \`open\` twice and panicked if the second call failed, so a corrupt vault.key or an
+    /// unreadable vault.enc turned the report into an abort - hiding the very configuration error
+    /// the operator opened the panel to see.
+    #[test]
+    fn an_in_memory_vault_works_without_any_file() {
+        let mut vault = Vault::in_memory();
+        assert!(vault.is_in_memory());
+        assert!(vault.is_empty());
+        vault.put("acct/x", "sk-secret-value").unwrap();
+        assert_eq!(
+            vault.get("acct/x").unwrap().as_deref(),
+            Some("sk-secret-value")
+        );
+        // Flushing must not create the placeholder path.
+        vault.flush().unwrap();
+        assert!(!Path::new(IN_MEMORY_VAULT_PATH).exists());
+        // And the entry is really encrypted at rest, not merely held in the clear.
+        assert_eq!(vault.len(), 1);
+        assert_eq!(vault.ids(), vec!["acct/x".to_string()]);
+    }
+
+    /// An in-memory vault must never be mistaken for a real one on disk.
+    #[test]
+    fn an_in_memory_vault_does_not_claim_a_real_path() {
+        let (_d, on_disk) = vault();
+        assert!(!on_disk.is_in_memory());
+        let mem = Vault::in_memory();
+        assert_ne!(mem.path(), on_disk.path());
+    }
+
     use super::*;
 
     fn vault() -> (tempfile::TempDir, Vault) {

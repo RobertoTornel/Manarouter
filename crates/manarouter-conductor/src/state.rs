@@ -359,9 +359,10 @@ impl AppState {
             .unwrap_or_else(|| PathBuf::from("."));
         // Vault and store failures are tolerated here (unlike `new`): refusing to start
         // because those are unreadable would hide the configuration error behind a crash.
-        let vault = Vault::open(&dir).unwrap_or_else(|_| {
-            Vault::open(&dir).unwrap_or_else(|_| panic!("vault must be openable for degraded mode"))
-        });
+        // Retrying open and panicking on a second failure defeated exactly that intent - a
+        // corrupt vault.key aborted the process that exists to report it - so an unreadable
+        // vault now yields the non-persistent in-memory handle.
+        let vault = Vault::open(&dir).unwrap_or_else(|_| Vault::in_memory());
         let store = mr_core::store::Store::open(&database_path).unwrap_or_else(|_| {
             mr_core::store::Store::open(&dir.join(".degraded-state.sqlite"))
                 .expect("an ephemeral store can always be opened")
@@ -967,6 +968,38 @@ mod tests {
     use mr_core::model::Provider;
 
     /// A minimal state on a private temp directory, so no test touches the real installation.
+    /// Degraded mode must start even when the vault cannot be opened.
+    ///
+    /// The old code called Vault::open twice and panicked if the second call failed. The only
+    /// reason the first call failed is that the vault is genuinely unreadable, so the retry could
+    /// never succeed - meaning a corrupt vault.key aborted the exact process whose job is to
+    /// report that corruption. The operator saw a crash and no diagnosis.
+    #[test]
+    fn a_degraded_panel_starts_even_when_the_vault_is_unreadable() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // A key that is not KEY_LEN bytes: Vault::open refuses it rather than silently rekeying,
+        // which is precisely the failure a real corruption produces.
+        std::fs::write(dir.path().join("vault.key"), b"too short to be a key")
+            .expect("write an unusable key");
+        let state = AppState::degraded(
+            "the configuration would not parse",
+            StateFiles {
+                config_path: dir.path().join("config.json"),
+                snapshot_path: dir.path().join("routes.snapshot"),
+                database_path: dir.path().join("state.sqlite"),
+                dirs: ServeDirs {
+                    panel: None,
+                    docs: None,
+                },
+            },
+            Config::default(),
+        );
+        assert!(
+            state.startup_error().is_some(),
+            "the degraded banner still reports the configuration error"
+        );
+    }
+
     fn state_in(dir: &Path) -> (AppState, PathBuf) {
         let config_path = dir.join("config.json");
         let snapshot_path = dir.join("routes.snapshot");
