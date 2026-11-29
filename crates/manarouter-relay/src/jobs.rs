@@ -646,16 +646,24 @@ fn job_client() -> Result<&'static JobClient, String> {
     }
 }
 
+/// Per-request timeout for rental backend calls. A hung backend must not hold a worker task
+/// indefinitely; the job machinery depends on these calls returning.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// One HTTP round-trip to a rental backend.
 async fn job_http(
     method: &'static str,
     url: &str,
     body: Option<String>,
+    bearer: Option<&str>,
 ) -> Result<(u16, String), String> {
     let client = job_client()?;
     let mut builder = hyper::Request::builder().method(method).uri(url);
     if body.is_some() {
         builder = builder.header("content-type", "application/json");
+    }
+    if let Some(token) = bearer {
+        builder = builder.header("authorization", format!("Bearer {token}"));
     }
     let req = match body {
         Some(b) => builder
@@ -665,20 +673,35 @@ async fn job_http(
             .body(http_body_util::Full::new(Bytes::new()))
             .map_err(|e| format!("bad request: {e}"))?,
     };
-    let resp = client
-        .request(req)
+    let resp = tokio::time::timeout(REQUEST_TIMEOUT, client.request(req))
         .await
+        .map_err(|_| "job backend request timed out after 120s".to_owned())?
         .map_err(|e| format!("job backend request failed: {e}"))?;
     let status = resp.status().as_u16();
-    let collected = http_body_util::BodyExt::collect(resp.into_body())
-        .await
-        .map_err(|e| format!("job backend response read failed: {e}"))?;
+    let collected = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        http_body_util::BodyExt::collect(resp.into_body()),
+    )
+    .await
+    .map_err(|_| "job backend response timed out after 120s".to_owned())?
+    .map_err(|e| format!("job backend response read failed: {e}"))?;
     let bytes = collected.to_bytes();
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// The Vast.ai REST API root.
 const VAST_API_BASE: &str = "https://console.vast.ai/api/v0";
+
+/// The Vast instance list URL. The operator key is an `Authorization` header, never a query
+/// parameter: a URL is logged, proxied and copied around, and a querystring key would leak.
+fn vast_list_url() -> String {
+    format!("{VAST_API_BASE}/instances/")
+}
+
+/// The Vast URL for one instance, same policy as [`vast_list_url`].
+fn vast_instance_url(instance_id: &str) -> String {
+    format!("{VAST_API_BASE}/instances/{instance_id}/")
+}
 
 fn vast_api_key() -> Result<String, String> {
     std::env::var("VAST_API_KEY").map_err(|_| {
@@ -748,7 +771,6 @@ impl JobBackend for VastBackend {
     async fn launch(&self, job: &JobRecord) -> Result<LaunchOutcome, String> {
         let key = vast_api_key()?;
         let payload = json!({
-            "api_key": key,
             "num_gpus": job.spec.gpu_count,
             "gpu_name": job.spec.gpu.clone().unwrap_or_else(|| "RTX4090".to_owned()),
             "image": job.spec.image,
@@ -759,6 +781,7 @@ impl JobBackend for VastBackend {
             "POST",
             &format!("{VAST_API_BASE}/instances/create/"),
             Some(payload.to_string()),
+            Some(&key),
         )
         .await?;
         if status != 200 {
@@ -786,8 +809,8 @@ impl JobBackend for VastBackend {
     async fn poll(&self, job: &JobRecord, _job_dir: &Path) -> Result<PollOutcome, String> {
         let key = vast_api_key()?;
         let instance_id = vast_instance_id(job)?;
-        let url = format!("{VAST_API_BASE}/instances/?api_key={key}");
-        let (status, body) = job_http("GET", &url, None).await?;
+        let url = vast_list_url();
+        let (status, body) = job_http("GET", &url, None, Some(&key)).await?;
         if status != 200 {
             return Err(format!(
                 "Vast instance list returned HTTP {status}: {}",
@@ -829,8 +852,8 @@ impl JobBackend for VastBackend {
     async fn cancel(&self, job: &JobRecord) -> Result<(), String> {
         let key = vast_api_key()?;
         let instance_id = vast_instance_id(job)?;
-        let url = format!("{VAST_API_BASE}/instances/{instance_id}/?api_key={key}");
-        let (status, body) = job_http("DELETE", &url, None).await?;
+        let url = vast_instance_url(&instance_id);
+        let (status, body) = job_http("DELETE", &url, None, Some(&key)).await?;
         if !(200..300).contains(&status) {
             return Err(format!(
                 "Vast terminate returned HTTP {status}: {}",
@@ -841,6 +864,15 @@ impl JobBackend for VastBackend {
     }
 }
 
+/// A Vast job URL never carries the operator key: URLs end up in logs, proxies and
+/// histories, so the key belongs in the `Authorization` header instead.
+#[test]
+fn vast_urls_never_carry_the_operator_key() {
+    for url in [vast_list_url(), vast_instance_url("12345")] {
+        assert!(!url.contains("api_key"), "{url}");
+        assert!(!url.contains("?"), "{url}");
+    }
+}
 /// Query parameters for job listing.
 #[derive(Debug, Deserialize)]
 pub struct JobListParams {
