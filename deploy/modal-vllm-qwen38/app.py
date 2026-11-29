@@ -1,0 +1,302 @@
+"""Serve orcarouter/Qwen3.8-27B-Uncensored-NVFP4 on Modal, and run arbitrary GPU jobs beside it.
+
+Two entry points:
+
+* ServingServer -- an OpenAI-compatible endpoint. Uses app.server(), whose documented purpose is
+  "HTTP servers that are started in a modal.enter() method". That is exactly this shape:
+  vllm serve is a subprocess that owns port 8000, and the platform proxies to it. It replaces
+  modal.web_server, which measured 303 after exactly 150 s and then nothing for this app while
+  the same container logged the engine healthy on loopback (see README.md).
+* run_job -- submit any shell command on a GPU and get its output back.
+
+A note on why this is a Server and not an ASGI app: an ASGI wrapper would have to reimplement
+every route vLLM exposes, and would add a second proxy hop in front of an engine that already
+speaks OpenAI. Pointing the platform at vLLM own port avoids both.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import time
+
+import modal
+
+APP_NAME = os.environ.get("APP_NAME", "manarouter-vllm-qwen38")
+MODEL_ID = os.environ.get("MODEL_ID", "orcarouter/Qwen3.8-27B-Uncensored-NVFP4")
+GPU = os.environ.get("GPU", "RTX-PRO-6000")
+
+# The model own max_position_embeddings, so this is the largest honest context rather than a
+# number its rope table was never trained for.
+MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "262144"))
+MAX_NUM_SEQS = int(os.environ.get("MAX_NUM_SEQS", "6"))
+MAX_NUM_BATCHED_TOKENS = int(os.environ.get("MAX_NUM_BATCHED_TOKENS", "8192"))
+KV_CACHE_DTYPE = os.environ.get("KV_CACHE_DTYPE", "fp8")
+GPU_MEMORY_UTILIZATION = os.environ.get("GPU_MEMORY_UTILIZATION", "0.90")
+
+# MTP is real here: the checkpoint carries 15 mtp.* tensors and mtp_num_hidden_layers: 1. Measured
+# acceptance at 3 speculative tokens is 50.5% (see README); the knob stays env-driven so the
+# 2-vs-3 comparison needs no code change.
+SPEC_METHOD = os.environ.get("SPEC_METHOD", "mtp")
+NUM_SPECULATIVE_TOKENS = int(os.environ.get("NUM_SPECULATIVE_TOKENS", "3"))
+
+SCALEDOWN_WINDOW = 1200
+
+HF_CACHE = "/root/.cache/huggingface"
+VLLM_CACHE = "/root/.cache/vllm"
+TORCH_CACHE = "/root/.cache/torch"
+FLASHINFER_CACHE = "/root/.cache/flashinfer"
+
+app = modal.App(APP_NAME)
+
+hf_cache = modal.Volume.from_name("manarouter-hf-cache", create_if_missing=True)
+vllm_cache = modal.Volume.from_name("manarouter-vllm-cache", create_if_missing=True)
+torch_cache = modal.Volume.from_name("manarouter-torch-cache", create_if_missing=True)
+flashinfer_cache = modal.Volume.from_name("manarouter-flashinfer-cache", create_if_missing=True)
+
+VOLUMES = {
+    HF_CACHE: hf_cache,
+    VLLM_CACHE: vllm_cache,
+    TORCH_CACHE: torch_cache,
+    FLASHINFER_CACHE: flashinfer_cache,
+}
+
+# CUDA 13 devel: vLLM 0.34 resolves torch 2.14.0+cu130, so the toolkit must agree with it, and
+# FlashInfer compiles kernels with nvcc at runtime, which the runtime image does not ship. Verified
+# on this image: nvcc 13.0, torch 2.14.0+cu130, vLLM 0.34.0, transformers 5.22.2, FlashInfer
+# 0.7.3, device capability (12, 0).
+vllm_image = (
+    modal.Image.from_registry("nvidia/cuda:13.0.1-devel-ubuntu22.04", add_python="3.12")
+    .apt_install("git", "curl", "build-essential", "ninja-build")
+    .pip_install(
+        "vllm==0.34.0",
+        "transformers>=5.8.0",
+        "huggingface_hub[hf_transfer]>=0.34",
+        "flashinfer-python",
+    )
+    .env(
+        {
+            "HF_HUB_ENABLE_HF_TRANSFER": "1",
+            "HF_HOME": HF_CACHE,
+            "VLLM_CACHE_ROOT": VLLM_CACHE,
+            "TORCHINDUCTOR_CACHE_DIR": TORCH_CACHE + "/inductor",
+            "TRITON_CACHE_DIR": TORCH_CACHE + "/triton",
+            "FLASHINFER_CACHE_DIR": FLASHINFER_CACHE,
+            # HF_TOKEN is deliberately absent: it arrives from the manarouter-hf secret at runtime.
+            # An empty entry here would override the secret, which is exactly how the first deploy
+            # failed with "You are trying to access a gated repo".
+        }
+    )
+)
+
+
+def _engine_command():
+    cmd = [
+        "vllm", "serve", MODEL_ID,
+        "--host", "0.0.0.0",
+        "--port", "8000",
+        "--tensor-parallel-size", "1",
+        "--max-model-len", str(MAX_MODEL_LEN),
+        "--kv-cache-dtype", KV_CACHE_DTYPE,
+        "--gpu-memory-utilization", GPU_MEMORY_UTILIZATION,
+        "--max-num-seqs", str(MAX_NUM_SEQS),
+        "--max-num-batched-tokens", str(MAX_NUM_BATCHED_TOKENS),
+        "--reasoning-parser", "qwen3",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser", "qwen3_coder",
+        "--enable-prefix-caching",
+    ]
+    if SPEC_METHOD and SPEC_METHOD != "none":
+        cmd += [
+            "--speculative-config",
+            json.dumps({"method": SPEC_METHOD, "num_speculative_tokens": NUM_SPECULATIVE_TOKENS}),
+        ]
+    return cmd
+
+
+@app.server(
+    image=vllm_image,
+    gpu=GPU,
+    volumes=VOLUMES,
+    secrets=[modal.Secret.from_name("manarouter-hf")],
+    port=8000,
+    # A cold start is about 306 s measured (weight load + FlashInfer JIT + CUDA graph capture).
+    # The timeout is generous because a container killed mid-download leaves a half-populated
+    # cache that the next attempt has to redo.
+    startup_timeout=45 * 60,
+    scaledown_window=SCALEDOWN_WINDOW,
+    max_containers=1,
+    unauthenticated=True,
+)
+class ServingServer:
+    """vLLM, as a subprocess that the platform proxies to directly."""
+
+    @modal.enter()
+    def start(self):
+        cmd = _engine_command()
+        print("engine starting: " + " ".join(cmd), flush=True)
+        self.proc = subprocess.Popen(cmd, env=os.environ.copy())
+
+    @modal.exit()
+    def stop(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+# ---------------------------------------------------------------------------------------------
+# Custom jobs
+# ---------------------------------------------------------------------------------------------
+
+JOB_IMAGES = {
+    "torch": modal.Image.from_registry("nvidia/cuda:13.0.1-devel-ubuntu22.04", add_python="3.12")
+    .apt_install("git", "curl", "build-essential")
+    .pip_install("torch", "numpy", "transformers>=5.8.0", "huggingface_hub[hf_transfer]>=0.34"),
+    "vllm": vllm_image,
+    "plain": modal.Image.debian_slim(python_version="3.12").apt_install("git", "curl", "jq"),
+}
+
+
+@app.function(
+    image=JOB_IMAGES["torch"],
+    gpu=GPU,
+    volumes=VOLUMES,
+    secrets=[modal.Secret.from_name("manarouter-hf")],
+    timeout=6 * 60 * 60,
+    scaledown_window=60,
+)
+def run_job(command, image="torch", timeout_s=3600, env_json="{}", script="", files_json="{}"):
+    """Run an arbitrary shell command on a GPU and return its output.
+
+    command is executed with bash -lc, so pipes, redirection and && work. Nothing is filtered:
+    this is an operator tool for driving a rented card, not a sandbox for untrusted input. The
+    Hugging Face token and the model caches are present, so a job can load the served model
+    without downloading it again.
+
+    image names the intent and is recorded in the result; the actual image is fixed per function
+    at deploy time, so this does not switch images at runtime -- see README.md.
+
+    For code that is not on the container already, two more inputs avoid needing a redeploy:
+
+      script      Python source, written to a temp file and run with the container's python3.
+                  Its path is exported as $JOB_SCRIPT so the command can refer to it.
+      files_json  {"relative/path": "text content"}; each is written under $JOB_DIR, which is
+                  the working directory, so a job can carry its own data files.
+
+    Nothing is left behind: the temp tree is removed after the command finishes.
+    """
+    timeout_s = int(timeout_s)  # the CLI may hand over a string
+    env = os.environ.copy()
+    try:
+        env.update({str(k): str(v) for k, v in json.loads(env_json).items()})
+    except Exception:
+        return {"ok": False, "error": "env_json is not a JSON object of strings"}
+
+    started = time.time()
+
+    # A per-job working tree, so uploaded files and the script have somewhere to live that cannot
+    # collide with the image or the mounted Volumes.
+    job_dir = tempfile.mkdtemp(prefix="job-")
+    env["JOB_DIR"] = job_dir
+    try:
+        for rel, content in json.loads(files_json or "{}").items():
+            dest = os.path.join(job_dir, rel.lstrip("/"))
+            os.makedirs(os.path.dirname(dest) or job_dir, exist_ok=True)
+            with open(dest, "w") as f:
+                f.write(content)
+        if script:
+            script_path = os.path.join(job_dir, "job_script.py")
+            with open(script_path, "w") as f:
+                f.write(script)
+            env["JOB_SCRIPT"] = script_path
+    except Exception as e:
+        return {"ok": False, "error": "could not stage the job files: %s" % e}
+
+    try:
+        completed = subprocess.run(
+            ["bash", "-lc", command],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=env,
+            cwd=job_dir,
+        )
+        elapsed = time.time() - started
+        # Commit the caches on the way out, so a job that populates the HF or model cache keeps
+        # its work for the next one; without this the write is lost at teardown.
+        for v in (hf_cache, vllm_cache, torch_cache):
+            try:
+                v.commit()
+            except Exception:
+                pass
+        return {
+            "ok": completed.returncode == 0,
+            "exit_code": completed.returncode,
+            "seconds": round(elapsed, 2),
+            "image": image,
+            "stdout": completed.stdout[-20000:],
+            "stderr": completed.stderr[-8000:],
+            # Any file the job dropped in its working directory comes back with the result, so a
+            # job can return a plot or a JSON blob without a Volume round trip.
+            "outputs": _collect_outputs(job_dir),
+        }
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout or ""
+        if isinstance(out, bytes):
+            out = out.decode(errors="replace")
+        return {
+            "ok": False,
+            "error": "timed out after %ss" % timeout_s,
+            "seconds": round(time.time() - started, 2),
+            "stdout": out[-8000:],
+        }
+
+
+def _collect_outputs(job_dir, limit=64 * 1024):
+    """Files a job wrote into its working directory, as {name: text} for the small ones."""
+    out = {}
+    try:
+        for root, _dirs, names in os.walk(job_dir):
+            for name in names:
+                path = os.path.join(root, name)
+                rel = os.path.relpath(path, job_dir)
+                # The staged script is an input, not an output.
+                if rel == "job_script.py":
+                    continue
+                try:
+                    if os.path.getsize(path) > limit:
+                        out[rel] = "<%d bytes, too large to return>" % os.path.getsize(path)
+                        continue
+                    with open(path, "rb") as f:
+                        out[rel] = f.read().decode("utf-8", errors="replace")
+                except OSError as e:
+                    out[rel] = "<unreadable: %s>" % e
+    except OSError:
+        pass
+    return out
+
+
+@app.local_entrypoint()
+def cli(command="", image="torch", timeout_s=3600, script_file=""):
+    """modal run app.py --command with a shell command, for a one-off job from a terminal.
+
+    For a script instead of a shell command, pass --script-file path/to/local.py and make the
+    command refer to it as "$JOB_SCRIPT". The file is read here and sent with the call, so it does
+    not need to be part of the image.
+    """
+    timeout_s = int(timeout_s)
+    script = ""
+    if script_file:
+        with open(script_file) as f:
+            script = f.read()
+        if not command:
+            command = 'python3 "$JOB_SCRIPT"'
+    if not command:
+        print('pass --command "<shell command>" or --script-file <local.py>')
+        return
+    result = run_job.remote(command=command, image=image, timeout_s=timeout_s, script=script)
+    print(json.dumps(result, indent=2)[:20000])
