@@ -516,7 +516,9 @@ pub fn order_steps_with(
             |i| match providers.get(combo.steps[i].provider_index as usize) {
                 Some(p) => {
                     let step = &combo.steps[i];
-                    step_has_usable_account_if(p, health, now_ms, step, |account| spend_ok(step, account))
+                    step_has_usable_account_if(p, health, now_ms, step, |account| {
+                        spend_ok(step, account)
+                    })
                 }
                 None => false,
             },
@@ -1597,7 +1599,12 @@ mod tests {
             seen.borrow_mut().push(step.model.clone());
             step.model != "a"
         });
-        assert_eq!(order, vec![1, 0], "the spent-model step is demoted behind the healthy one; seen={:?}", seen.borrow());
+        assert_eq!(
+            order,
+            vec![1, 0],
+            "the spent-model step is demoted behind the healthy one; seen={:?}",
+            seen.borrow()
+        );
     }
 
     #[test]

@@ -106,9 +106,9 @@ fn candidate_paths(account: &QuotaAccount) -> Vec<String> {
                 if path.is_empty() {
                     continue;
                 }
-                if path.starts_with("https://") || path.starts_with("http://") {
+                if path.starts_with("https://api.mistral.ai/") {
                     paths.push(path.to_owned());
-                } else {
+                } else if path.starts_with('/') {
                     paths.push(format!("{}{}", API_ORIGIN, path));
                 }
             }
