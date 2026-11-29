@@ -234,14 +234,24 @@ fn modal_api_env(token_id: &str, token_secret: &str) -> BTreeMap<String, String>
 /// Returns `Err` when the CLI is missing, the credential is rejected, or the output cannot be
 /// parsed — the caller then marks that account's deploy row failed with the honest reason and
 /// continues the others, never silently deploying into somebody else's workspace.
-fn modal_workspace_from_credential_env(env: &BTreeMap<String, String>) -> Result<String, String> {
-    let output = std::process::Command::new("modal")
-        .arg("token")
-        .arg("info")
-        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .env_remove("MODAL_PROFILE")
-        .output()
-        .map_err(|e| format!("could not run `modal token info`: {e}"))?;
+async fn modal_workspace_from_credential_env(
+    env: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    // `modal token info` is a subprocess: it must not run on a worker thread that the runtime
+    // needs for other requests. A hung CLI (bad token, waiting on a prompt) previously stalled
+    // the whole deploy loop for every later account too.
+    let env_owned = env.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("modal")
+            .arg("token")
+            .arg("info")
+            .envs(env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .env_remove("MODAL_PROFILE")
+            .output()
+    })
+    .await
+    .map_err(|e| format!("`modal token info` task failed: {e}"))?;
+    let output = output.map_err(|e| format!("could not run `modal token info`: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "`modal token info` exited {}: {}",
@@ -2665,7 +2675,7 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         // fails, refuse this account honestly rather than deploying into someone else's workspace.
         let workspace = match account.workspace.as_deref() {
             Some(workspace) if !workspace.trim().is_empty() => workspace.trim().to_owned(),
-            _ => match modal_workspace_from_credential_env(&env) {
+            _ => match modal_workspace_from_credential_env(&env).await {
                 Ok(workspace) => workspace,
                 Err(reason) => {
                     let error_tail = |text: &str| -> String {
@@ -4368,6 +4378,57 @@ fn with_account(config: &Config, account: &RentalAccount) -> Config {
 
 #[cfg(test)]
 mod tests {
+    /// A slow `modal token info` must not stall the runtime.
+    ///
+    /// The workspace lookup shells out to the Modal CLI. It used to run `Command::output()`
+    /// directly inside `deploy_deployment`, so the calling worker blocked until the subprocess
+    /// returned; one hung CLI stalls the deploy loop for every later account.
+    ///
+    /// The test runs on a single-threaded runtime, which makes the distinction unambiguous: the
+    /// lookup task and this ticker share one thread. If the lookup blocks that thread, the ticker
+    /// cannot fire until the subprocess exits; if the lookup yields it, the ticker runs alongside.
+    /// Ten 50ms sleeps must not take anywhere near the 2s the fake CLI spends.
+    #[tokio::test]
+    async fn a_slow_modal_token_info_does_not_block_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("modal");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nsleep 2\nprintf 'Workspace: slow-ws [dim](id)[/dim]\\n'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake, perms).unwrap();
+        }
+
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        // SAFETY: this test owns the process-wide PATH for its duration and no other test in this
+        // module reads it.
+        unsafe { std::env::set_var("PATH", format!("{}:{old_path}", dir.path().display())) };
+
+        let env = BTreeMap::new();
+        let lookup = tokio::spawn(async move { modal_workspace_from_credential_env(&env).await });
+
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let ticks_took = started.elapsed();
+        assert!(
+            ticks_took < std::time::Duration::from_millis(1_500),
+            "unrelated work stalled for {ticks_took:?} while the subprocess ran; the lookup blocks the runtime instead of yielding it"
+        );
+
+        let workspace = lookup.await.unwrap().unwrap();
+        assert_eq!(workspace, "slow-ws");
+
+        unsafe { std::env::set_var("PATH", old_path) };
+    }
+
     use super::*;
     use crate::auth::PanelAuth;
     use crate::state::{ServeDirs, StateFiles};
