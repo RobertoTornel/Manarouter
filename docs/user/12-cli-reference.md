@@ -18,6 +18,30 @@ mr provider remove <provider> [--force]
 
 `provider add` can use a catalogue entry or a custom endpoint; inspect `mr provider add --help` for `--dialect`, `--base-url`, auth, headers, and timeout options. `provider test` makes one real authenticated network request, which may consume quota or incur a charge. `provider remove --force` can also remove that provider's vault entries and combo steps; check the impact before using it.
 
+## Custom requests
+
+```bash
+mr raw send <provider> <path> [--method <METHOD>] [--header "NAME: VALUE"] [--body <TEXT>]
+mr raw send <provider> <path> --body-file <PATH>
+mr raw send <provider> <path> --body-stdin
+mr raw send <provider> <path> [--max-body <BYTES>] [--timeout-ms <MS>]
+```
+
+`raw send` sends one fully custom HTTP request to a provider: the method, path, headers and body
+are exactly what you pass, and nothing is inferred from a dialect — no model field is added, no
+message array is manufactured. The provider supplies the base URL and the credential from the
+vault, so no secret appears in the command line, in `ps`, or in shell history. Static provider
+`headers` are attached too; an explicit `--header` overrides them.
+
+`<path>` is appended to the provider's `base_url` (`/v1` + `/v1/loras` keeps the version segment
+the provider already declares — pass `loras` for that base), or is used verbatim when it is an
+absolute `http(s)` URL. The command exits non-zero when the upstream answers a non-2xx status, but
+still prints the response body — a 4xx body is usually the answer you were looking for. Use
+`--body-file` or `--body-stdin` for a large or sensitive body rather than putting it on the
+command line.
+
+`raw send` makes one real authenticated upstream request and may consume quota or incur a charge,
+exactly like `provider test`.
 ## Provider accounts and credentials
 
 ```bash

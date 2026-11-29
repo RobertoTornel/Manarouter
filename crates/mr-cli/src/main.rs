@@ -1,6 +1,6 @@
 //! `mr` — the Manarouter control CLI.
 //!
-//! One binary, twelve subcommands, four exit codes beyond success. The shape of every flag is
+//! One binary, thirteen subcommands, four exit codes beyond success. The shape of every flag is
 //! documented in `docs/02-quickstart.md` and the exit-code contract below is part of `--help`;
 //! both are held by tests in this file.
 //!
@@ -24,6 +24,7 @@ mod models;
 mod output;
 mod person;
 mod provider;
+mod raw;
 mod serve;
 mod vault;
 
@@ -95,6 +96,9 @@ enum Command {
     /// Submit and drive custom GPU jobs (render, fine-tune, any container) on the job lane.
     #[command(subcommand)]
     Jobs(jobs::JobsCmd),
+    /// Send a fully custom HTTP request to one provider (any method, path, headers and body).
+    #[command(subcommand)]
+    Raw(raw::RawCmd),
     /// Inspect and rekey the encrypted secret vault.
     #[command(subcommand)]
     Vault(vault::VaultCmd),
@@ -273,6 +277,7 @@ async fn dispatch(command: Command, ctx: &Ctx) -> Result<(), CliError> {
         Command::Key(c) => key::run(c, ctx).await,
         Command::Models(c) => models::run(c, ctx).await,
         Command::Jobs(c) => jobs::run(c, ctx).await,
+        Command::Raw(c) => raw::run(c, ctx).await,
         Command::Vault(c) => vault::run(c, ctx).await,
         Command::Config(c) => config::run(c, ctx).await,
         Command::Serve(c) => serve::run(c, ctx).await,
@@ -889,12 +894,52 @@ mod tests {
             vec!["mr", "vault", "list", "--json"],
             vec!["mr", "doctor", "--json"],
             vec!["mr", "version", "--json"],
+            vec!["mr", "raw", "send", "openai", "/v1/loras", "--json"],
         ] {
             let cli = parse(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
             assert!(cli.json, "{args:?}");
         }
     }
 
+    #[test]
+    fn raw_send_parses_every_flag() {
+        let cli = parse(&[
+            "mr",
+            "raw",
+            "send",
+            "sail",
+            "/v1/loras",
+            "--method",
+            "PATCH",
+            "--header",
+            "x-a: 1",
+            "--body-file",
+            "/tmp/b.json",
+            "--max-body",
+            "2048",
+            "--timeout-ms",
+            "5000",
+        ])
+        .unwrap();
+        let Command::Raw(raw::RawCmd::Send(a)) = cli.command else {
+            panic!("not a raw send");
+        };
+        assert_eq!(a.provider, "sail");
+        assert_eq!(a.path, "/v1/loras");
+        assert_eq!(a.method, "PATCH");
+        assert_eq!(a.header, vec!["x-a: 1".to_owned()]);
+        assert_eq!(a.body_file.as_deref(), Some("/tmp/b.json"));
+        assert_eq!(a.max_body, Some(2048));
+        assert_eq!(a.timeout_ms, 5_000);
+
+        // Defaults a caller must not have to spell: POST, and no body at all.
+        let cli = parse(&["mr", "raw", "send", "sail", "/x"]).unwrap();
+        let Command::Raw(raw::RawCmd::Send(a)) = cli.command else {
+            panic!("not a raw send");
+        };
+        assert_eq!(a.method, "POST");
+        assert!(a.body.is_none() && a.body_file.is_none() && !a.body_stdin);
+    }
     #[test]
     fn version_json_is_serialisable() {
         let ctx = Ctx { json: true };
