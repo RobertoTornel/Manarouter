@@ -1074,6 +1074,93 @@ mod tests {
 
     /// A platform whose redirect lands on the provider's own page: no port is ever bound, and the
     /// only way a code reaches this process is the human pasting it.
+    /// A browser whose token exchange succeeds but whose post-login step fails.
+    ///
+    /// Google Code Assist needs a project-onboarding call after the code is exchanged, and that
+    /// call can fail on its own. This double reaches the failure return in `finish_browser_inner`
+    /// that reinserts without clearing `busy` first - the path the audit flagged as stranding the
+    /// session.
+    struct FakeBrowserCompleteFails;
+
+    #[async_trait]
+    impl OAuthPlatform for FakeBrowserCompleteFails {
+        fn id(&self) -> &'static str {
+            "fake-browser-complete-fails"
+        }
+        fn label(&self) -> &'static str {
+            "Fake browser whose onboarding fails"
+        }
+        fn description(&self) -> &'static str {
+            "Test double that exchanges a code, then refuses the post-login step."
+        }
+        fn begins_with_loopback(&self) -> bool {
+            true
+        }
+        fn redirect_ports(&self) -> RedirectPorts {
+            RedirectPorts {
+                host: "127.0.0.1",
+                primary: 0,
+                fallback: None,
+                path: "/cb",
+            }
+        }
+        fn requires_pkce(&self) -> bool {
+            true
+        }
+        fn validates_redirect_port(&self) -> bool {
+            false
+        }
+        fn authorization_url(
+            &self,
+            state: &str,
+            _pkce: Option<&Pkce>,
+            port: u16,
+        ) -> crate::oauth::Result<String> {
+            Ok(format!(
+                "https://example.test/authorize?state={state}&port={port}"
+            ))
+        }
+        async fn exchange_code(
+            &self,
+            _code: &str,
+            _pkce: Option<&Pkce>,
+            _port: u16,
+        ) -> crate::oauth::Result<TokenSet> {
+            Ok(TokenSet::new("access-from-exchange"))
+        }
+        async fn complete_login(&self, _tokens: &mut TokenSet) -> crate::oauth::Result<()> {
+            Err(crate::oauth::oauth_error(
+                "onboarding refused by the provider",
+            ))
+        }
+        async fn refresh(&self, _refresh_token: &str) -> crate::oauth::Result<TokenSet> {
+            Ok(TokenSet::new("refreshed"))
+        }
+        async fn account_identity(
+            &self,
+            _tokens: &TokenSet,
+        ) -> crate::oauth::Result<AccountIdentity> {
+            Ok(AccountIdentity {
+                id: "acct-1".into(),
+                label: "Account One".into(),
+                email: None,
+                plan: None,
+            })
+        }
+        fn apply_credential(
+            &self,
+            _tokens: &TokenSet,
+        ) -> Vec<(http::HeaderName, http::HeaderValue)> {
+            Vec::new()
+        }
+        fn fingerprint_headers(&self) -> &'static [(&'static str, &'static str)] {
+            &[]
+        }
+        fn refresh_lead(&self) -> Duration {
+            Duration::from_secs(0)
+        }
+    }
+
     struct FakePaste {
         exchanged: std::sync::Mutex<Vec<(String, String)>>,
     }
@@ -1602,6 +1689,48 @@ mod tests {
         }
     }
 
+    /// A failed post-login step must not leave the session permanently Busy.
+    ///
+    /// The audit flagged the two error returns in `finish_browser_inner` that reinsert the
+    /// session without clearing `busy` first, predicting the session would strand and every
+    /// retry would answer 409. Reading the code, `reinsert` clears `busy` as its first line, so
+    /// the flag cannot survive - but that is an argument about the source, not an observation of
+    /// the running system. This drives the real browser flow into that exact return and asserts
+    /// the observable outcome the panel depends on: the session stays usable, so retry works.
+    #[tokio::test]
+    async fn a_failed_login_does_not_leave_the_session_stuck_busy() {
+        let platform: &'static FakeBrowserCompleteFails =
+            Box::leak(Box::new(FakeBrowserCompleteFails));
+        let sessions = OAuthSessions::new();
+        let (id, url) = sessions
+            .start_browser(platform, "provider-1".into())
+            .await
+            .expect("a loopback flow starts");
+        let state = state_of(&url);
+
+        sessions
+            .submit_redirect(&id, "provider-1", &format!("?code=c&state={state}"))
+            .await
+            .expect("the redirect is accepted");
+
+        // The exchange succeeds; the post-login step refuses. That is the return the audit
+        // named as stranding the session.
+        let outcome = sessions.finish_browser(&id, "provider-1").await;
+        assert!(
+            outcome.is_err(),
+            "the provider refusal is reported: {outcome:?}"
+        );
+
+        // The assertion that fails if a failure path ever forgets to clear the flag.
+        // `Gone` would be wrong too: the session must survive so the operator can retry.
+        assert_eq!(
+            sessions
+                .validate_binding(&id, "provider-1", platform.id())
+                .await,
+            Ok(()),
+            "a failed login must leave the session free for a retry, not stuck Busy"
+        );
+    }
     /// The three failures need three different answers over HTTP: a dead session is final, a busy
     /// one is worth retrying, and a mismatched binding will never work. Collapsing them into one
     /// message is what makes a panel poll a dead id until its own deadline.
