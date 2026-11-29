@@ -329,19 +329,15 @@ fn degraded_state(config: &Config, message: String) -> AppState {
             .expect("an ephemeral store can always be opened")
         }),
     );
-    let vault = Arc::new(
-        Vault::open(mr_core::config::config_dir()).unwrap_or_else(|_| {
-            // Vault opening is allowed to fail here (unlike the healthy path): refusing to
-            // start because the vault is unreadable would hide the configuration error
-            // behind a crash. A fresh empty vault serves the same 503 path.
-            Vault::open(mr_core::config::config_dir())
-                .unwrap_or_else(|_| panic!("vault must be openable for degraded mode"))
-        }),
-    );
-    let refresh_vault = Vault::open(mr_core::config::config_dir()).unwrap_or_else(|_| {
-        Vault::open(mr_core::config::config_dir())
-            .unwrap_or_else(|_| panic!("vault must be openable for degraded mode"))
-    });
+    // Vault opening is allowed to fail here (unlike the healthy path): refusing to start because
+    // the vault is unreadable would hide the configuration error behind a crash, and reporting
+    // that error is the entire purpose of degraded mode. Retrying open and panicking on a second
+    // failure turned a corrupt vault into an abort, so an unreadable vault now yields the
+    // non-persistent in-memory handle instead.
+    let vault =
+        Arc::new(Vault::open(mr_core::config::config_dir()).unwrap_or_else(|_| Vault::in_memory()));
+    let refresh_vault =
+        Vault::open(mr_core::config::config_dir()).unwrap_or_else(|_| Vault::in_memory());
     let refresh_store = Arc::new(mr_core::oauth::refresh::VaultStore::new(refresh_vault));
     let oauth_refreshers = mr_core::oauth::platforms()
         .iter()
