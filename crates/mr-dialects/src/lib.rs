@@ -419,9 +419,47 @@ pub fn normalize_openai_content(body: &[u8]) -> Option<Bytes> {
 /// corruption this avoids. Everything else still accumulates in the per-thread state that
 /// [`reset_stream_state`] clears at a stream boundary.
 pub fn translate_sse_data(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<String>> {
+    translate_sse_data_for(ctx, data, None)
+}
+
+/// Per-stream state for the SSE dialects that keep accumulation state between frames.
+///
+/// The relay used to reach for thread-locals here. Its runtime is multi-threaded, so two
+/// answers in flight on one worker shared that state and corrupted each other. The relay now
+/// owns one of these per stream; `None` keeps the thread-local path for frame-by-frame callers.
+#[derive(Debug, Default)]
+pub struct StreamState {
+    /// Gemini/Cloud Code accumulation.
+    pub google: google::GoogleStreamState,
+    /// Anthropic-client accumulation (OpenAI upstream frames to Anthropic events).
+    pub anthropic: Option<openai::AnthropicStreamState>,
+    /// OpenAI-client accumulation (Anthropic upstream frames to Chat Completions chunks).
+    pub openai: Option<openai::OpenAiStreamState>,
+}
+
+/// [`translate_sse_data`] against stream state the caller owns.
+pub fn translate_sse_data_for(
+    ctx: &TranslateCtx<'_>,
+    data: &str,
+    mut state: Option<&mut StreamState>,
+) -> Result<Vec<String>> {
     match (ctx.client_dialect, ctx.upstream_dialect) {
-        (Dialect::OpenAi, Dialect::Anthropic) => anthropic::sse_to_openai(ctx, data),
-        (Dialect::Anthropic, Dialect::OpenAi) => openai::sse_to_anthropic(ctx, data),
+        (Dialect::OpenAi, Dialect::Anthropic) => anthropic::sse_to_openai_for(
+            ctx,
+            data,
+            state.as_mut().map(|s| {
+                s.openai
+                    .get_or_insert_with(|| openai::OpenAiStreamState::new_for(ctx.upstream_model))
+            }),
+        ),
+        (Dialect::Anthropic, Dialect::OpenAi) => openai::sse_to_anthropic_for(
+            ctx,
+            data,
+            state.as_mut().map(|s| {
+                s.anthropic
+                    .get_or_insert_with(|| openai::AnthropicStreamState::new(ctx.upstream_model))
+            }),
+        ),
         // Same shapes as the response half: Copilot's stream is OpenAI SSE end to end, so the
         // frames ride through untouched for an OpenAI client and into the Anthropic adapter for
         // the rest.
@@ -449,7 +487,9 @@ pub fn translate_sse_data(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<Stri
         | (Dialect::OpenAi, Dialect::Antigravity)
         | (Dialect::Anthropic, Dialect::Antigravity)
         | (Dialect::OpenAi, Dialect::GoogleAiStudio)
-        | (Dialect::Anthropic, Dialect::GoogleAiStudio) => google::sse_to_pivot(ctx, data),
+        | (Dialect::Anthropic, Dialect::GoogleAiStudio) => {
+            google::sse_to_pivot_for(ctx, data, state.as_mut().map(|s| &mut s.google))
+        }
         (Dialect::OpenAi, Dialect::Codex) | (Dialect::Anthropic, Dialect::Codex) => {
             responses::sse_to_pivot(ctx, data)
         }

@@ -602,22 +602,57 @@ impl AnthropicStreamState {
 
 /// Translate a Chat Completions SSE payload into Anthropic SSE payloads.
 pub fn sse_to_anthropic(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<String>> {
-    // The state has to persist across frames, so it is kept in a thread-local keyed by nothing more
-    // than the fact that one relay task handles one stream end to end. A caller that needs to
-    // interleave streams uses `AnthropicStreamState` directly.
+    // The state has to persist across frames; it lives in a thread-local keyed by nothing more
+    // than "one relay task handles one stream end to end". Callers that own a per-stream state
+    // use `sse_to_anthropic_for`, which is what the relay does.
     let out = STREAM_STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let state = slot.get_or_insert_with(|| AnthropicStreamState::new(ctx.upstream_model));
         translate_chunk(ctx, data, state)
     });
-    // The stream is over once `[DONE]` has been translated. Dropping the slot here (on success and
+    // The stream is over once [DONE] has been translated. Dropping the slot here (on success and
     // on error alike) keeps the next stream this worker thread handles from inheriting
-    // `started = true` — which suppresses its `message_start` — along with the previous stream's
+    // `started = true`, which suppresses its `message_start`, along with the previous stream's
     // id, model and block bookkeeping.
     if data.trim() == "[DONE]" {
         reset_stream_state();
     }
     out
+}
+
+/// [`sse_to_anthropic`] against stream state the caller owns.
+///
+/// The thread-local above keys a stream by nothing more than "one relay task handles one
+/// stream end to end", and the relay runs a multi-threaded runtime: two streams in flight on
+/// one worker thread share the cell, so the second stream inherits the first stream's
+/// `started` flag, message id, open block and tool bookkeeping. That is corruption the
+/// client sees in its own answer. Passing `Some` per stream is what removes it; `None` keeps
+/// the previous behaviour for frame-by-frame callers.
+pub fn sse_to_anthropic_for(
+    ctx: &TranslateCtx<'_>,
+    data: &str,
+    slot: Option<&mut AnthropicStreamState>,
+) -> Result<Vec<String>> {
+    let chunk: Value = match serde_json::from_str(data) {
+        Ok(v) => v,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let _ = chunk;
+    match slot {
+        Some(state) => translate_chunk(ctx, data, state),
+        None => STREAM_STATE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let state = slot.get_or_insert_with(|| AnthropicStreamState::new(ctx.upstream_model));
+            let out = translate_chunk(ctx, data, state);
+            // The stream is over once [DONE] is translated. Dropping the slot keeps the next
+            // stream this worker handles from inheriting `started = true`, which would suppress
+            // its `message_start`.
+            if data.trim() == "[DONE]" {
+                *slot = None;
+            }
+            out
+        }),
+    }
 }
 
 thread_local! {
@@ -1051,147 +1086,255 @@ pub struct OpenAiStreamState {
     pub model: String,
 }
 
-/// Translate an Anthropic SSE payload into Chat Completions SSE payloads.
-pub fn sse_to_openai(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<String>> {
-    // Anthropic frames carry an `event:` name that the caller strips when handing us `data`, so the
-    // event type is re-derived from the payload's own `type` field, which is always present.
-    let chunk: Value = match serde_json::from_str(data) {
-        Ok(v) => v,
-        Err(_) => return Ok(Vec::new()),
-    };
-    let kind = chunk.get("type").and_then(Value::as_str).unwrap_or("");
+impl OpenAiStreamState {
+    /// A fresh state for one stream, with the id and model the client will see.
+    pub fn new_for(model: impl Into<String>) -> Self {
+        Self {
+            id: format!("chatcmpl-{}", mr_core::ids::new_id()),
+            model: model.into(),
+            ..Default::default()
+        }
+    }
+}
 
+/// Chat Completions frames from an Anthropic stream, accumulated in state the caller owns.
+///
+/// The thread-local below cannot separate two answers in flight on one worker thread, so the
+/// relay owns one of these per stream instead. `None` keeps the previous behaviour for
+/// frame-by-frame callers.
+pub fn sse_to_openai_for(
+    ctx: &TranslateCtx<'_>,
+    data: &str,
+    state: Option<&mut OpenAiStreamState>,
+) -> Result<Vec<String>> {
+    if let Some(st) = state {
+        return sse_to_openai_chunk(ctx, data, st);
+    }
     OPENAI_STREAM_STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let st = slot.get_or_insert_with(|| OpenAiStreamState {
-            id: format!("chatcmpl-{}", mr_core::ids::new_id()),
-            model: ctx.upstream_model.to_string(),
-            ..Default::default()
-        });
-        let mut out = Vec::new();
+        let st = slot.get_or_insert_with(|| OpenAiStreamState::new_for(ctx.upstream_model));
+        sse_to_openai_chunk(ctx, data, st)
+    })
+}
 
-        // Every Chat Completions stream opens with a role-only chunk, and clients depend on it to
-        // initialise the message before any content arrives.
-        if !st.role_sent && !chorus_is_terminal(kind) {
-            st.role_sent = true;
-            out.push(sse::data_frame(
-                &json!({
-                    "id": st.id, "object": "chat.completion.chunk",
-                    "created": mr_core::ids::now_millis() / 1000, "model": st.model,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""},
-                                 "finish_reason": Value::Null}]
-                })
-                .to_string(),
-            ));
-        }
+/// Translate an Anthropic SSE payload into Chat Completions SSE payloads.
+/// Translate an Anthropic SSE payload into Chat Completions SSE payloads.
+pub fn sse_to_openai(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<String>> {
+    // The state has to persist across frames; it lives in a thread-local keyed by nothing more
+    // than "one relay task handles one stream end to end". Callers that own a per-stream state
+    // use `sse_to_openai_for`, which is what the relay does.
+    OPENAI_STREAM_STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let st = slot.get_or_insert_with(|| OpenAiStreamState::new_for(ctx.upstream_model));
+        sse_to_openai_chunk(ctx, data, st)
+    })
+}
 
-        match kind {
-            "content_block_delta" => {
-                let d = chunk.get("delta").cloned().unwrap_or(Value::Null);
-                match d.get("type").and_then(Value::as_str) {
-                    Some("text_delta") => {
-                        if let Some(t) = d.get("text").and_then(Value::as_str) {
-                            out.push(sse::data_frame(
-                                &json!({
-                                    "id": st.id, "object": "chat.completion.chunk",
-                                    "created": mr_core::ids::now_millis() / 1000, "model": st.model,
-                                    "choices": [{"index": 0, "delta": {"content": t},
-                                                 "finish_reason": Value::Null}]
-                                })
-                                .to_string(),
-                            ));
-                        }
+/// Chat Completions frames for one Anthropic stream frame, against state the caller owns.
+fn sse_to_openai_chunk(
+    _ctx: &TranslateCtx<'_>,
+    data: &str,
+    st: &mut OpenAiStreamState,
+) -> Result<Vec<String>> {
+    // Anthropic frames carry an `event:` name that the caller strips when handing us `data`, so the
+
+    // event type is re-derived from the payload's own `type` field, which is always present.
+
+    let chunk: Value = match serde_json::from_str(data) {
+        Ok(v) => v,
+
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    let kind = chunk.get("type").and_then(Value::as_str).unwrap_or("");
+
+    let mut out = Vec::new();
+
+    // Every Chat Completions stream opens with a role-only chunk, and clients depend on it to
+
+    // initialise the message before any content arrives.
+
+    if !st.role_sent && !chorus_is_terminal(kind) {
+        st.role_sent = true;
+
+        out.push(sse::data_frame(
+            &json!({
+
+                "id": st.id, "object": "chat.completion.chunk",
+
+                "created": mr_core::ids::now_millis() / 1000, "model": st.model,
+
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""},
+
+                             "finish_reason": Value::Null}]
+
+            })
+            .to_string(),
+        ));
+    }
+
+    match kind {
+        "content_block_delta" => {
+            let d = chunk.get("delta").cloned().unwrap_or(Value::Null);
+
+            match d.get("type").and_then(Value::as_str) {
+                Some("text_delta") => {
+                    if let Some(t) = d.get("text").and_then(Value::as_str) {
+                        out.push(sse::data_frame(
+                            &json!({
+
+                                "id": st.id, "object": "chat.completion.chunk",
+
+                                "created": mr_core::ids::now_millis() / 1000, "model": st.model,
+
+                                "choices": [{"index": 0, "delta": {"content": t},
+
+                                             "finish_reason": Value::Null}]
+
+                            })
+                            .to_string(),
+                        ));
                     }
-                    Some("thinking_delta") => {
-                        if let Some(t) = d.get("thinking").and_then(Value::as_str) {
-                            out.push(sse::data_frame(
-                                &json!({
-                                    "id": st.id, "object": "chat.completion.chunk",
-                                    "created": mr_core::ids::now_millis() / 1000, "model": st.model,
-                                    "choices": [{"index": 0,
-                                                 "delta": {"reasoning_content": t},
-                                                 "finish_reason": Value::Null}]
-                                })
-                                .to_string(),
-                            ));
-                        }
-                    }
-                    Some("input_json_delta") => {
-                        let block = chunk.get("index").and_then(Value::as_u64).unwrap_or(0);
-                        let ti = *st.tool_indices.entry(block).or_insert_with(|| {
-                            let i = st.next_tool_index;
-                            st.next_tool_index += 1;
-                            i
-                        });
-                        if let Some(p) = d.get("partial_json").and_then(Value::as_str) {
-                            out.push(sse::data_frame(
-                                &json!({
-                                    "id": st.id, "object": "chat.completion.chunk",
-                                    "created": mr_core::ids::now_millis() / 1000, "model": st.model,
-                                    "choices": [{"index": 0, "delta": {"tool_calls": [{
-                                        "index": ti, "function": {"arguments": p}
-                                    }]}, "finish_reason": Value::Null}]
-                                })
-                                .to_string(),
-                            ));
-                        }
-                    }
-                    _ => {}
                 }
-            }
-            "content_block_start" => {
-                let cb = chunk.get("content_block").cloned().unwrap_or(Value::Null);
-                if cb.get("type").and_then(Value::as_str) == Some("tool_use") {
+
+                Some("thinking_delta") => {
+                    if let Some(t) = d.get("thinking").and_then(Value::as_str) {
+                        out.push(sse::data_frame(
+                            &json!({
+
+                                "id": st.id, "object": "chat.completion.chunk",
+
+                                "created": mr_core::ids::now_millis() / 1000, "model": st.model,
+
+                                "choices": [{"index": 0,
+
+                                             "delta": {"reasoning_content": t},
+
+                                             "finish_reason": Value::Null}]
+
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+
+                Some("input_json_delta") => {
                     let block = chunk.get("index").and_then(Value::as_u64).unwrap_or(0);
+
                     let ti = *st.tool_indices.entry(block).or_insert_with(|| {
                         let i = st.next_tool_index;
+
                         st.next_tool_index += 1;
+
                         i
                     });
-                    out.push(sse::data_frame(
-                        &json!({
-                            "id": st.id, "object": "chat.completion.chunk",
-                            "created": mr_core::ids::now_millis() / 1000, "model": st.model,
-                            "choices": [{"index": 0, "delta": {"tool_calls": [{
-                                "index": ti,
-                                "id": cb.get("id").cloned().unwrap_or(json!("")),
-                                "type": "function",
-                                "function": {"name": cb.get("name").cloned().unwrap_or(json!("")),
-                                             "arguments": ""}
-                            }]}, "finish_reason": Value::Null}]
-                        })
-                        .to_string(),
-                    ));
+
+                    if let Some(p) = d.get("partial_json").and_then(Value::as_str) {
+                        out.push(sse::data_frame(
+                            &json!({
+
+                                "id": st.id, "object": "chat.completion.chunk",
+
+                                "created": mr_core::ids::now_millis() / 1000, "model": st.model,
+
+                                "choices": [{"index": 0, "delta": {"tool_calls": [{
+
+                                    "index": ti, "function": {"arguments": p}
+
+                                }]}, "finish_reason": Value::Null}]
+
+                            })
+                            .to_string(),
+                        ));
+                    }
                 }
+
+                _ => {}
             }
-            "message_delta" => {
-                let sr = chunk
-                    .get("delta")
-                    .and_then(|d| d.get("stop_reason"))
-                    .and_then(Value::as_str);
-                let mut usage = Value::Null;
-                if let Some(u) = chunk.get("usage") {
-                    let o = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    usage = json!({"completion_tokens": o});
-                }
-                let mut v = json!({
-                    "id": st.id, "object": "chat.completion.chunk",
-                    "created": mr_core::ids::now_millis() / 1000, "model": st.model,
-                    "choices": [{"index": 0, "delta": {},
-                                 "finish_reason": map_anthropic_stop_reason(sr)}]
-                });
-                if usage != Value::Null {
-                    v["usage"] = usage;
-                }
-                out.push(sse::data_frame(&v.to_string()));
-            }
-            "message_stop" => {
-                out.push(format!("data: {}\n\n", crate::SSE_DONE));
-            }
-            _ => {}
         }
-        Ok(out)
-    })
+
+        "content_block_start" => {
+            let cb = chunk.get("content_block").cloned().unwrap_or(Value::Null);
+
+            if cb.get("type").and_then(Value::as_str) == Some("tool_use") {
+                let block = chunk.get("index").and_then(Value::as_u64).unwrap_or(0);
+
+                let ti = *st.tool_indices.entry(block).or_insert_with(|| {
+                    let i = st.next_tool_index;
+
+                    st.next_tool_index += 1;
+
+                    i
+                });
+
+                out.push(sse::data_frame(
+                    &json!({
+
+                        "id": st.id, "object": "chat.completion.chunk",
+
+                        "created": mr_core::ids::now_millis() / 1000, "model": st.model,
+
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+
+                            "index": ti,
+
+                            "id": cb.get("id").cloned().unwrap_or(json!("")),
+
+                            "type": "function",
+
+                            "function": {"name": cb.get("name").cloned().unwrap_or(json!("")),
+
+                                         "arguments": ""}
+
+                        }]}, "finish_reason": Value::Null}]
+
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+
+        "message_delta" => {
+            let sr = chunk
+                .get("delta")
+                .and_then(|d| d.get("stop_reason"))
+                .and_then(Value::as_str);
+
+            let mut usage = Value::Null;
+
+            if let Some(u) = chunk.get("usage") {
+                let o = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+
+                usage = json!({"completion_tokens": o});
+            }
+
+            let mut v = json!({
+
+                "id": st.id, "object": "chat.completion.chunk",
+
+                "created": mr_core::ids::now_millis() / 1000, "model": st.model,
+
+                "choices": [{"index": 0, "delta": {},
+
+                             "finish_reason": map_anthropic_stop_reason(sr)}]
+
+            });
+
+            if usage != Value::Null {
+                v["usage"] = usage;
+            }
+
+            out.push(sse::data_frame(&v.to_string()));
+        }
+
+        "message_stop" => {
+            out.push(format!("data: {}\n\n", crate::SSE_DONE));
+        }
+
+        _ => {}
+    }
+
+    Ok(out)
 }
 
 thread_local! {
