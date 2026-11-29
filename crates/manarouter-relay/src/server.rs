@@ -3502,8 +3502,13 @@ async fn dispatch_routed(
                 // growing schedule: the first retry is prompt (the poll interval), and each later
                 // one doubles toward the per-attempt horizon, so a provider that names no reset is
                 // probed a handful of times rather than hundreds while the request is held.
-                let sleep_ms = if stated_wait.is_some() {
-                    remaining
+                let sleep_ms = if let Some(stated) = stated_wait {
+                    // A stated recovery names a real window, and sleeping straight to it is the
+                    // whole point: the account is *known* to be free at that instant. But the hold
+                    // ceiling is a promise about when the client hears something, so a stated wait
+                    // longer than the silent budget does not extend the wait — the request surfaces
+                    // at the ceiling as it always did.
+                    stated.min(hold_ceiling_ms).min(remaining)
                 } else {
                     if unstated_poll_ms == 0 {
                         unstated_poll_ms = rate_limit_retry.poll_interval_ms.max(1);
@@ -6977,6 +6982,65 @@ fn exhausted_by_body(body: &[u8]) -> Option<BodyRefusal> {
     })
 }
 
+#[test]
+fn a_google_subsecond_retry_delay_is_read_instead_of_guessed() {
+    // The real antigravity refusal, captured from a live dsh request (2026-11-29 15:45 UTC):
+    // the provider says the capacity is back in 0.54s and the prose says "Resets in 0s".
+    // Nothing here is an integer under a `resets_in_seconds`-style key, so every recovery the
+    // provider stated used to be ignored and the refusal fell through to the ten-second
+    // RESOURCE_EXHAUSTED default — the capacity returned in half a second and the request still
+    // failed fifteen seconds later with a 429.
+    let body = br#"{
+      "error": {
+        "code": 429,
+        "message": "You have exhausted your capacity on this model. Resets in 0s.",
+        "status": "RESOURCE_EXHAUSTED",
+        "details": [
+          {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "RATE_LIMIT_EXCEEDED",
+            "domain": "cloudcode-pa.googleapis.com",
+            "metadata": {
+              "quotaResetDelay": "540.642551ms",
+              "quotaResetTimeStamp": "2026-11-29T15:45:01Z",
+              "uiMessage": "true",
+              "model": "gemini-4-hydrogen-medium"
+            }
+          },
+          {
+            "@type": "type.googleapis.com/google.rpc.RetryInfo",
+            "retryDelay": "0.540642551s"
+          }
+        ]
+      }
+    }"#;
+    let refusal = exhausted_by_body(body).expect("a RESOURCE_EXHAUSTED body is read");
+    assert_eq!(
+        refusal.reason,
+        select::CooldownReason::RateLimited,
+        "a sub-second capacity refusal is a throttle, not a spent window"
+    );
+    let wait = refusal.wait_ms.expect("the stated recovery is named");
+    assert!(
+        wait <= 1_000,
+        "a 0.54s recovery must not park the account for the 10s default, got {wait}ms"
+    );
+}
+
+#[test]
+fn unit_durations_are_read_with_their_units_and_fractions() {
+    assert_eq!(unit_duration_ms("0.540642551s"), Some(541));
+    assert_eq!(unit_duration_ms("540.642551ms"), Some(541));
+    assert_eq!(unit_duration_ms("2s"), Some(2_000));
+    assert_eq!(unit_duration_ms("2m30s"), Some(150_000));
+    assert_eq!(unit_duration_ms("1h"), Some(3_600_000));
+    // A sub-second recovery is not "no recovery": rounding it to zero would read as "now" and
+    // the account would be re-probed on the very next sweep.
+    assert_eq!(unit_duration_ms("0.1s"), Some(100));
+    assert_eq!(unit_duration_ms("nonsense"), None);
+    assert_eq!(unit_duration_ms(""), None);
+}
+
 /// Whether a refusal message reads as an ordinary throttle rather than a spent window.
 /// Whether a refusal says the account's CONCURRENT-REQUEST slots are full, rather than a window
 /// being spent. Phrases are provider-neutral on purpose; the noun is what matters - a
@@ -7414,6 +7478,77 @@ pub(crate) fn stated_reset_instant_secs(raw: u64) -> u64 {
 /// Callers take the **minimum**: when a refusal reports several buckets (codex's five-hour session
 /// beside its weekly window), the soonest recovery is the reset-aware one — parking the account on
 /// the longest bucket is how an account with a fresh short window ends up skipped for a day.
+/// A duration stated with its own unit, in milliseconds: `"0.540642551s"`, `"540.642551ms"`,
+/// `"2m30s"`, `"1h"`.
+///
+/// Google's `RetryInfo` and `ErrorInfo` put the recovery the account is actually waiting for here,
+/// as a decimal string with a unit suffix, and the prose that accompanies it ("Resets in 0s")
+/// discards the fraction entirely. A `0.54s` wait rounded to a whole second reads as "resets now",
+/// which is the opposite of the truth. Reading the fraction matters for the same reason the unit
+/// matters: a tenth of a second is a real window, and the difference between 0 and 1 is the
+/// difference between failing over and holding.
+pub(crate) fn unit_duration_ms(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let mut total_ms: f64 = 0.0;
+    let mut rest = text;
+    let mut found = false;
+    while !rest.is_empty() {
+        let num_len = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if num_len == 0 {
+            return None;
+        }
+        let amount: f64 = rest[..num_len].parse().ok()?;
+        rest = &rest[num_len..];
+        let unit_len = rest
+            .find(|c: char| !c.is_ascii_alphabetic() && c != '\u{00b5}')
+            .unwrap_or(rest.len());
+        if unit_len == 0 {
+            return None;
+        }
+        let unit = rest[..unit_len].to_ascii_lowercase();
+        rest = &rest[unit_len..];
+        let per_unit: f64 = match unit.as_str() {
+            "ns" => 1e-6,
+            "us" | "\u{00b5}s" => 1e-3,
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            "d" => 86_400_000.0,
+            _ => return None,
+        };
+        total_ms += amount * per_unit;
+        found = true;
+        if total_ms >= 86_400_000.0 {
+            break;
+        }
+        rest = rest.trim_start_matches([' ', ',']);
+    }
+    if !found {
+        return None;
+    }
+    Some(total_ms.round().min(86_400_000.0) as u64)
+}
+
+/// The seconds until an RFC 3339 instant, never negative and capped at a day.
+///
+/// `quotaResetTimeStamp: "2026-11-29T15:45:01Z"` is an absolute statement of the same recovery
+/// the relative fields give. Comparing it against the clock is the only way to read it, and an
+/// instant that has already passed means the wait is over: zero.
+pub(crate) fn reset_instant_secs_from_rfc3339(text: &str) -> Option<u64> {
+    let parsed =
+        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
+    let now = time::OffsetDateTime::now_utc();
+    let secs = (parsed - now).whole_seconds();
+    Some(if secs <= 0 {
+        0
+    } else {
+        secs.min(86_400) as u64
+    })
+}
+
 pub(crate) fn collect_reset_candidates(value: &serde_json::Value, depth: u8, out: &mut Vec<u64>) {
     const MAX_DEPTH: u8 = 4;
     if depth > MAX_DEPTH {
@@ -7429,6 +7564,40 @@ pub(crate) fn collect_reset_candidates(value: &serde_json::Value, depth: u8, out
                         .map(|d| d.as_secs())
                         .unwrap_or(0)
                 };
+                // A distance in time stated as a *string with a unit* is the same statement as
+                // the integer field below, and Google states it this way: a RESOURCE_EXHAUSTED
+                // refusal carries `RetryInfo.retryDelay: "0.540642551s"` beside
+                // `ErrorInfo.quotaResetDelay: "540.642551ms"`, with the prose saying "Resets in
+                // 0s". None of those are integers under a `resets_in_seconds`-style key, so every
+                // one was ignored and the refusal fell through to the ten-second
+                // RESOURCE_EXHAUSTED default — parking a healthy account for twenty times the
+                // wait the provider had just named, and failing the request when the capacity was
+                // back in half a second.
+                if let Some(text) = inner.as_str() {
+                    if lower.contains("retrydelay")
+                        || lower.contains("retry_delay")
+                        || lower.contains("resetdelay")
+                        || lower.contains("reset_delay")
+                    {
+                        if let Some(ms) = unit_duration_ms(text) {
+                            // Rounded up to the second the vector is denominated in, and never
+                            // down to zero: a sub-second recovery still needs the account parked
+                            // long enough not to be re-probed on the very next sweep.
+                            out.push(ms.div_ceil(1000).max(1));
+                            continue;
+                        }
+                    }
+                    if lower.contains("resettimestamp")
+                        || lower.contains("reset_timestamp")
+                        || lower.contains("resettime")
+                        || lower.contains("reset_time")
+                    {
+                        if let Some(delay) = reset_instant_secs_from_rfc3339(text) {
+                            out.push(delay.min(86_400));
+                            continue;
+                        }
+                    }
+                }
                 match inner.as_u64() {
                     Some(raw)
                         if lower.contains("resets_in_seconds")
