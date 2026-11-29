@@ -486,6 +486,7 @@ async fn control_probe(
             body: AxumBody::from(bytes),
             pre_authorized: true,
             pre_admitted: None,
+            ticket: None,
         },
         0,
         None,
@@ -1392,9 +1393,66 @@ async fn forward_to_capability(
     // Scanned, not parsed: the only thing wanted from it is whether the client asked for a stream,
     // which decides the `accept` header the upstream sees.
     let head = scan_request_head(&bytes);
+    let route = route_kind_for(uri.path());
+
+    if let AuthOutcome::Ok(key) = &auth {
+        if !key.allow_combos.is_empty() {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                Dialect::OpenAi,
+                "key_scope_refused",
+                &format!(
+                    "this client key is scoped to the combos: {}",
+                    key.allow_combos.join(", ")
+                ),
+            );
+        }
+        let model_name = requested_model(&head, &bytes).unwrap_or("");
+        if !key.permits(model_name, route) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                Dialect::OpenAi,
+                "key_scope_refused",
+                "this client key is not permitted to call this route",
+            );
+        }
+    }
+
+    let ticket = match &auth {
+        AuthOutcome::Ok(entry) if entry.is_metered() => {
+            let request_id = mr_core::ids::new_id();
+            let estimate = crate::quota::estimate_prompt_tokens(bytes.len());
+            match app.quota.admit(
+                &entry.id,
+                &entry.limits,
+                entry.limit_requests,
+                &request_id,
+                estimate,
+                mr_core::ids::Millis::now(),
+            ) {
+                crate::quota::Admission::Allowed(ticket) => Some(ticket),
+                crate::quota::Admission::Unmetered => Some(app.quota.observe(
+                    &entry.id,
+                    &request_id,
+                    mr_core::ids::Millis::now(),
+                    Some(bytes.len() as u64),
+                )),
+                crate::quota::Admission::Denied(denial) => {
+                    return quota_error(&denial, Dialect::OpenAi);
+                }
+            }
+        }
+        AuthOutcome::Ok(entry) => Some(app.quota.observe(
+            &entry.id,
+            &mr_core::ids::new_id(),
+            mr_core::ids::Millis::now(),
+            Some(bytes.len() as u64),
+        )),
+        _ => None,
+    };
 
     forward_with_bytes(
-        &app, capability, method, uri, headers, bytes, head, shape, None,
+        &app, capability, method, uri, headers, bytes, head, shape, ticket,
     )
     .await
 }
@@ -2045,7 +2103,10 @@ fn apply_reasoning_level(
 ///
 /// `Ok(None)` when there was nothing to merge or nothing changed, so the same-dialect fast path
 /// still forwards the original bytes and never pays for a parse it did not need.
-fn apply_request_overrides(outgoing: &[u8], overrides: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+fn apply_request_overrides(
+    outgoing: &[u8],
+    overrides: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
     let Some(overrides) = overrides else {
         return Ok(None);
     };
@@ -2054,8 +2115,9 @@ fn apply_request_overrides(outgoing: &[u8], overrides: Option<&str>) -> Result<O
     if !fragment.is_object() {
         return Ok(None);
     }
-    let mut body: serde_json::Value = serde_json::from_slice(outgoing)
-        .map_err(|_| "the request body is not JSON, so request overrides cannot be applied".to_string())?;
+    let mut body: serde_json::Value = serde_json::from_slice(outgoing).map_err(|_| {
+        "the request body is not JSON, so request overrides cannot be applied".to_string()
+    })?;
     let Some(object) = body.as_object_mut() else {
         return Ok(None);
     };
@@ -2370,6 +2432,8 @@ struct DispatchRequest {
     /// attempt skips its own reservation — the lane's lease is the one that is dropped and billed — and
     /// a fallback attempt on a *different* provider reserves normally.
     pre_admitted: Option<String>,
+    /// The quota admission ticket inherited across modality-fallback re-entries.
+    ticket: Option<Arc<crate::quota::QuotaTicket>>,
 }
 
 /// Run a request through the ordinary dispatch path from inside this process.
@@ -2414,6 +2478,7 @@ pub(crate) async fn dispatch_internal(
             body: AxumBody::from(body),
             pre_authorized: true,
             pre_admitted: None,
+            ticket: None,
         },
         0,
         None,
@@ -2439,6 +2504,7 @@ async fn dispatch(
             body,
             pre_authorized: false,
             pre_admitted: None,
+            ticket: None,
         },
         0,
         None,
@@ -2571,6 +2637,7 @@ async fn dispatch_routed(
         body,
         pre_authorized,
         pre_admitted,
+        ticket: inherited_ticket,
     } = request;
     let started = std::time::Instant::now();
 
@@ -2661,7 +2728,7 @@ async fn dispatch_routed(
             _ => None,
         }
     } else {
-        None
+        inherited_ticket
     };
 
     // The client's route decides the pivot the body is read in, and therefore which translation
@@ -2852,8 +2919,13 @@ async fn dispatch_routed(
                 counter,
                 now_ms,
                 &|step, account| {
-                    crate::account_spend::exhaustion_for(&app.quota_store, account, Some(&step.model), now_ms)
-                        .is_none()
+                    crate::account_spend::exhaustion_for(
+                        &app.quota_store,
+                        account,
+                        Some(&step.model),
+                        now_ms,
+                    )
+                    .is_none()
                         && crate::account_spend::model_spent_until(
                             &app.quota_store,
                             step.provider_id.as_str(),
@@ -3173,13 +3245,19 @@ async fn dispatch_routed(
                 //
                 // A step with nothing behind it keeps the full budget: failing it would fail the
                 // request, so waiting is the only answer it has.
-                let hold_ceiling_ms = if later_available {
-                    rate_limit_retry
-                        .max_total_hold_ms
-                        .min(HOLD_CEILING_WITH_SIBLING_MS)
-                } else {
-                    rate_limit_retry.max_total_hold_ms
-                };
+                // The ceiling applies with no sibling too. The old rule — "a step with nothing
+                // behind it keeps the full budget, because waiting is the only answer it has" —
+                // assumed the wait could still end in an answer. Measured on antigravity
+                // (2026-11-29), it could not: a single-step combo absorbed a 429 every ten seconds
+                // for the whole two-minute budget and then failed anyway, with the client having
+                // seen nothing at all for those two minutes. A refusal that will not clear is
+                // better surfaced in fifteen seconds than hidden for a hundred and twenty; a
+                // throttle that *would* have cleared inside the budget still clears inside fifteen
+                // seconds, so nothing recoverable is lost. An operator who genuinely wants to wait
+                // out a longer window states it through `max_total_hold_ms`, which still caps the
+                // value here.
+                let hold_ceiling_ms =
+                    rate_limit_hold_ceiling_ms(rate_limit_retry.max_total_hold_ms);
                 if total_hold_started.elapsed().as_millis() as u64 >= hold_ceiling_ms {
                     tracing::warn!(
                         provider = %step.provider_id,
@@ -3235,8 +3313,10 @@ async fn dispatch_routed(
                             // shape for this model.
                             let provider_sep = '\u{1e}';
                             let scope_sep = '\u{1f}';
-                            let provider_model =
-                                format!("{provider_sep}{}{scope_sep}{}", step.provider_id, step.model);
+                            let provider_model = format!(
+                                "{provider_sep}{}{scope_sep}{}",
+                                step.provider_id, step.model
+                            );
                             app.health.view().iter().any(|(key, c)| {
                                 if c.reason != select::CooldownReason::QuotaExhausted
                                     || c.until_ms <= now_ms
@@ -3251,7 +3331,9 @@ async fn dispatch_routed(
                                     .snapshot
                                     .providers()
                                     .get(step.provider_index as usize)
-                                    .is_some_and(|p| p.accounts.iter().any(|a| a.id.as_str() == account))
+                                    .is_some_and(|p| {
+                                        p.accounts.iter().any(|a| a.id.as_str() == account)
+                                    })
                             })
                         }
                         _ => false,
@@ -3326,7 +3408,9 @@ async fn dispatch_routed(
                             .as_ref()
                             .is_some_and(|r| r.status() == StatusCode::TOO_MANY_REQUESTS);
                         if is_throttle {
-                            if let Some(stated) = retry_after_ms(response.as_ref().unwrap().headers()) {
+                            if let Some(stated) =
+                                retry_after_ms(response.as_ref().unwrap().headers())
+                            {
                                 let capped = stated.min(rate_limit_retry.max_stated_wait_ms);
                                 wait_horizon_ms = wait_horizon_ms.max(capped);
                             }
@@ -3337,8 +3421,6 @@ async fn dispatch_routed(
                                     "absorbing resource-exhausted rate limit; retrying silently"
                                 );
                             }
-                            absorbing = true;
-                        } else if priority_exhausts_step && later_available {
                             absorbing = true;
                         } else {
                             tracing::info!(
@@ -3430,6 +3512,20 @@ async fn dispatch_routed(
                     unstated_poll_ms = unstated_poll_ms.saturating_mul(2);
                     remaining.min(wait)
                 };
+                // The ceiling is a promise about when the client hears something, so the sleep has
+                // to respect it too. Without this the loop overshoots by one whole poll: the
+                // ceiling is only checked at the top, so a request with 14.9 s spent could still
+                // sleep a further 10 s before noticing. Measured on the scratch harness
+                // (2026-11-29): a 15 s ceiling surfaced at 20.0 s for exactly this reason.
+                let hold_left =
+                    hold_ceiling_ms.saturating_sub(total_hold_started.elapsed().as_millis() as u64);
+                if hold_left == 0 {
+                    // Nothing left to spend, and the top of the loop is about to say so. Break
+                    // here rather than sleeping zero and dialling once more: that dial would be a
+                    // real upstream request made purely to be thrown away.
+                    break 'patience;
+                }
+                let sleep_ms = sleep_ms.min(hold_left);
                 tracing::debug!(
                     provider = %step.provider_id,
                     model = %step.model,
@@ -3597,6 +3693,7 @@ async fn dispatch_routed(
                         // before dispatching it in the first place. Cloned because the request that
                         // is still in hand owns the original value.
                         pre_admitted: pre_admitted.clone(),
+                        ticket: ticket.clone(),
                     },
                     fallback_depth + 1,
                     Some(table),
@@ -4708,12 +4805,7 @@ async fn attempt_step(
     // same semantics — `auto` IS the default — so it is removed for any passthrough
     // OpenAI-wire upstream other than OpenAI itself, which accepts and needs the explicit
     // spelling.
-    // TEMP-DIAG: marker to trace strip path on the live box.
     if inspect_json && !translated_body && !provider.base_url.as_str().contains("api.openai.com") {
-        let _ = std::fs::write(
-            "/home/mana/.local/state/manarouter/strip_cond_marker",
-            format!("base={} dialect={:?}\n", provider.base_url, step.dialect),
-        );
         let mut normalized = (*outgoing).to_vec();
         if strip_auto_tool_choice(&mut normalized) {
             outgoing = normalized.into();
@@ -5406,6 +5498,43 @@ async fn attempt_step(
 
     match response {
         Ok(response) if response.status.is_success() => {
+            // A Cursor turn is always an event stream on the wire, whatever the client asked for,
+            // so the response half is always a translation — including for an OpenAI client, whose
+            // request needed none. Reporting `false` here would hand a non-streaming client raw
+            // `data:` frames instead of the one document it asked for.
+            let response_translated = translated_body || step.dialect == Dialect::Cursor;
+            let client_response = match build_client_response(
+                ctx,
+                response_translated,
+                response,
+                ticket,
+                spend_ticket,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    if is_sticky_step {
+                        if let Some(combo) = combo {
+                            app.sticky_success.clear(&combo.id);
+                        }
+                        sticky_cleared = true;
+                    }
+                    return Attempt::Failed {
+                        response: Some(error_response(
+                            StatusCode::BAD_GATEWAY,
+                            client_dialect,
+                            "upstream_body_incomplete",
+                            &err,
+                        )),
+                        account: Some(account.id.clone()),
+                        sticky_cleared,
+                        resource_exhausted: false,
+                        retry_accounts: true,
+                        advance_step: true,
+                    };
+                }
+            };
             app.health
                 .record_success(step.provider_id.as_str(), account.id.as_str(), &step.model);
             if let Some(combo) = combo.filter(|c| sticky_applies(c)) {
@@ -5437,14 +5566,6 @@ async fn attempt_step(
                 total_us = started.elapsed().as_micros() as u64,
                 "served"
             );
-            // A Cursor turn is always an event stream on the wire, whatever the client asked for,
-            // so the response half is always a translation — including for an OpenAI client, whose
-            // request needed none. Reporting `false` here would hand a non-streaming client raw
-            // `data:` frames instead of the one document it asked for.
-            let response_translated = translated_body || step.dialect == Dialect::Cursor;
-            let client_response =
-                build_client_response(ctx, response_translated, response, ticket, spend_ticket)
-                    .await;
             // A stored response is recorded on its way out, not after: the body is a stream, and the
             // relay only sees its bytes once. Skipped for a translated answer, whose bytes are this
             // relay's dialect rather than the provider's object.
@@ -6317,6 +6438,14 @@ const LAST_RESORT_MAX_WAIT_MS: u64 = 5 * 60_000;
 /// A step with no later step keeps the full `max_total_hold_ms`: failing it would fail the
 /// request, so waiting is the only answer it has.
 const HOLD_CEILING_WITH_SIBLING_MS: u64 = 15_000;
+
+/// The longest a request may sit silently on a 429 before the refusal is surfaced.
+///
+/// Applied whether or not a sibling step exists. See the call site for why the no-sibling case
+/// stopped keeping the full configured budget.
+fn rate_limit_hold_ceiling_ms(configured_total_hold_ms: u64) -> u64 {
+    configured_total_hold_ms.min(HOLD_CEILING_WITH_SIBLING_MS)
+}
 
 /// The step to try when every step of a combo is cooling down.
 ///
@@ -7990,7 +8119,7 @@ async fn build_client_response(
     upstream: crate::upstream::UpstreamResponse,
     ticket: Option<std::sync::Arc<crate::quota::QuotaTicket>>,
     spend_ticket: Option<std::sync::Arc<crate::account_spend::AccountSpendTicket>>,
-) -> Response {
+) -> Result<Response, String> {
     if !translated {
         // The purely-shaped passthrough pairs still owe the client one normalization: an
         // OpenAI-wire upstream that answers `content` as an array of typed parts (Mistral's
@@ -8006,7 +8135,7 @@ async fn build_client_response(
             return build_response_with_content_normalization(ctx, upstream, ticket, spend_ticket)
                 .await;
         }
-        return build_response_with_spend(upstream, ticket, spend_ticket);
+        return Ok(build_response_with_spend(upstream, ticket, spend_ticket));
     }
 
     let status = upstream.status;
@@ -8146,7 +8275,7 @@ async fn build_client_response(
             }
             Err(e) => {
                 tracing::warn!(error = %e, "the upstream body did not finish");
-                AxumBody::empty()
+                return Err(format!("the upstream body did not finish: {e}"));
             }
         }
     };
@@ -8175,7 +8304,7 @@ async fn build_client_response(
     if let Ok(value) = HeaderValue::from_str(translated_content_type) {
         response.headers_mut().insert("content-type", value);
     }
-    response
+    Ok(response)
 }
 
 /// Translate one upstream chunk, carrying any partial trailing line into the next call.
@@ -8420,7 +8549,7 @@ async fn build_response_with_content_normalization(
     upstream: crate::upstream::UpstreamResponse,
     ticket: Option<std::sync::Arc<crate::quota::QuotaTicket>>,
     spend_ticket: Option<std::sync::Arc<crate::account_spend::AccountSpendTicket>>,
-) -> Response {
+) -> Result<Response, String> {
     let status = upstream.status;
     let tapped = match (&ticket, &spend_ticket) {
         (Some(ticket), Some(spend)) => {
@@ -8448,7 +8577,7 @@ async fn build_response_with_content_normalization(
             }
             Err(e) => {
                 tracing::warn!(error = %e, "the upstream body did not finish");
-                AxumBody::empty()
+                return Err(format!("the upstream body did not finish: {e}"));
             }
         }
     } else {
@@ -8502,7 +8631,7 @@ async fn build_response_with_content_normalization(
     if let Ok(value) = HeaderValue::from_str(content_type) {
         response.headers_mut().insert("content-type", value);
     }
-    response
+    Ok(response)
 }
 
 /// Normalize one stream chunk's complete lines, in order, preserving framing.
@@ -8586,6 +8715,7 @@ fn clamp_generation_caps(body: Bytes, ceiling: Option<u32>) -> Bytes {
         return body;
     };
     let mut changed = false;
+    // The OpenAI-shaped caps live at the top level.
     for field in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
         let Some(current) = value.get(field).and_then(serde_json::Value::as_u64) else {
             continue;
@@ -8595,10 +8725,51 @@ fn clamp_generation_caps(body: Bytes, ceiling: Option<u32>) -> Bytes {
             changed = true;
         }
     }
+    // Gemini and Antigravity spell the same cap `maxOutputTokens`, nested under `generationConfig`
+    // (and, for Antigravity, inside the Cloud Code envelope's `request`). Missing it is not a
+    // cosmetic gap: the antigravity translator fills in a 262144 default for every model, and the
+    // models that cap lower — Claude at 128000 on that same provider — then refuse the whole
+    // request with "max_tokens: 262144 > 128000". A top-level-only clamp never saw those bodies, so
+    // every antigravity Claude call failed until the client happened to send a small enough cap.
+    //
+    // The two paths are resolved one at a time rather than collected into an array: both are
+    // mutable borrows of the same root value, and holding them together does not borrow-check.
+    for path in [
+        ["generationConfig"].as_slice(),
+        ["request", "generationConfig"].as_slice(),
+    ] {
+        let Some(generation) = nested_object_mut(&mut value, path) else {
+            continue;
+        };
+        let current = generation
+            .get("maxOutputTokens")
+            .and_then(serde_json::Value::as_u64);
+        if current.is_some_and(|current| current > u64::from(ceiling)) {
+            generation["maxOutputTokens"] = serde_json::json!(ceiling);
+            changed = true;
+        }
+    }
     if !changed {
         return body;
     }
     Bytes::from(serde_json::to_vec(&value).unwrap_or_default())
+}
+
+/// Walk a JSON object down a path of keys, returning the object at the end.
+///
+/// A recursion rather than a `for` loop that reassigns a `&mut` cursor: reborrowing a moved
+/// mutable reference inside a loop body is rejected by the borrow checker (it keeps the first
+/// borrow alive for the whole loop), and the usual workarounds — re-walking and indexing — cannot
+/// express "assign into the node this path names" without a second borrow. One frame per key
+/// sidesteps it entirely.
+fn nested_object_mut<'a>(
+    value: &'a mut serde_json::Value,
+    path: &[&str],
+) -> Option<&'a mut serde_json::Value> {
+    match path.split_first() {
+        None => Some(value),
+        Some((head, rest)) => nested_object_mut(value.get_mut(*head)?, rest),
+    }
 }
 
 /// A JSON response.
@@ -8734,10 +8905,12 @@ async fn serve_tls(
     acceptor: tokio_rustls::TlsAcceptor,
 ) -> std::io::Result<()> {
     let mut shutdown = std::pin::pin!(shutdown_signal());
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         let accepted = tokio::select! {
             _ = &mut shutdown => break,
             accepted = listener.accept() => accepted,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let (stream, peer) = match accepted {
             Ok(accepted) => accepted,
@@ -8747,10 +8920,14 @@ async fn serve_tls(
             }
         };
         let acceptor = acceptor.clone();
-        let app = app.clone();
-        tokio::spawn(async move {
-            match acceptor.accept(stream).await {
-                Ok(tls_stream) => {
+        let app = app
+            .clone()
+            .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+        tasks.spawn(async move {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream))
+                .await
+            {
+                Ok(Ok(tls_stream)) => {
                     let io = hyper_util::rt::TokioIo::new(tls_stream);
                     let service = hyper_util::service::TowerToHyperService::new(app);
                     let service =
@@ -8759,10 +8936,15 @@ async fn serve_tls(
                         tracing::debug!(%peer, error = %e, "a TLS connection ended with an error");
                     }
                 }
-                Err(e) => tracing::debug!(%peer, error = %e, "a TLS handshake failed"),
+                Ok(Err(e)) => tracing::debug!(%peer, error = %e, "a TLS handshake failed"),
+                Err(_) => tracing::debug!(%peer, "a TLS handshake timed out"),
             }
         });
     }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
     Ok(())
 }
 
@@ -8982,6 +9164,7 @@ pub(crate) async fn dispatch_batch_item(
             body: AxumBody::from(body),
             pre_authorized: true,
             pre_admitted,
+            ticket: None,
         },
         0,
         None,
@@ -9150,7 +9333,6 @@ mod tests {
         assert_eq!(cap(r#"{"messages":[{"content":"max_tokens is 5"}]}"#), None);
     }
 
-    #[test]
     // -----------------------------------------------------------------------------------------
     // Per-model request overrides
     // -----------------------------------------------------------------------------------------
@@ -9193,12 +9375,9 @@ mod tests {
         // A provider-specific object under `generationConfig` has to keep every field the
         // fragment does not mention, or an override would silently drop the rest of the config.
         let body = br#"{"model":"m","generationConfig":{"temperature":0.2}}"#;
-        let rewritten = apply_request_overrides(
-            body,
-            Some(r#"{"generationConfig":{"topP":0.9}}"#),
-        )
-        .unwrap()
-        .expect("a new nested key changes the body");
+        let rewritten = apply_request_overrides(body, Some(r#"{"generationConfig":{"topP":0.9}}"#))
+            .unwrap()
+            .expect("a new nested key changes the body");
         let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
         assert_eq!(value["generationConfig"]["topP"], 0.9);
         assert_eq!(value["generationConfig"]["temperature"], 0.2);
@@ -9214,6 +9393,7 @@ mod tests {
         assert!(apply_request_overrides(body, Some("{}")).unwrap().is_none());
     }
 
+    #[test]
     fn the_relay_fits_a_thinking_budget_under_the_requests_own_max_tokens() {
         // The Antigravity failure this pins: the compiled budget was under the model's ceiling but
         // far over the request's `max_tokens`, and Anthropic answered 400 `max_tokens` must be
@@ -9402,7 +9582,8 @@ mod tests {
             reasoning_wire: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
-            pricing: None, request_overrides: None,
+            pricing: None,
+            request_overrides: None,
             synced_at: None,
             hidden: false,
         }];
@@ -9440,7 +9621,8 @@ mod tests {
             reasoning_wire: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
-            pricing: None, request_overrides: None,
+            pricing: None,
+            request_overrides: None,
             synced_at: None,
             hidden: false,
         }
@@ -11305,10 +11487,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert!(out.get("client-metadata").is_none());
         // Operator-configured values still flow through untouched.
         let mut p2 = provider_plan();
-        p2.headers.insert(
-            "client-metadata".to_owned(),
-            "{\"ui\":\"ide\"}".to_owned(),
-        );
+        p2.headers
+            .insert("client-metadata".to_owned(), "{\"ui\":\"ide\"}".to_owned());
         let out2 = upstream_headers(
             &p2,
             &step(Dialect::Antigravity, "https://example.com"),
@@ -11835,9 +12015,13 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             br#"{"error":{"message":"modal-http: workspace mana-2 is disabled"}}"#
         ));
         // Ordinary Modal errors are not workspace deaths.
-        assert!(!modal_workspace_disabled(b"modal-http: 429 too many requests"));
+        assert!(!modal_workspace_disabled(
+            b"modal-http: 429 too many requests"
+        ));
         assert!(!modal_workspace_disabled(b"workspace not found"));
-        assert!(!modal_workspace_disabled(br#"{"error":{"message":"out of memory"}}"#));
+        assert!(!modal_workspace_disabled(
+            br#"{"error":{"message":"out of memory"}}"#
+        ));
         assert!(!modal_workspace_disabled(b""));
     }
 
@@ -12119,7 +12303,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let body = br#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
         assert!(is_google_not_found(body));
         // Some upstreams spell the same refusal at the document root.
-        let root = br#"{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}"#;
+        let root =
+            br#"{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}"#;
         assert!(is_google_not_found(root));
         assert!(!is_google_not_found(
             br#"{"error":{"code":404,"message":"no such conversation","status":"FAILED_PRECONDITION"}}"#,
@@ -14574,6 +14759,23 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         );
     }
 
+    /// The silent hold is bounded by a ceiling that does not depend on a sibling step existing.
+    ///
+    /// The two-minute budget is the operator's ceiling on how long the router may commit to a
+    /// provider's recovery, not a promise that a single-step combo will spend it: on antigravity the
+    /// tail of that window recovered nothing and left the client with no bytes at all for two
+    /// minutes before the same 429 it could have had in fifteen seconds.
+    #[test]
+    fn the_silent_hold_ceiling_does_not_depend_on_a_sibling_step() {
+        // The shipped default: two minutes configured, fifteen seconds actually spent.
+        assert_eq!(rate_limit_hold_ceiling_ms(120_000), 15_000);
+        // A tighter operator budget still wins, because it is a lower number.
+        assert_eq!(rate_limit_hold_ceiling_ms(4_000), 4_000);
+        assert_eq!(rate_limit_hold_ceiling_ms(15_000), 15_000);
+        // Zero is a configuration that disables holding; it must not be raised to the ceiling.
+        assert_eq!(rate_limit_hold_ceiling_ms(0), 0);
+    }
+
     /// A quota-exhausted step (402 / spent balance) fails over immediately: waiting cannot restore
     /// a balance, so the request advances to the next step exactly like a non-holdable refusal,
     /// and with no later step the request ends fast with the 402 instead of stalling on holds.
@@ -16577,7 +16779,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             r#"{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
         )
         .await;
-        let mut provider = provider_serving("p", &url, "m", &[InputModality::Text]);
+        let provider = provider_serving("p", &url, "m", &[InputModality::Text]);
         let config = mr_core::config::Config {
             providers: vec![provider],
             ..Default::default()
@@ -16626,7 +16828,10 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let records = seen.lock().unwrap();
         assert_eq!(records.len(), 1, "exactly one upstream call");
         let sent: serde_json::Value = serde_json::from_str(&records[0].1).unwrap();
-        assert!(sent.get("tool_choice").is_none(), "tool_choice=auto was stripped");
+        assert!(
+            sent.get("tool_choice").is_none(),
+            "tool_choice=auto was stripped"
+        );
         assert!(
             sent["tools"].is_array(),
             "tools stay attached; only the unsupported choice is dropped"
@@ -18629,6 +18834,69 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         // Non-JSON passes through untouched.
         let body = Bytes::from("not json");
         assert_eq!(clamp_generation_caps(body.clone(), Some(65_536)), body);
+    }
+
+    /// The antigravity translator fills `generationConfig.maxOutputTokens` with a 262144 default for
+    /// every model on the provider, but the Claude models on that same provider cap at 128000 and
+    /// refuse the entire request when the stated cap is larger. The clamp has to reach the nested
+    /// Gemini spelling, or every antigravity Claude call fails before it is sent.
+    #[test]
+    fn generation_token_caps_are_clamped_where_gemini_nests_them() {
+        // Gemini / AI Studio: `generationConfig` at the top level.
+        let body = Bytes::from(
+            r#"{"contents":[],"generationConfig":{"maxOutputTokens":262144,"topP":0.9}}"#,
+        );
+        let clamped = clamp_generation_caps(body, Some(128_000));
+        let value: serde_json::Value = serde_json::from_slice(&clamped).expect("still JSON");
+        assert_eq!(value["generationConfig"]["maxOutputTokens"], 128_000);
+        assert_eq!(value["generationConfig"]["topP"], 0.9, "siblings survive");
+
+        // Antigravity: the same field inside the Cloud Code envelope's `request`.
+        let body = Bytes::from(
+            r#"{"model":"claude-opus-5-5-high","request":{"contents":[],"generationConfig":{"maxOutputTokens":262144}}}"#,
+        );
+        let clamped = clamp_generation_caps(body, Some(128_000));
+        let value: serde_json::Value = serde_json::from_slice(&clamped).expect("still JSON");
+        assert_eq!(
+            value["request"]["generationConfig"]["maxOutputTokens"],
+            128_000
+        );
+
+        // A cap already inside the ceiling is left exactly as it was, byte for byte.
+        let body = Bytes::from(r#"{"request":{"generationConfig":{"maxOutputTokens":8000}}}"#);
+        assert_eq!(clamp_generation_caps(body.clone(), Some(128_000)), body);
+    }
+
+    /// End to end for the failure that prompted the clamp above: the antigravity translator injects
+    /// a 262144 default, the model caps at 128000, and the clamp is what stands between the two.
+    /// Run in that order, because each half passing on its own is exactly how the bug survived.
+    #[test]
+    fn an_antigravity_claude_request_is_clamped_below_the_translators_default() {
+        let ctx = TranslateCtx {
+            route: RouteKind::ChatCompletions,
+            client_dialect: Dialect::OpenAi,
+            upstream_dialect: Dialect::Antigravity,
+            upstream_model: "claude-opus-5-5-high",
+            client_streaming: false,
+            session_id: None,
+        };
+        let body = br#"{"model":"claude-opus-5-5-high","messages":[{"role":"user","content":"hi"}],"max_tokens":262144}"#;
+        let translated = translate_request(&ctx, body)
+            .expect("translates")
+            .expect("a different dialect means a rebuilt body");
+        let value: serde_json::Value =
+            serde_json::from_slice(&translated.body).expect("still JSON");
+        assert_eq!(
+            value["request"]["generationConfig"]["maxOutputTokens"], 262_144,
+            "the translator is the thing that raises the cap; that is the premise of this test"
+        );
+
+        let clamped = clamp_generation_caps(translated.body, Some(128_000));
+        let value: serde_json::Value = serde_json::from_slice(&clamped).expect("still JSON");
+        assert_eq!(
+            value["request"]["generationConfig"]["maxOutputTokens"], 128_000,
+            "the clamp must reach the nested cap the translator wrote"
+        );
     }
 
     #[tokio::test]
