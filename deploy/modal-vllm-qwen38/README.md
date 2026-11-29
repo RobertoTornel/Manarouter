@@ -97,7 +97,7 @@ The fix is the API Modal 1.6 introduced for exactly this shape -- an HTTP server
 `@modal.enter` method:
 
 ```python
-@app.server(image=..., gpu=..., port=8000, startup_timeout=45*60, unauthenticated=True)
+@app.server(image=..., gpu=..., port=8000, startup_timeout=45*60, unauthenticated=UNAUTHENTICATED)
 class ServingServer:
     @modal.enter()
     def start(self):
@@ -249,6 +249,16 @@ modal deploy deploy/modal-vllm-qwen38/app.py
 ```
 
 Then point a `modal-vllm` provider's `base_url` at the `-servingserver` URL. The endpoint is
-`unauthenticated=True`, matching the other rental providers on this workspace; the Modal proxy token
-is not required for a call to reach it. If that is not wanted, drop the flag and attach the
+**authenticated by default**: `unauthenticated` follows the `UNAUTHENTICATED`
+environment variable and is false unless it is set to `1`, `true` or `yes`. Attach the
 `modal-key`/`modal-secret` headers the rest of the rental path uses.
+
+It used to be hardcoded `True`, matching the other rental providers on this workspace. That
+makes the endpoint callable by anyone who has the URL, which is the whole of the protection on
+a service that bills per GPU-second: `max_containers=1` bounds concurrency rather than spend,
+so a stranger does not get turned away, they get queued. Enable it deliberately when the URL
+is genuinely private:
+
+```bash
+MODAL_PROFILE=trolleytor UNAUTHENTICATED=true modal deploy deploy/modal-vllm-qwen38/app.py
+```
