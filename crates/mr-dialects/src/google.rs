@@ -1100,6 +1100,26 @@ fn usage_value(v: &Value) -> Value {
 /// contributes nothing: skipped, never fatal, because one bad frame must not kill a response
 /// already half-delivered.
 pub fn sse_to_pivot(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<String>> {
+    // The state has to persist across frames; it lives in a thread-local keyed by nothing more
+    // than "one relay task handles one stream end to end". Callers that own a per-stream state
+    // use `sse_to_pivot_for` instead, which is what the relay does.
+    GOOGLE_STREAM_STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let state = slot.get_or_insert_with(GoogleStreamState::default);
+        sse_to_pivot_for(ctx, data, Some(state))
+    })
+}
+
+/// [`sse_to_pivot`] against stream state the caller owns.
+///
+/// Passing `Some` is the per-stream path: no thread-local is touched, so two streams translated
+/// on one worker thread cannot reach each other's bookkeeping. `None` keeps the previous
+/// behaviour for a caller that translates one stream at a time.
+pub fn sse_to_pivot_for(
+    ctx: &TranslateCtx<'_>,
+    data: &str,
+    slot: Option<&mut GoogleStreamState>,
+) -> Result<Vec<String>> {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == crate::SSE_DONE {
         // A `[DONE]` arriving from this direction would be a mis-routed frame; echoing an
@@ -1111,26 +1131,31 @@ pub fn sse_to_pivot(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<String>> {
         // Providers occasionally put a commentary or keep-alive line on the stream.
         Err(_) => return Ok(Vec::new()),
     };
-
-    GOOGLE_STREAM_STATE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let state = slot.get_or_insert_with(GoogleStreamState::default);
-        let mut out = Vec::new();
-
-        let items: Vec<&Value> = match &v {
-            // Batched payloads arrive as an array; each element is one response.
-            Value::Array(a) => a.iter().collect(),
-            other => vec![other],
-        };
-        for item in items {
-            if state.done {
-                // The terminal frame already closed the stream; anything after it is noise.
-                break;
+    match slot {
+        Some(state) => {
+            let mut out = Vec::new();
+            for item in items_of(&v) {
+                if state.done {
+                    // The terminal frame already closed the stream; anything after it is noise.
+                    break;
+                }
+                translate_stream_item(ctx, unwrap_envelope(item), state, &mut out)?;
             }
-            translate_stream_item(ctx, unwrap_envelope(item), state, &mut out)?;
+            Ok(out)
         }
-        Ok(out)
-    })
+        None => GOOGLE_STREAM_STATE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let state = slot.get_or_insert_with(GoogleStreamState::default);
+            let mut out = Vec::new();
+            for item in items_of(&v) {
+                if state.done {
+                    break;
+                }
+                translate_stream_item(ctx, unwrap_envelope(item), state, &mut out)?;
+            }
+            Ok(out)
+        }),
+    }
 }
 
 /// Close a Gemini stream that reached end of body without a `finishReason`.
@@ -1147,23 +1172,41 @@ pub fn sse_to_pivot(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<String>> {
 pub fn finish_stream(ctx: &TranslateCtx<'_>) -> Result<Vec<String>> {
     GOOGLE_STREAM_STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let Some(state) = slot.as_mut() else {
-            return Ok(Vec::new());
-        };
-        if state.done {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        translate_stream_item(
-            ctx,
-            &json!({"candidates": [{"finishReason": "STOP"}]}),
-            state,
-            &mut out,
-        )?;
-        Ok(out)
+        finish_stream_for(ctx, slot.as_mut())
     })
 }
 
+/// [`finish_stream`] against stream state the caller owns.
+///
+/// A caller that owns its state passes `Some`, so the terminal frame is synthesized from that
+/// stream's own bookkeeping rather than from whatever a worker thread last happened to hold.
+pub fn finish_stream_for(
+    ctx: &TranslateCtx<'_>,
+    slot: Option<&mut GoogleStreamState>,
+) -> Result<Vec<String>> {
+    let Some(state) = slot else {
+        return Ok(Vec::new());
+    };
+    if state.done {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    translate_stream_item(
+        ctx,
+        &json!({"candidates": [{"finishReason": "STOP"}]}),
+        state,
+        &mut out,
+    )?;
+    Ok(out)
+}
+/// The response items a frame carries: a batched payload arrives as an array whose elements are
+/// each one response, and anything else is a single one.
+fn items_of(v: &Value) -> Vec<&Value> {
+    match v {
+        Value::Array(a) => a.iter().collect(),
+        other => vec![other],
+    }
+}
 /// Translate one Gemini stream frame: accumulate state, append frames to `out`.
 fn translate_stream_item(
     ctx: &TranslateCtx<'_>,

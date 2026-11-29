@@ -385,6 +385,19 @@ pub fn sse_to_openai(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<String>> 
     crate::openai::sse_to_openai(ctx, data)
 }
 
+/// [`sse_to_openai`] against stream state the caller owns.
+///
+/// The OpenAI-client accumulation for this direction lives in `openai` thread-local, which
+/// cannot separate two answers in flight on one worker thread. The relay owns one per stream
+/// instead; `None` keeps the previous behaviour.
+pub fn sse_to_openai_for(
+    ctx: &TranslateCtx<'_>,
+    data: &str,
+    state: Option<&mut crate::openai::OpenAiStreamState>,
+) -> Result<Vec<String>> {
+    crate::openai::sse_to_openai_for(ctx, data, state)
+}
+
 /// Reset the stream state for the Anthropic-to-OpenAI direction.
 pub fn reset_stream_state() {
     crate::openai::reset_openai_stream_state();
