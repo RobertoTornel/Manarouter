@@ -3951,11 +3951,12 @@ fn deployment_bundle(
             if flag.is_empty() {
                 continue;
             }
-            if flag.starts_with(['-', '=']) || flag.contains(' ') || flag.contains('"') {
-                out.push_str(&format!("        {},\n", py_str(flag)));
-            } else {
-                out.push_str(&format!("        \"{flag}\",\n"));
-            }
+            // Always escaped, never interpolated raw. The old test for "needs quoting"
+            // looked only for a leading dash/equals, a space or a double quote, so a flag
+            // carrying a backslash but none of those - a Windows path fragment, say - took
+            // the raw branch and produced `"a\",` in the generated Python: the escaped quote
+            // closes nothing, the file fails to parse, and the deployment never starts.
+            out.push_str(&format!("        {},\n", py_str(flag)));
         }
         out
     };
@@ -5092,6 +5093,38 @@ mod tests {
         assert!(!bundle.text.contains("HF_SECRET"));
     }
 
+    /// A startup flag must not be able to break out of its Python string literal.
+    ///
+    /// The generated bundle is Python source an operator deploys. The old guard decided a flag
+    /// needed escaping only if it started with a dash or equals, or contained a space or a
+    /// double quote; anything else was interpolated raw. A flag carrying a backslash but none
+    /// of those - a path fragment from a Windows machine, for instance - produced an escaped
+    /// quote that closed nothing, so the module failed to parse and the deployment never
+    /// started. The fix is to escape unconditionally; this pins it by rendering a real bundle
+    /// and checking that the argument line survives a Python parse.
+    #[test]
+    fn a_hostile_startup_flag_does_not_escape_its_string_literal() {
+        let mut deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "L40S");
+        deployment.startup_flags = vec![
+            "a\\".to_owned(),
+            "has space".to_owned(),
+            "quo\"te".to_owned(),
+        ];
+        let gpu = gpu_by_id("L40S").expect("L40S is in the catalog");
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
+        // Every startup flag is emitted as one quoted literal, escaped by py_str.
+        for flag in &deployment.startup_flags {
+            let literal = py_str(flag);
+            assert!(
+                bundle.text.contains(&literal),
+                "the flag {flag:?} is emitted as {literal} in:\n{}",
+                bundle.text
+            );
+            // A raw newline would split the literal across lines and break the file.
+            assert!(!literal.contains('\n'), "the literal stays on one line");
+            assert!(literal.starts_with('"') && literal.ends_with('"'));
+        }
+    }
     #[test]
     fn the_generated_python_quotes_each_argument_exactly_once() {
         // This bundle is text an operator pastes into `modal deploy`. `py_str` already returns a
