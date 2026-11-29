@@ -430,11 +430,24 @@ pub fn host_is_acceptable(request_host: Option<&str>, bind_host: &str, peer_pres
 }
 
 /// Split `host[:port]`, keeping a bracketed IPv6 literal intact.
+///
+/// A bracketed literal is one unit and must be read whole. Splitting `[::1]` on its last colon
+/// yields host `[:` and port `1]`, which is not a host at all — the caller then rejects a
+/// perfectly valid loopback `Host`/`Origin` and the panel refuses to answer on
+/// `http://[::1]`. The port, if any, is whatever follows the closing bracket.
 fn split_host_port(authority: &str) -> (&str, Option<&str>) {
     // A userinfo component must never influence the decision.
     let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(close) = authority.find(']') {
+        let host = &authority[..=close];
+        let rest = &authority[close + 1..];
+        return match rest.strip_prefix(':') {
+            Some(port) => (host, Some(port)),
+            None => (host, None),
+        };
+    }
     match authority.rsplit_once(':') {
-        Some((h, p)) if !h.contains(']') || h.ends_with(']') => (h, Some(p)),
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
         _ => (authority, None),
     }
 }
@@ -482,6 +495,62 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A portless IPv6 literal must survive the host/port split.
+    ///
+    /// `[::1]` has no port, but `rsplit_once(':')` still finds one and the old guard
+    /// (`!h.contains(']')`) accepted it: the split produced host `[:` and port `1]`, so
+    /// a perfectly valid loopback Host or Origin was rejected and the panel refused to
+    /// answer on `http://[::1]`. A bracketed literal is a single unit and must be read
+    /// whole, whether or not a port follows it.
+    #[test]
+    fn a_portless_ipv6_literal_is_not_mistaken_for_host_and_port() {
+        assert_eq!(split_host_port("[::1]"), ("[::1]", None));
+        assert_eq!(split_host_port("[::1]:20901"), ("[::1]", Some("20901")));
+        assert_eq!(split_host_port("[fd00::2]"), ("[fd00::2]", None));
+        assert_eq!(
+            split_host_port("localhost:20901"),
+            ("localhost", Some("20901"))
+        );
+        assert_eq!(split_host_port("example.com"), ("example.com", None));
+        // Userinfo must never influence the decision, even with a bracketed literal behind it.
+        assert_eq!(split_host_port("user@[::1]"), ("[::1]", None));
+    }
+
+    #[test]
+    fn a_portless_ipv6_loopback_host_is_acceptable() {
+        assert!(host_is_acceptable(Some("[::1]"), "127.0.0.1", true));
+        assert!(host_is_acceptable(Some("[::1]:20901"), "127.0.0.1", true));
+        assert!(host_is_acceptable(Some("::1"), "127.0.0.1", true));
+    }
+
+    /// A bracketed IPv6 origin is read whole, and its port is still honoured.
+    ///
+    /// Only the *parsing* was broken: `http://[::1]:20901` used to split into host `[:` and
+    /// port `1]`, so even an origin naming the right port was rejected. Note the portless case
+    /// is correctly refused for a panel on a non-default port — `http://[::1]` is port 80, and
+    /// 80 is not 20901, which is a different origin. That distinction is the whole point of the
+    /// default-port rule beside it, so it is asserted rather than papered over.
+    #[test]
+    fn a_bracketed_ipv6_origin_is_read_whole_and_keeps_its_port() {
+        // (origin, referer, request_host, port)
+        assert!(
+            origin_is_acceptable(Some("http://[::1]:20901"), None, Some("[::1]:20901"), 20901),
+            "an origin naming the panel port is same-origin"
+        );
+        assert!(
+            origin_is_acceptable(Some("http://[::1]"), None, Some("[::1]"), 80),
+            "a portless origin is port 80, and matches a panel on 80"
+        );
+        assert!(
+            !origin_is_acceptable(Some("http://[::1]"), None, Some("[::1]"), 20901),
+            "a port-80 origin is not the same origin as a panel on 20901"
+        );
+        assert!(
+            !origin_is_acceptable(Some("http://[::1]:1"), None, Some("[::1]:1"), 20901),
+            "a different port is a different origin"
+        );
+    }
 
     #[test]
     fn a_password_round_trips() {
