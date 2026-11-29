@@ -8304,6 +8304,10 @@ async fn build_client_response(
         // cannot separate two answers in flight on that thread — it wipes the *other* live stream's
         // state instead, which is the same corruption seen from the other side. Its state is
         // `commandcode` below, owned per stream and dropped with the body.
+        // The remaining dialects used to accumulate in thread-locals, which cannot separate two
+        // answers in flight on one worker. These are that state, owned by this stream and
+        // dropped with the body, so a stream only ever sees its own bookkeeping.
+        let mut stream = StreamState::default();
         let mut commandcode = mr_dialects::commandcode::Translator::new();
         // Codex is the other dialect whose stream state is per answer, and for the same reason: a
         // thread-local cannot tell two answers in flight on one worker apart.
@@ -8318,7 +8322,8 @@ async fn build_client_response(
             move |(pending, started, failed), frame| {
                 if !*started {
                     *started = true;
-                    mr_dialects::reset_stream_state();
+                    // Per-stream states above are the whole of the reset: nothing is shared with
+                    // another stream on this worker, so there is no thread-local to clear.
                 }
                 let ctx = TranslateCtx {
                     route,
@@ -8334,6 +8339,7 @@ async fn build_client_response(
                             &ctx,
                             &mut commandcode,
                             &mut responses,
+                            &mut stream,
                             pending,
                             &chunk,
                         )
@@ -8346,6 +8352,7 @@ async fn build_client_response(
                         &ctx,
                         &mut commandcode,
                         &mut responses,
+                        &mut stream,
                         pending,
                         *failed,
                     )),
@@ -8432,10 +8439,21 @@ async fn build_client_response(
 /// Returns one result per output frame. A chunk that contains no complete line yields nothing, and
 /// its bytes stay in `pending` — an event stream is line-oriented, so a chunk boundary in the middle
 /// of a `data:` line is normal rather than exceptional.
+/// Per-stream translation state for the dialects that used to keep it in a `thread_local!`.
+///
+/// The relay runs a multi-threaded runtime, so a thread-local cannot separate two answers in
+/// flight on one worker: the second stream inherited the first stream's id, role flag,
+/// open content block and tool bookkeeping, and its answer was emitted against them. Owning
+/// this per stream and dropping it with the body removes the sharing entirely.
+#[derive(Default)]
+struct StreamState {
+    state: mr_dialects::StreamState,
+}
 fn translate_stream_chunk(
     ctx: &TranslateCtx<'_>,
     commandcode: &mut mr_dialects::commandcode::Translator,
     responses: &mut mr_dialects::responses::Translator,
+    stream: &mut StreamState,
     pending: &mut Vec<u8>,
     chunk: &Bytes,
 ) -> Vec<Result<Bytes, hyper::Error>> {
@@ -8480,7 +8498,7 @@ fn translate_stream_chunk(
             } else if ctx.upstream_dialect == Dialect::Codex && !ctx.is_passthrough() {
                 responses.translate(ctx, data)
             } else {
-                mr_dialects::translate_sse_data(ctx, data)
+                mr_dialects::translate_sse_data_for(ctx, data, Some(&mut stream.state))
             } {
                 Ok(lines) => {
                     for line in lines {
@@ -8520,6 +8538,7 @@ fn flush_stream_chunk(
     ctx: &TranslateCtx<'_>,
     commandcode: &mut mr_dialects::commandcode::Translator,
     responses: &mut mr_dialects::responses::Translator,
+    stream: &mut StreamState,
     pending: &mut Vec<u8>,
     upstream_failed: bool,
 ) -> Vec<Result<Bytes, hyper::Error>> {
@@ -8531,6 +8550,7 @@ fn flush_stream_chunk(
             ctx,
             commandcode,
             responses,
+            stream,
             pending,
             &Bytes::from(tail),
         ));
@@ -8552,7 +8572,7 @@ fn flush_stream_chunk(
     ) && !ctx.is_passthrough()
         && !upstream_failed
     {
-        match mr_dialects::google::finish_stream(ctx) {
+        match mr_dialects::google::finish_stream_for(ctx, Some(&mut stream.state.google)) {
             Ok(lines) => {
                 for line in lines {
                     out.push(Ok(translated_frame(&line)));
@@ -9308,6 +9328,85 @@ pub(crate) fn authorize_batch_request(app: &AppState, headers: &HeaderMap) -> Op
 
 #[cfg(test)]
 mod tests {
+    /// Two answers in flight on one worker thread must not read each other's bookkeeping,
+    /// regardless of how the relay dispatches a frame.
+    ///
+    /// The relay runs a multi-threaded runtime and used to accumulate SSE state in
+    /// `thread_local!`, keyed by nothing more than "one relay task handles one stream end to
+    /// end". Two streams scheduled on one worker share that cell, so the second stream's opening
+    /// frame finds the first stream's `started` flag, message id and open block. This drives
+    /// `translate_stream_chunk` - the relay's own dispatch - on one thread and interleaves two
+    /// answers through it, which is exactly the shape that corrupted.
+    ///
+    /// Per-stream state cannot leak that way however the frames interleave, because there is no
+    /// shared cell left to leak through.
+    #[test]
+    fn two_interleaved_streams_on_one_thread_keep_their_own_state() {
+        let ctx = TranslateCtx {
+            route: mr_core::RouteKind::ChatCompletions,
+            client_dialect: mr_core::Dialect::Anthropic,
+            upstream_dialect: mr_core::Dialect::OpenAi,
+            upstream_model: "test-model",
+            client_streaming: true,
+            session_id: None,
+        };
+
+        let opening =
+            Bytes::from_static(br#"data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+"#,
+            );
+
+        let mut cc_a = mr_dialects::commandcode::Translator::new();
+        let mut rs_a = mr_dialects::responses::Translator::new();
+        let mut st_a = StreamState::default();
+        let mut pend_a = Vec::new();
+
+        let mut cc_b = mr_dialects::commandcode::Translator::new();
+        let mut rs_b = mr_dialects::responses::Translator::new();
+        let mut st_b = StreamState::default();
+        let mut pend_b = Vec::new();
+
+        // Stream A opens, then stream B opens on the same thread before A is finished.
+        let a1 = relay_frames(&ctx, &mut cc_a, &mut rs_a, &mut st_a, &mut pend_a, &opening);
+        let b1 = relay_frames(&ctx, &mut cc_b, &mut rs_b, &mut st_b, &mut pend_b, &opening);
+        let a2 = relay_frames(&ctx, &mut cc_a, &mut rs_a, &mut st_a, &mut pend_a, &opening);
+
+        // A opened once. Its second frame is the text delta, not another `message_start`: if B
+        // reset the shared cell, A opens again here.
+        assert!(
+            a1.contains("event: message_start"),
+            "the first frame opens the stream: {a1}"
+        );
+        assert!(
+            !a2.contains("event: message_start"),
+            "a second stream on the same thread must not reopen the first: {a2}"
+        );
+
+        // And B opens at all. This is the corruption the shared cell caused: B found A
+        // half-finished, so its `message_start` was suppressed and the client was handed
+        // deltas for a message it had never been told about.
+        assert!(
+            b1.contains("event: message_start"),
+            "the second stream opens its own message: {b1}"
+        );
+    }
+
+    /// Drive one frame through the relay's own dispatch, returning the text it produced.
+    fn relay_frames(
+        ctx: &TranslateCtx<'_>,
+        commandcode: &mut mr_dialects::commandcode::Translator,
+        responses: &mut mr_dialects::responses::Translator,
+        stream: &mut StreamState,
+        pending: &mut Vec<u8>,
+        chunk: &Bytes,
+    ) -> String {
+        translate_stream_chunk(ctx, commandcode, responses, stream, pending, chunk)
+            .into_iter()
+            .filter_map(Result::ok)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect()
+    }
     use super::*;
     // The activity tests name `Outcome` directly; the module-level import stays
     // file-scoped so the production code does not carry an import only tests use.
@@ -10286,18 +10385,26 @@ mod tests {
         let mut commandcode = mr_dialects::commandcode::Translator::new();
         let mut responses = mr_dialects::responses::Translator::new();
         let mut pending = Vec::new();
+        let mut stream = StreamState::default();
         let metadata = Bytes::from_static(b"{\"type\":\"start\"}\n");
         assert!(translate_stream_chunk(
             &ctx,
             &mut commandcode,
             &mut responses,
+            &mut stream,
             &mut pending,
             &metadata
         )
         .is_empty());
         let token = Bytes::from_static(b"{\"type\":\"text-delta\",\"text\":\"OK\"}\n");
-        let output =
-            translate_stream_chunk(&ctx, &mut commandcode, &mut responses, &mut pending, &token);
+        let output = translate_stream_chunk(
+            &ctx,
+            &mut commandcode,
+            &mut responses,
+            &mut stream,
+            &mut pending,
+            &token,
+        );
         let output = output.into_iter().map(Result::unwrap).collect::<Vec<_>>();
         assert_eq!(output.len(), 1);
         let text = std::str::from_utf8(&output[0]).unwrap();
@@ -10311,6 +10418,7 @@ mod tests {
             &ctx,
             &mut commandcode,
             &mut responses,
+            &mut stream,
             &mut pending,
             &finish,
         );
@@ -10346,12 +10454,19 @@ mod tests {
         let mut translator = mr_dialects::commandcode::Translator::new();
         let mut responses = mr_dialects::responses::Translator::new();
         let mut pending = Vec::new();
+        let mut stream = StreamState::default();
         let chunk = Bytes::from_static(
             b"event: response.created\n\nevent: response.in_progress\n\nevent: \
 response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hi\"}\n\n",
         );
-        let out =
-            translate_stream_chunk(&ctx, &mut translator, &mut responses, &mut pending, &chunk);
+        let out = translate_stream_chunk(
+            &ctx,
+            &mut translator,
+            &mut responses,
+            &mut stream,
+            &mut pending,
+            &chunk,
+        );
         let text = out
             .into_iter()
             .map(Result::unwrap)
@@ -10388,11 +10503,18 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let mut translator = mr_dialects::commandcode::Translator::new();
         let mut responses = mr_dialects::responses::Translator::new();
         let mut pending = Vec::new();
+        let mut stream = StreamState::default();
         let chunk = Bytes::from_static(
             b"event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
         );
-        let out =
-            translate_stream_chunk(&ctx, &mut translator, &mut responses, &mut pending, &chunk);
+        let out = translate_stream_chunk(
+            &ctx,
+            &mut translator,
+            &mut responses,
+            &mut stream,
+            &mut pending,
+            &chunk,
+        );
         let text = out
             .into_iter()
             .map(Result::unwrap)
@@ -10423,10 +10545,12 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let mut translator = mr_dialects::commandcode::Translator::new();
         let mut responses = mr_dialects::responses::Translator::new();
         let mut pending = Vec::new();
+        let mut stream = StreamState::default();
         let out = translate_stream_chunk(
             &ctx,
             &mut translator,
             &mut responses,
+            &mut stream,
             &mut pending,
             &Bytes::from_static(b"data: {\"id\":\"x\",\"choices\":[]}\n\n"),
         );
@@ -10452,10 +10576,12 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let mut translator = mr_dialects::commandcode::Translator::new();
         let mut responses = mr_dialects::responses::Translator::new();
         let mut pending = Vec::new();
+        let mut stream = StreamState::default();
         let out = translate_stream_chunk(
             &ctx,
             &mut translator,
             &mut responses,
+            &mut stream,
             &mut pending,
             &Bytes::from_static(b": keep-alive\n"),
         );
@@ -10492,15 +10618,23 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             mr_dialects::commandcode::Translator::new(),
         );
         let (mut pending_a, mut pending_b) = (Vec::new(), Vec::new());
-        let feed = |open: &mut mr_dialects::responses::Translator,
-                    cc: &mut mr_dialects::commandcode::Translator,
-                    pending: &mut Vec<u8>,
-                    frame: &'static [u8]| {
-            translate_stream_chunk(&ctx, cc, open, pending, &Bytes::from_static(frame))
-                .into_iter()
-                .map(Result::unwrap)
-                .map(|b| String::from_utf8(b.to_vec()).unwrap())
-                .collect::<String>()
+        let mut stream = StreamState::default();
+        let mut feed = |open: &mut mr_dialects::responses::Translator,
+                        cc: &mut mr_dialects::commandcode::Translator,
+                        pending: &mut Vec<u8>,
+                        frame: &'static [u8]| {
+            translate_stream_chunk(
+                &ctx,
+                cc,
+                open,
+                &mut stream,
+                pending,
+                &Bytes::from_static(frame),
+            )
+            .into_iter()
+            .map(Result::unwrap)
+            .map(|b| String::from_utf8(b.to_vec()).unwrap())
+            .collect::<String>()
         };
 
         let mut text_a = String::new();
@@ -10729,17 +10863,19 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let mut cc = mr_dialects::commandcode::Translator::new();
         let mut open = mr_dialects::responses::Translator::new();
         let mut pending = Vec::new();
+        let mut stream = StreamState::default();
         // The tail of the body has no trailing newline, which is how a cut connection ends.
         translate_stream_chunk(
             &ctx,
             &mut cc,
             &mut open,
+            &mut stream,
             &mut pending,
             &Bytes::from_static(
                 b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}",
             ),
         );
-        let out = flush_stream_chunk(&ctx, &mut cc, &mut open, &mut pending, false);
+        let out = flush_stream_chunk(&ctx, &mut cc, &mut open, &mut stream, &mut pending, false);
         let text = out
             .into_iter()
             .map(Result::unwrap)
@@ -10761,7 +10897,10 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         );
         assert!(pending.is_empty(), "the buffer is drained");
         // A second flush, as the body ending twice would do, says nothing again.
-        assert!(flush_stream_chunk(&ctx, &mut cc, &mut open, &mut pending, false).is_empty());
+        assert!(
+            flush_stream_chunk(&ctx, &mut cc, &mut open, &mut stream, &mut pending, false)
+                .is_empty()
+        );
     }
 
     /// A Gemini body that ends cleanly without a finish reason is still closed as an answer.
@@ -10789,20 +10928,23 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             let mut cc = mr_dialects::commandcode::Translator::new();
             let mut open = mr_dialects::responses::Translator::new();
             let mut pending = Vec::new();
+            let mut stream = StreamState::default();
             translate_stream_chunk(
                 &ctx,
                 &mut cc,
                 &mut open,
+                &mut stream,
                 &mut pending,
                 &Bytes::from_static(
                     b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"notice\"}]}}]}",
                 ),
             );
-            let text = flush_stream_chunk(&ctx, &mut cc, &mut open, &mut pending, false)
-                .into_iter()
-                .map(Result::unwrap)
-                .map(|b| String::from_utf8(b.to_vec()).unwrap())
-                .collect::<String>();
+            let text =
+                flush_stream_chunk(&ctx, &mut cc, &mut open, &mut stream, &mut pending, false)
+                    .into_iter()
+                    .map(Result::unwrap)
+                    .map(|b| String::from_utf8(b.to_vec()).unwrap())
+                    .collect::<String>();
 
             assert!(
                 text.contains("notice"),
@@ -10817,7 +10959,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
                 "{upstream_dialect:?}: {text:?}"
             );
             assert!(
-                flush_stream_chunk(&ctx, &mut cc, &mut open, &mut pending, false).is_empty(),
+                flush_stream_chunk(&ctx, &mut cc, &mut open, &mut stream, &mut pending, false)
+                    .is_empty(),
                 "{upstream_dialect:?}: closing twice says nothing the second time"
             );
         }
@@ -10838,16 +10981,18 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let mut cc = mr_dialects::commandcode::Translator::new();
         let mut open = mr_dialects::responses::Translator::new();
         let mut pending = Vec::new();
+        let mut stream = StreamState::default();
         translate_stream_chunk(
             &ctx,
             &mut cc,
             &mut open,
+            &mut stream,
             &mut pending,
             &Bytes::from_static(
                 b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]}}]}",
             ),
         );
-        let text = flush_stream_chunk(&ctx, &mut cc, &mut open, &mut pending, true)
+        let text = flush_stream_chunk(&ctx, &mut cc, &mut open, &mut stream, &mut pending, true)
             .into_iter()
             .map(Result::unwrap)
             .map(|b| String::from_utf8(b.to_vec()).unwrap())
@@ -10884,15 +11029,17 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let mut b = mr_dialects::commandcode::Translator::new();
         let (mut pa, mut pb) = (Vec::new(), Vec::new());
 
-        let run = |t: &mut mr_dialects::commandcode::Translator,
-                   pending: &mut Vec<u8>,
-                   frame: &'static str|
+        let mut stream = StreamState::default();
+        let mut run = |t: &mut mr_dialects::commandcode::Translator,
+                       pending: &mut Vec<u8>,
+                       frame: &'static str|
          -> String {
             let mut responses = mr_dialects::responses::Translator::new();
             let out = translate_stream_chunk(
                 &ctx,
                 t,
                 &mut responses,
+                &mut stream,
                 pending,
                 &Bytes::from_static(frame.as_bytes()),
             );
@@ -10998,6 +11145,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let mut t = mr_dialects::commandcode::Translator::new();
         let mut responses = mr_dialects::responses::Translator::new();
         let mut pending = Vec::new();
+        let mut stream = StreamState::default();
         for frame in [
             "{\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"f\"}\n",
             "{\"type\":\"finish\",\"finishReason\":\"tool-calls\"}\n",
@@ -11006,6 +11154,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
                 &ctx,
                 &mut t,
                 &mut responses,
+                &mut stream,
                 &mut pending,
                 &Bytes::from_static(frame.as_bytes()),
             );
