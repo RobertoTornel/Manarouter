@@ -678,9 +678,14 @@ async fn job_http(
         .map_err(|_| "job backend request timed out after 120s".to_owned())?
         .map_err(|e| format!("job backend request failed: {e}"))?;
     let status = resp.status().as_u16();
+    // Cap the response: a backend that streams without end would otherwise be buffered
+    // whole into memory. Rental listings are small; the limit only trips on a misbehaving
+    // backend.
+    const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+    let body = resp.into_body();
     let collected = tokio::time::timeout(
         REQUEST_TIMEOUT,
-        http_body_util::BodyExt::collect(resp.into_body()),
+        http_body_util::BodyExt::collect(http_body_util::Limited::new(body, MAX_RESPONSE_BYTES)),
     )
     .await
     .map_err(|_| "job backend response timed out after 120s".to_owned())?
