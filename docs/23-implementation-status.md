@@ -81,7 +81,7 @@ For the revision described here the Rust and panel lines were re-run and passed:
 tests** (0 failed, 4 ignored — the reference-vault refresh test and three doc-tests), clean strict
 Clippy (`cargo clippy --workspace --all-targets --all-features -- -D warnings`), **405/405 panel Node
 tests**, and `scripts/check-secrets.sh` (325 files, OK). The release binaries `mr`,
-`manarouter-relay` and `manarouter-conductor` 0.2.4 were built from this revision. `tools/mock-upstream`,
+`manarouter-relay` and `manarouter-conductor` 0.3.0 were built from this revision. `tools/mock-upstream`,
 the installer simulation and `tests/smoke_e2e.py` were **not** re-run locally for this revision; they
 were last green at the revision recorded in §1's history, and nothing in this revision touches
 installation or the startup path. The **smoke test, the installer test and the panel Node tests are
