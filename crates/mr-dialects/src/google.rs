@@ -182,13 +182,13 @@ fn apply_antigravity_generation_defaults(gemini: &mut Map<String, Value>, model:
     };
     tc.entry("maxOutputTokens")
         .or_insert_with(|| json!(262_144));
-    let thinking = tc
-        .entry("thinkingConfig")
-        .or_insert_with(|| json!({}));
+    let thinking = tc.entry("thinkingConfig").or_insert_with(|| json!({}));
     let Some(thinking) = thinking.as_object_mut() else {
         return;
     };
-    thinking.entry("includeThoughts").or_insert_with(|| json!(true));
+    thinking
+        .entry("includeThoughts")
+        .or_insert_with(|| json!(true));
     thinking
         .entry("thinkingLevel")
         .or_insert_with(|| json!(antigravity_thinking_level(model)));
@@ -202,7 +202,10 @@ fn apply_antigravity_generation_defaults(gemini: &mut Map<String, Value>, model:
 fn merge_same_role(contents: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::with_capacity(contents.len());
     for content in contents {
-        let role = content.get("role").and_then(Value::as_str).unwrap_or("user");
+        let role = content
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user");
         let Some(last) = out.last_mut() else {
             out.push(content);
             continue;
@@ -1047,12 +1050,27 @@ fn usage_value(v: &Value) -> Value {
         }
     };
     let prompt = field_u64(u, "promptTokenCount", "prompt_token_count").unwrap_or(0);
-    let completion = field_u64(u, "candidatesTokenCount", "candidates_token_count").unwrap_or(0);
+    let candidates = field_u64(u, "candidatesTokenCount", "candidates_token_count").unwrap_or(0);
+    // Gemini bills thinking separately and reports it under `thoughtsTokenCount`, which its own
+    // `totalTokenCount` already includes. OpenAI's contract is that `completion_tokens` covers
+    // everything the model generated, reasoning included, with the reasoning share broken out under
+    // `completion_tokens_details`. Copying `candidatesTokenCount` straight across left the two
+    // components summing to less than the total - 36 + 5 against a reported 88 on antigravity,
+    // 2026-11-29 - so anything that trusts `prompt + completion` undercounted the completion and
+    // anything that trusts `total` disagreed with both.
+    let thoughts = field_u64(u, "thoughtsTokenCount", "thoughts_token_count").unwrap_or(0);
+    let completion = candidates + thoughts;
     let total = field_u64(u, "totalTokenCount", "total_token_count").unwrap_or(prompt + completion);
     let mut usage = Map::new();
     usage.insert("prompt_tokens".into(), json!(prompt));
     usage.insert("completion_tokens".into(), json!(completion));
     usage.insert("total_tokens".into(), json!(total));
+    if thoughts > 0 {
+        usage.insert(
+            "completion_tokens_details".into(),
+            json!({"reasoning_tokens": thoughts}),
+        );
+    }
     if let Some(cached) = field_u64(u, "cachedContentTokenCount", "cached_content_token_count") {
         // Chat Completions puts cache hits under prompt_tokens_details.cached_tokens; there is
         // no legacy field for it in this codebase to copy, so the documented OpenAI spelling is
@@ -1172,6 +1190,10 @@ fn translate_stream_item(
         }
         if let Some(t) = field_u64(u, "totalTokenCount", "total_token_count") {
             state.total_tokens = t;
+            state.usage_seen = true;
+        }
+        if let Some(t) = field_u64(u, "thoughtsTokenCount", "thoughts_token_count") {
+            state.thoughts_tokens = t;
             state.usage_seen = true;
         }
         if let Some(c) = field_u64(u, "cachedContentTokenCount", "cached_content_token_count") {
@@ -1318,13 +1340,23 @@ fn push_role_chunk(state: &mut GoogleStreamState, chunks: &mut Vec<Value>) {
 fn stream_usage(state: &GoogleStreamState) -> Value {
     let mut usage = Map::new();
     usage.insert("prompt_tokens".into(), json!(state.prompt_tokens));
-    usage.insert("completion_tokens".into(), json!(state.completion_tokens));
+    // Same reconciliation as the non-streaming path: `candidatesTokenCount` excludes thinking,
+    // while `totalTokenCount` includes it, so the components only add up once the thinking share
+    // is folded back in.
+    let completion = state.completion_tokens + state.thoughts_tokens;
+    usage.insert("completion_tokens".into(), json!(completion));
     let total = if state.total_tokens == 0 {
-        state.prompt_tokens + state.completion_tokens
+        state.prompt_tokens + completion
     } else {
         state.total_tokens
     };
     usage.insert("total_tokens".into(), json!(total));
+    if state.thoughts_tokens > 0 {
+        usage.insert(
+            "completion_tokens_details".into(),
+            json!({"reasoning_tokens": state.thoughts_tokens}),
+        );
+    }
     if let Some(cached) = state.cached_tokens {
         usage.insert(
             "prompt_tokens_details".into(),
@@ -1362,6 +1394,10 @@ pub struct GoogleStreamState {
     pub total_tokens: u64,
     /// Cached-prompt tokens, when the report includes them.
     pub cached_tokens: Option<u64>,
+    /// Thinking tokens from the latest frame carrying them. Gemini reports these separately from
+    /// `candidatesTokenCount` but already counts them in `totalTokenCount`, so they have to be
+    /// folded into `completion_tokens` for the components to reconcile with the total.
+    pub thoughts_tokens: u64,
     /// Whether the terminal chunk has been emitted, so a stray later frame cannot emit twice.
     pub done: bool,
 }
@@ -1890,6 +1926,47 @@ mod tests {
         assert_eq!(out["usage"]["prompt_tokens"], 11);
         assert_eq!(out["usage"]["completion_tokens"], 5);
         assert_eq!(out["usage"]["total_tokens"], 16);
+    }
+
+    /// Gemini bills thinking under `thoughtsTokenCount` and already counts it in
+    /// `totalTokenCount`, but does *not* include it in `candidatesTokenCount`. Passing the
+    /// candidate count straight through as `completion_tokens` left the two components summing to
+    /// less than the total - measured on antigravity 2026-11-29 as 36 + 5 against a stated 88.
+    /// OpenAI's contract is that `completion_tokens` covers reasoning too, broken out separately.
+    #[test]
+    fn thinking_tokens_are_folded_into_completion_tokens() {
+        let out = response(json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "four"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 36,
+                "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 47,
+                "totalTokenCount": 88
+            }
+        }));
+        assert_eq!(out["usage"]["prompt_tokens"], 36);
+        assert_eq!(
+            out["usage"]["completion_tokens"], 52,
+            "completion covers candidates plus thinking"
+        );
+        assert_eq!(
+            out["usage"]["total_tokens"], 88,
+            "the total is passed through, and now the components reconcile with it"
+        );
+        assert_eq!(
+            out["usage"]["completion_tokens_details"]["reasoning_tokens"], 47,
+            "the thinking share is still visible on its own"
+        );
+        let prompt = out["usage"]["prompt_tokens"].as_u64().unwrap();
+        let completion = out["usage"]["completion_tokens"].as_u64().unwrap();
+        assert_eq!(
+            prompt + completion,
+            out["usage"]["total_tokens"].as_u64().unwrap(),
+            "prompt + completion must equal total, which is what clients budget against"
+        );
     }
 
     #[test]
