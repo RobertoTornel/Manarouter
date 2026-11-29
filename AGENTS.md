@@ -34,6 +34,7 @@ API and the client key. A request can incur provider charges.
 Useful CLI commands (use `mr <command> --help` for exact options):
 
 - `mr provider add/list/show/test ...`
+- `mr raw send <provider> <path> ...` (fully custom request to one provider: any method, path, headers and body; the credential comes from the vault, never the command line)
 - `mr account add/list ...`
 - `mr models sync/list <provider>`
 - `mr combo add/list/show ...`
