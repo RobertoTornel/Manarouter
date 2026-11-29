@@ -6982,65 +6982,6 @@ fn exhausted_by_body(body: &[u8]) -> Option<BodyRefusal> {
     })
 }
 
-#[test]
-fn a_google_subsecond_retry_delay_is_read_instead_of_guessed() {
-    // The real antigravity refusal, captured from a live dsh request (2026-11-29 15:45 UTC):
-    // the provider says the capacity is back in 0.54s and the prose says "Resets in 0s".
-    // Nothing here is an integer under a `resets_in_seconds`-style key, so every recovery the
-    // provider stated used to be ignored and the refusal fell through to the ten-second
-    // RESOURCE_EXHAUSTED default — the capacity returned in half a second and the request still
-    // failed fifteen seconds later with a 429.
-    let body = br#"{
-      "error": {
-        "code": 429,
-        "message": "You have exhausted your capacity on this model. Resets in 0s.",
-        "status": "RESOURCE_EXHAUSTED",
-        "details": [
-          {
-            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-            "reason": "RATE_LIMIT_EXCEEDED",
-            "domain": "cloudcode-pa.googleapis.com",
-            "metadata": {
-              "quotaResetDelay": "540.642551ms",
-              "quotaResetTimeStamp": "2026-11-29T15:45:01Z",
-              "uiMessage": "true",
-              "model": "gemini-4-hydrogen-medium"
-            }
-          },
-          {
-            "@type": "type.googleapis.com/google.rpc.RetryInfo",
-            "retryDelay": "0.540642551s"
-          }
-        ]
-      }
-    }"#;
-    let refusal = exhausted_by_body(body).expect("a RESOURCE_EXHAUSTED body is read");
-    assert_eq!(
-        refusal.reason,
-        select::CooldownReason::RateLimited,
-        "a sub-second capacity refusal is a throttle, not a spent window"
-    );
-    let wait = refusal.wait_ms.expect("the stated recovery is named");
-    assert!(
-        wait <= 1_000,
-        "a 0.54s recovery must not park the account for the 10s default, got {wait}ms"
-    );
-}
-
-#[test]
-fn unit_durations_are_read_with_their_units_and_fractions() {
-    assert_eq!(unit_duration_ms("0.540642551s"), Some(541));
-    assert_eq!(unit_duration_ms("540.642551ms"), Some(541));
-    assert_eq!(unit_duration_ms("2s"), Some(2_000));
-    assert_eq!(unit_duration_ms("2m30s"), Some(150_000));
-    assert_eq!(unit_duration_ms("1h"), Some(3_600_000));
-    // A sub-second recovery is not "no recovery": rounding it to zero would read as "now" and
-    // the account would be re-probed on the very next sweep.
-    assert_eq!(unit_duration_ms("0.1s"), Some(100));
-    assert_eq!(unit_duration_ms("nonsense"), None);
-    assert_eq!(unit_duration_ms(""), None);
-}
-
 /// Whether a refusal message reads as an ordinary throttle rather than a spent window.
 /// Whether a refusal says the account's CONCURRENT-REQUEST slots are full, rather than a window
 /// being spent. Phrases are provider-neutral on purpose; the noun is what matters - a
@@ -7535,18 +7476,28 @@ pub(crate) fn unit_duration_ms(text: &str) -> Option<u64> {
 /// The seconds until an RFC 3339 instant, never negative and capped at a day.
 ///
 /// `quotaResetTimeStamp: "2026-11-29T15:45:01Z"` is an absolute statement of the same recovery
-/// the relative fields give. Comparing it against the clock is the only way to read it, and an
-/// instant that has already passed means the wait is over: zero.
+/// the relative fields give, and comparing it against the clock is the only way to read it.
+/// An instant that has already passed yields `None` rather than zero: callers take the minimum
+/// of the candidates, so a zero would out-vote the real delay stated beside it in the same body.
 pub(crate) fn reset_instant_secs_from_rfc3339(text: &str) -> Option<u64> {
     let parsed =
         time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
-    let now = time::OffsetDateTime::now_utc();
-    let secs = (parsed - now).whole_seconds();
-    Some(if secs <= 0 {
-        0
-    } else {
-        secs.min(86_400) as u64
-    })
+    let delta = parsed - time::OffsetDateTime::now_utc();
+    if delta.is_negative() {
+        // The instant has already passed. Saying "wait zero" is not a measurement of a
+        // recovery — it is the absence of one, and callers take the *minimum* of the
+        // candidates, so a zero here would out-vote the real delay sitting beside it in the
+        // same body. `RetryInfo.retryDelay: "0.540642551s"` beside an already-elapsed
+        // `quotaResetTimeStamp` would otherwise collapse to a 0 ms cooldown and skip the
+        // park the sub-second value was asking for. An elapsed instant is not an answer;
+        // `None` lets the sibling field speak.
+        return None;
+    }
+    // Rounded up, for the same reason `unit_duration_ms` rounds up: a positive delta under a
+    // second still needs the account parked long enough not to be re-probed immediately. The
+    // signed `i128` is safe to narrow here because the negative case returned above.
+    let millis = u64::try_from(delta.whole_milliseconds()).unwrap_or(u64::MAX);
+    Some(millis.div_ceil(1_000).clamp(1, 86_400))
 }
 
 pub(crate) fn collect_reset_candidates(value: &serde_json::Value, depth: u8, out: &mut Vec<u64>) {
@@ -9361,6 +9312,131 @@ mod tests {
     // The activity tests name `Outcome` directly; the module-level import stays
     // file-scoped so the production code does not carry an import only tests use.
     use crate::activity::Outcome;
+
+    #[test]
+    fn unit_durations_are_read_with_their_units_and_fractions() {
+        assert_eq!(unit_duration_ms("0.540642551s"), Some(541));
+        assert_eq!(unit_duration_ms("540.642551ms"), Some(541));
+        assert_eq!(unit_duration_ms("2s"), Some(2_000));
+        assert_eq!(unit_duration_ms("2m30s"), Some(150_000));
+        assert_eq!(unit_duration_ms("1h"), Some(3_600_000));
+        // A sub-second recovery is not "no recovery": rounding it to zero would read as
+        // "now" and the account would be re-probed on the very next sweep.
+        assert_eq!(unit_duration_ms("0.1s"), Some(100));
+        assert_eq!(unit_duration_ms("nonsense"), None);
+        assert_eq!(unit_duration_ms(""), None);
+    }
+
+    /// An instant that has already passed is not a wait, and must not be read as one.
+    #[test]
+    fn reset_instants_are_read_only_when_they_are_still_ahead() {
+        assert_eq!(
+            reset_instant_secs_from_rfc3339("2020-01-01T00:00:00Z"),
+            None,
+            "an elapsed instant is the absence of a recovery, not a zero-second one"
+        );
+        assert_eq!(
+            reset_instant_secs_from_rfc3339("2999-01-01T00:00:00Z"),
+            Some(86_400),
+            "a far-future instant is capped at a day"
+        );
+        assert_eq!(reset_instant_secs_from_rfc3339("not a date"), None);
+    }
+
+    /// The real antigravity refusal, captured from a live dsh request (2026-11-29 15:45 UTC).
+    ///
+    /// The provider states the same sub-second recovery three ways, none of them an integer
+    /// under a resets_in_seconds-style key: RetryInfo.retryDelay "0.540642551s",
+    /// ErrorInfo.quotaResetDelay "540.642551ms", and a quotaResetTimeStamp whose captured value
+    /// has long since elapsed. Every one used to be ignored, so the refusal fell through to the
+    /// ten-second default, parked a healthy account for twenty times the wait the provider had
+    /// just named, and failed the request when the capacity was back in half a second.
+    #[test]
+    fn a_google_subsecond_retry_delay_is_read_instead_of_guessed() {
+        let body = br#"{
+          "error": {
+            "code": 429,
+            "message": "You have exhausted your capacity on this model. Resets in 0s.",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+              {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "RATE_LIMIT_EXCEEDED",
+                "domain": "cloudcode-pa.googleapis.com",
+                "metadata": {
+                  "quotaResetDelay": "540.642551ms",
+                  "quotaResetTimeStamp": "2026-11-29T15:45:01Z",
+                  "uiMessage": "true",
+                  "model": "gemini-4-hydrogen-medium"
+                }
+              },
+              {
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "0.540642551s"
+              }
+            ]
+          }
+        }"#;
+        let refusal = exhausted_by_body(body).expect("a RESOURCE_EXHAUSTED body is read");
+        assert_eq!(
+            refusal.reason,
+            select::CooldownReason::RateLimited,
+            "a sub-second capacity refusal is a throttle, not a spent window"
+        );
+        // Exactly one second: not the ten-second default, and not zero. The two sub-second
+        // fields round up to the one-second granularity the candidate vector is denominated in.
+        assert_eq!(
+            refusal.wait_ms,
+            Some(1_000),
+            "a 0.54s recovery must not park the account for the 10s default"
+        );
+    }
+
+    /// An elapsed reset instant must not out-vote the delay stated beside it.
+    ///
+    /// The refusal takes the *minimum* of its candidates, so returning zero for an already-past
+    /// timestamp silently discarded every sibling field. The captured antigravity body carries
+    /// both a quotaResetTimeStamp that has elapsed and a sub-second retryDelay; the elapsed
+    /// timestamp won, and a healthy account was cooled to zero.
+    #[test]
+    fn an_elapsed_reset_instant_does_not_out_vote_the_delay_beside_it() {
+        let with_sibling = br#"{
+          "error": {
+            "code": 429,
+            "message": "Resource has been exhausted (e.g. check quota).",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+              { "metadata": { "quotaResetTimeStamp": "2020-01-01T00:00:00Z" } },
+              { "retryDelay": "2s" }
+            ]
+          }
+        }"#;
+        let refusal = exhausted_by_body(with_sibling).expect("read");
+        assert_eq!(
+            refusal.wait_ms,
+            Some(2_000),
+            "the elapsed instant must defer to the two-second delay stated beside it"
+        );
+
+        // With no sibling to speak, the refusal still must not become a zero-second cooldown:
+        // it falls back to the short RESOURCE_EXHAUSTED default instead.
+        let alone = br#"{
+          "error": {
+            "code": 429,
+            "message": "Resource has been exhausted (e.g. check quota).",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+              { "metadata": { "quotaResetTimeStamp": "2020-01-01T00:00:00Z" } }
+            ]
+          }
+        }"#;
+        let refusal = exhausted_by_body(alone).expect("read");
+        assert_eq!(
+            refusal.wait_ms,
+            Some(10_000),
+            "an elapsed instant is not a zero-second cooldown"
+        );
+    }
 
     #[test]
     fn streamed_requests_request_usage_and_leave_everything_else_alone() {
