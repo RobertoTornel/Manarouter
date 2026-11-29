@@ -44,6 +44,20 @@ NUM_SPECULATIVE_TOKENS = int(os.environ.get("NUM_SPECULATIVE_TOKENS", "3"))
 
 SCALEDOWN_WINDOW = 1200
 
+
+# Whether the platform proxy requires a Modal token to reach the server.
+#
+# This was hardcoded True, which makes the endpoint callable by anyone holding the URL:
+# authentication is the only thing between a stranger and unlimited inference on this
+# workspace, and max_containers=1 does not bound spend - it bounds concurrency, so a
+# stranger simply queues. It defaults to authenticated now, and the open posture is an
+# explicit opt-in so enabling it is a decision rather than an inherited default.
+#
+# This is independent of the provider credentials in manarouter: those authenticate the
+# router to the endpoint. With this false, the Modal proxy token is required as well,
+# which is what the other rental providers on this workspace already send.
+UNAUTHENTICATED = os.environ.get("UNAUTHENTICATED", "false").strip().lower() in ("1", "true", "yes")
+
 HF_CACHE = "/root/.cache/huggingface"
 VLLM_CACHE = "/root/.cache/vllm"
 TORCH_CACHE = "/root/.cache/torch"
@@ -128,7 +142,7 @@ def _engine_command():
     startup_timeout=45 * 60,
     scaledown_window=SCALEDOWN_WINDOW,
     max_containers=1,
-    unauthenticated=True,
+    unauthenticated=UNAUTHENTICATED,
 )
 class ServingServer:
     """vLLM, as a subprocess that the platform proxies to directly."""
