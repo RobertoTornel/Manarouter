@@ -33,19 +33,25 @@ RELAY_HOST=""
 CONTROL_HOST=""
 TAILSCALE_NAME=""
 PRESERVE_CONFIG=0
-for arg in "$@"; do
-  case "$arg" in
-    --systemd-user) INSTALL_USER_SERVICES=1 ;;
-    --tailnet) INSTALL_TAILNET=1 ;;
-    --no-systemd-user) : ;;
-    --preserve-config) PRESERVE_CONFIG=1 ;;
-    --relay-host) shift; RELAY_HOST="${1:-}" ;;
-    --control-host) shift; CONTROL_HOST="${1:-}" ;;
-    --tailscale-name) shift; TAILSCALE_NAME="${1:-}" ;;
-    --no-start) START_USER_SERVICES=0 ;;
-    --from-checkout) INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ;;
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --systemd-user) INSTALL_USER_SERVICES=1; shift ;;
+    --tailnet) INSTALL_TAILNET=1; shift ;;
+    --no-systemd-user) shift ;;
+    --preserve-config) PRESERVE_CONFIG=1; shift ;;
+    --relay-host)
+      [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1" >&2; usage >&2; exit 2; }
+      RELAY_HOST="$2"; shift 2 ;;
+    --control-host)
+      [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1" >&2; usage >&2; exit 2; }
+      CONTROL_HOST="$2"; shift 2 ;;
+    --tailscale-name)
+      [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1" >&2; usage >&2; exit 2; }
+      TAILSCALE_NAME="$2"; shift 2 ;;
+    --no-start) START_USER_SERVICES=0; shift ;;
+    --from-checkout) INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; shift ;;
     --help|-h) usage; exit 0 ;;
-    *) printf 'Unknown option: %s\n' "$arg" >&2; usage >&2; exit 2 ;;
+    *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
@@ -116,6 +122,7 @@ tmp = path + '.tmp'
 with open(tmp, 'w') as f:
     json.dump(cfg, f, indent=2)
     f.write('\n')
+os.chmod(tmp, 0o600)
 os.replace(tmp, path)
 PY
     log "Updated bind hosts in $CONFIG_FILE (relay.host=$RELAY_HOST; control.host=$CONTROL_HOST)"

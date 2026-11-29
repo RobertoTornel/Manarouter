@@ -3008,7 +3008,8 @@ mod tests {
             reasoning_wire: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
-            pricing: None, request_overrides: None,
+            pricing: None,
+            request_overrides: None,
             synced_at: None,
             hidden: false,
         }

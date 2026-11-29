@@ -315,10 +315,7 @@ impl CredentialStore for VaultStore {
     fn save(&self, key: &str, tokens: &TokenSet) -> Result<()> {
         let mut vault = lock_std(&self.vault);
         let encoded = serde_json::to_string(tokens)?;
-        vault.put(key, &encoded)?;
-        // Flush *now*: a success reported on an unflushed vault dies with the process, and
-        // for a single-use refresh token that restart would strand the account.
-        vault.flush()?;
+        vault.put_and_flush(key, &encoded)?;
         Ok(())
     }
 }

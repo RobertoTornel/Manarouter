@@ -379,8 +379,11 @@ pub fn model_spent_until(
             .get("name")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|name| {
-                let name = name.split_once(" [source=").map(|(bare, _)| bare).unwrap_or(name);
-                name.eq_ignore_ascii_case(&bare)
+                let name = name
+                    .split_once(" [source=")
+                    .map(|(bare, _)| bare)
+                    .unwrap_or(name);
+                name.eq_ignore_ascii_case(bare)
             })
     };
     for window in windows {

@@ -30,7 +30,7 @@ const APPLYING = 'Applying…';
  */
 export async function loadConfigProblems() {
   try {
-    const payload = await api('GET', '/api/config/problems');
+    const payload = await api.get('/api/config/problems');
     return {
       problems: Array.isArray(payload?.problems) ? payload.problems : [],
       degraded: Boolean(payload?.degraded),
@@ -61,13 +61,11 @@ export async function loadConfigProblems() {
  * refusal is surfaced as-is rather than softened.
  */
 export async function applyConfigFix(problem) {
-  return api('POST', '/api/config/fix', {
-    body: {
-      code: problem.code,
-      detail: problem.detail,
-      find: problem.find,
-      value: problem.value,
-    },
+  return api.post('/api/config/fix', {
+    code: problem.code,
+    detail: problem.detail,
+    find: problem.find,
+    value: problem.value,
   });
 }
 

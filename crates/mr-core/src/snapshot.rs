@@ -254,7 +254,8 @@ static UNKNOWN_MODEL: std::sync::LazyLock<ModelEntry> = std::sync::LazyLock::new
     reasoning_wire: None,
     input_price_per_mtok: None,
     output_price_per_mtok: None,
-    pricing: None, request_overrides: None,
+    pricing: None,
+    request_overrides: None,
     synced_at: None,
     hidden: false,
 });
@@ -1909,6 +1910,9 @@ impl ComboExpander<'_> {
                     entry,
                     step.level.unwrap_or(self.default_level),
                 );
+                if planned.model.is_empty() {
+                    planned.model = step.model.clone();
+                }
                 planned.accounts = self.resolve_accounts(step, plan);
                 out.push(planned);
                 Ok(true)
@@ -2058,15 +2062,13 @@ fn plan_step(
             .request_overrides
             .as_ref()
             .and_then(|map| serde_json::to_string(&map).ok()),
-        context_length: model.context_length.or_else(|| {
-            crate::catalog::catalog()
-                .model_context_length(provider.id.as_str(), &model.id)
-                .or_else(|| {
-                    provider
-                        .max_context
-                        .and_then(|context| u32::try_from(context).ok())
-                })
-        }),
+        context_length: provider
+            .max_context
+            .and_then(|context| u32::try_from(context).ok())
+            .or(model.context_length)
+            .or_else(|| {
+                crate::catalog::catalog().model_context_length(provider.id.as_str(), &model.id)
+            }),
     }
 }
 
@@ -3997,7 +3999,8 @@ mod tests {
             reasoning_wire: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
-            pricing: None, request_overrides: None,
+            pricing: None,
+            request_overrides: None,
             synced_at: None,
             hidden: false,
         }

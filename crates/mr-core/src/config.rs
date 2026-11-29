@@ -1272,11 +1272,7 @@ impl Config {
 
         // serde's unknown-variant message: `unknown variant \`x\`, expected one of \`a\`, \`b\``.
         if let Some(rest) = message.split("unknown variant").nth(1) {
-            let typed = rest
-                .split('`')
-                .nth(1)
-                .unwrap_or_default()
-                .to_owned();
+            let typed = rest.split('`').nth(1).unwrap_or_default().to_owned();
             if !typed.is_empty() {
                 // Splitting on the backticks alternates prose and quoted values, and the first
                 // quoted value is the rejected one. The accepted spellings are therefore every
@@ -1290,7 +1286,9 @@ impl Config {
                     .filter(|v| !v.is_empty() && !v.starts_with("at line"))
                     .collect();
                 let detail = if accepted.is_empty() {
-                    format!("the configuration names {typed:?}, which this build does not recognise")
+                    format!(
+                        "the configuration names {typed:?}, which this build does not recognise"
+                    )
                 } else {
                     format!(
                         "the configuration names {typed:?}, which this build does not recognise; it accepts {}",
@@ -1316,10 +1314,7 @@ impl Config {
         }
 
         if out.is_empty() {
-            out.push(ConfigProblem::report(
-                "unreadable_config",
-                message.clone(),
-            ));
+            out.push(ConfigProblem::report("unreadable_config", message.clone()));
         }
         out
     }
@@ -1369,7 +1364,7 @@ impl Config {
         Ok(config)
     }
 
-/// Parse from JSON text, reporting the path in any error message.
+    /// Parse from JSON text, reporting the path in any error message.
     pub fn from_json(text: &str, path: &Path) -> Result<Self> {
         serde_json::from_str(text)
             .map_err(|e| Error::Config(format!("{} is not valid config JSON: {e}", path.display())))
@@ -2314,7 +2309,9 @@ mod tests {
             find: Some("2".to_owned()),
         };
         Config::apply_fix(&path, &problem).expect("a valid substitution is applied");
-        assert!(std::fs::read_to_string(&path).unwrap().contains("\"format_version\": 1"));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"format_version\": 1"));
         let backups: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
@@ -2329,7 +2326,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(&path, "{}").unwrap();
-        let problem = ConfigProblem::report("invalid_config", "something to fix by hand".to_owned());
+        let problem =
+            ConfigProblem::report("invalid_config", "something to fix by hand".to_owned());
         let error = Config::apply_fix(&path, &problem).unwrap_err();
         assert!(format!("{error}").contains("by hand"));
     }
@@ -2346,8 +2344,14 @@ mod tests {
         assert_eq!(problems.len(), 1);
         let problem = &problems[0];
         assert_eq!(problem.code, "unknown_variant");
-        assert_eq!(problem.value, Some(serde_json::Value::String("antigravity".to_owned())));
-        assert!(problem.fix.is_some(), "a nearby spelling is offered as a button");
+        assert_eq!(
+            problem.value,
+            Some(serde_json::Value::String("antigravity".to_owned()))
+        );
+        assert!(
+            problem.fix.is_some(),
+            "a nearby spelling is offered as a button"
+        );
         assert!(problem.detail.contains("antigravityy"));
     }
 
@@ -2369,7 +2373,9 @@ mod tests {
     fn a_parse_failure_with_no_known_shape_is_still_reported() {
         // Truncated JSON, a stray comma: nothing here can suggest a value, but the operator still
         // has to see the parser's sentence rather than an empty list that looks like success.
-        let error = Error::Config("config.json is not valid config JSON: expected value at line 9".to_owned());
+        let error = Error::Config(
+            "config.json is not valid config JSON: expected value at line 9".to_owned(),
+        );
         let problems = Config::problems_from_error(&error);
         assert_eq!(problems.len(), 1);
         assert_eq!(problems[0].code, "unreadable_config");
@@ -2404,14 +2410,20 @@ mod tests {
         });
         config.providers.push(provider);
         let problems = config.problems();
-        assert!(!problems.is_empty(), "an empty provider id is a validation problem");
+        assert!(
+            !problems.is_empty(),
+            "an empty provider id is a validation problem"
+        );
         assert!(problems.iter().all(|p| p.code == "invalid_config"));
         assert!(problems.iter().all(|p| p.fix.is_none()));
     }
 
     #[test]
     fn the_closest_accepted_spelling_wins_only_when_it_is_unambiguous() {
-        assert_eq!(closest_variant("antigravityy", &["antigravity", "openai"]), Some("antigravity"));
+        assert_eq!(
+            closest_variant("antigravityy", &["antigravity", "openai"]),
+            Some("antigravity")
+        );
         assert_eq!(closest_variant("zzzz", &["aaaa", "bbbb"]), None);
         // Equidistant between two candidates: no suggestion rather than a coin flip.
         assert_eq!(closest_variant("ab", &["aa", "bb"]), None);
@@ -3273,7 +3285,8 @@ mod tests {
             reasoning_wire: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
-            pricing: None, request_overrides: None,
+            pricing: None,
+            request_overrides: None,
             synced_at: None,
             hidden: false,
         });

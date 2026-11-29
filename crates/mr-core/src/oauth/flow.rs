@@ -587,7 +587,10 @@ pub fn parse_antigravity_paste(pasted: &str) -> Result<PastedRedirect, String> {
     }
     // Antigravity codes are random provider-generated values. Do not infer their format: pass
     // exactly what was pasted to the token exchange, which validates the code and PKCE binding.
-    Ok(PastedRedirect { code: pasted.to_owned(), state: None })
+    Ok(PastedRedirect {
+        code: pasted.to_owned(),
+        state: None,
+    })
 }
 
 fn parse_pasted_redirect_inner(pasted: &str) -> Result<PastedRedirect, String> {
@@ -620,10 +623,16 @@ fn parse_pasted_redirect_inner(pasted: &str) -> Result<PastedRedirect, String> {
         }
         if let Some((code, state)) = trimmed.split_once('#') {
             if !code.is_empty() && !state.is_empty() {
-                return Ok(PastedRedirect { code: code.to_owned(), state: Some(state.to_owned()) });
+                return Ok(PastedRedirect {
+                    code: code.to_owned(),
+                    state: Some(state.to_owned()),
+                });
             }
         }
-        return Ok(PastedRedirect { code: trimmed.to_owned(), state: None });
+        return Ok(PastedRedirect {
+            code: trimmed.to_owned(),
+            state: None,
+        });
     }
     let mut code = None;
     let mut state = None;
@@ -640,11 +649,15 @@ fn parse_pasted_redirect_inner(pasted: &str) -> Result<PastedRedirect, String> {
     }
     if let Some(error) = error {
         return Err(match description {
-            Some(description) if !description.is_empty() => format!("the provider refused the sign-in: {error} ({description})"),
+            Some(description) if !description.is_empty() => {
+                format!("the provider refused the sign-in: {error} ({description})")
+            }
             _ => format!("the provider refused the sign-in: {error}"),
         });
     }
-    let code = code.filter(|value| !value.is_empty()).ok_or_else(|| "the pasted URL has a query but no code parameter".to_string())?;
+    let code = code
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "the pasted URL has a query but no code parameter".to_string())?;
     Ok(PastedRedirect { code, state })
 }
 
@@ -1147,7 +1160,9 @@ mod tests {
         let parsed = parse_pasted_redirect(code).expect("a Google code is a bare code");
         assert_eq!(parsed.code, code);
         assert!(parsed.state.is_none());
-        assert!(parse_pasted_redirect("/auth/callback").unwrap_err().contains("URL"));
+        assert!(parse_pasted_redirect("/auth/callback")
+            .unwrap_err()
+            .contains("URL"));
         assert!(parse_pasted_redirect("?state=only").is_err());
     }
 

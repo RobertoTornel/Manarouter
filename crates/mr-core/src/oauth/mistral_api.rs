@@ -364,10 +364,9 @@ impl OAuthPlatform for MistralApi {
     }
 
     fn apply_credential(&self, tokens: &TokenSet) -> Vec<(HeaderName, HeaderValue)> {
-        vec![
-            header("authorization", &format!("Bearer {}", tokens.access_token))
-                .expect("static header name"),
-        ]
+        header("authorization", &format!("Bearer {}", tokens.access_token))
+            .into_iter()
+            .collect()
     }
 
     fn fingerprint_headers(&self) -> &'static [(&'static str, &'static str)] {

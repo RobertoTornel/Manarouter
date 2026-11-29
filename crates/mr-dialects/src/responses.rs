@@ -55,7 +55,17 @@ fn malformed_request(detail: impl Into<String>) -> TranslateError {
 const REASONING_INCLUDE: &str = "reasoning.encrypted_content";
 
 pub fn from_pivot_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<TranslatedRequest> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| malformed_request(e.to_string()))?;
+    let raw_v: Value =
+        serde_json::from_slice(body).map_err(|e| malformed_request(e.to_string()))?;
+    let v = if ctx.client_dialect == mr_core::dialect::Dialect::Anthropic
+        && raw_v
+            .as_object()
+            .is_some_and(|obj| obj.get("input").is_none())
+    {
+        crate::openai::to_pivot_request(ctx, body)?.value
+    } else {
+        raw_v
+    };
     let obj = v
         .as_object()
         .ok_or_else(|| malformed_request("request body must be a JSON object"))?;
