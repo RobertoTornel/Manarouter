@@ -106,9 +106,12 @@ class ServingServer:
 
 One behavioural difference to expect: with `@app.server`, a request that arrives while no container
 exists gets an immediate **503 `{"error":"no upstreams available"}`** and the container boots in the
-background. Measured: four polls at 35 s intervals returned 503 and the fifth returned `200` with
-the model list. A client that gives up on the first 503 will never see the service, which matters
-for the relay's cold-start budget.
+background. Measured from the router end (app stopped, then a request fired and polled): the first
+`200` arrived about 100 s in, with 503s before that. The relay classifies this 503 as a cold start
+(`ColdStart` cooldown, `dial_is_down` treats 502/503 as down) and keeps the endpoint in rotation, so
+the request succeeds once the boot finishes. A client that gives up on the first 503 will never see
+the service, which matters for the relay's cold-start budget; the provider's
+`cold_start_ttfb_timeout_ms` (300 s) is the right ceiling for it.
 
 Also removed along the way: `@modal.concurrent(max_inputs=16)` above `@modal.web_server`. It is
 documented for `fastapi_endpoint` and `.remote()` fan-out, not for `web_server`.
