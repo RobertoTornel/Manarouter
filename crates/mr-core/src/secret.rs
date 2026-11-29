@@ -114,6 +114,13 @@ pub struct Vault {
     file: VaultFile,
     /// Entries written since the last [`Vault::flush`], so a batch of updates costs one `fsync`.
     dirty: bool,
+    /// Ids this handle changed since its last load or write, with the live value (`None` =
+    /// delete). Applied to the freshest file on flush so two processes cannot silently erase each
+    /// other's unflushed changes.
+    staged: BTreeMap<String, Option<Entry>>,
+    /// The vault file's text as of this handle's last load or write. `flush` compares against
+    /// this to detect another process's write before publishing its own view.
+    observed_file: String,
 }
 
 impl Vault {
@@ -202,6 +209,7 @@ impl Vault {
                 entries: BTreeMap::new(),
             }
         };
+        let observed_file = std::fs::read_to_string(&path).unwrap_or_default();
 
         let mut dirty = false;
         // A rekey rotates `vault.key` and `vault.enc` with two renames; a crash between them
@@ -264,6 +272,8 @@ impl Vault {
             path,
             file,
             dirty,
+            staged: BTreeMap::new(),
+            observed_file,
         })
     }
 
@@ -288,6 +298,8 @@ impl Vault {
                 entries: BTreeMap::new(),
             },
             dirty: false,
+            staged: BTreeMap::new(),
+            observed_file: String::new(),
         }
     }
 
@@ -347,15 +359,14 @@ impl Vault {
             )
             .map_err(|_| Error::Secret("encryption failed".into()))?;
 
-        self.file.entries.insert(
-            id.to_string(),
-            Entry {
-                nonce: B64.encode(nonce_bytes),
-                ct: B64.encode(&ct),
-                fingerprint: fingerprint(value),
-                updated_at: crate::ids::now_millis(),
-            },
-        );
+        let entry = Entry {
+            nonce: B64.encode(nonce_bytes),
+            ct: B64.encode(&ct),
+            fingerprint: fingerprint(value),
+            updated_at: crate::ids::now_millis(),
+        };
+        self.file.entries.insert(id.to_string(), entry.clone());
+        self.staged.insert(id.to_string(), Some(entry));
         self.dirty = true;
         Ok(())
     }
@@ -434,6 +445,7 @@ impl Vault {
         }
         let removed = self.file.entries.remove(id).is_some();
         if removed {
+            self.staged.insert(id.to_string(), None);
             self.dirty = true;
         }
         removed
@@ -467,6 +479,8 @@ impl Vault {
             )));
         }
         self.file = file;
+        self.observed_file = std::fs::read_to_string(&self.path).unwrap_or_default();
+        self.staged.clear();
         Ok(())
     }
 
@@ -506,17 +520,59 @@ impl Vault {
             return Ok(());
         }
         if self.is_in_memory() {
-            // Degraded mode's vault has no file to write to, and Drop flushes on the way out:
+            // Degraded mode has no file to write to, and Drop flushes on the way out:
             // without this the process would create a file named after the placeholder path.
             self.dirty = false;
+            self.staged.clear();
             return Ok(());
         }
+
+        // Publish this handle staged changes over the freshest on-disk content. The relay and
+        // the conductor each hold their own snapshot; if both go dirty before either flushes, the
+        // second flush must fold the first entries into its own view rather than rename its copy
+        // over the file the first just wrote. The merge re-reads immediately before publishing, so
+        // the window in which a third writer could slip in is the rename itself.
+        let fresh_raw = std::fs::read_to_string(&self.path).unwrap_or_default();
+        if fresh_raw != self.observed_file {
+            // Another process wrote since our last view. Fold our staged changes into its
+            // file so neither writer work is lost.
+            let mut merged = match serde_json::from_str::<VaultFile>(&fresh_raw) {
+                Ok(v) => v,
+                Err(_) if fresh_raw.trim().is_empty() => VaultFile {
+                    version: 1,
+                    entries: BTreeMap::new(),
+                },
+                Err(e) => {
+                    return Err(Error::Secret(format!(
+                        "cannot parse {}: {e}",
+                        self.path.display()
+                    )));
+                }
+            };
+            for (id, op) in &self.staged {
+                match op {
+                    Some(entry) => {
+                        merged.entries.insert(id.clone(), entry.clone());
+                    }
+                    None => {
+                        merged.entries.remove(id);
+                    }
+                }
+            }
+            self.file = merged;
+        }
+
         let text = serde_json::to_string_pretty(&self.file)
             .map_err(|e| Error::Secret(format!("cannot serialise vault: {e}")))?;
+        if text == self.observed_file {
+            // The freshest file already carries every staged change; nothing to write.
+            self.dirty = false;
+            self.staged.clear();
+            return Ok(());
+        }
 
-        // A per-write temporary name: the relay and the conductor each open this vault, and a shared
-        // `vault.enc.tmp` would let one process truncate the file the other is writing and then
-        // rename the mixture over a good vault.
+        // A per-write temporary name: a shared tmp file would let one process truncate
+        // the file the other is writing and then rename the mixture over a good vault.
         let mut tmp_suffix = [0u8; 8];
         rand::rngs::OsRng.fill_bytes(&mut tmp_suffix);
         let tmp = self
@@ -525,7 +581,9 @@ impl Vault {
         write_private(&tmp, text.as_bytes())?;
         std::fs::rename(&tmp, &self.path)
             .map_err(|e| Error::Secret(format!("cannot replace vault: {e}")))?;
+        self.observed_file = text;
         self.dirty = false;
+        self.staged.clear();
         Ok(())
     }
 
@@ -933,6 +991,36 @@ mod tests {
         (dir, v)
     }
 
+    /// Two processes that both go dirty before either flushes must not erase each other.
+    ///
+    /// This is the cross-process race the audit named, in the shape it happens: the relay and
+    /// the conductor each open `vault.enc`, each adds an entry while holding a snapshot that does
+    /// not see the other, and each then flushes. The second flush used to rename its own copy
+    /// over the first, so one credential simply vanished with no error anywhere. Reproduced with
+    /// two handles on one process, which interleaves identically.
+    #[test]
+    fn two_dirty_handles_flushed_interleaved_do_not_lose_each_others_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut relay = Vault::open(dir.path()).unwrap();
+        let mut conductor = Vault::open(dir.path()).unwrap();
+
+        // Both go dirty while neither has seen the other's entry.
+        relay.put("acct/a", "sk-aaaa").unwrap();
+        conductor.put("acct/b", "sk-bbbb").unwrap();
+
+        // Now flush in the order that erases: the second flush must replay its own change
+        // over the file the first one just wrote.
+        relay.flush().unwrap();
+        conductor.flush().unwrap();
+
+        let fresh = Vault::open(dir.path()).unwrap();
+        assert_eq!(
+            fresh.get("acct/a").unwrap().as_deref(),
+            Some("sk-aaaa"),
+            "the first writer's credential must survive the second writer's flush"
+        );
+        assert_eq!(fresh.get("acct/b").unwrap().as_deref(), Some("sk-bbbb"));
+    }
     /// Two vault handles on the same directory must not silently erase each other.
     ///
     /// The relay and the conductor each open `vault.enc` and hold their own snapshot. `put`
