@@ -118,6 +118,30 @@ pub struct Vault {
 
 impl Vault {
     /// Open the vault in a directory, creating the key and an empty vault file if absent.
+    /// Whether `cipher` can decrypt the first entry of `file`.
+    ///
+    /// Used at open time to tell a live key from a parked backup. An empty vault trivially
+    /// matches, which is correct: there is nothing the wrong key could have destroyed.
+    fn first_entry_opens(cipher: &Aes256Gcm, file: &VaultFile) -> bool {
+        let Some((id, entry)) = file.entries.iter().next() else {
+            return true;
+        };
+        let Ok(nonce_bytes) = B64.decode(&entry.nonce) else {
+            return false;
+        };
+        let Ok(ct) = B64.decode(&entry.ct) else {
+            return false;
+        };
+        cipher
+            .decrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &ct,
+                    aad: id.as_bytes(),
+                },
+            )
+            .is_ok()
+    }
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)
@@ -144,7 +168,7 @@ impl Vault {
             }
         };
 
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+        let mut cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
         // The key bytes are no longer needed in this form: the cipher owns its expanded key
         // schedule, and leaving a copy in a heap allocation would be the easiest thing to recover
         // from a core dump.
@@ -179,11 +203,67 @@ impl Vault {
             }
         };
 
+        let mut dirty = false;
+        // A rekey rotates `vault.key` and `vault.enc` with two renames; a crash between them
+        // leaves a fresh key next to old ciphertext. The key that was live before the rotation
+        // is parked at `vault.key.bak` until the rotation completes, so an open that finds the
+        // live key cannot decrypt the store can adopt the parked key and rewrite the store under
+        // it: the vault heals instead of bricking.
+        let bak_path = dir.join("vault.key.bak");
+        if bak_path.exists() && !file.entries.is_empty() {
+            if Self::first_entry_opens(&cipher, &file) {
+                // The rotation finished (or never started); the backup is stale litter.
+                let _ = std::fs::remove_file(&bak_path);
+            } else {
+                let raw = std::fs::read(&bak_path).map_err(|e| {
+                    Error::Secret(format!(
+                        "cannot read backup vault key {}: {e}",
+                        bak_path.display()
+                    ))
+                })?;
+                if raw.len() == KEY_LEN {
+                    let bak_cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&raw));
+                    if Self::first_entry_opens(&bak_cipher, &file) {
+                        // Adopt the parked key: atomically replace the live key, rewrite the
+                        // store under it, and drop the backup. The vault is consistent again.
+                        let mut opts = std::fs::OpenOptions::new();
+                        opts.write(true).truncate(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            opts.mode(0o600);
+                        }
+                        {
+                            use std::io::Write;
+                            opts.open(&key_path)
+                                .and_then(|mut f| f.write_all(&raw).and_then(|()| f.sync_all()))
+                                .map_err(|e| {
+                                    Error::Secret(format!("cannot restore vault key: {e}"))
+                                })?;
+                        }
+                        cipher = bak_cipher;
+                        dirty = true;
+                        let text = serde_json::to_string_pretty(&file).map_err(|e| {
+                            Error::Secret(format!("cannot serialise recovered vault: {e}"))
+                        })?;
+                        let mut tmp_suffix = [0u8; 8];
+                        rand::rngs::OsRng.fill_bytes(&mut tmp_suffix);
+                        let suffix = format!("{:016x}.tmp", u64::from_le_bytes(tmp_suffix));
+                        let enc_tmp = path.with_extension(format!("enc.{suffix}"));
+                        write_private(&enc_tmp, text.as_bytes())?;
+                        std::fs::rename(&enc_tmp, &path).map_err(|e| {
+                            Error::Secret(format!("cannot rewrite recovered vault: {e}"))
+                        })?;
+                        let _ = std::fs::remove_file(&bak_path);
+                    }
+                }
+            }
+        }
         Ok(Self {
             cipher,
             path,
             file,
-            dirty: false,
+            dirty,
         })
     }
 
@@ -548,6 +628,20 @@ impl Vault {
             let _ = std::fs::remove_file(&key_tmp);
             return Err(err);
         }
+        // Park the live key before it is replaced, so an open that finds the new key next to
+        // unchanged ciphertext can recover (see `Vault::open`). The backup is dropped once the
+        // rotation has fully landed.
+        let bak_path = key_path.with_file_name("vault.key.bak");
+        if let Ok(old_raw) = std::fs::read(&key_path) {
+            if old_raw.len() == KEY_LEN {
+                let bak_tmp = key_path.with_extension(format!("key.bak.{suffix}"));
+                let parked = write_private(&bak_tmp, &old_raw).is_ok()
+                    && std::fs::rename(&bak_tmp, &bak_path).is_ok();
+                if !parked {
+                    let _ = std::fs::remove_file(&bak_tmp);
+                }
+            }
+        }
         if let Err(err) = std::fs::rename(&key_tmp, &key_path) {
             let _ = std::fs::remove_file(&key_tmp);
             let _ = std::fs::remove_file(&enc_tmp);
@@ -558,6 +652,7 @@ impl Vault {
             return Err(Error::Secret(format!("cannot replace vault: {err}")));
         }
 
+        let _ = std::fs::remove_file(&bak_path);
         self.cipher = new_cipher;
         self.file = new_file;
         self.dirty = false;
@@ -781,6 +876,57 @@ mod tests {
 
     use super::*;
 
+    /// A crash between the two rekey renames must not brick the vault.
+    ///
+    /// `rekey` replaces `vault.key` and then `vault.enc`, each with its own rename. A crash in
+    /// between leaves the fresh key beside the old ciphertext; every entry would fail to decrypt
+    /// and the vault would be unusable. The previous key is parked at `vault.key.bak` while the
+    /// rotation is in flight, and `open` adopts it when the live key no longer fits, rewriting
+    /// the store under it. This simulates exactly that torn state on disk.
+    #[test]
+    fn a_rekey_crash_between_the_two_renames_is_recovered_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut v = Vault::open(dir.path()).unwrap();
+            v.put("a", "supersecretvalue").unwrap();
+            v.flush().unwrap();
+        }
+
+        // Capture the live key, then tear the state: replace the key with a fresh random one
+        // (the first rename landed) but leave the old ciphertext in place (the second rename
+        // never happened). Park the old key as the backup, as `rekey` now does.
+        let key_path = dir.path().join("vault.key");
+        let old_key = std::fs::read(&key_path).unwrap();
+        let mut fresh = [0u8; KEY_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut fresh);
+        write_private(&key_path, &fresh).unwrap();
+        write_private(&dir.path().join("vault.key.bak"), &old_key).unwrap();
+
+        let v = Vault::open(dir.path()).unwrap();
+        assert_eq!(v.get("a").unwrap().as_deref(), Some("supersecretvalue"));
+        // The vault self-healed: the live key is the old one again and the backup is gone.
+        let healed = std::fs::read(&key_path).unwrap();
+        assert_eq!(healed, old_key);
+        assert!(!dir.path().join("vault.key.bak").exists());
+        // And it stays usable after a reopen.
+        drop(v);
+        let v2 = Vault::open(dir.path()).unwrap();
+        assert_eq!(v2.get("a").unwrap().as_deref(), Some("supersecretvalue"));
+    }
+
+    /// A completed rekey leaves no backup behind; a later open must not resurrect it.
+    #[test]
+    fn a_successful_rekey_leaves_no_backup_key() {
+        let (_d, mut v) = vault();
+        v.put("a", "value").unwrap();
+        v.flush().unwrap();
+        let mut fresh = [0u8; KEY_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut fresh);
+        v.rekey(&fresh).unwrap();
+        assert_eq!(v.get("a").unwrap().as_deref(), Some("value"));
+        let dir = v.path().parent().unwrap();
+        assert!(!dir.join("vault.key.bak").exists());
+    }
     fn vault() -> (tempfile::TempDir, Vault) {
         let dir = tempfile::tempdir().unwrap();
         let v = Vault::open(dir.path()).unwrap();
