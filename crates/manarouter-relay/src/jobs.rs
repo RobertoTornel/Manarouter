@@ -196,7 +196,21 @@ impl JobLane {
         self.job_dir(id).join("job.json")
     }
 
+    fn validate_id(id: &str) -> Result<(), Refusal> {
+        if id.is_empty()
+            || id == "."
+            || id == ".."
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(Refusal::not_found("job", id));
+        }
+        Ok(())
+    }
+
     fn load(&self, id: &str) -> Result<JobRecord, Refusal> {
+        Self::validate_id(id)?;
         let bytes =
             std::fs::read(self.record_path(id)).map_err(|_| Refusal::not_found("job", id))?;
         serde_json::from_slice(&bytes)

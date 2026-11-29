@@ -1256,7 +1256,7 @@ export async function renderModels(mount, ctx) {
   }
 
   async function toggleHidden(p, m, btn) {
-    const inDrawer = Boolean(drawer && drawer.contains(btn));
+    const inDrawer = Boolean(detailRow && detailRow.contains(btn));
     const key = keyOf(p, m);
     btn.disabled = true;
     try {

@@ -741,6 +741,27 @@ fn translate_chunk(
         .and_then(Value::as_str)
     {
         if !rc.is_empty() {
+            if state.open_block_type.as_deref() != Some("thinking") {
+                if let Some(idx) = state.open_block.take() {
+                    out.push(sse::named_frame(
+                        "content_block_stop",
+                        &json!({"type": "content_block_stop", "index": idx}).to_string(),
+                    ));
+                }
+                let i = state.next_index;
+                state.next_index += 1;
+                state.open_block = Some(i);
+                state.open_block_type = Some("thinking".into());
+                out.push(sse::named_frame(
+                    "content_block_start",
+                    &json!({
+                        "type": "content_block_start",
+                        "index": i,
+                        "content_block": {"type": "thinking", "thinking": ""}
+                    })
+                    .to_string(),
+                ));
+            }
             out.push(sse::named_frame(
                 "content_block_delta",
                 &json!({
@@ -755,6 +776,27 @@ fn translate_chunk(
 
     if let Some(text) = delta.and_then(|d| d.get("content")).and_then(Value::as_str) {
         if !text.is_empty() {
+            if state.open_block_type.as_deref() != Some("text") {
+                if let Some(idx) = state.open_block.take() {
+                    out.push(sse::named_frame(
+                        "content_block_stop",
+                        &json!({"type": "content_block_stop", "index": idx}).to_string(),
+                    ));
+                }
+                let i = state.next_index;
+                state.next_index += 1;
+                state.open_block = Some(i);
+                state.open_block_type = Some("text".into());
+                out.push(sse::named_frame(
+                    "content_block_start",
+                    &json!({
+                        "type": "content_block_start",
+                        "index": i,
+                        "content_block": {"type": "text", "text": ""}
+                    })
+                    .to_string(),
+                ));
+            }
             out.push(sse::named_frame(
                 "content_block_delta",
                 &json!({
@@ -775,18 +817,16 @@ fn translate_chunk(
             let upstream_index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
             state.emitted_tool_calls = true;
 
-            // Close the open text block before opening a tool block, because Anthropic requires
-            // blocks to be strictly nested and a tool_use inside a text block is invalid.
+            // Close whichever block is active before opening a new tool_use block, because
+            // Anthropic requires blocks to be strictly sequential and non-overlapping.
             let block_index = match state.tool_blocks.get(&upstream_index) {
                 Some(i) => *i,
                 None => {
-                    if state.open_block_type.as_deref() == Some("text") {
-                        if let Some(idx) = state.open_block.take() {
-                            out.push(sse::named_frame(
-                                "content_block_stop",
-                                &json!({"type": "content_block_stop", "index": idx}).to_string(),
-                            ));
-                        }
+                    if let Some(idx) = state.open_block.take() {
+                        out.push(sse::named_frame(
+                            "content_block_stop",
+                            &json!({"type": "content_block_stop", "index": idx}).to_string(),
+                        ));
                     }
                     let i = state.next_index;
                     state.next_index += 1;

@@ -346,11 +346,7 @@ impl AppState {
     /// the defaults here is what lets `--control-port` reach the degraded listener: the whole point
     /// of the degraded path is that a second instance can be started to inspect a broken file, and
     /// it cannot do that if it binds the same port as the healthy one.
-    pub fn degraded(
-        message: impl Into<String>,
-        files: StateFiles,
-        config: Config,
-    ) -> Self {
+    pub fn degraded(message: impl Into<String>, files: StateFiles, config: Config) -> Self {
         let StateFiles {
             config_path,
             snapshot_path,
@@ -370,6 +366,15 @@ impl AppState {
             mr_core::store::Store::open(&dir.join(".degraded-state.sqlite"))
                 .expect("an ephemeral store can always be opened")
         });
+        let auth = PanelAuth::resolve(
+            &config.control.host,
+            config.control.password_hash.clone(),
+            config.control.allow_remote_without_password,
+        )
+        .unwrap_or_else(|_| {
+            PanelAuth::resolve("127.0.0.1", config.control.password_hash.clone(), false)
+                .expect("loopback panel never refuses")
+        });
         Self {
             config: Arc::new(RwLock::new(config.clone())),
             config_path,
@@ -378,10 +383,7 @@ impl AppState {
             oauth_sessions: mr_core::oauth::session::OAuthSessions::new(),
             mutation_lock: Arc::new(Mutex::new(())),
             store: Arc::new(store),
-            auth: Arc::new(RwLock::new(
-                PanelAuth::resolve(&config.control.host, None, true)
-                    .expect("open panel never refuses"),
-            )),
+            auth: Arc::new(RwLock::new(auth)),
             snapshot: SnapshotHandle::new(RoutingSnapshot::default()),
             restart: RestartSignal::default(),
             running_ports: Arc::new(RunningPorts {
@@ -556,6 +558,25 @@ impl AppState {
         // Install the snapshot first, so the relay-facing table and the panel's view never
         // disagree about which configuration is live.
         self.snapshot.install(snapshot);
+        let auth_changed = {
+            let current_auth = self.auth.read().await;
+            current_auth.bind_host != on_disk.control.host
+                || current_auth.password_hash != on_disk.control.password_hash
+                || current_auth.allow_remote_without_password
+                    != on_disk.control.allow_remote_without_password
+        };
+        if auth_changed {
+            if let Err(e) = self
+                .replace_password_hash(
+                    on_disk.control.password_hash.clone(),
+                    &on_disk.control.host,
+                    on_disk.control.allow_remote_without_password,
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "reloaded auth configuration is invalid; keeping active auth policy");
+            }
+        }
         *self.config.write().await = on_disk;
         // A valid file adopted from disk is the end of the degraded state, whatever put us there.
         // This is the promise `startup_error` documents, and it was not being kept: a panel that
@@ -1004,7 +1025,9 @@ mod tests {
         state.set_startup_error("the configuration would not parse".to_owned());
         assert!(state.startup_error().is_some());
 
-        with_provider("fixed by hand").save(&path).expect("a valid write");
+        with_provider("fixed by hand")
+            .save(&path)
+            .expect("a valid write");
 
         assert!(state.reload_from_disk().await, "the valid file is adopted");
         assert_eq!(
@@ -1022,7 +1045,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (state, path) = state_in(dir.path());
         state.set_startup_error("the configuration would not parse".to_owned());
-        Config::default().save(&path).expect("write defaults over the broken file");
+        Config::default()
+            .save(&path)
+            .expect("write defaults over the broken file");
 
         assert!(
             state.reload_from_disk().await,

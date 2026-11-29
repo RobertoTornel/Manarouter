@@ -662,13 +662,16 @@ async fn stream_into_temp(
             .await
             .map_err(|error| internal(format!("the part could not be stored: {error}")))?;
         *temp = Some(path);
-        let mut stored = 0u64;
+        let uploaded_so_far: u64 = record.parts.iter().map(|part| part.bytes).sum();
+        let mut part_bytes = 0u64;
         while let Some(chunk) = field
             .chunk()
             .await
             .map_err(|error| bad_request(format!("the part data could not be read: {error}")))?
         {
-            let arrived = stored + chunk.len() as u64;
+            let arrived = uploaded_so_far
+                .saturating_add(part_bytes)
+                .saturating_add(chunk.len() as u64);
             if arrived > record.bytes {
                 return Err(bad_request(format!(
                     "this upload declared {} bytes, but the parts received so far would total {arrived}",
@@ -686,12 +689,12 @@ async fn stream_into_temp(
             file.write_all(&chunk)
                 .await
                 .map_err(|error| internal(format!("the part could not be stored: {error}")))?;
-            stored = arrived;
+            part_bytes = part_bytes.saturating_add(chunk.len() as u64);
         }
         file.flush()
             .await
             .map_err(|error| internal(format!("the part could not be stored: {error}")))?;
-        return Ok(stored);
+        return Ok(part_bytes);
     }
     Err(bad_request("the part form must contain a \"data\" part"))
 }
@@ -744,8 +747,14 @@ async fn complete_locked(
         None => record.parts.clone(),
         Some(part_ids) if part_ids.is_empty() => record.parts.clone(),
         Some(part_ids) => {
+            let mut seen = std::collections::HashSet::with_capacity(part_ids.len());
             let mut selected = Vec::with_capacity(part_ids.len());
             for part_id in part_ids {
+                if !seen.insert(part_id.clone()) {
+                    return Err(bad_request(format!(
+                        "part \"{part_id}\" was listed more than once"
+                    )));
+                }
                 match record.parts.iter().find(|part| part.id == part_id) {
                     Some(part) => selected.push(part.clone()),
                     None => {
@@ -758,6 +767,15 @@ async fn complete_locked(
             selected
         }
     };
+    let selected_bytes: u64 = selected
+        .iter()
+        .try_fold(0u64, |acc, p| acc.checked_add(p.bytes))
+        .ok_or_else(|| bad_request("the selected parts exceed the upload size limit"))?;
+    if selected_bytes > MAX_UPLOAD_BYTES as u64 {
+        return Err(bad_request(format!(
+            "the selected parts total {selected_bytes} bytes, over the {MAX_UPLOAD_BYTES}-byte limit"
+        )));
+    }
     let assembled = assemble(id, &selected).await?;
     let file = app
         .batch

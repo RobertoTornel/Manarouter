@@ -867,9 +867,9 @@ pub fn wrap(
     {
         Some(value) => {
             let value = value.to_ascii_lowercase();
-            value.contains("text/event-stream") || !value.contains("json")
+            value.contains("text/event-stream") || value.starts_with("text/plain")
         }
-        None => true,
+        None => config.announceable,
     };
 
     let config = RecoveryConfig {

@@ -122,44 +122,21 @@ impl Vault {
         let key_path = dir.join("vault.key");
         let path = dir.join("vault.enc");
 
-        let mut key_bytes = if key_path.exists() {
-            let raw = std::fs::read(&key_path)
-                .map_err(|e| Error::Secret(format!("cannot read vault key: {e}")))?;
-            if raw.len() != KEY_LEN {
-                return Err(Error::Secret(format!(
-                    "vault key at {} is {} bytes, expected {KEY_LEN}; refusing to start rather than \
-                     silently rekeying and losing every stored credential",
-                    key_path.display(),
-                    raw.len()
-                )));
-            }
-            raw
-        } else {
-            // A key is minted only for a vault that does not exist yet. If a vault file with content
-            // is already there and the key is not, the key was lost or removed: generating a new one
-            // would start up "successfully" with every stored credential undecryptable, which is
-            // exactly the silent rekeying the wrong-length branch above refuses to do.
-            if path.exists() {
-                let existing = std::fs::read_to_string(&path)
-                    .map_err(|e| Error::Secret(format!("cannot read {}: {e}", path.display())))?;
-                let has_content = match serde_json::from_str::<VaultFile>(&existing) {
-                    Ok(f) => !f.entries.is_empty(),
-                    Err(_) => !existing.trim().is_empty(),
-                };
-                if has_content {
+        let mut key_bytes = match write_key_exclusively(&key_path, &path)? {
+            Some(created) => created,
+            None => {
+                let raw = std::fs::read(&key_path)
+                    .map_err(|e| Error::Secret(format!("cannot read vault key: {e}")))?;
+                if raw.len() != KEY_LEN {
                     return Err(Error::Secret(format!(
-                        "vault at {} still holds credentials but {} is missing; refusing to start \
-                         rather than generating a new key and losing every stored credential. \
-                         Restore the key file, or move the vault aside to start empty",
-                        path.display(),
-                        key_path.display()
+                        "vault key at {} is {} bytes, expected {KEY_LEN}; refusing to start rather than \
+                         silently rekeying and losing every stored credential",
+                        key_path.display(),
+                        raw.len()
                     )));
                 }
+                raw
             }
-            let mut b = vec![0u8; KEY_LEN];
-            rand::rngs::OsRng.fill_bytes(&mut b);
-            write_private(&key_path, &b)?;
-            b
         };
 
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
@@ -263,6 +240,30 @@ impl Vault {
             },
         );
         self.dirty = true;
+        Ok(())
+    }
+
+    /// Store a secret and immediately flush it to disk, rolling back the in-memory entry if the
+    /// flush fails so a transient I/O error does not leave `dirty = true` and brick future reloads.
+    pub fn put_and_flush(&mut self, id: &str, value: &str) -> Result<()> {
+        if !self.dirty {
+            self.reload_from_disk()?;
+        }
+        let prev_entry = self.file.entries.get(id).cloned();
+        let was_dirty = self.dirty;
+        self.put(id, value)?;
+        if let Err(err) = self.flush() {
+            match prev_entry {
+                Some(entry) => {
+                    self.file.entries.insert(id.to_string(), entry);
+                }
+                None => {
+                    self.file.entries.remove(id);
+                }
+            }
+            self.dirty = was_dirty;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -411,9 +412,10 @@ impl Vault {
     /// the old key and written under a fresh nonce with the new one, so a previously captured vault
     /// file is useless afterwards.
     pub fn rekey(&mut self, new_key: &[u8; KEY_LEN]) -> Result<()> {
-        // Every entry must come back under the old key before the handle moves to the new one:
-        // swapping the cipher first and then failing would leave a live vault whose cipher no longer
-        // matches its entries, and `Drop` would flush that mixture to disk.
+        // Every entry is decrypted under the old key and re-encrypted under `new_key` into a fresh
+        // `VaultFile` before touching `self` or disk. Both `vault.key` and `vault.enc` are written
+        // atomically so a failure never leaves `vault.enc` encrypted under a key that is not in
+        // `vault.key`.
         let mut plain: Vec<(String, String)> = Vec::with_capacity(self.file.entries.len());
         for id in self.file.entries.keys() {
             let entry = &self.file.entries[id];
@@ -421,6 +423,9 @@ impl Vault {
                 .decode(&entry.nonce)
                 .map_err(|e| Error::Secret(format!("entry {id} has a malformed nonce: {e}")))?;
             if nonce_bytes.len() != NONCE_LEN {
+                for (_, mut v) in plain {
+                    v.zeroize();
+                }
                 return Err(Error::Secret(format!(
                     "entry {id} has a wrong-length nonce"
                 )));
@@ -428,32 +433,91 @@ impl Vault {
             let ct = B64
                 .decode(&entry.ct)
                 .map_err(|e| Error::Secret(format!("entry {id} has malformed ciphertext: {e}")))?;
-            let value = self
-                .cipher
-                .decrypt(
-                    Nonce::from_slice(&nonce_bytes),
-                    Payload {
-                        msg: &ct,
-                        aad: id.as_bytes(),
-                    },
-                )
-                .map_err(|_| Error::Secret(format!("entry {id} failed to decrypt during rekey")))?;
-            plain.push((
-                id.clone(),
-                String::from_utf8(value)
-                    .map_err(|e| Error::Secret(format!("entry {id} is not valid UTF-8: {e}")))?,
-            ));
+            let value = match self.cipher.decrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &ct,
+                    aad: id.as_bytes(),
+                },
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    for (_, mut v) in plain {
+                        v.zeroize();
+                    }
+                    return Err(Error::Secret(format!(
+                        "entry {id} failed to decrypt during rekey"
+                    )));
+                }
+            };
+            let s = match String::from_utf8(value) {
+                Ok(s) => s,
+                Err(e) => {
+                    for (_, mut v) in plain {
+                        v.zeroize();
+                    }
+                    return Err(Error::Secret(format!("entry {id} is not valid UTF-8: {e}")));
+                }
+            };
+            plain.push((id.clone(), s));
         }
 
-        self.cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(new_key));
-        // The handle is authoritative from here on: `put` must not reload the file underneath the
-        // rewrite, and a later failure must not be mistaken for "nothing to flush".
-        self.dirty = true;
+        let new_cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(new_key));
+        let mut new_file = VaultFile {
+            version: self.file.version.max(1),
+            entries: BTreeMap::new(),
+        };
         for (id, mut value) in plain {
-            let put = self.put(&id, &value);
+            let mut nonce_bytes = [0u8; NONCE_LEN];
+            rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+            let ct = new_cipher.encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: value.as_bytes(),
+                    aad: id.as_bytes(),
+                },
+            );
+            let fp = fingerprint(&value);
             value.zeroize();
-            put?;
+            let ct = ct.map_err(|_| Error::Secret("encryption failed during rekey".into()))?;
+            new_file.entries.insert(
+                id,
+                Entry {
+                    nonce: B64.encode(nonce_bytes),
+                    ct: B64.encode(&ct),
+                    fingerprint: fp,
+                    updated_at: crate::ids::now_millis(),
+                },
+            );
         }
+
+        let text = serde_json::to_string_pretty(&new_file)
+            .map_err(|e| Error::Secret(format!("cannot serialise vault: {e}")))?;
+        let mut tmp_suffix = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut tmp_suffix);
+        let suffix = format!("{:016x}.tmp", u64::from_le_bytes(tmp_suffix));
+        let key_path = self.path.with_file_name("vault.key");
+        let key_tmp = key_path.with_extension(format!("key.{suffix}"));
+        let enc_tmp = self.path.with_extension(format!("enc.{suffix}"));
+
+        write_private(&key_tmp, new_key)?;
+        if let Err(err) = write_private(&enc_tmp, text.as_bytes()) {
+            let _ = std::fs::remove_file(&key_tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&key_tmp, &key_path) {
+            let _ = std::fs::remove_file(&key_tmp);
+            let _ = std::fs::remove_file(&enc_tmp);
+            return Err(Error::Secret(format!("cannot replace vault key: {err}")));
+        }
+        if let Err(err) = std::fs::rename(&enc_tmp, &self.path) {
+            let _ = std::fs::remove_file(&enc_tmp);
+            return Err(Error::Secret(format!("cannot replace vault: {err}")));
+        }
+
+        self.cipher = new_cipher;
+        self.file = new_file;
+        self.dirty = false;
         Ok(())
     }
 
@@ -483,6 +547,68 @@ impl Drop for Vault {
         // Best effort: a caller that forgot to flush should not lose data, and a caller that
         // deliberately discarded changes is rare enough that durability is the better default.
         let _ = self.flush();
+    }
+}
+
+/// Atomically create `vault.key` with `O_CREAT | O_EXCL` (`0600`) when absent, returning
+/// `Ok(Some(key_bytes))` if this call minted the key or `Ok(None)` if an existing key should be
+/// read. Prevents concurrent first-starts from overwriting each other's newly generated keys.
+fn write_key_exclusively(key_path: &Path, vault_path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Write;
+
+    if key_path.exists() {
+        return Ok(None);
+    }
+    if vault_path.exists() {
+        let existing = std::fs::read_to_string(vault_path)
+            .map_err(|e| Error::Secret(format!("cannot read {}: {e}", vault_path.display())))?;
+        let has_content = match serde_json::from_str::<VaultFile>(&existing) {
+            Ok(f) => !f.entries.is_empty(),
+            Err(_) => !existing.trim().is_empty(),
+        };
+        if has_content {
+            return Err(Error::Secret(format!(
+                "vault at {} still holds credentials but {} is missing; refusing to start \
+                 rather than generating a new key and losing every stored credential. \
+                 Restore the key file, or move the vault aside to start empty",
+                vault_path.display(),
+                key_path.display()
+            )));
+        }
+    }
+    let mut b = vec![0u8; KEY_LEN];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(key_path) {
+        Ok(mut file) => {
+            if let Err(e) = file.write_all(&b).and_then(|()| file.sync_all()) {
+                b.zeroize();
+                let _ = std::fs::remove_file(key_path);
+                return Err(Error::Secret(format!(
+                    "cannot write {}: {e}",
+                    key_path.display()
+                )));
+            }
+            Ok(Some(b))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            b.zeroize();
+            Ok(None)
+        }
+        Err(e) => {
+            b.zeroize();
+            Err(Error::Secret(format!(
+                "cannot create {}: {e}",
+                key_path.display()
+            )))
+        }
     }
 }
 

@@ -389,6 +389,46 @@ pub fn origin_is_acceptable(
     }
 }
 
+/// Whether a `Host` header names an expected control-plane address (DNS-rebinding defence).
+///
+/// Accepts loopback hosts (`127.0.0.1`, `localhost`, `[::1]`), Tailscale CGNAT IPs (`100.64.0.0/10`)
+/// and MagicDNS `*.ts.net` names (used by `tailscale serve`), and — when the panel is explicitly
+/// bound non-loopback — the configured `bind_host` itself. When `peer_present` is true (real TCP
+/// listeners), an omitted `Host` header is rejected.
+pub fn host_is_acceptable(request_host: Option<&str>, bind_host: &str, peer_present: bool) -> bool {
+    let Some(raw) = request_host else {
+        return !peer_present;
+    };
+    let (host, _) = split_host_port(raw);
+    if host.is_empty() {
+        return false;
+    }
+    if is_loopback(host) {
+        return true;
+    }
+    let normalized = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(IpAddr::V4(v4)) = normalized.parse::<IpAddr>() {
+        let octets = v4.octets();
+        if octets[0] == 100 && (64..=127).contains(&octets[1]) {
+            return true;
+        }
+    }
+    let lower = normalized.to_ascii_lowercase();
+    if lower.ends_with(".ts.net") {
+        return true;
+    }
+    if !is_loopback(bind_host) {
+        let configured = bind_host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if normalized.eq_ignore_ascii_case(configured) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Split `host[:port]`, keeping a bracketed IPv6 literal intact.
 fn split_host_port(authority: &str) -> (&str, Option<&str>) {
     // A userinfo component must never influence the decision.

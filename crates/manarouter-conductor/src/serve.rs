@@ -124,10 +124,12 @@ async fn serve_tls(
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) -> Result<(), String> {
     let mut shutdown = std::pin::pin!(shutdown);
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         let accepted = tokio::select! {
             _ = &mut shutdown => break,
             accepted = listener.accept() => accepted,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         let (stream, peer) = match accepted {
             Ok(accepted) => accepted,
@@ -137,10 +139,15 @@ async fn serve_tls(
             }
         };
         let acceptor = acceptor.clone();
-        let app = app.clone();
-        tokio::spawn(async move {
-            match acceptor.accept(stream).await {
-                Ok(tls_stream) => {
+        let app = app
+            .clone()
+            .layer(axum::Extension(axum::extract::ConnectInfo(peer)))
+            .layer(axum::Extension(crate::api::DirectTls));
+        tasks.spawn(async move {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream))
+                .await
+            {
+                Ok(Ok(tls_stream)) => {
                     let io = hyper_util::rt::TokioIo::new(tls_stream);
                     let service = hyper_util::service::TowerToHyperService::new(app);
                     let service =
@@ -149,10 +156,15 @@ async fn serve_tls(
                         tracing::debug!(%peer, error = %e, "a TLS connection ended with an error");
                     }
                 }
-                Err(e) => tracing::debug!(%peer, error = %e, "a TLS handshake failed"),
+                Ok(Err(e)) => tracing::debug!(%peer, error = %e, "a TLS handshake failed"),
+                Err(_) => tracing::debug!(%peer, "a TLS handshake timed out"),
             }
         });
     }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
     Ok(())
 }
 
@@ -220,9 +232,18 @@ async fn panel_assets(State(state): State<AppState>, request: Request) -> Respon
 /// files are local and the shell is small.
 fn revalidatable(response: Response) -> Response {
     let mut response = response;
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
     );
     response
 }

@@ -710,7 +710,17 @@ enum FlattenError {
 /// shape and arrives as the protobuf well-known type rather than as text. The oneof is read by field
 /// number; an unset kind (a present-but-empty `Value`) is `null`, which is what the well-known type
 /// means by it.
+/// Maximum nesting depth for protobuf `google.protobuf.Struct` / `ListValue` decoding.
+const MAX_PROTO_DEPTH: usize = 32;
+
 fn proto_value(buf: &[u8]) -> Value {
+    proto_value_at(buf, 0)
+}
+
+fn proto_value_at(buf: &[u8], depth: usize) -> Value {
+    if depth >= MAX_PROTO_DEPTH {
+        return Value::Null;
+    }
     let mut reader = pb::Reader::new(buf);
     while let Ok(Some((field, value))) = reader.next_field() {
         match (field, value) {
@@ -728,8 +738,8 @@ fn proto_value(buf: &[u8]) -> Value {
                 return Value::String(String::from_utf8_lossy(bytes).into_owned())
             }
             (4, pb::Value::Varint(value)) => return Value::Bool(value != 0),
-            (5, pb::Value::Bytes(bytes)) => return proto_struct(bytes),
-            (6, pb::Value::Bytes(bytes)) => return proto_list_value(bytes),
+            (5, pb::Value::Bytes(bytes)) => return proto_struct_at(bytes, depth + 1),
+            (6, pb::Value::Bytes(bytes)) => return proto_list_value_at(bytes, depth + 1),
             _ => {}
         }
     }
@@ -741,7 +751,10 @@ fn proto_value(buf: &[u8]) -> Value {
 /// `Struct.fields` is a map, so it is a repeated entry message on the wire: field 1 is the key and
 /// field 2 is the value. A later duplicate key wins, which is the last-writer rule protobuf map
 /// decoding uses.
-fn proto_struct(buf: &[u8]) -> Value {
+fn proto_struct_at(buf: &[u8], depth: usize) -> Value {
+    if depth >= MAX_PROTO_DEPTH {
+        return Value::Null;
+    }
     let mut object = serde_json::Map::new();
     let mut reader = pb::Reader::new(buf);
     while let Ok(Some((field, value))) = reader.next_field() {
@@ -763,7 +776,7 @@ fn proto_struct(buf: &[u8]) -> Value {
                 }
                 2 => {
                     if let Some(bytes) = value.bytes() {
-                        item = proto_value(bytes);
+                        item = proto_value_at(bytes, depth + 1);
                     }
                 }
                 _ => {}
@@ -775,7 +788,10 @@ fn proto_struct(buf: &[u8]) -> Value {
 }
 
 /// Decode a `google.protobuf.ListValue` into a JSON array.
-fn proto_list_value(buf: &[u8]) -> Value {
+fn proto_list_value_at(buf: &[u8], depth: usize) -> Value {
+    if depth >= MAX_PROTO_DEPTH {
+        return Value::Null;
+    }
     let mut items = Vec::new();
     let mut reader = pb::Reader::new(buf);
     while let Ok(Some((field, value))) = reader.next_field() {
@@ -783,34 +799,31 @@ fn proto_list_value(buf: &[u8]) -> Value {
             continue;
         }
         if let Some(bytes) = value.bytes() {
-            items.push(proto_value(bytes));
+            items.push(proto_value_at(bytes, depth + 1));
         }
     }
     Value::Array(items)
 }
 
-/// The argument object of an MCP tool call, as the JSON text OpenAI tool calls carry.
-///
-/// `McpArgs.args` is a `map<string, google.protobuf.Value>`, so it arrives as repeated entry
-/// messages — field 1 the key, field 2 the encoded `Value` — rather than as JSON text. Reading it
-/// as text would leave mangled bytes in `arguments`, which the client would then fail to parse;
-/// decoding the well-known type and re-serialising is what keeps the arguments usable.
-fn mcp_arguments(entry: &[u8]) -> String {
-    let mut map = serde_json::Map::new();
+/// Insert one `map<string, google.protobuf.Value>` entry into `map`.
+fn mcp_argument_entry(entry: &[u8], map: &mut serde_json::Map<String, Value>) {
     let mut key: Option<String> = None;
+    let mut val = Value::Null;
     let mut reader = pb::Reader::new(entry);
     while let Ok(Some((field, value))) = reader.next_field() {
         match field {
             1 => key = value.str().map(str::to_owned),
             2 => {
-                if let (Some(key), Some(bytes)) = (key.take(), value.bytes()) {
-                    map.insert(key, proto_value(bytes));
+                if let Some(bytes) = value.bytes() {
+                    val = proto_value(bytes);
                 }
             }
             _ => {}
         }
     }
-    Value::Object(map).to_string()
+    if let Some(key) = key {
+        map.insert(key, val);
+    }
 }
 
 /// The name, id and arguments of an MCP tool call, when the tool call carries one.
@@ -830,7 +843,8 @@ fn mcp_call(tool_call: &[u8]) -> Option<(String, String, String)> {
         };
         // McpToolCall { 1: args (McpArgs) }
         let mut name = String::new();
-        let mut arguments = None;
+        let mut args_map = serde_json::Map::new();
+        let mut has_args = false;
         let mut id = String::new();
         let mut inner = pb::Reader::new(mcp_tool_call);
         while let Ok(Some((field, value))) = inner.next_field() {
@@ -852,7 +866,8 @@ fn mcp_call(tool_call: &[u8]) -> Option<(String, String, String)> {
                     }
                     2 => {
                         if let Some(entry) = value.bytes() {
-                            arguments = Some(mcp_arguments(entry));
+                            has_args = true;
+                            mcp_argument_entry(entry, &mut args_map);
                         }
                     }
                     3 => {
@@ -867,6 +882,11 @@ fn mcp_call(tool_call: &[u8]) -> Option<(String, String, String)> {
         if name.is_empty() {
             return None;
         }
+        let arguments = if has_args {
+            Some(Value::Object(args_map).to_string())
+        } else {
+            None
+        };
         let arguments = arguments.unwrap_or_else(|| "{}".to_owned());
         return Some((name, id, arguments));
     }
@@ -2480,6 +2500,8 @@ pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes, T
 
     let mut content = String::new();
     let mut reasoning = String::new();
+    let mut tool_calls: std::collections::BTreeMap<u64, (String, String, String)> =
+        std::collections::BTreeMap::new();
     let mut finish_reason = "stop".to_owned();
     let mut usage: Option<Value> = None;
     let mut error: Option<Value> = None;
@@ -2529,6 +2551,27 @@ pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes, T
             if let Some(piece) = delta.get("reasoning_content").and_then(Value::as_str) {
                 reasoning.push_str(piece);
             }
+            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let idx = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let entry = tool_calls.entry(idx).or_default();
+                    if let Some(call_id) = call.get("id").and_then(Value::as_str) {
+                        if !call_id.is_empty() {
+                            entry.0 = call_id.to_owned();
+                        }
+                    }
+                    if let Some(func) = call.get("function") {
+                        if let Some(name) = func.get("name").and_then(Value::as_str) {
+                            if !name.is_empty() {
+                                entry.1 = name.to_owned();
+                            }
+                        }
+                        if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                            entry.2.push_str(args);
+                        }
+                    }
+                }
+            }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             finish_reason = reason.to_owned();
@@ -2548,12 +2591,33 @@ pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes, T
     if id.is_empty() {
         id = format!("chatcmpl-{}", uuid_from_hash(&content));
     }
+    let content_val = if content.is_empty() && !tool_calls.is_empty() {
+        Value::Null
+    } else {
+        Value::String(content)
+    };
     let mut message = serde_json::json!({
         "role": "assistant",
-        "content": content,
+        "content": content_val,
     });
     if !reasoning.is_empty() {
         message["reasoning_content"] = Value::String(reasoning);
+    }
+    if !tool_calls.is_empty() {
+        let calls: Vec<Value> = tool_calls
+            .into_values()
+            .map(|(call_id, name, args)| {
+                serde_json::json!({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": args,
+                    }
+                })
+            })
+            .collect();
+        message["tool_calls"] = Value::Array(calls);
     }
     let mut response = serde_json::json!({
         "id": id,

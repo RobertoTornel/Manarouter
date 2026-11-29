@@ -113,9 +113,11 @@ async fn main() -> anyhow::Result<()> {
                  control.host to 127.0.0.1.",
                 config.control.host
             );
-            // The auth refusal happens after the load, so the resolved config (override
-            // included) is the one the degraded panel should bind.
+            // The auth refusal happens after the load, so keep the resolved port override, but
+            // force the degraded panel back onto loopback so an unauthenticated control plane is
+            // never exposed on a non-loopback address.
             let mut degraded = config.clone();
+            degraded.control.host = "127.0.0.1".to_owned();
             if let Some(port) = port_override {
                 degraded.control.port = port;
             }

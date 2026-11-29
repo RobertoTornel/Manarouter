@@ -74,8 +74,8 @@ use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 
 use crate::auth::{
-    cookie_value, hash_password, is_remote_exposed, origin_is_acceptable, SESSION_COOKIE,
-    SESSION_TTL,
+    cookie_value, hash_password, host_is_acceptable, is_remote_exposed, origin_is_acceptable,
+    SESSION_COOKIE, SESSION_TTL,
 };
 use crate::state::{AppState, CommitError, VaultTx};
 use crate::{activity_api, gpu_api, lane_kaggle, models_api, quota_api};
@@ -219,7 +219,10 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
 /// `POST /api/config/fix` performs a text substitution on the file and re-reads it, and
 /// `POST /api/restart` is how a hand edit is picked up.
 fn exempt_from_degraded_lock(path: &str) -> bool {
-    path == "/api/config/fix" || path == "/api/restart"
+    path == "/api/config/fix"
+        || path == "/api/restart"
+        || path == "/api/login"
+        || path == "/api/logout"
 }
 
 async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -242,6 +245,21 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
 
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
+
+    if path.starts_with("/api") && !is_relay_path(&path) {
+        let request_host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok());
+        let bind_host = state.auth.read().await.bind_host.clone();
+        if !host_is_acceptable(request_host, &bind_host, peer.is_some()) {
+            return ApiError::forbidden(
+                "host_rejected",
+                "this request carried an unrecognised Host header",
+            )
+            .into_response();
+        }
+    }
 
     // --- the degraded-configuration lock. ---
     //
@@ -797,14 +815,18 @@ fn clear_cookie(secure: bool) -> String {
     cookie
 }
 
+/// Marker extension inserted by `serve_tls` so session cookies carry `Secure` on direct TLS.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirectTls;
+
 /// Whether this request should be treated as HTTPS for cookie purposes.
-fn request_is_https(headers: &HeaderMap, uri: &Uri) -> bool {
+fn request_is_https(headers: &HeaderMap, uri: &Uri, direct_tls: bool) -> bool {
     let forwarded = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .map(|v| v.eq_ignore_ascii_case("https"))
         .unwrap_or(false);
-    forwarded || uri.scheme_str() == Some("https")
+    direct_tls || forwarded || uri.scheme_str() == Some("https")
 }
 
 fn append_cookie(response: &mut Response, cookie: &str) -> ApiResult<()> {
@@ -1260,9 +1282,10 @@ async fn login(
     State(state): State<AppState>,
     headers: HeaderMap,
     uri: Uri,
+    direct_tls: Option<axum::Extension<DirectTls>>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Response> {
-    let secure = request_is_https(&headers, &uri);
+    let secure = request_is_https(&headers, &uri, direct_tls.is_some());
     let auth = state.auth.read().await;
     if !auth.password_required() {
         // An open panel (loopback bind, no password): nothing to verify, nothing to issue.
@@ -1287,8 +1310,9 @@ async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
     uri: Uri,
+    direct_tls: Option<axum::Extension<DirectTls>>,
 ) -> ApiResult<Response> {
-    let secure = request_is_https(&headers, &uri);
+    let secure = request_is_https(&headers, &uri, direct_tls.is_some());
     if let Some(token) = session_token(&headers) {
         state.auth.read().await.sessions.revoke(&token);
     }
@@ -1306,6 +1330,7 @@ async fn change_password(
     State(state): State<AppState>,
     headers: HeaderMap,
     uri: Uri,
+    direct_tls: Option<axum::Extension<DirectTls>>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Response> {
     let new = match body.get("new") {
@@ -1323,6 +1348,8 @@ async fn change_password(
             ));
         }
     };
+
+    let _mutation = state.mutation_lock.lock().await;
 
     let auth = state.auth.read().await;
     if auth.password_required() {
@@ -1342,13 +1369,11 @@ async fn change_password(
     drop(auth);
 
     let hash = hash_password(&new).map_err(|e| ApiError::bad("invalid_password", e.to_string()))?;
-    let (host, allow_remote) = {
-        let config = state.current_config().await;
-        (
-            config.control.host.clone(),
-            config.control.allow_remote_without_password,
-        )
-    };
+    let mut next = state.current_config().await;
+    let host = next.control.host.clone();
+    let allow_remote = next.control.allow_remote_without_password;
+    next.control.password_hash = Some(hash.clone());
+    state.commit_locked(next).await?;
     state
         .replace_password_hash(Some(hash), &host, allow_remote)
         .await
@@ -1358,7 +1383,7 @@ async fn change_password(
         state.auth.read().await.login(&new).ok_or_else(|| {
             ApiError::internal("the new password was stored but could not be used")
         })?;
-    let secure = request_is_https(&headers, &uri);
+    let secure = request_is_https(&headers, &uri, direct_tls.is_some());
     let mut response = Json(json!({"password_set": true})).into_response();
     append_cookie(&mut response, &session_cookie(&token, secure))?;
     Ok(response)
@@ -1452,15 +1477,29 @@ async fn apply_config_fix(
     // would: the same loader, the same validation, the same snapshot compile.
     let reloaded = mr_core::config::Config::load(&state.config_path)
         .map_err(|e| ApiError::bad("fix_reload_failed", format!("{e}")))?;
-    state
-        .commit_traced(reloaded)
-        .await
-        .map_err(|e| {
-            ApiError::internal(format!(
-                "the fixed configuration could not be committed: {}",
-                e.message()
-            ))
-        })?;
+    let auth_changed = {
+        let current_auth = state.auth.read().await;
+        current_auth.bind_host != reloaded.control.host
+            || current_auth.password_hash != reloaded.control.password_hash
+            || current_auth.allow_remote_without_password
+                != reloaded.control.allow_remote_without_password
+    };
+    let repaired_control = (
+        reloaded.control.password_hash.clone(),
+        reloaded.control.host.clone(),
+        reloaded.control.allow_remote_without_password,
+    );
+    state.commit_traced(reloaded).await.map_err(|e| {
+        ApiError::internal(format!(
+            "the fixed configuration could not be committed: {}",
+            e.message()
+        ))
+    })?;
+    if auth_changed {
+        let _ = state
+            .replace_password_hash(repaired_control.0, &repaired_control.1, repaired_control.2)
+            .await;
+    }
 
     let remaining = state.current_config().await.problems();
     if remaining.is_empty() {
@@ -2964,7 +3003,8 @@ async fn sync_models(
                     reasoning_wire: None,
                     input_price_per_mtok: None,
                     output_price_per_mtok: None,
-                    pricing: None, request_overrides: None,
+                    pricing: None,
+                    request_overrides: None,
                     synced_at: Some(now),
                     hidden: false,
                 });
@@ -3651,7 +3691,6 @@ mod tests {
         assert!(!exempt_from_degraded_lock("/api/providers"));
         assert!(!exempt_from_degraded_lock("/api/keys"));
     }
-
 
     /// The panel's own payload for a new provider: no accounts yet, to be added in the drawer
     /// right after. `create_provider` must accept it, or the documented flow is impossible.
