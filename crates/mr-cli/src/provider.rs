@@ -712,7 +712,7 @@ pub(crate) mod net {
 
     /// What a URL may be shown as: a query string can carry a credential, so it is cut before
     /// the URL reaches a message, a table or a log.
-    fn shown(url: &str) -> &str {
+    pub(crate) fn shown(url: &str) -> &str {
         match url.find(['?', '#']) {
             Some(cut) => &url[..cut],
             None => url,
