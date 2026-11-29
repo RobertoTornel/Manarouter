@@ -787,6 +787,33 @@ mod tests {
         (dir, v)
     }
 
+    /// Two vault handles on the same directory must not silently erase each other.
+    ///
+    /// The relay and the conductor each open `vault.enc` and hold their own snapshot. `put`
+    /// reloads before writing, but that reload is not atomic with the `flush` that follows: if
+    /// both handles load the same version and then write, the second rename replaces the file
+    /// with a copy that never saw the first handle's entry. The credential is simply gone, with
+    /// no error anywhere. This is the cross-process case the audit named, reduced to one process
+    /// so it can be tested deterministically.
+    #[test]
+    fn two_handles_on_one_vault_do_not_lose_each_others_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut relay = Vault::open(dir.path()).unwrap();
+        // A second handle, as the conductor would hold.
+        let mut conductor = Vault::open(dir.path()).unwrap();
+
+        // Interleave exactly as two processes would: both are clean, both write.
+        relay.put_and_flush("acct/a", "sk-aaaa").unwrap();
+        conductor.put_and_flush("acct/b", "sk-bbbb").unwrap();
+
+        let fresh = Vault::open(dir.path()).unwrap();
+        assert_eq!(
+            fresh.get("acct/a").unwrap().as_deref(),
+            Some("sk-aaaa"),
+            "the first handle's credential must survive the second handle's write"
+        );
+        assert_eq!(fresh.get("acct/b").unwrap().as_deref(), Some("sk-bbbb"));
+    }
     #[test]
     fn a_secret_round_trips() {
         let (_d, mut v) = vault();
