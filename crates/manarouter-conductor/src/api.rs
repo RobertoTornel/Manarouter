@@ -1439,6 +1439,7 @@ async fn apply_config_fix(
     State(state): State<AppState>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Json<Value>> {
+    let _mutation = state.mutation_lock.lock().await;
     let find = body.get("find").and_then(Value::as_str).map(str::to_owned);
     let value = body.get("value").cloned();
     let code = body
@@ -1489,7 +1490,7 @@ async fn apply_config_fix(
         reloaded.control.host.clone(),
         reloaded.control.allow_remote_without_password,
     );
-    state.commit_traced(reloaded).await.map_err(|e| {
+    state.commit_locked_traced(reloaded).await.map_err(|e| {
         ApiError::internal(format!(
             "the fixed configuration could not be committed: {}",
             e.message()
@@ -1557,6 +1558,7 @@ async fn put_config_raw(
 /// ordinary save, so a client that reads the body as the configuration still sees exactly the
 /// configuration; the warning is additional information rather than a field of the document.
 async fn commit_config_body(state: AppState, mut value: Value) -> ApiResult<Response> {
+    let _mutation = state.mutation_lock.lock().await;
     let current = state.current_config().await;
     let mut tx = VaultTx::default();
 
@@ -1567,7 +1569,7 @@ async fn commit_config_body(state: AppState, mut value: Value) -> ApiResult<Resp
             return Err(err);
         }
     };
-    let outcome = match state.commit_traced(prepared).await {
+    let outcome = match state.commit_locked_traced(prepared).await {
         Ok(outcome) => outcome,
         Err(err) => {
             state.tx_rollback(tx).await;
@@ -1630,6 +1632,7 @@ async fn put_ports(
     State(state): State<AppState>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Json<Value>> {
+    let _mutation = state.mutation_lock.lock().await;
     let root = object_body(body, "ports")?;
     let mut next = state.current_config().await;
 
@@ -1724,7 +1727,7 @@ async fn put_ports(
         ));
     }
 
-    state.commit(next).await?;
+    state.commit_locked(next).await?;
 
     let config = state.current_config().await;
     Ok(Json(ports_view(
@@ -2420,6 +2423,7 @@ async fn update_provider(
     Path(id): Path<String>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Json<Value>> {
+    let _mutation = state.mutation_lock.lock().await;
     let mut provider_body = object_body(body, "provider")?;
     // The path says which provider this is; a body id (GET views carry one) must agree with it
     // rather than silently retarget the edit.
@@ -2481,7 +2485,7 @@ async fn update_provider(
     let new_account_ids: Vec<String> = prepared.accounts.iter().map(|a| a.id.to_string()).collect();
     next.providers[position] = prepared;
 
-    if let Err(err) = state.commit(next).await {
+    if let Err(err) = state.commit_locked(next).await {
         state.tx_rollback(tx).await;
         return Err(err.into());
     }
@@ -2513,6 +2517,7 @@ async fn delete_provider(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    let _mutation = state.mutation_lock.lock().await;
     let mut config = state.current_config().await;
     let position = config
         .providers
@@ -2520,7 +2525,7 @@ async fn delete_provider(
         .position(|p| p.id.as_str() == id)
         .ok_or_else(|| ApiError::not_found(format!("no provider with id {id}")))?;
     config.providers.remove(position);
-    state.commit(config).await?;
+    state.commit_locked(config).await?;
 
     // Cascade after the commit: the prefix covers account secrets, any provider-wide secret and
     // OAuth material, without this crate knowing the OAuth module's id scheme. Doing this before
@@ -2717,6 +2722,7 @@ async fn delete_account(
     State(state): State<AppState>,
     Path((id, account_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
+    let _mutation = state.mutation_lock.lock().await;
     let mut config = state.current_config().await;
     let provider = config
         .providers
@@ -2733,7 +2739,7 @@ async fn delete_account(
     // provider has no accounts, so it can never serve a request"). That is a warning, not an
     // error: the delete is what the operator asked for, and the panel's own provider-creation flow
     // produces exactly this state. The commit succeeds and the advisory comes back in the body.
-    let outcome = state.commit_traced(config).await?;
+    let outcome = state.commit_locked_traced(config).await?;
 
     // After the commit, so a rejected edit can never have destroyed the credential.
     if let Some(vault_id) = removed.secret_ref {
@@ -2762,6 +2768,7 @@ async fn upsert_model(
     Path(id): Path<String>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Response> {
+    let _mutation = state.mutation_lock.lock().await;
     let model_body = object_body(body, "model")?;
     let model_id = model_body
         .get("id")
@@ -2801,7 +2808,7 @@ async fn upsert_model(
             StatusCode::CREATED
         }
     };
-    state.commit(config).await?;
+    state.commit_locked(config).await?;
 
     let config = state.current_config().await;
     let view = config
@@ -2825,6 +2832,7 @@ async fn delete_model(
     State(state): State<AppState>,
     Path((id, model_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
+    let _mutation = state.mutation_lock.lock().await;
     let mut config = state.current_config().await;
     let provider = config
         .providers
@@ -2837,7 +2845,7 @@ async fn delete_model(
         .position(|m| m.id.as_str() == model_id)
         .ok_or_else(|| ApiError::not_found(format!("no model with id {model_id} on {id}")))?;
     provider.models.remove(position);
-    state.commit(config).await?;
+    state.commit_locked(config).await?;
     Ok(Json(json!({"deleted": model_id})))
 }
 
@@ -3990,6 +3998,80 @@ mod tests {
     /// the handler deserialized the body *alone*, and serde answered "missing field `dialect`"
     /// — a field the edit never touched. The body is a partial edit of the stored provider, so
     /// it is overlaid onto the stored one before deserialization.
+    /// Two concurrent edits must not silently discard one another.
+    ///
+    /// Every mutating handler reads `current_config()`, edits a copy, and commits it. `commit`
+    /// takes the mutation lock, but that locks only the *write*: two requests can both read the
+    /// same version, both edit their own copy, and then commit in sequence - the second commit
+    /// writing a config built from the stale read and erasing the first edit. The lock has to
+    /// span the read as well as the write, which is what `commit_locked` is for.
+    ///
+    /// This drives the real handler pair through the router: two models added to the same
+    /// provider at once. Under the lost-update race only one survives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_edits_do_not_discard_each_other() {
+        for attempt in 0..24 {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (state, _path) = state_in(dir.path());
+            state
+                .commit(config_with_provider("Original"))
+                .await
+                .expect("seed");
+
+            let a = {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    router(state)
+                        .oneshot(
+                            HttpRequest::builder()
+                                .method(Method::POST)
+                                .uri("/api/providers/example/models")
+                                .header("content-type", "application/json")
+                                .body(Body::from(json!({"id": "model-a"}).to_string()))
+                                .expect("request a"),
+                        )
+                        .await
+                        .expect("a responded")
+                        .status()
+                })
+            };
+            let b = {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    router(state)
+                        .oneshot(
+                            HttpRequest::builder()
+                                .method(Method::POST)
+                                .uri("/api/providers/example/models")
+                                .header("content-type", "application/json")
+                                .body(Body::from(json!({"id": "model-b"}).to_string()))
+                                .expect("request b"),
+                        )
+                        .await
+                        .expect("b responded")
+                        .status()
+                })
+            };
+            let (sa, sb) = (a.await.expect("join a"), b.await.expect("join b"));
+            assert!(sa.is_success(), "attempt {attempt}: a answered {sa}");
+            assert!(sb.is_success(), "attempt {attempt}: b answered {sb}");
+
+            let stored = state.current_config().await;
+            let ids: Vec<String> = stored
+                .providers
+                .iter()
+                .find(|p| p.id.as_str() == "example")
+                .expect("the provider survives")
+                .models
+                .iter()
+                .map(|m| m.id.to_string())
+                .collect();
+            assert!(
+                ids.contains(&"model-a".to_string()) && ids.contains(&"model-b".to_string()),
+                "attempt {attempt}: a concurrent edit was lost, stored models: {ids:?}"
+            );
+        }
+    }
     #[tokio::test]
     async fn a_partial_provider_put_keeps_the_fields_it_does_not_carry() {
         let dir = tempfile::tempdir().expect("temp dir");
