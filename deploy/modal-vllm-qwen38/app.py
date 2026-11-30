@@ -21,6 +21,7 @@ import os
 import subprocess
 import tempfile
 import time
+import urllib.request
 
 import modal
 
@@ -43,6 +44,13 @@ SPEC_METHOD = os.environ.get("SPEC_METHOD", "mtp")
 NUM_SPECULATIVE_TOKENS = int(os.environ.get("NUM_SPECULATIVE_TOKENS", "3"))
 
 SCALEDOWN_WINDOW = 1200
+
+# How long enter() waits for the engine to answer /health before failing the container.
+# Comfortably above the measured ~306 s cold start, and below startup_timeout (45 min), so a
+# genuinely broken image fails with a readable error instead of hanging until the platform
+# times out.
+ENGINE_READY_TIMEOUT_S = int(os.environ.get("ENGINE_READY_TIMEOUT_S", "1500"))
+PROBE_INTERVAL_S = 5
 
 
 # Whether the platform proxy requires a Modal token to reach the server.
@@ -152,6 +160,43 @@ class ServingServer:
         cmd = _engine_command()
         print("engine starting: " + " ".join(cmd), flush=True)
         self.proc = subprocess.Popen(cmd, env=os.environ.copy())
+        # Block until the engine actually accepts connections.
+        #
+        # This used to return the moment Popen succeeded. app.server() then checks that the
+        # port is open, finds it closed - vLLM needs ~306 s to load weights, JIT FlashInfer and
+        # capture CUDA graphs - and gives up on registering the upstream. The container stays
+        # alive and /metrics answers 200 on loopback, but the platform proxy reports
+        # "no upstreams available" forever after, because nothing re-registers it. That is the
+        # exact 503 this endpoint kept returning.
+        #
+        # Polling here instead keeps enter() inside startup_timeout, so the port is up before
+        # the platform looks at it.
+        self._await_engine()
+
+    def _await_engine(self):
+        """Wait for vLLM to serve, or raise with the tail of its output."""
+        deadline = time.monotonic() + ENGINE_READY_TIMEOUT_S
+        url = "http://127.0.0.1:8000/health"
+        attempts = 0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    "vLLM exited with code %s before it began serving; see the log above"
+                    % self.proc.returncode
+                )
+            attempts += 1
+            try:
+                with urllib.request.urlopen(url, timeout=5) as resp:
+                    if resp.status == 200:
+                        print("engine ready after %d probes" % attempts, flush=True)
+                        return
+            except Exception:
+                pass
+            time.sleep(PROBE_INTERVAL_S)
+        raise TimeoutError(
+            "vLLM did not answer %s within %ds; the platform would never register the upstream"
+            % (url, ENGINE_READY_TIMEOUT_S)
+        )
 
     @modal.exit()
     def stop(self):
