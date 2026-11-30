@@ -641,3 +641,40 @@ facts rather than estimates.
 - [research/requantize-recipes.md](research/requantize-recipes.md) — the commands behind §4.2.
 - [deploy/modal-finetune/README.md](../deploy/modal-finetune/README.md) — the reference fine-tuning
   server: routes, state layout, environment, deployment, and its own limitations.
+
+## Field note, 2026-11-30: an app that is deployed and unreachable
+
+`ap-aHBCIHFoz2QMzJR9TKCFCd` (`manarouter-rental-oze-qwen3-8-27b-uncensored-streaming-rtx-pro-6000`)
+was created 2026-11-27 20:39 CET on the `oze` account. It is in state `deployed`
+with **0 tasks**, and `oze` is otherwise clean ($0.00 before this session).
+
+It is orphaned, not idle: the app id appears nowhere in `config.json`, and neither
+does any provider that could reach it.
+
+- 62 providers exist. Two point at `modal.run`:
+  `rental-ytm-qwen3-8-27b-uncens-streaming-rtx-pro-6000` (**enabled: false**,
+  `trolleytor-74502` workspace) and `rental-trolleytor-qwen3-8-27b-uncens-nvfp4`
+  (enabled: true, `trolleytor` workspace).
+- Neither is on `oze`, and neither names this app. The rental lane is keyed by
+  workspace URL, so a `modal.run` app is reachable only through a provider whose
+  `base_url` is that workspace's printed URL.
+
+**Cost:** 0 tasks = 0 container-seconds = $0.00. A deployed Modal app is a
+description of how to run a container, not a running container; it bills on
+invocation and on idled-but-warm containers, and there are none. There is no
+urgency to stop it and no saving from doing so.
+
+**Disposition: left deployed, documented.** Two reasons not to stop it. Its
+`--profile oze` credentials are the only ones that reach it, so stopping would
+write a state change to the one account that is currently clean. And the
+`trolleytor` provider this app *would* have served is disabled because both
+`trolleytor` workspaces are over their spend limit - so the app is the visible
+half of a plan whose other half cannot run. Deleting it would tidy the listing
+and destroy the evidence.
+
+**The lesson is the listing.** `modal app list` shows `deployed` beside an app
+that has never served a request and cannot be reached; nothing in this repo
+contradicts that, because nothing here knew the app id. A deploy that stamps the
+returned app id onto the provider (`deploy-bundle`, same commit) turns "deployed"
+into a claim that can be checked against the config, and `doctor` can then say
+*orphaned* instead of *deployed*.
