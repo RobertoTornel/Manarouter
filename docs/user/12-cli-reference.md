@@ -38,6 +38,16 @@ the provider already declares — pass `loras` for that base), or is used verbat
 absolute `http(s)` URL. The command exits non-zero when the upstream answers a non-2xx status, but
 still prints the response body — a 4xx body is usually the answer you were looking for. Use
 `--body-file` or `--body-stdin` for a large or sensitive body rather than putting it on the
+command line. A body is bytes: `--body-file` does no UTF-8 decode, so binary payloads (multipart
+form data, safetensors weights) can be sent whole. Set `content-type` yourself when the body is
+not JSON — a caller's Content-Type always wins over the JSON default:
+
+```bash
+# multipart upload; the boundary is whatever string you choose
+mr raw send sail files --method POST \
+  --header "content-type: multipart/form-data; boundary=$BOUNDARY" \
+  --body-file ./multipart.bin
+```
 command line.
 
 `raw send` makes one real authenticated upstream request and may consume quota or incur a charge,
