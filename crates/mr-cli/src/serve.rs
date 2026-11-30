@@ -243,7 +243,8 @@ pub async fn run(cmd: ServeCmd, ctx: &Ctx) -> Result<(), CliError> {
         ),
         Err(e) => {
             warn(format!(
-                "the configuration could not be loaded ({}); starting on the default ports so the                  relay can report it. Fix the configuration and the router picks it up without a                  restart.",
+                "the configuration could not be loaded ({}); starting on the default ports so the relay can \
+                report it. Fix the configuration and the router picks it up without a restart.",
                 e.message
             ));
             (
