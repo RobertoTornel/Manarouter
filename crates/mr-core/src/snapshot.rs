@@ -2428,6 +2428,16 @@ fn lower_thinking_budgets(value: &mut serde_json::Value, cap: u32) {
 ///
 /// `-1` is inside the range and means "let the model decide", so the lower bound needs no code:
 /// it is not a budget this module writes, and [`lower_thinking_budgets`] only lowers a number.
+/// Whether the dialect accepts a thinking budget of exactly zero, meaning "do not think".
+///
+/// Anthropic's `budget_tokens` has a floor (1024) and rejects anything under it, so for that
+/// surface a budget too small to be legal must be dropped rather than lowered. vLLM documents
+/// its `thinking_token_budget` as "a non-negative integer or -1 for unlimited", so zero is a
+/// value it honours — which is what lets a small `max_tokens` still get an answer.
+pub const fn accepts_zero_thinking_budget(dialect: Dialect) -> bool {
+    matches!(dialect, Dialect::ModalVllm)
+}
+
 pub const fn dialect_budget_ceiling(dialect: Dialect) -> Option<u32> {
     match dialect {
         Dialect::GoogleAiStudio => Some(65_535),
@@ -2464,6 +2474,15 @@ pub fn fit_thinking_budget(
         return true;
     };
     if cap < MIN_THINKING_BUDGET {
+        if accepts_zero_thinking_budget(dialect) {
+            // A cap this small leaves no room to think *and* answer, so the honest budget is
+            // none at all: the answer gets the whole allowance and the reasoning is skipped.
+            // Measured on Qwen3.8-27B, that is the difference between `content: null` at
+            // `max_tokens: 256` and an immediate answer — and a caller who asked for 256 output
+            // tokens did not want 256 tokens of thinking underneath them.
+            lower_thinking_budgets(fragment, 0);
+            return true;
+        }
         return false;
     }
     lower_thinking_budgets(fragment, cap);
@@ -5580,12 +5599,28 @@ mod tests {
             "8192 cap less the 4096 headroom the answer needs"
         );
 
-        // Under the minimum there is no room to both think and answer, so the caller is told to
-        // drop the fragment rather than emit a budget the engine would have to truncate.
+        // Under the minimum there is no room to both think and answer. Every budget dialect but
+        // this one refuses the small budget; vLLM accepts zero, so the answer is to skip the
+        // thinking rather than to send nothing — which is the case that actually bit us.
         let mut tight = serde_json::json!({ "thinking_token_budget": 131_072_u64 });
         assert!(
-            !fit_thinking_budget(Dialect::ModalVllm, &mut tight, Some(2048)),
-            "a 2048 cap leaves less than the 1024 minimum"
+            fit_thinking_budget(Dialect::ModalVllm, &mut tight, Some(2048)),
+            "vLLM honours a zero budget, so the fragment survives"
+        );
+        assert_eq!(
+            tight.get("thinking_token_budget").and_then(|v| v.as_u64()),
+            Some(0),
+            "a cap with no room to think must spend it all on the answer"
+        );
+
+        // Anthropic has a floor of 1024 and rejects a lower budget, so there the fragment is
+        // dropped instead of lowered to a number the surface refuses.
+        let mut anthropic = serde_json::json!({
+            "thinking": { "type": "enabled", "budget_tokens": 131_072_u64 },
+        });
+        assert!(
+            !fit_thinking_budget(Dialect::Anthropic, &mut anthropic, Some(2048)),
+            "Anthropic must not be handed a sub-minimum budget"
         );
     }
 
