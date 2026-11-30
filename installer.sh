@@ -183,6 +183,7 @@ ProtectHome=read-only
 ReadWritePaths=$HOME/.config/manarouter $HOME/.local/state/manarouter
 Environment=MANAROUTER_CONFIG_DIR=$HOME/.config/manarouter
 Environment=MANAROUTER_STATE_DIR=$HOME/.local/state/manarouter
+Environment=PATH=$BIN_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 [Install]
 WantedBy=default.target
@@ -211,6 +212,7 @@ ProtectHome=read-only
 ReadWritePaths=$HOME/.config/manarouter $HOME/.local/state/manarouter
 Environment=MANAROUTER_CONFIG_DIR=$HOME/.config/manarouter
 Environment=MANAROUTER_STATE_DIR=$HOME/.local/state/manarouter
+Environment=PATH=$BIN_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 [Install]
 WantedBy=default.target
