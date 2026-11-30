@@ -49,7 +49,22 @@ GPU_MEMORY_UTILIZATION = os.environ.get("GPU_MEMORY_UTILIZATION", "0.92")
 SPEC_METHOD = os.environ.get("SPEC_METHOD", "mtp")
 NUM_SPECULATIVE_TOKENS = int(os.environ.get("NUM_SPECULATIVE_TOKENS", "3"))
 
-SCALEDOWN_WINDOW = 1200
+# How long an idle container is kept before the platform reclaims it.
+#
+# This is the dial that decides whether the next request is warm or pays a cold start, and it was
+# 1200 s (20 min) - which is why a normal working pause produced "no upstreams available" 503s: the
+# card had already been reclaimed and vLLM needs ~306 s to answer again. An hour keeps a card that
+# was used in the last hour warm, which covers ordinary pauses between turns without paying to hold
+# a GPU around the clock. Paired with MIN_CONTAINERS below, which is the stronger of the two.
+SCALEDOWN_WINDOW = int(os.environ.get("SCALEDOWN_WINDOW", "3600"))
+
+# How many containers the platform keeps warm regardless of idleness.
+#
+# scaledown_window alone is not enough: it bounds how long a *stopped* container waits, and the
+# platform is free to reclaim earlier under capacity pressure. min_containers is the explicit
+# "keep one warm" instruction, and one is exactly what max_containers already allows, so this costs
+# nothing extra in ceiling while removing the cold start from the common path.
+MIN_CONTAINERS = int(os.environ.get("MIN_CONTAINERS", "1"))
 
 # How long enter() waits for the engine to answer /health before failing the container.
 # Comfortably above the measured ~306 s cold start, and below startup_timeout (45 min), so a
@@ -155,6 +170,7 @@ def _engine_command():
     # cache that the next attempt has to redo.
     startup_timeout=45 * 60,
     scaledown_window=SCALEDOWN_WINDOW,
+    min_containers=MIN_CONTAINERS,
     max_containers=1,
     unauthenticated=UNAUTHENTICATED,
 )
