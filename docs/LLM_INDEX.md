@@ -463,6 +463,7 @@ trigger.
     { "path": "docs/13-oauth-copilot.md", "purpose": "The GitHub Copilot device flow and mandatory headers", "read_when": "working on Copilot" },
     { "path": "docs/28-oauth-cursor.md", "purpose": "The Cursor page login, its poll protocol, refresh and identity", "read_when": "working on Cursor login or its token refresh" },
     { "path": "docs/33-oauth-claude-code.md", "purpose": "The Claude subscription login (pasted code, fixed redirect, JSON exchange) and the Claude Code inference fingerprint", "read_when": "working on the Claude Code platform, its login or the claude-cli dialect" },
+    { "path": "docs/29-modal-bundle-templates.md", "purpose": "Why the Modal route has two bundle templates (deploy/modal-vllm-qwen38/app.py and the conductor's Rust format string), where they disagree, and the two ways to collapse them into one", "read_when": "deploying or debugging a Modal GPU rental, or reconciling the panel's deploy button with the maintained app" },
     { "path": "docs/14-oauth-adding-a-platform.md", "purpose": "A worked example of adding a new OAuth platform", "read_when": "adding a platform" },
     { "path": "docs/omniroute-reference.md", "purpose": "Reference notes on the author's own OmniRoute install: the provider-flow inventory the catalogue was built from, and the client-key rotation scope", "read_when": "reading a catalogue note's provenance or the client-key rotation scope" },
     { "path": "docs/15-web-panel.md", "purpose": "The panel: views, API, port editor, design language", "read_when": "touching the UI" },
