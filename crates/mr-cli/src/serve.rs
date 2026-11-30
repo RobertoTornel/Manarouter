@@ -206,13 +206,6 @@ impl Child {
 }
 
 /// What ended the run.
-enum Outcome {
-    /// `SIGINT` or `SIGTERM`, named for the message.
-    Signalled(&'static str),
-    /// A child exited on its own, with its status.
-    ChildExited(&'static str, std::io::Result<std::process::ExitStatus>),
-}
-
 /// Run `mr serve`.
 pub async fn run(cmd: ServeCmd, ctx: &Ctx) -> Result<(), CliError> {
     // Both binaries are resolved *before* anything is spawned. Failing after starting one would leave a
@@ -272,58 +265,130 @@ pub async fn run(cmd: ServeCmd, ctx: &Ctx) -> Result<(), CliError> {
     let mut relay_child = Child::spawn("relay", relay.path(), &relay_args, &[])?;
     let mut conductor_child = Child::spawn("conductor", conductor.path(), &[], &conductor_env)?;
 
-    // Race a signal against either child exiting. `select!` cancels the losers, which is safe here:
-    // `wait()` on a `tokio::process::Child` is cancel-safe, and dropping the signal futures only stops
-    // listening, which is what happens on the way out anyway.
-    let outcome = tokio::select! {
-        _ = sigint.recv() => Outcome::Signalled("SIGINT"),
-        _ = sigterm.recv() => Outcome::Signalled("SIGTERM"),
-        status = relay_child.wait() => Outcome::ChildExited("relay", status),
-        status = conductor_child.wait() => Outcome::ChildExited("conductor", status),
-    };
+    // Supervise until a signal arrives. A child exit is not the end of the run: the surviving
+    // service is kept up and the dead one is restarted with backoff, because taking the good half
+    // down over the bad half converts a child crash into a full outage.
+    let mut relay_backoff = Backoff::default();
+    let mut relay_since = std::time::Instant::now();
+    let mut conductor_backoff = Backoff::default();
+    let mut conductor_since = std::time::Instant::now();
+    let stop = loop {
+        // select! cancels the losers, which is safe here: wait() on a tokio::process::Child is
+        // cancel-safe, and dropping a signal future only stops listening, which is what happens on
+        // the way out anyway.
+        let exited = tokio::select! {
+            _ = sigint.recv() => break Some("SIGINT"),
+            _ = sigterm.recv() => break Some("SIGTERM"),
+            status = relay_child.wait() => Some(("relay", status)),
+            status = conductor_child.wait() => Some(("conductor", status)),
+        };
 
-    match &outcome {
-        Outcome::Signalled(signal) => {
-            if !ctx.json {
-                say(format!("{signal} received; stopping both services"));
+        // Without a signal the only way out of the select is a child that exited, so this is
+        // unreachable in practice; the continue keeps the compiler honest about the loop.
+        let Some((name, status)) = exited else {
+            continue;
+        };
+
+        let detail = match &status {
+            Ok(s) => match s.code() {
+                Some(0) => "exited cleanly".to_owned(),
+                Some(code) => format!("exited with status {code}"),
+                None => "was killed by a signal".to_owned(),
+            },
+            Err(e) => format!("could not read its exit status: {e}"),
+        };
+
+        // Reap whichever child died so its group id is not reused, then let the backoff decide how
+        // long to wait before starting it again.
+        let delay = if name == "relay" {
+            relay_child.stop().await;
+            let uptime = relay_since.elapsed();
+            relay_backoff.next(uptime)
+        } else {
+            conductor_child.stop().await;
+            let uptime = conductor_since.elapsed();
+            conductor_backoff.next(uptime)
+        };
+
+        warn(format!(
+            "{name} {detail}; restarting it in {}s (the other service stays up)",
+            delay.as_secs()
+        ));
+        tokio::time::sleep(delay).await;
+
+        let spawned = if name == "relay" {
+            Child::spawn("relay", relay.path(), &relay_args, &[])
+        } else {
+            Child::spawn("conductor", conductor.path(), &[], &conductor_env)
+        };
+        match spawned {
+            Ok(child) => {
+                if name == "relay" {
+                    relay_child = child;
+                    relay_since = std::time::Instant::now();
+                } else {
+                    conductor_child = child;
+                    conductor_since = std::time::Instant::now();
+                }
+                if !ctx.json {
+                    say(format!("{name} restarted"));
+                }
+            }
+            // A binary that cannot be spawned at all (deleted, not executable) is not worth
+            // spinning on forever: the operator has to fix the install, and the message says so.
+            Err(e) => {
+                warn(format!("{name} could not be restarted: {}", e.message));
             }
         }
-        Outcome::ChildExited(name, _) => {
-            warn(format!("{name} exited; stopping the other service"));
+    };
+
+    if let Some(signal) = stop {
+        if !ctx.json {
+            say(format!("{signal} received; stopping both services"));
         }
     }
 
-    // Whatever happened, stop both. Stopping a child that already exited is a no-op: `killpg` on a
+    // Whatever happened, stop both. Stopping a child that already exited is a no-op: killpg on a
     // group with no live members returns ESRCH harmlessly.
     relay_child.stop().await;
     conductor_child.stop().await;
 
-    match outcome {
-        // A signal is how a foreground command is *supposed* to end, so it is a success.
-        Outcome::Signalled(_) => Ok(()),
-        Outcome::ChildExited(name, status) => {
-            let status = status.map_err(|e| {
-                CliError::failure(format!("could not read {name}'s exit status: {e}"))
-            })?;
-            match status.code() {
-                // A child that exited 0 deliberately — the conductor's restart endpoint, for example —
-                // is not a failure of this command.
-                Some(0) => Ok(()),
-                // The child's own status is named in the message, but `mr serve` itself exits with
-                // the generic failure code (1): `CliError` carries an `Exit` enum whose documented
-                // codes are 0-4, so a child's code cannot be forwarded verbatim without widening
-                // that type. Whatever supervises `mr serve` sees exit 1 and reads the message.
-                Some(code) => Err(CliError::failure(format!(
-                    "{name} exited with status {code}"
-                ))),
-                None => Err(CliError::failure(format!(
-                    "{name} was killed by a signal; the other service has been stopped"
-                ))),
-            }
+    // A signal is how a foreground command is *supposed* to end, so it is a success.
+    Ok(())
+}
+
+/// Bounded exponential backoff for restarting a supervised service.
+///
+/// Starts at 1s and doubles to a 30s ceiling. The ceiling matters more than the shape: a
+/// misconfigured provider or a port held by a stale process means the child will never come up,
+/// and a supervisor that retries every 30s forever is recoverable the moment the operator fixes the
+/// cause, while one that gives up is an outage until somebody notices.
+#[derive(Debug)]
+struct Backoff {
+    current: std::time::Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            current: std::time::Duration::from_secs(1),
         }
     }
 }
 
+impl Backoff {
+    /// The delay before the next attempt, doubled for the one after.
+    fn next(&mut self, uptime: std::time::Duration) -> std::time::Duration {
+        const MAX: std::time::Duration = std::time::Duration::from_secs(30);
+        const STABLE: std::time::Duration = std::time::Duration::from_secs(15);
+        if uptime >= STABLE {
+            self.current = std::time::Duration::from_secs(1);
+        }
+        let delay = self.current;
+        self.current = (self.current * 2).min(MAX);
+        delay
+    }
+}
 /// Whether anything is already accepting connections on `port` on the loopback addresses the
 /// services bind.
 ///
@@ -381,6 +446,36 @@ fn port_label(port: Option<u16>, setting: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_crash_loop_backs_off_and_never_gives_up() {
+        // A service that dies immediately must not be restarted in a hot loop: each failed
+        // attempt waits longer, up to the ceiling.
+        let mut backoff = Backoff::default();
+        let dead = std::time::Duration::from_secs(0);
+        let mut delays = Vec::new();
+        for _ in 0..8 {
+            delays.push(backoff.next(dead).as_secs());
+        }
+        assert_eq!(delays, vec![1, 2, 4, 8, 16, 30, 30, 30], "got {delays:?}");
+    }
+
+    #[test]
+    fn a_stable_service_that_dies_restarts_immediately() {
+        // The shutdown case in reverse: a service that ran healthily for a long time
+        // and then exited (a deploy, an operator stop) is not a crash loop, so the next
+        // attempt does not make the operator wait.
+        let mut backoff = Backoff::default();
+        let dead = std::time::Duration::from_secs(0);
+        // Two quick failures first, to put the backoff into its escalated state.
+        backoff.next(dead);
+        backoff.next(dead);
+        let stable = std::time::Duration::from_secs(20);
+        // A stable run resets the backoff to its base delay, so the restart is not
+        // made to wait by earlier crashes.
+        assert_eq!(backoff.next(stable).as_secs(), 1);
+        // ...and subsequent quick failures start escalating again from the base.
+        assert_eq!(backoff.next(dead).as_secs(), 2);
+    }
     use super::*;
     use crate::output::testutil::{cleanup, temp_dir};
 
