@@ -3461,9 +3461,27 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         gpu_count: gpu_count as u32,
     };
 
-    let base_url = match base_url_override {
-        Some(url) => url,
-        None => {
+    // One URL or several. A single-account deployment records the concrete URL derived from its
+    // workspace and app name (or the operator's `base_url` override). A multi-account deployment
+    // cannot carry one concrete hostname: each account's app lives under its own workspace, so a
+    // single URL would serve every account from one of them. It records the URL template instead,
+    // and each account carries its workspace/app placeholders; the relay fills them at request time
+    // from the chosen account (see `mr_core::rental::MULTI_ACCOUNT_RENTAL_URL_TEMPLATE`).
+    let multi_account = accounts.len() > 1;
+    let base_url = match (multi_account, base_url_override) {
+        (true, Some(_)) => {
+            return Err(ApiError::bad(
+                "invalid_body",
+                "a multi-account deployment cannot record one concrete `base_url`: each account's \
+                 app deploys into its own workspace, so a single URL would route every account to \
+                 one workspace. Omit `base_url` (the provider records the per-account URL template \
+                 and you verify each filled URL against what `modal deploy` printed), or deploy one \
+                 account at a time with its own `base_url`",
+            ));
+        }
+        (true, None) => mr_core::rental::MULTI_ACCOUNT_RENTAL_URL_TEMPLATE.to_owned(),
+        (false, Some(url)) => url,
+        (false, None) => {
             let Some(workspace) = account
                 .workspace
                 .as_deref()
@@ -3487,8 +3505,12 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             let Some(url) = mr_core::rental::modal_base_url(workspace, shape) else {
                 return Err(ApiError::bad(
                     "invalid_body",
-                    "the endpoint URL could not be derived from that workspace and repository \
-                     name; send the `base_url` that `modal deploy` prints",
+                    format!(
+                        "the endpoint URL could not be derived from workspace `{workspace}` and \
+                         repository `{repo}`: the hostname label would exceed DNS's 63-character \
+                         limit (Modal truncates it from the front and appends a hash that cannot \
+                         be predicted here). Send the `base_url` that `modal deploy` prints"
+                    ),
                 ));
             };
             url
@@ -3671,6 +3693,63 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         let mut account_row = mr_core::Account::new(rental.label.clone());
         account_row.secret_ref = Some(credential_id.clone());
         account_row.max_concurrent = 1;
+        if multi_account {
+            // Fill the URL template for this account: the app name is per account, so the shape is
+            // rebuilt with this account's id, never the first account's.
+            let Some(workspace) = rental
+                .workspace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(ApiError::bad(
+                    "invalid_body",
+                    format!(
+                        "rental account `{}` has no recorded workspace; record it so the URL \
+                         template can be filled for this account",
+                        rental.id
+                    ),
+                ));
+            };
+            let account_shape = mr_core::rental::DeploymentShape {
+                account_id: &rental.id,
+                repo: &repo,
+                mode,
+                gpu: gpu.id,
+                gpu_count: gpu_count as u32,
+            };
+            let Some(values) =
+                mr_core::rental::rental_account_placeholders(workspace, account_shape)
+            else {
+                return Err(ApiError::bad(
+                    "invalid_body",
+                    format!(
+                        "the URL template cannot be filled for rental account `{}` (workspace \
+                         `{workspace}`): the hostname label would exceed DNS's 63-character limit. \
+                         Deploy per account and paste the printed `base_url`, or shorten the \
+                         repository name",
+                        rental.id
+                    ),
+                ));
+            };
+            let filled = mr_core::placeholders::substitute(
+                mr_core::rental::MULTI_ACCOUNT_RENTAL_URL_TEMPLATE,
+                &values,
+            )
+            .map_err(|problem| {
+                ApiError::internal(format!(
+                    "the rental URL template could not be filled: {}",
+                    problem.message()
+                ))
+            })?;
+            warnings.push(format!(
+                "account `{}` will be addressed at `{filled}` — compare this with the URL \
+                 `modal deploy` printed; where Modal truncated the app name, replace the \
+                 account's `app` placeholder (or the provider's `base_url`) with the printed URL",
+                rental.id
+            ));
+            account_row.placeholders = values;
+        }
         provider.accounts.push(account_row);
     }
 
@@ -3891,6 +3970,43 @@ fn b300_image_pairing_problem(gpu: &GpuSpec) -> Option<String> {
     ))
 }
 
+/// Environment this bundle must set on the vLLM image for the card to work at all, as
+/// `(name, value)` pairs in the order they are emitted.
+///
+/// Separate from the pairing refusal above because the two are different failures: a `min_cuda`
+/// mismatch means the image cannot load a kernel on the card, while these are workarounds for an
+/// image that loads and then crashes. The Blackwell card is the second kind, and it is recorded from
+/// observation rather than inferred from a specification:
+///
+/// * **sm_120 (RTX PRO 6000 Blackwell)** — vLLM 0.24.0's DeepGEMM path dies at startup on this
+///   capability with `Unknown recipe` in `layout.hpp:76`. `VLLM_USE_DEEP_GEMM=0` falls back to
+///   CUTLASS block-scaled GEMM, which works. This is not a CUDA-version mismatch: the pinned image is
+///   a CUDA-12 build and its own torch ships sm_120 kernels, so the pairing refusal correctly does
+///   *not* fire — the card runs, it is one optional GEMM backend that crashes. Also unverified from
+///   the vendor, so if a later image fixes it, this pair can go.
+/// * **Every card** — `VLLM_USE_FLASHINFER_SAMPLER=0`, because vLLM 0.24's sampler JIT-compiles a
+///   flashinfer kernel with `nvcc` even in text-only mode, and the image has no CUDA toolkit
+///   (`Could not find nvcc and default cuda_home='/usr/local/cuda' doesn't exist`), killing the
+///   engine while it profiles. This one is not card-specific and is why the panel's generator has
+///   always emitted it; the conductor's template did not, so a bundle from this route failed the
+///   first live boot in a way a bundle from the panel did not.
+///
+/// The test is on the major number being **12**, not on `>= 12.0`, and that is deliberate: 12 is
+/// consumer/workstation Blackwell (the RTX PRO 6000 and the RTX 50 series), the family whose
+/// DeepGEMM recipe is missing. Datacenter Blackwell is sm_100 (B200) and sm_103 (B300), which
+/// DeepGEMM does support, so neither needs the fallback and setting it there would disable a
+/// backend the card is good at. A `>= 12.0` comparison would have swept in both, and would
+/// also have quietly applied an unobserved workaround to whatever capability comes after.
+fn image_environment(gpu: &GpuSpec) -> Vec<(&'static str, &'static str)> {
+    let mut env = vec![("VLLM_USE_FLASHINFER_SAMPLER", "0")];
+    if let Some(capability) = gpu.compute_capability {
+        if capability.major == 12 {
+            env.push(("VLLM_USE_DEEP_GEMM", "0"));
+        }
+    }
+    env
+}
+
 /// Render `modal_app.py` for a deployment.
 ///
 /// Nothing in `mr_core` generates this file, so it is generated here. Every interpolation is
@@ -4069,6 +4185,17 @@ fn deployment_bundle(
         String::new()
     };
 
+    // Python dict literal for the image's environment, e.g. `{"A": "1", "B": "0"}`. Both the name
+    // and the value are string literals that come from this crate's own constants, so there is
+    // nothing operator-supplied to escape here.
+    let image_env = {
+        let pairs: Vec<String> = image_environment(gpu)
+            .into_iter()
+            .map(|(name, value)| format!("{}: {}", py_str(name), py_str(value)))
+            .collect();
+        format!("{{{}}}", pairs.join(", "))
+    };
+
     let text = format!(
         r#"# Generated by Manarouter (POST /api/gpu/apply) for provider `{provider_id}`.
 #
@@ -4102,7 +4229,11 @@ app = modal.App(APP_NAME)
 # `entrypoint([])` clears the image's own `vllm serve` entrypoint so Modal's runner controls the
 # container; without it the runner's args are appended to the image entrypoint and `vllm` aborts
 # with "unrecognized arguments", crash-looping the web-server function on every startup.
-image = modal.Image.from_registry("vllm/vllm-openai:v0.24.0", add_python="3.12").entrypoint([])
+image = (
+    modal.Image.from_registry("vllm/vllm-openai:v0.24.0", add_python="3.12")
+    .entrypoint([])
+    .env({image_env})
+)
 {batch_block}
 
 @app.function(
@@ -4142,6 +4273,7 @@ def serve() -> None:
         max_len_args = max_len_args,
         max_seqs_args = max_seqs_args,
         startup_flags_args = startup_flags_args,
+        image_env = image_env,
         batch_block = batch_block,
         max_inputs = max_inputs,
         vllm_port_arg = vllm_port_arg,
@@ -5003,6 +5135,19 @@ mod tests {
             "Modal has no detach flag"
         );
         assert!(bundle.text.contains("modal.web_server(port=8000"));
+        // The image is a chain, not a single call: `entrypoint([])` must stay (otherwise Modal's
+        // runner args meet the image's own `vllm serve` entrypoint and the container crash-loops),
+        // and `.env(...)` carries the sampler/DeepGEMM workarounds a card needs to boot at all.
+        assert!(
+            bundle.text.contains(".entrypoint([])"),
+            "the image entrypoint must be cleared: {}",
+            bundle.text
+        );
+        assert!(
+            bundle.text.contains(".env({"),
+            "the image environment must be set on the chain: {}",
+            bundle.text
+        );
         assert!(bundle.text.contains("\"Qwen/Qwen3.8-27B\""));
         assert!(bundle.text.contains("\"H100\""));
 
@@ -5402,6 +5547,7 @@ mod tests {
                     "gpu": "H100",
                     "gpu_count": 1,
                     "max_model_len": 32768,
+                    "base_url": "https://mana--fixture-1.modal.run",
                 },
             }),
         )
@@ -5421,6 +5567,7 @@ mod tests {
                     "gpu": "H100",
                     "gpu_count": 1,
                     "max_model_len": 32768,
+                    "base_url": "https://mana--fixture-1.modal.run",
                 },
             }),
         )
@@ -5502,6 +5649,7 @@ mod tests {
                     "repo": "Qwen/Qwen3-32B",
                     "gpu": "H100",
                     "gpu_count": 1,
+                    "base_url": "https://mana--fixture-3.modal.run",
                 },
             }),
         )
@@ -5542,7 +5690,7 @@ mod tests {
                 "action": "create-deployment",
                 "accounts": ["mana-modal", "second-rental"],
                 "deployment": {
-                    "repo": "Qwen/Qwen3-8B",
+                    "repo": "Qwen/Q",
                     "gpu": "H100",
                     "gpu_count": 1,
                     "max_model_len": 32768,
@@ -5645,7 +5793,7 @@ mod tests {
                 "action": "create-deployment",
                 "accounts": ["mana-modal", "second-rental"],
                 "deployment": {
-                    "repo": "Qwen/Qwen3-8B",
+                    "repo": "Qwen/Q",
                     "gpu": "H100",
                     "gpu_count": 1,
                     "max_model_len": 32768,
@@ -5678,7 +5826,7 @@ mod tests {
                 "action": "update-deployment",
                 "provider_id": provider_id,
                 "deployment": {
-                    "repo": "Qwen/Qwen3-8B",
+                    "repo": "Qwen/Q",
                     "gpu": "H100",
                     "gpu_count": 2,
                     "max_model_len": 32768,
@@ -5722,7 +5870,7 @@ mod tests {
                 "action": "create-deployment",
                 "accounts": ["mana-modal", "second-rental"],
                 "deployment": {
-                    "repo": "Qwen/Qwen3-8B",
+                    "repo": "Qwen/Q",
                     "gpu": "H100",
                     "gpu_count": 1,
                     "max_model_len": 32768,
@@ -5753,7 +5901,7 @@ mod tests {
                 "provider_id": provider_id,
                 "accounts": ["mana-modal", "second-rental"],
                 "deployment": {
-                    "repo": "Qwen/Qwen3-8B",
+                    "repo": "Qwen/Q",
                     "gpu": "H100",
                     "gpu_count": 2,
                     "max_model_len": 32768,
@@ -5802,7 +5950,7 @@ mod tests {
                     {"id": "third-rental", "enabled": true},
                 ],
                 "deployment": {
-                    "repo": "Qwen/Qwen3-8B",
+                    "repo": "Qwen/Q",
                     "gpu": "H100",
                     "gpu_count": 1,
                     "max_model_len": 32768,
@@ -5937,23 +6085,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blackwell_bundle_disables_deep_gemm_and_every_bundle_disables_the_flashinfer_sampler(
+    ) {
+        // Two different failures, one test because they share the emission point.
+        //
+        // The card must be one that is actually *deployable*: a 72-character label is refused by the
+        // DNS guard before this code runs, so use a short shape and a card whose `min_cuda` is unset.
+        let deployment = RentalDeployment::new("m", "Qwen/Q", "RTX-PRO-6000");
+        let blackwell = gpu_by_id("RTX-PRO-6000").expect("RTX-PRO-6000 is in the catalog");
+        let bundle =
+            deployment_bundle("rental-m-q", &deployment, blackwell).expect("blackwell bundle");
+        // Observed on this card in vLLM 0.24.0: `Unknown recipe` in `layout.hpp:76`, fatal at
+        // startup. The CUTLASS fallback is what makes the card usable at all.
+        assert!(
+            bundle.text.contains("\"VLLM_USE_DEEP_GEMM\": \"0\""),
+            "a Blackwell bundle must disable DeepGEMM: {}",
+            bundle.text
+        );
+
+        // Not card-specific: vLLM 0.24's sampler JIT-compiles a flashinfer kernel with `nvcc`, and
+        // the image has no CUDA toolkit, so every card needs the sampler off or it dies profiling.
+        assert!(
+            bundle
+                .text
+                .contains("\"VLLM_USE_FLASHINFER_SAMPLER\": \"0\""),
+            "every bundle must disable the flashinfer sampler: {}",
+            bundle.text
+        );
+
+        // An older card keeps the sampler workaround and gains nothing Blackwell-specific: the
+        // DeepGEMM backend does not exist for it, so setting the variable would be noise.
+        let ada = RentalDeployment::new("m", "Qwen/Q", "L40S");
+        let ada_bundle = deployment_bundle("rental-m-q", &ada, gpu_by_id("L40S").expect("L40S"))
+            .expect("L40S bundle");
+        assert!(ada_bundle
+            .text
+            .contains("\"VLLM_USE_FLASHINFER_SAMPLER\": \"0\""));
+        assert!(
+            !ada_bundle.text.contains("VLLM_USE_DEEP_GEMM"),
+            "DeepGEMM is a Blackwell concern only: {}",
+            ada_bundle.text
+        );
+
+        // Datacenter Blackwell (B200, sm_100) has a working DeepGEMM recipe, so it must *not* get
+        // the consumer-card fallback, and B300 (sm_103 nominal impression) is refused outright by
+        // the CUDA-13.1 pairing check and never reaches the environment at all.
+        let b200 = deployment_bundle(
+            "rental-m-q",
+            &RentalDeployment::new("m", "Qwen/Q", "B200"),
+            gpu_by_id("B200").expect("B200"),
+        )
+        .expect("B200 bundle");
+        assert!(
+            !b200.text.contains("VLLM_USE_DEEP_GEMM"),
+            "sm_100 keeps DeepGEMM: {}",
+            b200.text
+        );
+        let b300 = deployment_bundle(
+            "rental-m-q",
+            &RentalDeployment::new("m", "Qwen/Q", "B300"),
+            gpu_by_id("B300").expect("B300"),
+        );
+        assert!(
+            b300.is_err(),
+            "B300 needs CUDA 13.1 and must still be refused, not silently given a workaround"
+        );
+    }
+
+    #[test]
+    fn the_blackwell_workaround_is_derived_from_the_card_not_from_its_name() {
+        // The predicate reads `compute_capability`, so a card added tomorrow with sm_120 gets the
+        // workaround without anyone remembering to list it here.
+        let blackwell = gpu_by_id("RTX-PRO-6000").expect("catalog");
+        assert_eq!(
+            image_environment(blackwell),
+            vec![
+                ("VLLM_USE_FLASHINFER_SAMPLER", "0"),
+                ("VLLM_USE_DEEP_GEMM", "0")
+            ]
+        );
+        let hopper = gpu_by_id("H100").expect("catalog");
+        assert_eq!(
+            image_environment(hopper),
+            vec![("VLLM_USE_FLASHINFER_SAMPLER", "0")]
+        );
+    }
+
+    #[tokio::test]
     async fn a_deployment_derives_its_url_unless_the_operator_overrides_it() {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = state_in(dir.path());
-        create_modal_account(
-            &state,
-            "mana-modal",
-            "mana",
-            "wk-derive-id-0a1b2c.ws-derive-3d4e5f",
-        )
-        .await;
+        create_modal_account(&state, "m", "mana", "wk-derive-id-0a1b2c.ws-derive-3d4e5f").await;
 
-        // Absent base_url: derived from the workspace and the generated app name.
+        // Absent base_url: derived from the workspace and the generated app name. The account and
+        // repository are short so the derived hostname label fits DNS (the long shapes are refused;
+        // see `a_deployment_whose_derived_url_would_exceed_dns_is_refused`).
         apply_body(
             &state,
             json!({
                 "action": "create-deployment",
-                "account_id": "mana-modal",
+                "account_id": "m",
                 "deployment": {"repo": "Qwen/Qwen3-8B", "gpu": "H100", "gpu_count": 1},
             }),
         )
@@ -5962,7 +6193,7 @@ mod tests {
         let config = state.current_config().await;
         assert_eq!(
             config.providers[0].base_url,
-            "https://mana--manarouter-rental-mana-modal-qwen3-8b-streaming-h100-serve.modal.run"
+            "https://mana--manarouter-rental-m-qwen3-8b-streaming-h100-serve.modal.run"
         );
         let extra = &config.providers[0].extra[mr_core::rental::RENTAL_EXTRA_KEY];
         assert_eq!(extra["mode"], "streaming");
@@ -6003,6 +6234,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deployment_whose_derived_url_would_exceed_dns_is_refused() {
+        // The live oze deployment, 2026-11-27: workspace `ozeanaa` + the 63-character app name
+        // give an 78-character hostname label, which DNS rejects. Derivation must refuse with the
+        // "paste the printed URL" guidance instead of recording a URL nobody deployed.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        create_modal_account(&state, "oze", "ozeanaa", "wk-oze-id.ws-oze-secret").await;
+        let refused = apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "account_id": "oze",
+                "deployment": {
+                    "repo": "orcarouter/Qwen3.8-27B-Uncensored-FP8",
+                    "gpu": "RTX-PRO-6000",
+                    "gpu_count": 1,
+                },
+            }),
+        )
+        .await
+        .expect_err("the derived hostname label would exceed DNS");
+        assert!(
+            refused.contains("63"),
+            "the refusal names the DNS limit: {refused}"
+        );
+        assert!(
+            refused.contains("modal deploy"),
+            "the refusal sends the operator to the printed URL: {refused}"
+        );
+
+        // The same deployment with the operator's override is accepted — the printed URL wins. The
+        // response body is not inspected here: the recorded config below is what the relay dials.
+        apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "account_id": "oze",
+                "deployment": {
+                    "repo": "orcarouter/Qwen3.8-27B-Uncensored-FP8",
+                    "gpu": "RTX-PRO-6000",
+                    "gpu_count": 1,
+                    "base_url": "https://ozeanaa--manarouter-rental-oze-qwen3-8-27b-uncens-stream-f9fe58.us-east.modal.run",
+                },
+            }),
+        )
+        .await
+        .expect("an explicit base_url is accepted");
+        let config = state.current_config().await;
+        assert!(config
+            .providers
+            .iter()
+            .any(|provider| provider.base_url
+                == "https://ozeanaa--manarouter-rental-oze-qwen3-8-27b-uncens-stream-f9fe58.us-east.modal.run"));
+    }
+
+    #[tokio::test]
+    async fn a_multi_account_deployment_records_the_url_template_with_per_account_placeholders() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        for (id, credential) in [("a", "wk-a-id.ws-a-secret"), ("b", "wk-b-id.ws-b-secret")] {
+            create_modal_account(&state, id, id, credential).await;
+        }
+        let created = apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "accounts": [
+                    {"id": "a", "enabled": true},
+                    {"id": "b", "enabled": true},
+                ],
+                "deployment": {
+                    "repo": "Qwen/Q",
+                    "gpu": "L40S",
+                    "gpu_count": 1,
+                },
+            }),
+        )
+        .await
+        .expect("create a multi-account deployment");
+
+        let config = state.current_config().await;
+        let provider = config
+            .providers
+            .iter()
+            .find(|p| p.id.as_ref() == created["provider_id"].as_str().unwrap())
+            .expect("provider exists");
+        assert_eq!(
+            provider.base_url,
+            mr_core::rental::MULTI_ACCOUNT_RENTAL_URL_TEMPLATE
+        );
+
+        // Each account carries its own placeholders, and filling the template yields the same URL
+        // the single-account derivation would produce for that account.
+        let account_a = provider
+            .accounts
+            .iter()
+            .find(|a| a.label.as_deref() == Some("a"))
+            .expect("account a");
+        let account_b = provider
+            .accounts
+            .iter()
+            .find(|a| a.label.as_deref() == Some("b"))
+            .expect("account b");
+        let url_a = mr_core::placeholders::substitute(
+            mr_core::rental::MULTI_ACCOUNT_RENTAL_URL_TEMPLATE,
+            &account_a.placeholders,
+        )
+        .expect("account a placeholders fill");
+        let url_b = mr_core::placeholders::substitute(
+            mr_core::rental::MULTI_ACCOUNT_RENTAL_URL_TEMPLATE,
+            &account_b.placeholders,
+        )
+        .expect("account b placeholders fill");
+        assert_eq!(
+            url_a,
+            "https://a--manarouter-rental-a-q-streaming-l40s-serve.modal.run"
+        );
+        assert_eq!(
+            url_b,
+            "https://b--manarouter-rental-b-q-streaming-l40s-serve.modal.run"
+        );
+        assert_ne!(url_a, url_b);
+
+        // A multi-account deployment refuses a single concrete base_url.
+        let refused = apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "accounts": [
+                    {"id": "a", "enabled": true},
+                    {"id": "b", "enabled": true},
+                ],
+                "deployment": {
+                    "repo": "Qwen/Q",
+                    "gpu": "L40S",
+                    "gpu_count": 1,
+                    "base_url": "https://a--example.modal.run",
+                },
+            }),
+        )
+        .await
+        .expect_err("a multi-account deployment cannot take one concrete base_url");
+        assert!(refused.contains("multi-account"), "{refused}");
+    }
+
+    #[tokio::test]
     async fn a_supplied_requantisation_plan_is_kept_with_the_deployment() {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = state_in(dir.path());
@@ -6027,6 +6404,7 @@ mod tests {
                     "repo": "Qwen/Qwen3-8B",
                     "gpu": "H100",
                     "gpu_count": 1,
+                    "base_url": "https://mana--manarouter-rental-mana-modal-qwen3-8b-streaming-h100-serve.modal.run",
                     "requantize": serde_json::to_value(&plan).expect("serialise the plan"),
                 },
             }),
@@ -6482,13 +6860,13 @@ mod tests {
         // three deployments that must not overwrite each other.
         let dir = tempfile::tempdir().expect("temp dir");
         let state = state_in(dir.path());
-        create_modal_account(&state, "mana-modal", "mana", "wk-id-0a1b.ws-secret-2c3d").await;
+        create_modal_account(&state, "m", "mana", "wk-id-0a1b.ws-secret-2c3d").await;
 
         let streaming = apply_body(
             &state,
             json!({
                 "action": "create-deployment",
-                "account_id": "mana-modal",
+                "account_id": "m",
                 "deployment": {"repo": "Qwen/Qwen3-8B", "gpu": "H100", "gpu_count": 1},
             }),
         )
@@ -6498,7 +6876,7 @@ mod tests {
             &state,
             json!({
                 "action": "create-deployment",
-                "account_id": "mana-modal",
+                "account_id": "m",
                 "deployment": {
                     "repo": "Qwen/Qwen3-8B",
                     "gpu": "L40S",
@@ -6514,7 +6892,7 @@ mod tests {
             &state,
             json!({
                 "action": "create-deployment",
-                "account_id": "mana-modal",
+                "account_id": "m",
                 "deployment": {
                     "repo": "Qwen/Qwen3-8B",
                     "gpu": "RTX-PRO-6000",
@@ -6530,25 +6908,22 @@ mod tests {
         // Each deployment is its own provider, with its own derived URL.
         assert_eq!(
             streaming["provider_id"],
-            json!("rental-mana-modal-qwen3-8b-streaming-h100")
+            json!("rental-m-qwen3-8b-streaming-h100")
         );
-        assert_eq!(
-            timed["provider_id"],
-            json!("rental-mana-modal-qwen3-8b-batch-l40s")
-        );
+        assert_eq!(timed["provider_id"], json!("rental-m-qwen3-8b-batch-l40s"));
         assert_eq!(
             full["provider_id"],
-            json!("rental-mana-modal-qwen3-8b-batch-rtx-pro-6000")
+            json!("rental-m-qwen3-8b-batch-rtx-pro-6000")
         );
 
         let config = state.current_config().await;
         assert_eq!(
             config.providers[0].base_url,
-            "https://mana--manarouter-rental-mana-modal-qwen3-8b-streaming-h100-serve.modal.run"
+            "https://mana--manarouter-rental-m-qwen3-8b-streaming-h100-serve.modal.run"
         );
         assert_eq!(
             config.providers[1].base_url,
-            "https://mana--manarouter-rental-mana-modal-qwen3-8b-batch-l40s-serve.modal.run"
+            "https://mana--manarouter-rental-m-qwen3-8b-batch-l40s-serve.modal.run"
         );
         assert_eq!(config.providers.len(), 3);
         let batch = &config.providers[1].extra[mr_core::rental::RENTAL_EXTRA_KEY];
@@ -6566,7 +6941,7 @@ mod tests {
             &state,
             json!({
                 "action": "create-deployment",
-                "account_id": "mana-modal",
+                "account_id": "m",
                 "deployment": {"repo": "Qwen/Qwen3-8B", "gpu": "L40S", "mode": "batch", "gpu_count": 1,
                     "batch": {"size": 16, "fill": "timeout", "timeout_secs": 5}},
             }),

@@ -539,9 +539,9 @@ never used it — its credential was the `kaggle` CLI's own login. Kaggle now st
 way the removed lanes did: as a rental-account secret (`rental:<account id>`), and Colab stores its
 OAuth grant at `colab:oauth`. [26-gpu-lanes.md](26-gpu-lanes.md) §9 records the removal.
 
-Test totals on this revision: `cargo test --workspace` → 2 421 passing with 5 ignored (the
+Test totals on this revision: `cargo test --workspace` → 2 522 passing with 5 ignored (the
 Colab module's `no_run` doctest, one vendored-crate doctest and three quota doctests marked
-`no_run`), and `node --test panel/test/*.test.mjs` → 441 passing.
+`no_run`), and `node --test panel/test/*.test.mjs` → 457 passing.
 
 The gate for the OpenAI surface work was `cargo fmt --all -- --check`, `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo test --workspace`, and the two Node suites above, all clean on

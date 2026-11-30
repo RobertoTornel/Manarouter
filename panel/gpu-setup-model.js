@@ -75,6 +75,17 @@ export const H100_AUTO_UPGRADE = Object.freeze({
 /** B300 needs CUDA 13.1+; a CUDA-12 image cannot drive the card (§2.1). */
 export const B300_CUDA_MIN_VERSION = '13.1';
 
+/**
+ * The longest Modal endpoint hostname label that still resolves: DNS allows 63 octets per label.
+ *
+ * Modal's host is `<workspace>--<app-name>-serve`. Past 63 characters Modal truncates the label
+ * from the front and appends a hash of its own (`…-stream-f9fe58`), which no client can predict, so
+ * a URL derived past this point names a host that was never deployed (live case 2026-11-27:
+ * `ozeanaa--manarouter-rental-oze-qwen3-8-27b-uncens-…` at 78 characters). The derivation refuses at
+ * this length; the operator pastes the URL `modal deploy` printed instead.
+ */
+export const MODAL_HOSTNAME_LABEL_MAX = 63;
+
 /** Catalog GPU ids whose per-container card limit is *not* the default, §2.1 (`A10` is 4, not 8). */
 export const MODAL_GPU_COUNT_LIMITS = Object.freeze({ A10: 4 });
 
@@ -330,8 +341,43 @@ export function modalBaseUrl(draft) {
   if (!workspace || !account || !name || !slugify(d.gpu)) return null;
   // UNCERTAIN: the URL shape and the `serve` function half are reverse-engineered from Modal's
   // documented app naming. `modal deploy` prints the real URL, which is authoritative if it differs.
-  return `https://${workspace}--${modalAppName(d.accountId, d.repo, d.mode, d.gpu, d.gpuCount).replace(/\./g, '-')}-serve.modal.run`;
+  const label = `${workspace}--${modalAppName(d.accountId, d.repo, d.mode, d.gpu, d.gpuCount).replace(/\./g, '-')}-serve`;
+  // DNS allows 63 octets per label. Past that Modal truncates the label from the front and appends
+  // a hash nobody can predict, so a previewed URL would name a host that does not exist — the live
+  // oze deployment hit this at 78 characters. Refuse and ask for the printed URL instead.
+  if (label.length > MODAL_HOSTNAME_LABEL_MAX) return null;
+  return `https://${label}.modal.run`;
 }
+
+
+/**
+ * The environment the vLLM image needs for this card to boot at all, as `[name, value]` pairs.
+ *
+ * Every card gets `VLLM_USE_FLASHINFER_SAMPLER=0`: vLLM 0.24's sampler JIT-compiles a flashinfer
+ * kernel with `nvcc` even in text-only mode, and this image has no CUDA toolkit (`Could not find
+ * nvcc and default cuda_home='/usr/local/cuda' doesn't exist`), which kills the engine while it
+ * profiles.
+ *
+ * Consumer/workstation Blackwell — major compute capability **12**, the RTX PRO 6000 and the RTX 50
+ * series — additionally gets `VLLM_USE_DEEP_GEMM=0`: vLLM 0.24's DeepGEMM path dies there with
+ * `Unknown recipe` in `layout.hpp:76`, and the CUTLASS fallback works. The test is on major 12, not
+ * `>= 12`, on purpose — datacenter Blackwell is sm_100 (B200) and sm_103 (B300), whose DeepGEMM
+ * recipe does exist, so disabling it there would discard a backend the card is good at.
+ *
+ * @param {object} draft
+ * @param {object} [catalog]
+ * @returns {Array<[string, string]>}
+ */
+export function imageEnvironment(draft, catalog) {
+  const d = normalizeDraft(draft);
+  const index = catalogIndex(catalog);
+  const pairs = [['VLLM_USE_FLASHINFER_SAMPLER', '0']];
+  const capability = gpuComputeCap(index, d.gpu, gpuEntry(index, d.gpu));
+  // Major 12 exactly: see the note above on why `>= 12` would be wrong.
+  if (capability != null && Math.floor(capability) === 12) pairs.push(['VLLM_USE_DEEP_GEMM', '0']);
+  return pairs;
+}
+
 
 /** Quote a JS string as a Python string literal without inventing escapes. */
 function pyString(value) {
@@ -2765,10 +2811,14 @@ export function deploymentBundle(draft, sizing, catalog) {
     'vllm_image = (',
     '    modal.Image.debian_slim(python_version="3.12")',
     `    .pip_install("vllm==${version}")`,
-    // vLLM 0.24's sampler JIT-compiles a flashinfer kernel even in text-only mode, and this image
-    // has no CUDA toolkit (`Could not find nvcc and default cuda_home='/usr/local/cuda' doesn't
-    // exist`), which kills the engine while it profiles. The sampler is optional; the flag off.
-    '    .env({"HF_HOME": "/root/.cache/huggingface", "VLLM_USE_V1": "1", "VLLM_USE_FLASHINFER_SAMPLER": "0"})',
+    // `HF_HOME` keeps the weights on the mounted volume and `VLLM_USE_V1` selects the engine vLLM
+    // 0.24 documents; the rest is what the card needs to boot, from `imageEnvironment` so the
+    // preview and the conductor's generated bundle cannot disagree about it.
+    '    .env({' + Object.entries({
+      HF_HOME: '/root/.cache/huggingface',
+      VLLM_USE_V1: '1',
+      ...Object.fromEntries(imageEnvironment(d, catalog)),
+    }).map(([k2, v2]) => `${pyString(k2)}: ${pyString(v2)}`).join(', ') + '})',
     ')',
     '',
     ...batchConstants,
@@ -2838,9 +2888,20 @@ export function deploymentBundle(draft, sizing, catalog) {
     notes.push(`A future requantisation to "${d.requantizeTo}" is planned in this setup, as a separate multi-hour GPU job. It is not part of this file, which serves what the repository ships.`);
   }
   if (d.baseUrl) {
-    notes.push(`The endpoint URL is overridden to ${d.baseUrl}. That value wins only if it is what \`modal deploy\` printed; the derived URL for this app would be ${derivedUrl ?? 'unavailable without a workspace'}.`);
+    // Say *why* there is no derived URL to compare against: a missing workspace and a label past
+    // DNS are different facts, and this note is the only place the operator sees either.
+    const absent = !slugify(d.workspace)
+      ? 'unavailable without a workspace'
+      : `unavailable: the label would exceed DNS's ${MODAL_HOSTNAME_LABEL_MAX} characters, so Modal truncates it with a hash of its own`;
+    notes.push(`The endpoint URL is overridden to ${d.baseUrl}. That value wins only if it is what \`modal deploy\` printed; the derived URL for this app would be ${derivedUrl ?? absent}.`);
   } else if (derivedUrl) {
     notes.push(`Manarouter computes the endpoint URL as ${derivedUrl} from the workspace and the app name. \`modal deploy\` prints the authoritative URL; if it differs, override the provider's base_url with the printed one.`);
+  } else if (!d.baseUrl) {
+    // The label would be longer than DNS allows. Modal truncates it from the front and appends a
+    // hash of its own, which nobody can predict, so a URL derived here would name a host that does
+    // not exist. Say that plainly and ask for the printed URL: the live oze deployment of
+    // 2026-11-27 was recorded with a derived URL that could never resolve for exactly this reason.
+    notes.push(`Manarouter cannot derive this endpoint URL: \`<workspace>--<app-name>-serve\` would exceed DNS's ${MODAL_HOSTNAME_LABEL_MAX}-character hostname label, and Modal truncates it from the front with a hash of its own. Deploy the file, then record the URL \`modal deploy\` prints as the provider's base_url.`);
   }
   if (asObject(sizing ?? d.sizing).method === 'unavailable') {
     notes.push('No KV estimate was available when this bundle was generated, so the provider will need its kv_pool_tokens from vLLM\'s startup line.');

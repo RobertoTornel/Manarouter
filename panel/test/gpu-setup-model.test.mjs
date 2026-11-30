@@ -21,6 +21,7 @@ const {
   GPU_COUNT_LIMIT_DEFAULT,
   H100_PIN_ID,
   MODAL_GPU_COUNT_LIMITS,
+  imageEnvironment,
   MODAL_GPU_IDS,
   OVERHEAD_BYTES,
   PLAN_IDS,
@@ -499,7 +500,12 @@ test('navigation is order only, not validity', () => {
 const problemsOf = (d, step, catalog = CATALOG) => validateStep(d, step, catalog).problems;
 
 test('a complete draft validates on every step', () => {
-  const d = draft();
+  // This draft names `mana-modal` and `Qwen/Qwen3.8-27B`, whose derived hostname label is 72
+  // characters — past DNS's 63-octet limit, so no URL can be derived for it. A completed setup of
+  // that shape therefore carries the URL `modal deploy` printed, which is what this asserts. The
+  // refusal of the derived form is asserted in "the endpoint URL is derived from the workspace and
+  // app name, and only an override is validated".
+  const d = draft({ baseUrl: 'https://mana--printed-by-modal.modal.run' });
   for (const step of STEP_ORDER) {
     const result = validateStep(d, step, CATALOG);
     assert.equal(result.ok, true, `${step}: ${JSON.stringify(result.problems)}`);
@@ -618,9 +624,16 @@ test('mode is exactly one of streaming or batch, and the legacy spelling never s
 });
 
 test('the endpoint URL is derived from the workspace and app name, and only an override is validated', () => {
-  const derived = modalBaseUrl(draft());
-  assert.equal(derived, 'https://mana--manarouter-rental-mana-modal-qwen3-8-27b-streaming-rtx-pro-6000-serve.modal.run');
-  assert.deepEqual(problemsOf(draft({ baseUrl: '' }), 'review'), [],
+  // A short shape derives. The default fixture's label is 72 characters, past DNS's 63-character
+  // limit, so it is asserted to refuse below rather than to resolve.
+  const derived = modalBaseUrl(draft({ accountId: 'm', repo: 'Qwen/Q' }));
+  assert.equal(derived, 'https://mana--manarouter-rental-m-q-streaming-rtx-pro-6000-serve.modal.run');
+  assert.equal(modalBaseUrl(draft()), null,
+    'the default fixture derives a label past DNS and must be refused');
+  assert.deepEqual(problemsOf(draft({ baseUrl: '' }), 'review'), [
+    { field: 'baseUrl', message: 'No endpoint URL can be derived: record the Modal workspace on the account step, or paste the URL `modal deploy` prints.' },
+  ], 'a label past DNS is reported like a missing workspace: the operator pastes the printed URL');
+  assert.deepEqual(problemsOf(draft({ accountId: 'm', repo: 'Qwen/Q', baseUrl: '' }), 'review'), [],
     'the normal path pastes nothing: the workspace and app name are enough');
   assert.deepEqual(problemsOf(draft({ workspace: '', baseUrl: '' }), 'review'), [
     { field: 'baseUrl', message: 'No endpoint URL can be derived: record the Modal workspace on the account step, or paste the URL `modal deploy` prints.' },
@@ -635,8 +648,8 @@ test('the endpoint URL is derived from the workspace and app name, and only an o
   const review = stepList(draft(), CATALOG).find((s) => s.id === 'review').fields;
   const field = review.find((f) => f.name === 'baseUrl');
   assert.equal(field.required, false, 'an override is optional; the derived URL is the default');
-  assert.equal(review.find((f) => f.name === 'endpointUrl').value, derived,
-    'the review shows the derived URL, not a blank readout waiting for a paste');
+  assert.equal(review.find((f) => f.name === 'endpointUrl').value, null,
+    'a shape that cannot be derived shows no invented URL');
 });
 
 test('a long account and repository are trimmed from the front so the finished app name stays under 64 characters', () => {
@@ -1537,10 +1550,18 @@ test('an unknown card is named in the notes instead of being silently deployed',
 });
 
 test('the bundle says the endpoint is derived, and the printed one wins if it differs', () => {
-  const derived = deploymentBundle(draft(), draft().sizing, CATALOG);
+  // A shape whose hostname label fits DNS says the derived URL, and defers to the printed one.
+  const short = draft({ accountId: 'm', repo: 'Qwen/Q' });
+  const derived = deploymentBundle(short, short.sizing, CATALOG);
   assert.match(derived.notes.join('\n'),
-    /Manarouter computes the endpoint URL as https:\/\/mana--manarouter-rental-mana-modal-qwen3-8-27b-streaming-rtx-pro-6000-serve\.modal\.run/);
+    /Manarouter computes the endpoint URL as https:\/\/mana--manarouter-rental-m-q-streaming-rtx-pro-6000-serve\.modal\.run/);
   assert.match(derived.notes.join('\n'), /`modal deploy` prints the authoritative URL; if it differs, override/);
+  // A shape whose label would exceed DNS says so plainly rather than naming a host nobody deployed.
+  const tooLong = deploymentBundle(draft(), draft().sizing, CATALOG);
+  assert.match(tooLong.notes.join('\n'), /would exceed DNS's 63-character hostname label/);
+  assert.match(tooLong.notes.join('\n'), /record the URL `modal deploy` prints as the provider's base_url/);
+  assert.doesNotMatch(tooLong.notes.join('\n'), /Manarouter computes the endpoint URL as/,
+    'no invented URL is printed for a shape that cannot be derived');
   const overridden = deploymentBundle(draft({ baseUrl: 'https://printed--by-modal.modal.run' }), draft().sizing, CATALOG);
   assert.match(overridden.notes.join('\n'), /overridden to https:\/\/printed--by-modal\.modal\.run/);
 });
@@ -1802,4 +1823,57 @@ test('fit is reported as unknown, never as good, when the pool cannot be estimat
   assert.equal(report.known, false, '"I cannot tell" is not a pass');
   assert.deepEqual(report.blockers.map((b) => b.code), ['unknown']);
   assert.deepEqual(report.suggestions, [], 'no suggestion can be proven, so none is printed');
+});
+
+// ---------------------------------------------------------------------------
+// The image's environment: what the card needs to boot
+// ---------------------------------------------------------------------------
+
+test('only workstation Blackwell gets the DeepGEMM workaround, because only it needs it', () => {
+  // Observed in the live vLLM 0.24.0 boot on an RTX PRO 6000 (sm_120): DeepGEMM dies with `Unknown
+  // recipe` in `layout.hpp:76`, and `VLLM_USE_DEEP_GEMM=0` falls back to CUTLASS, which works.
+  const cat = CATALOG;
+  const deepGemm = (gpu) => imageEnvironment(draft({ gpu }), cat).some(([k]) => k === 'VLLM_USE_DEEP_GEMM');
+
+  assert.equal(deepGemm('RTX-PRO-6000'), true, 'sm_120 is the card that crashes');
+
+  // Datacenter Blackwell (B200 sm_100) has a working DeepGEMM recipe. The test is on major 12
+  // exactly, not `>= 12`, so a card the backend is good at keeps it.
+  assert.equal(deepGemm('B200'), false, 'sm_100 keeps DeepGEMM');
+  assert.equal(deepGemm('H100'), false);
+  assert.equal(deepGemm('L40S'), false);
+  assert.equal(deepGemm('A100-80GB'), false);
+});
+
+test('every card disables the flashinfer sampler, which is not card-specific', () => {
+  // vLLM 0.24's sampler JIT-compiles a flashinfer kernel with `nvcc` even in text-only mode, and the
+  // image has no CUDA toolkit, so the engine dies while profiling on any card.
+  for (const gpu of MODAL_GPU_IDS) {
+    const pairs = imageEnvironment(draft({ gpu }), CATALOG);
+    assert.deepEqual(
+      pairs[0],
+      ['VLLM_USE_FLASHINFER_SAMPLER', '0'],
+      `${gpu} must disable the flashinfer sampler`,
+    );
+  }
+});
+
+test('the generated bundle carries the environment the card needs, not a hardcoded pair', () => {
+  const blackwell = deploymentBundle(
+    draft({ accountId: 'm', repo: 'Qwen/Q', gpu: 'RTX-PRO-6000' }),
+    draft({ accountId: 'm', repo: 'Qwen/Q' }).sizing,
+    CATALOG,
+  );
+  assert.match(blackwell.text, /"VLLM_USE_DEEP_GEMM": "0"/);
+  assert.match(blackwell.text, /"VLLM_USE_FLASHINFER_SAMPLER": "0"/);
+  // HF_HOME and the v1 engine flag are independent of the card and must survive the change.
+  assert.match(blackwell.text, /"HF_HOME": "\/root\/\.cache\/huggingface"/);
+  assert.match(blackwell.text, /"VLLM_USE_V1": "1"/);
+
+  const hopper = deploymentBundle(
+    draft({ accountId: 'm', repo: 'Qwen/Q', gpu: 'H100' }),
+    draft({ accountId: 'm', repo: 'Qwen/Q' }).sizing,
+    CATALOG,
+  );
+  assert.doesNotMatch(hopper.text, /VLLM_USE_DEEP_GEMM/);
 });
