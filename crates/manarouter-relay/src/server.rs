@@ -9763,6 +9763,41 @@ mod tests {
     }
 
     #[test]
+    fn the_relay_zeroes_the_modal_thinking_budget_at_a_tight_max_tokens() {
+        // End-to-end version of the bug that started this: at max_tokens 256 the model spent all
+        // 256 tokens thinking and answered with content null. The relay has to hand the engine a
+        // budget it can honour inside the request's own allowance, and at 256 there is no room to
+        // both think and answer - so the budget is zero and the answer gets everything.
+        let mut step = step(Dialect::ModalVllm, "http://upstream");
+        step.reasoning_json[mr_core::dialect::ReasoningLevel::High.rank() as usize] =
+            Some(r#"{"reasoning_effort":"high","thinking_token_budget":131072}"#.to_string());
+
+        let body = br#"{"model":"m","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}"#;
+        let rewritten = apply_reasoning_level(body, &step, false, None, RouteKind::ChatCompletions)
+            .unwrap()
+            .expect("the fragment has to be rewritten, so the body changes");
+        let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(
+            value["thinking_token_budget"], 0,
+            "vLLM honours a zero budget, which is how the answer survives a 256-token allowance"
+        );
+        assert_eq!(
+            value["reasoning_effort"], "high",
+            "the effort is left as compiled"
+        );
+        assert_eq!(value["max_tokens"], 256, "the client's cap is not moved");
+
+        // A cap with room to spare keeps a real budget rather than zeroing it.
+        let body =
+            br#"{"model":"m","max_tokens":16000,"messages":[{"role":"user","content":"hi"}]}"#;
+        let rewritten = apply_reasoning_level(body, &step, false, None, RouteKind::ChatCompletions)
+            .unwrap()
+            .expect("the budget still has to be fitted down");
+        let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(value["thinking_token_budget"], 16000 - 4096);
+    }
+
+    #[test]
     fn the_relay_fits_a_thinking_budget_under_the_requests_own_max_tokens() {
         // The Antigravity failure this pins: the compiled budget was under the model's ceiling but
         // far over the request's `max_tokens`, and Anthropic answered 400 `max_tokens` must be
