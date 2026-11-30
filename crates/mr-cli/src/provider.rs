@@ -8,6 +8,7 @@
 //! authenticated request, built with the relay's exact TLS stack (webpki roots, ALPN h2/http1.1),
 //! reporting the upstream's real status and a **redacted** body — never a credential.
 
+use bytes::Bytes;
 use clap::Subcommand;
 
 use http::Method;
@@ -719,13 +720,34 @@ pub(crate) mod net {
         }
     }
 
+    /// The Content-Type to stamp on a bodied request, or `None` to leave it alone.
+    ///
+    /// A bodied request defaults to JSON because nearly every endpoint here is JSON. An explicit
+    /// caller header always wins: a multipart upload (Sail's `POST /v1/files`) or a plain-text body
+    /// must keep its own type, and stamping `application/json` over it makes the upstream reject a
+    /// request the caller then cannot diagnose. Header comparison is case-insensitive, per HTTP.
+    pub(crate) fn default_content_type(
+        headers: &[(String, String)],
+        has_body: bool,
+    ) -> Option<&'static str> {
+        if !has_body {
+            return None;
+        }
+        if headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        {
+            return None;
+        }
+        Some("application/json")
+    }
     /// One bounded request. Errors are `CliError`s with the exit code the failure deserves.
     pub async fn request(
         client: &HttpClient,
         method: http::Method,
         url: &str,
         headers: &[(String, String)],
-        body: Option<String>,
+        body: Option<Bytes>,
         timeout: Duration,
     ) -> Result<Reply, CliError> {
         request_bounded(client, method, url, headers, body, timeout, MAX_BODY).await
@@ -740,7 +762,7 @@ pub(crate) mod net {
         method: http::Method,
         url: &str,
         headers: &[(String, String)],
-        body: Option<String>,
+        body: Option<Bytes>,
         timeout: Duration,
         max_body: usize,
     ) -> Result<Reply, CliError> {
@@ -750,8 +772,10 @@ pub(crate) mod net {
             .parse()
             .map_err(|e| CliError::validation(format!("not a usable URL: {} ({e})", shown(url))))?;
         let mut req = Request::builder().method(method).uri(uri);
-        if body.is_some() {
-            req = req.header(header::CONTENT_TYPE, "application/json");
+        // Default a bodied request to JSON; see default_content_type() for why an
+        // explicit caller header always wins.
+        if let Some(value) = default_content_type(headers, body.is_some()) {
+            req = req.header(header::CONTENT_TYPE, value);
         }
         for (name, value) in headers {
             let n = HeaderName::from_bytes(name.as_bytes())
@@ -763,9 +787,9 @@ pub(crate) mod net {
             })?;
             req = req.header(n, v);
         }
-        let payload = body.unwrap_or_default();
+        let payload: Bytes = body.unwrap_or_default();
         let req = req
-            .body(Full::new(Bytes::from(payload)))
+            .body(Full::new(payload))
             .map_err(|e| CliError::failure(format!("cannot build the request: {e}")))?;
 
         let started = Instant::now();
@@ -991,7 +1015,7 @@ async fn test(ctx: &Ctx, id: &str, model: Option<&str>) -> Result<(), CliError> 
         method.clone(),
         &url,
         &headers,
-        body,
+        body.map(Bytes::from),
         std::time::Duration::from_millis(15_000),
     )
     .await?;
@@ -1320,6 +1344,36 @@ mod tests {
         assert_eq!(net::url_encode("a b&c"), "a%20b%26c");
     }
 
+    /// A bodied request defaults to JSON, but an explicit caller header always wins.
+    ///
+    /// The old code stamped `application/json` on every bodied request after consulting the
+    /// caller's headers, so a multipart upload to Sail's `POST /v1/files` was sent as JSON and
+    /// rejected with no way to tell why. Reverting the helper to ignore `headers` fails here.
+    #[test]
+    fn an_explicit_content_type_survives_the_json_default() {
+        let json_default = |hdrs: &[(&str, &str)], body: bool| {
+            let owned: Vec<(String, String)> = hdrs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            net::default_content_type(&owned, body)
+        };
+        // No body: no Content-Type at all, so a GET does not claim to be JSON.
+        assert_eq!(json_default(&[], false), None);
+        // Body and no caller header: the JSON default.
+        assert_eq!(json_default(&[], true), Some("application/json"));
+        // A multipart upload keeps its own boundary.
+        assert_eq!(
+            json_default(
+                &[("Content-Type", "multipart/form-data; boundary=xyz")],
+                true
+            ),
+            None,
+            "an explicit Content-Type must survive the JSON default"
+        );
+        // HTTP header names are case-insensitive, so the caller may spell it any way.
+        assert_eq!(json_default(&[("CONTENT-TYPE", "text/plain")], true), None);
+    }
     #[test]
     fn probe_bodies_are_dialect_appropriate() {
         assert!(probe_body(&ProbeKind::Messages, "claude").contains("\"max_tokens\":1"));
