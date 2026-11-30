@@ -167,12 +167,14 @@ if [[ "$INSTALL_USER_SERVICES" == "1" ]]; then
 [Unit]
 Description=Manarouter control plane and web panel
 After=network.target
+# See the relay unit for why the start limit is disabled.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=$INSTALL_DIR
 ExecStart=$BIN_DIR/manarouter-conductor
-Restart=on-failure
+Restart=always
 RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
@@ -190,12 +192,17 @@ EOF
 Description=Manarouter data plane relay
 After=manarouter-conductor.service
 Wants=manarouter-conductor.service
+# Default systemd start limits are 5 starts in 10s, after which the unit is abandoned for
+# good: a single bad config or a transient port clash would leave the router dead with no
+# automatic recovery. A wide burst over a long window keeps crash-looping visible in the
+# journal while still retrying indefinitely.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=$INSTALL_DIR
 ExecStart=$BIN_DIR/manarouter-relay
-Restart=on-failure
+Restart=always
 RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
