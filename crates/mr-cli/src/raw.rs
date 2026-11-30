@@ -16,6 +16,14 @@
 //! are the credential (per the provider's `auth` kind) and the provider's own static
 //! `headers`.
 //!
+//! # Binary bodies
+//!
+//! A body is bytes, not text: `--body-file` reads the file with no UTF-8 decode, so a
+//! safetensors weight file or a multipart upload can be sent whole. Build the multipart
+//! body yourself and pass it with `--body-file` plus an explicit
+//! `--header "content-type: multipart/form-data; boundary=..."`; the caller's
+//! Content-Type always beats the JSON default (see net::default_content_type).
+//!
 //! # Where the body comes from
 //!
 //! `--body` takes inline text, `--body-file` reads a file, and `--body-stdin` reads until EOF.
@@ -29,6 +37,7 @@
 //! status, headers and body are printed either way — a 4xx body is usually the answer you were
 //! looking for.
 
+use bytes::Bytes;
 use clap::Subcommand;
 use http::Method;
 use mr_core::dialect::AuthKind;
@@ -60,7 +69,7 @@ pub struct SendArgs {
     /// Request body as inline text.
     #[arg(long, value_name = "TEXT")]
     pub body: Option<String>,
-    /// Read the request body from a file.
+    /// Read the request body from a file (raw bytes; any file type).
     #[arg(long = "body-file", value_name = "PATH", conflicts_with = "body")]
     pub body_file: Option<String>,
     /// Read the request body from stdin until EOF (paste, then Ctrl-D).
@@ -100,7 +109,7 @@ fn resolve_body(
     inline: Option<&str>,
     file: Option<&str>,
     stdin: bool,
-) -> Result<Option<String>, CliError> {
+) -> Result<Option<Vec<u8>>, CliError> {
     let given = inline.is_some() as u8 + file.is_some() as u8 + stdin as u8;
     if given > 1 {
         return Err(CliError::validation(
@@ -108,10 +117,10 @@ fn resolve_body(
         ));
     }
     if let Some(text) = inline {
-        return Ok(Some(text.to_owned()));
+        return Ok(Some(text.as_bytes().to_vec()));
     }
     if let Some(path) = file {
-        return std::fs::read_to_string(path)
+        return std::fs::read(path)
             .map(Some)
             .map_err(|e| CliError::failure(format!("cannot read body file {path}: {e}")));
     }
@@ -119,7 +128,7 @@ fn resolve_body(
         let mut buf = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
             .map_err(|e| CliError::failure(format!("cannot read the body from stdin: {e}")))?;
-        return Ok(Some(buf));
+        return Ok(Some(buf.into_bytes()));
     }
     Ok(None)
 }
@@ -217,7 +226,7 @@ async fn send(ctx: &Ctx, a: SendArgs) -> Result<(), CliError> {
         method.clone(),
         &url,
         &headers,
-        body,
+        body.map(Bytes::from),
         timeout,
         max_body,
     )
@@ -390,7 +399,7 @@ mod tests {
         let path = dir.join("body.json");
         std::fs::write(&path, "{\"name\":\"lora-test\"}").unwrap();
         let got = resolve_body(None, Some(path.to_str().unwrap()), false).unwrap();
-        assert_eq!(got.as_deref(), Some("{\"name\":\"lora-test\"}"));
+        assert_eq!(got, Some(br##"{"name":"lora-test"}"##.to_vec()));
 
         let missing = dir.join("nope.json");
         assert!(resolve_body(None, Some(missing.to_str().unwrap()), false).is_err());
