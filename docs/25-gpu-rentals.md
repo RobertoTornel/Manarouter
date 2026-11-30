@@ -336,6 +336,68 @@ scale-to-zero deployment is billed for the time it exists rather than for a mont
 `$X/month` figure that assumes 730 hours of uptime is wrong for a deployment that spends most of its
 life scaled to zero, and the panel does not show one.
 
+### 6.1 The recorded `base_url`, and why it is sometimes a template
+
+The provider records the endpoint URL it will be dialled at, in two ways, depending on how many accounts
+the deployment bills through:
+
+* **One account** — a concrete URL,
+  `https://<workspace>--manarouter-rental-<slug>-<mode>-<card>-serve.modal.run`, derived by
+  `mr_core::rental::modal_base_url`. It is a prediction: `modal deploy` prints the authoritative one,
+  and if the two differ, paste the printed one.
+* **Several accounts** — the template `https://{workspace}--{app}-serve.modal.run`, whose
+  `{workspace}` and `{app}` are filled per account at request time. `apply` refuses a multi-account
+  deployment that carries one concrete `base_url`, because each account's app deploys into its own
+  workspace and a single URL would route every account to one of them. Send `base_url` only when
+  deploying one account at a time.
+
+**The 63-octet rule.** The label is `<workspace>--<app>-serve`, so it is longer than the app name
+Modal itself validates at 63. Past the limit Modal truncates the label and appends a hash of its own;
+a URL derived by Manarouter would then name a host nobody deployed, which fails as a DNS `000`
+rather than as a `404` you can diagnose. Rather than invent one, the derivation returns no URL and
+`apply` refuses with instructions to paste the one `modal deploy` printed. Real case, 2026-11-27:
+`ozeanaa--manarouter-rental-oze-qwen3-8-27b-uncens-streaming-rtx-pro-6000-serve` is 78 characters, and
+the deployed endpoint answered at
+`ozeanaa--manarouter-rental-oze-qwen3-8-27b-uncens-stream-f9fe58` (63 plus Modal's hash) — healthy,
+but for a while recorded under a URL that could never resolve.
+
+The same 63-octet guard exists in the panel (`modalBaseUrl` in `panel/gpu-setup-model.js`), where a
+shape that cannot derive shows the refusal instead of a preview URL, and in the conductor, where
+`apply` refuses rather than silently recording a host that does not exist. Change one and you must
+change the other two; the golden values on each side are the tripwire.
+
+### 6.2 What the image needs on a Blackwell card
+
+The generated image is `vllm/vllm-openai:v0.24.0`, a CUDA-12 build. For consumer/workstation
+Blackwell — sm_120, the RTX PRO 6000 and the RTX 50 series — the generated file also sets:
+
+```python
+.env({"VLLM_USE_FLASHINFER_SAMPLER": "0", "VLLM_USE_DEEP_GEMM": "0", ...})
+```
+
+* `VLLM_USE_FLASHINFER_SAMPLER=0` is on **every** card and is not about Blackwell. vLLM 0.24's
+  sampler JIT-compiles a flashinfer kernel even in text-only mode, which needs `nvcc`; the image has
+  no CUDA toolkit, so the engine dies while profiling with
+  `Could not find nvcc and default cuda_home='/usr/local/cuda' doesn't exist`. A generator that omits
+  it produces a bundle that never binds its port.
+* `VLLM_USE_DEEP_GEMM=0` is **sm_120 only**. The DeepGEMM path crashes at startup there with
+  `Unknown recipe` in `layout.hpp:76`; the CUTLASS block-scaled fallback works. Datacenter Blackwell
+  (B200 sm_100, B300 sm_103) has a working recipe and keeps the backend, which is why the test is
+  `major == 12` and not `>= 12`. B300 is refused for a different reason — see §6.3.
+
+Do not read the DeepGEMM flag as a CUDA-version complaint: this card's CUDA is fine, one optional
+GEMM backend is not. `torch 2.8.0+cu128` runs on sm_120 and `torch 2.5.1` does not, which is a real
+distinction a generator pinning a stack can get wrong; vLLM's own 0.24.0 wheel already carries the
+CUDA-12.8 build, so the only trap left is the GEMM dispatch above.
+
+### 6.3 Cards the generator refuses
+
+`POST /api/gpu/apply` answers `400 gpu_unsupported` for a card whose catalog entry requires a newer
+CUDA toolkit than the pinned image, rather than generating a bundle that dies at container startup.
+Today that is B300 (`min_cuda: 13.1`) only. An unknown card, or a card whose capability the catalog
+does not state, is **not** refused: what the generator does not know cannot be a refusal, and the
+panel marks the quantisation verdict `unverified` instead — see §4.4.
+
 ---
 
 ## 7. Operationally
@@ -345,7 +407,11 @@ life scaled to zero, and the panel does not show one.
   provider — there is no IPC between the two processes.
 - The **conductor** (port 20901) owns the admin surface: the catalogue, the probe, the sizing, the
   bundle generation, and the panel.
-- Restarting is a live-traffic event. The units bind `0.0.0.0`, and the restart procedure is in
+- Restarting is a live-traffic event. The units bind **loopback** (`relay.host` / `control.host`
+  default to `127.0.0.1`), and a tailnet reaches them through `tailscale serve`, which forwards
+   to the bound address rather than rebinding it — so exposing the panel does not widen the
+  listener. Changing the host to `0.0.0.0` does, and `control.allow_remote_without_password`
+  governs that case. The restart procedure is in
   [23-implementation-status.md](23-implementation-status.md) and the README; do not restart to test a
   change that a test can prove.
 
