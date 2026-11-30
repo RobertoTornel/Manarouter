@@ -127,9 +127,108 @@ state and restart" is only safe when neither of those matters to you.
     "enabled": false,         // no transport exists yet; see docs/22-sync-design.md
     "peers": [],
     "label": null
-  }
+  },
+
+  "auto_start_rentals": false, // see §3.1 — start rented GPU apps on first request?
+  "rental_accounts":    [ /* §3.1 */ ],
+  "huggingface_tokens": [ /* §3.1 */ ]
 }
 ```
+
+### 3.1 Rented GPUs: `rental_accounts`, `huggingface_tokens`, `auto_start_rentals`
+
+These three keys are what a rented GPU runs on, and they are the ones a hand-written config most
+often misses. They are **optional** — everything defaults to empty/false, so a config with no
+rentals is unaffected — but a rental cannot be wired without them, and the config file itself is the
+only place they live. `docs/25-gpu-rentals.md` is the operator's guide; this section is the
+reference for the keys.
+
+```jsonc
+{
+  "rental_accounts": [
+    {
+      "id": "oze",                  // the account id the provider's accounts[] entry names
+      "platform": "modal",          // "modal" | "vast" (kaggle/colab refuse at apply time)
+      "workspace": "ozeanaa",       // the Modal workspace, as `modal token info` prints it
+      "credential_id": "rental:oze",      // vault entry holding the proxy token pair
+      "api_credential_id": "rental:oze:api" // vault entry holding the `wk-…`/`ws-…` pair, if split
+    }
+  ],
+
+  "huggingface_tokens": [
+    {
+      "id": "hf-1",                 // named by a provider's `hf_token_id`
+      "secret_id": "hf:hf-1"        // vault entry; the token value is never written here
+    }
+  ],
+
+  "auto_start_rentals": false       // §3.1.3
+}
+```
+
+**3.1.1 `rental_accounts`.** One entry per **Modal workspace** (or per Vast account), not per
+provider: several providers can bill through one workspace. `workspace` is the value the provider's
+account rows are filled from, and it is what makes the endpoint URL derivable —
+`https://<workspace>--<app>-serve.modal.run`. Get it from `modal token info` under the profile you
+intend to use, **not** from the account's display name: the two differ in practice (the live config
+records `oze-1` for an account whose token says `ozeanaa`, which is exactly the kind of mismatch
+that makes a derived URL point nowhere).
+
+The token pair itself never appears here. `credential_id` names a **vault** entry
+(`manarouter vault`, `docs/21-security.md`); `mr` and the conductor read it at apply time. A
+`credential_id` that is set but whose vault entry is missing fails the apply with
+`rental account '<id>' has no stored credential`, which is deliberate: silently generating a bundle
+that cannot authenticate wastes an operator's deploy.
+
+**3.1.2 `huggingface_tokens`.** Deliberately **not** nested inside `rental_accounts`: one token
+serves many rentals, and a gated repository needs the token inside the container. The bundle
+references the token by `secret_id` and mounts a Modal secret; the file on disk never contains the
+token.
+
+**3.1.3 `auto_start_rentals`.** When `false` (the default) a rented provider that has scaled to zero
+stays at zero until something asks for it, and the request pays the cold start. When `true` the
+conductor starts the app when a deployment is recorded, so the first request is warm — at the cost
+of GPU-seconds billed while idle. Leave it `false` unless you have a reason: the per-second price in
+the provider row is the number that decides whether idling is worth it.
+
+### 3.2 Endpoint URLs: derived, printed, or recorded
+
+A rented provider's `base_url` has three possible origins, and knowing which one you are looking at
+is the difference between a working rental and a 404 that looks like an outage.
+
+1. **Derived.** With one account, a workspace and a GPU recorded, the URL is computed as
+   `https://<workspace>--manarouter-rental-<slug>-serve.modal.run`. This is a **prediction**, and
+   it is only valid while the whole hostname label fits DNS's **63-octet** limit.
+2. **Recorded from `modal deploy`.** The authoritative value. Modal prints the real URL when it
+   deploys, and it wins over any derivation.
+3. **A template, for several accounts.** A provider billing through more than one workspace records
+   `https://{workspace}--{app}-serve.modal.run` and fills `{workspace}`/`{app}` per account at
+   request time. This is the only correct shape for a multi-workspace rental: one concrete URL
+   would send every account's traffic to one workspace.
+
+**The 63-octet rule.** The label is `<workspace>--<app>-serve`, not just the app name. Modal's own
+app-name limit is 63 characters, and the label is longer than the name, so a name Modal accepts can
+still produce a label DNS rejects. Past the limit Modal truncates the label and appends a hash of its
+own, which nobody can predict — so Manarouter **refuses to derive** and asks for the printed URL
+rather than inventing a host. This is not hypothetical: a live 2026-11-27 deployment of
+`orcarouter/Qwen3.8-27B-Uncensored-FP8` on `RTX-PRO-6000` in workspace `ozeanaa` derives a
+78-character label, and the URL recorded for it could never resolve. The endpoint itself was healthy
+(HTTP 401 `missing credentials for proxy authorization`, i.e. up and correctly requiring the
+`Modal-Key`/`Modal-Secret` pair) — only the URL was wrong.
+
+The same rule is enforced in three places that must not drift: `mr_core::rental::modal_base_url`
+(the conductor's derivation), `rental_account_placeholders` (the multi-account template) and
+`panel/gpu-setup-model.js` (`modalBaseUrl`, the panel's preview). Each has a test; the panel and the
+conductor are also kept in step by a golden value on each side.
+
+### 3.3 Where the rest of the rental surface is documented
+
+The three keys above are the config-file half of renting a GPU. The rest — the six
+`/api/gpu/*` routes, the sizing arithmetic, the lane planner and the launch plan — is
+`docs/25-gpu-rentals.md`, with the lane model in `docs/26-gpu-lanes.md` and the job lane in
+`docs/27-gpu-jobs.md`. This section exists so that someone wiring a rental from the config file
+side does not miss `rental_accounts` / `huggingface_tokens` / `auto_start_rentals` entirely, which
+was the case until this revision: they were documented only in `docs/research/`.
 
 Every field has a default, so a first run works with an empty file. `providers` is the one you must
 populate before anything can route.
@@ -647,6 +746,9 @@ Hot on reload: providers, accounts, combos, aliases, client keys, cooldown and q
 - `docs/32-accounts-tags-and-egress.md` — account selection, tags, people and proxy fallback
 - `docs/21-security.md` — the vault, the panel and the threat model
 - `docs/22-sync-design.md` — why unknown keys are preserved
+- `docs/25-gpu-rentals.md` — renting a GPU end to end: the six routes, sizing, the launch plan
+- `docs/26-gpu-lanes.md` — what a lane is and how work is assigned to one
+- `docs/27-gpu-jobs.md` — the custom-job lane (`/v1/jobs`, `mr jobs`)
 
 ---
 

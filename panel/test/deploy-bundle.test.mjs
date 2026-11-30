@@ -400,19 +400,37 @@ test('the notes refuse to turn per-second billing into an hourly figure', () => 
 });
 
 test('the bundle prints the derived endpoint and defers to the one modal deploy prints', () => {
+  // The canonical shape derives a 72-character hostname label, past DNS's 63, so no URL can be
+  // derived for it; the note says that and defers to the printed one. A short shape derives, and its
+  // note carries the URL it would produce.
   const { bundle } = canonical();
-  assert.ok(bundle.notes.some((n) => n.includes('Manarouter computes the endpoint URL as '
-    + 'https://mana--manarouter-rental-mana-modal-qwen3-8-27b-streaming-rtx-pro-6000-serve.modal.run')
+  assert.ok(bundle.notes.some((n) => n.includes('would exceed DNS')
+    && n.includes('record the URL `modal deploy` prints')), 'the long shape refuses to derive');
+  assert.ok(!bundle.notes.some((n) => n.includes('Manarouter computes the endpoint URL as')),
+    'no invented URL is printed for a shape that cannot be derived');
+
+  const short = canonical({ accountId: 'm', repo: 'Qwen/Q' });
+  assert.ok(short.bundle.notes.some((n) => n.includes('Manarouter computes the endpoint URL as '
+    + 'https://mana--manarouter-rental-m-q-streaming-rtx-pro-6000-serve.modal.run')
     && n.includes('`modal deploy` prints the authoritative URL; if it differs')));
 });
 
 test('an explicit override is echoed beside the URL that would have been derived', () => {
-  const { bundle } = canonical({ baseUrl: 'https://printed--by-modal.modal.run' });
-  const note = bundle.notes.find((n) => n.includes('overridden'));
+  // Where a URL can be derived, the note shows both, so the operator can compare them.
+  const short = canonical({ accountId: 'm', repo: 'Qwen/Q', baseUrl: 'https://printed--by-modal.modal.run' });
+  const note = short.bundle.notes.find((n) => n.includes('overridden'));
   assert.ok(note);
   assert.ok(note.includes('https://printed--by-modal.modal.run'));
-  assert.ok(note.includes('https://mana--manarouter-rental-mana-modal-qwen3-8-27b-streaming-rtx-pro-6000-serve.modal.run'),
+  assert.ok(note.includes('https://mana--manarouter-rental-m-q-streaming-rtx-pro-6000-serve.modal.run'),
     'the operator can still see what the derivation would have produced');
+
+  // Where it cannot, the note says why rather than claiming the workspace is missing.
+  const long = canonical({ baseUrl: 'https://printed--by-modal.modal.run' });
+  const longNote = long.bundle.notes.find((n) => n.includes('overridden'));
+  assert.ok(longNote.includes('https://printed--by-modal.modal.run'));
+  assert.match(longNote, /would exceed DNS's 63 characters/);
+  assert.doesNotMatch(longNote, /unavailable without a workspace/,
+    'the workspace is recorded; the label is the reason');
 });
 
 test('an unavailable sizing says the provider will need vLLM\u2019s own number', () => {

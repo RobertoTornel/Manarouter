@@ -175,6 +175,15 @@ pub fn app_slug(shape: DeploymentShape<'_>) -> String {
 /// empty. The caller must then ask for an explicit URL rather than invent one.
 // UNCERTAIN: the URL shape and the `serve` function half are reverse-engineered from Modal's
 // documented app naming; `modal deploy` prints the real URL, which is authoritative if it differs.
+/// The longest a hostname label may be before the `.modal.run` suffix. DNS allows 63 octets per
+/// label, and Modal's endpoint host is `<workspace>--<app-name>-serve` — so 63 is the ceiling for
+/// the whole derived label, not just the app name.
+///
+/// When the label would exceed it, Modal truncates it from the front and appends a hash the caller
+/// cannot predict. Deriving a URL in that case would silently route traffic to a host nobody
+/// deployed, so the derivation refuses and the operator must paste the URL `modal deploy` printed.
+pub const MODAL_HOSTNAME_LABEL_MAX: usize = 63;
+
 pub fn modal_base_url(workspace: &str, shape: DeploymentShape<'_>) -> Option<String> {
     let workspace = slugify(workspace);
     let account = slugify(shape.account_id);
@@ -183,10 +192,12 @@ pub fn modal_base_url(workspace: &str, shape: DeploymentShape<'_>) -> Option<Str
     if workspace.is_empty() || account.is_empty() || name.is_empty() || card.is_empty() {
         return None;
     }
-    Some(format!(
-        "https://{workspace}--{}-serve.modal.run",
-        modal_app_name(shape).replace('.', "-")
-    ))
+    let app = modal_app_name(shape).replace('.', "-");
+    let label = format!("{workspace}--{app}-serve");
+    if label.len() > MODAL_HOSTNAME_LABEL_MAX {
+        return None;
+    }
+    Some(format!("https://{label}.modal.run"))
 }
 
 /// Lowercase ASCII slug: runs of anything else become one dash, ends trimmed.
@@ -238,6 +249,10 @@ pub fn rental_account_placeholders(
     let workspace = slugify(workspace);
     let app = modal_app_name(shape).replace('.', "-");
     if workspace.is_empty() || app.is_empty() {
+        return None;
+    }
+    let label = format!("{workspace}--{app}-serve");
+    if label.len() > MODAL_HOSTNAME_LABEL_MAX {
         return None;
     }
     Some(BTreeMap::from([
@@ -1740,25 +1755,21 @@ mod tests {
     #[test]
     fn a_workspace_derives_one_shared_modal_url() {
         // Golden value: the panel model mirrors this function, so both sides preview and record the
-        // same string for the same deployment.
+        // same string for the same deployment. The names are deliberately short: the derived
+        // hostname label (workspace + app + `-serve`) must fit DNS's 63 characters, and the long
+        // shapes are covered by `a_derived_url_is_refused_when_the_hostname_label_would_exceed_dns`.
         assert_eq!(
-            modal_base_url("mana", shape("mana-modal", "Qwen/Qwen3-8B", "RTX-PRO-6000")).as_deref(),
-            Some(
-                "https://mana--manarouter-rental-mana-modal-qwen3-8b-streaming-rtx-pro-6000-\
-                 serve.modal.run"
-            )
+            modal_base_url("mana", shape("a", "Qwen/Q", "L40S")).as_deref(),
+            Some("https://mana--manarouter-rental-a-q-streaming-l40s-serve.modal.run")
         );
         assert_eq!(
-            modal_app_name(shape("mana-modal", "Qwen/Qwen3-8B", "RTX-PRO-6000")),
-            "manarouter-rental-mana-modal-qwen3-8b-streaming-rtx-pro-6000"
+            modal_app_name(shape("a", "Qwen/Q", "L40S")),
+            "manarouter-rental-a-q-streaming-l40s"
         );
         // The workspace and the account id are normalised, not trusted verbatim.
         assert_eq!(
-            modal_base_url("Mana_Team", shape("Mana Modal", "org/Qwen3.8", "L40S")).as_deref(),
-            Some(
-                "https://mana-team--manarouter-rental-mana-modal-qwen3-8-streaming-l40s-serve.\
-                 modal.run"
-            )
+            modal_base_url("CT", shape("Mana Modal", "org/Qwen3.8", "L40S")).as_deref(),
+            Some("https://ct--manarouter-rental-mana-modal-qwen3-8-streaming-l40s-serve.modal.run")
         );
         // No workspace means no invented URL.
         assert_eq!(modal_base_url("", shape("a", "org/repo", "L40S")), None);
@@ -1773,21 +1784,21 @@ mod tests {
         // provider records the template and each account supplies its two values. The filled
         // template must come out byte-identical to what `modal_base_url` would derive for that
         // account on its own, or the relay would route to a URL the deploy never produced.
-        let ytm_shape = shape("ytm", "Qwen/Qwen3-8B", "RTX-PRO-6000");
-        let values = rental_account_placeholders("ytm", ytm_shape).expect("a recorded workspace");
+        let ytm_shape = shape("a", "Qwen/Q", "L40S");
+        let values = rental_account_placeholders("a", ytm_shape).expect("a recorded workspace");
         assert_eq!(
             crate::placeholders::substitute(MULTI_ACCOUNT_RENTAL_URL_TEMPLATE, &values)
                 .expect("both names are supplied"),
-            modal_base_url("ytm", ytm_shape).expect("the concrete form agrees")
+            modal_base_url("a", ytm_shape).expect("the concrete form agrees")
         );
         // A different account of the same deployment fills the same template with its own
         // values, and the two URLs differ only where they must: the workspace and the account
         // slug the app name carries.
         // The app name is derived from the shape's account, so the second account gets its own
-        // shape (account outlook), not the first account's; the two differ exactly where they must.
-        let outlook_shape = shape("outlook", "Qwen/Qwen3-8B", "RTX-PRO-6000");
+        // shape (account b), not the first account's; the two differ exactly where they must.
+        let outlook_shape = shape("b", "Qwen/Q", "L40S");
         let outlook_values =
-            rental_account_placeholders("outlook", outlook_shape).expect("a recorded workspace");
+            rental_account_placeholders("b", outlook_shape).expect("a recorded workspace");
         assert_ne!(values["workspace"], outlook_values["workspace"]);
         assert_ne!(values["app"], outlook_values["app"]);
         assert!(values.contains_key("workspace") && values.contains_key("app"));
@@ -1916,6 +1927,41 @@ mod tests {
         assert!(app.starts_with(APP_NAME_PREFIX), "got `{app}`");
         assert!(slug.ends_with("-batch-rtx-pro-6000-x4"), "got `{slug}`");
         assert!(!slug.contains("--"));
+    }
+
+    #[test]
+    fn a_derived_url_is_refused_when_the_hostname_label_would_exceed_dns() {
+        // The live oze deployment, 2026-11-27: workspace `ozeanaa` and the 63-character app name
+        // produce `ozeanaa--manarouter-rental-oze-qwen3-8-27b-uncens-streaming-rtx-pro-6000-serve`
+        // (78 characters), which DNS rejects. Modal truncated it from the front and appended a hash
+        // (`…-stream-f9fe58`), which cannot be predicted here — so derivation must refuse rather
+        // than record a URL nobody deployed.
+        let shape = DeploymentShape {
+            account_id: "oze",
+            repo: "orcarouter/Qwen3.8-27B-Uncensored-FP8",
+            mode: RentalMode::Streaming,
+            gpu: "RTX-PRO-6000",
+            gpu_count: 1,
+        };
+        assert_eq!(modal_app_name(shape).len(), 63);
+        assert_eq!(modal_base_url("ozeanaa", shape), None);
+
+        // A short deployment still derives.
+        let short = DeploymentShape {
+            account_id: "m",
+            repo: "Qwen/Qwen3-8B",
+            mode: RentalMode::Streaming,
+            gpu: "L40S",
+            gpu_count: 1,
+        };
+        assert_eq!(
+            modal_base_url("mana", short).as_deref(),
+            Some("https://mana--manarouter-rental-m-qwen3-8b-streaming-l40s-serve.modal.run")
+        );
+        // The multi-account placeholder values fail the same way for the same reason.
+        assert_eq!(rental_account_placeholders("ozeanaa", shape), None);
+        let values = rental_account_placeholders("mana", short).expect("a short deployment fills");
+        assert!(values.contains_key("workspace") && values.contains_key("app"));
     }
 
     #[test]
