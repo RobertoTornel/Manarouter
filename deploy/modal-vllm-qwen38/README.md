@@ -245,9 +245,22 @@ after the last request. Lower it for a service used sporadically. `run_job` uses
 ## Reproducing the deploy
 
 ```bash
-export MODAL_PROFILE=trolleytor
+export MODAL_PROFILE=oze
 modal deploy deploy/modal-vllm-qwen38/app.py
 ```
+
+The profile is **oze for this app in particular**, and getting it wrong is quiet rather than
+loud. `qwen38-live` lives under `oze`; deploying with `--profile trolleytor` does not update it.
+Modal instead creates a second, separate app of the same name under that account - the command
+succeeds promising "Web server setup complete", and the relay keeps calling the old
+`ozeanaa--qwen38-live-servingserver` URL, which still answers from the app that was never
+touched. Verified with `modal app list` under each profile: `oze` reports
+`qwen38-liveUX ap-nfXI70pvP2UoSdla73nKnz`, `trolleytor` reports only the unrelated
+`manarouter` app and no `qwen38` at all.
+
+`trolleytor` is the right profile for the other rental providers (the credential behind
+`rental:trolleytor`); it is wrong for this one, because this provider's account is
+`rental:oze`.
 
 Then point a `modal-vllm` provider's `base_url` at the `-servingserver` URL. The endpoint is
 **authenticated by default**: `unauthenticated` follows the `UNAUTHENTICATED`
