@@ -230,11 +230,28 @@ pub async fn run(cmd: ServeCmd, ctx: &Ctx) -> Result<(), CliError> {
     // as a broken router instead of "one is already running". The probe names the command that
     // owns the conflict and how to resolve it. A probe datagram is written to the bound listener
     // (it is a health endpoint, not a request endpoint) and the socket is dropped immediately.
-    let cfg = ctx.load()?;
-    let (relay_port, control_port) = (
-        cmd.relay_port.unwrap_or(cfg.relay.port),
-        cmd.control_port.unwrap_or(cfg.control.port),
-    );
+    // A configuration that will not load must not stop the router from *starting*. The relay has
+    // a degraded mode for exactly this case: it binds its listener and answers every request with
+    // the startup error, so the panel can show what is wrong and the operator can fix it in place.
+    // Refusing to spawn here would replace that recovery path with a process that exits, which is
+    // indistinguishable from a crashed install. Only the ports are needed to spawn, so fall back to
+    // the documented defaults and let the relay report the real problem.
+    let (relay_port, control_port) = match ctx.load() {
+        Ok(cfg) => (
+            cmd.relay_port.unwrap_or(cfg.relay.port),
+            cmd.control_port.unwrap_or(cfg.control.port),
+        ),
+        Err(e) => {
+            warn(format!(
+                "the configuration could not be loaded ({}); starting on the default ports so the                  relay can report it. Fix the configuration and the router picks it up without a                  restart.",
+                e.message
+            ));
+            (
+                cmd.relay_port.unwrap_or(mr_core::DEFAULT_RELAY_PORT),
+                cmd.control_port.unwrap_or(mr_core::DEFAULT_CONTROL_PORT),
+            )
+        }
+    };
     services_already_running(relay_port, control_port)?;
 
     if !ctx.json {
