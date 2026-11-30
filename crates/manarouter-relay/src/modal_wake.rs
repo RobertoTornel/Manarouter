@@ -19,11 +19,11 @@
 //!   `$MANAROUTER_CONFIG_DIR/gpu-deploys/{provider}/{account}/modal_app.py`. Without that file
 //!   there is nothing to deploy: the wake reports it, logs it once per pair, and the request parks
 //!   exactly as it does today.
-//! * **The credential.** The vault id `rental:<account>` holds the combined Modal credential
-//!   `wk-<token_id>.ws-<token_secret>`, the same string the relay already splits for the
-//!   `modal-key`/`modal-secret` headers. The CLI authenticates from `MODAL_TOKEN_ID` and
-//!   `MODAL_TOKEN_SECRET`, so the wake splits the string into the two halves and hands them over
-//!   as environment — never as an argument, where they would sit in `ps`.
+//! * **The credential.** The vault id `rental:<account>:api` holds the Modal API token pair
+//!   `ak-<token_id>.as-<token_secret>` that the CLI authenticates with (falling back to
+//!   `rental:<account>` for legacy entries). The wake splits the string into `MODAL_TOKEN_ID`
+//!   and `MODAL_TOKEN_SECRET` and hands them over as environment — never as an argument, where
+//!   they would sit in `ps`.
 //! * **The CLI.** `modal deploy` is run through the PATH, exactly as the conductor runs it:
 //!   `sh -c` in the account's staging directory. The deploy is idempotent and rolling, so one
 //!   that lands on a running app costs nothing, and the billable boot happens only while the
