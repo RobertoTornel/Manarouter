@@ -33,8 +33,11 @@ inside the eligibility window).
 | `manarouter-relay` — the **data plane** | `crates/manarouter-relay` | 20900 | Accept a request, look up a compiled route, select an account, translate/forward. Applies relay auth and reasoning policy, enforces per-key quota caps, and egresses through a configured proxy when one applies. A combo with the hedge enabled races its participants: the highest-priority one that answers inside the eligibility window wins, and the losers are dropped. |
 | `manarouter-conductor` — the **control plane** | `crates/manarouter-conductor` | 20901 | Configuration, snapshot compilation, quota snapshot refresh APIs, OAuth, and the web panel. Serves the per-request usage ledger at `GET /api/usage`; the token estimate for a provider that reported nothing is computed here, in the panel process. |
 
-`mr serve` runs both binaries as supervised child processes for a foreground session; for an
-unattended setup the README documents starting them separately.
+`mr serve` runs both binaries as supervised child processes for a foreground session. It
+forwards SIGINT/SIGTERM to both process groups, and restarts a child that exits with bounded
+exponential backoff (1s doubling to 30s, reset after a run lasted 15s) rather than stopping the
+survivor: for an unattended setup the README documents starting them separately under systemd.
+
 
 The word "compiled" is load-bearing. The conductor compiles combos into a flat binary **routing
 snapshot**; the relay memory-maps it and hot-swaps it through an `arc_swap::ArcSwap`. There is **zero

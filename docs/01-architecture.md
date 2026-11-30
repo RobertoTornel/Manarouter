@@ -218,7 +218,7 @@ The design principle is: **degrade to stale, never to broken.**
 | Conductor crashes | The relay keeps serving the last snapshot indefinitely. Routing is frozen, not broken. The panel is unavailable. |
 | Snapshot file is corrupt | The relay refuses it and keeps the previous one. It logs loudly. It never loads a table it cannot verify. |
 | Snapshot version is newer than the relay understands | Refused, previous table retained. Version skew degrades to stale routing rather than a crash. |
-| Relay crashes | A supervisor restarts it: the installed systemd units set `Restart=`. `mr serve` deliberately does not — it stops the other service and returns the dead child's exit code, so a crash loop is visible rather than hidden. Clients see a connection failure for the restart window. |
+| Relay crashes | A supervisor restarts it: the installed systemd units set `Restart=always` with `StartLimitIntervalSec=0`, and `mr serve` restarts the dead child itself with bounded exponential backoff (1s doubling to a 30s ceiling) instead of stopping the survivor. A child that cannot be spawned at all is reported and retried. Clients see a connection failure for the restart window. |
 | An upstream account returns 401 | That *account* is marked failed — never the whole provider. Another account on the same provider is tried. |
 | An upstream returns 429 | The account is parked until its reset hint, or a default cooldown. Other accounts are unaffected. |
 | Every account on a provider is unusable | The provider is reported dead, other providers still serve. |
