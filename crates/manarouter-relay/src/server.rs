@@ -5424,12 +5424,37 @@ async fn attempt_step(
                     && step.dialect == Dialect::ModalVllm
                     && dial_is_down(&other)
                 {
+                    // Conductor stages bundles under `gpu-deploys/{provider}/{rental_slug}`, and
+                    // stores the CLI's `ak-…` API pair at `rental:{slug}:api` beside the proxy
+                    // pair at `rental:{slug}`. Resolve both when the account names a rental slot,
+                    // and fall back to the provider-local id and credential otherwise.
+                    let wake_account = account
+                        .secret_ref
+                        .as_deref()
+                        .and_then(|r| r.strip_prefix("rental:"))
+                        .unwrap_or_else(|| account.id.as_str());
+                    let api_credential = account
+                        .secret_ref
+                        .as_deref()
+                        .filter(|r| r.starts_with("rental:"))
+                        .and_then(|r| {
+                            let api_id = format!("{r}:api");
+                            match app.vault.get(&api_id) {
+                                Ok(Some(v)) => Some(v),
+                                Ok(None) => app
+                                    .vault
+                                    .refreshed()
+                                    .ok()
+                                    .and_then(|fresh| fresh.get(&api_id).ok().flatten()),
+                                Err(_) => None,
+                            }
+                        });
                     let outcome = app
                         .waker
                         .wake(
                             step.provider_id.as_str(),
-                            account.id.as_str(),
-                            credential.as_deref(),
+                            wake_account,
+                            api_credential.as_deref().or(credential.as_deref()),
                         )
                         .await;
                     // Only a Waking or RecentDeploy hold: NoBundle and NoCredential fall back to
@@ -21241,5 +21266,56 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             seen.lock().unwrap().is_empty(),
             "a model-less route dialled"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_start_wakes_rental_slug_and_prefers_api_token_pair() {
+        let (url, _) =
+            recording_upstream(StatusCode::SERVICE_UNAVAILABLE, r#"{"error":"down"}"#).await;
+        let mut provider = provider_serving("rental-p", &url, "m", &[InputModality::Text]);
+        provider.dialect = Dialect::ModalVllm;
+        provider.auth = AuthKind::Modal;
+        provider.cold_start_ttfb_timeout_ms = Some(50);
+        provider.accounts[0].id =
+            mr_core::ids::AccountId::from("01a21d13-f6c5-761d-b035-34940e9fa9fa");
+        provider.accounts[0].label = Some("trolleytor".to_owned());
+        provider.accounts[0].secret_ref = Some("rental:trolleytor".to_owned());
+
+        let root = tempfile::tempdir().unwrap();
+        let stage_dir = root.path().join("gpu-deploys/rental-p/trolleytor");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        std::fs::write(stage_dir.join("modal_app.py"), "app = modal.App()\n").unwrap();
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<(
+            std::path::PathBuf,
+            String,
+            String,
+        )>::new()));
+        let rec = Arc::clone(&recorded);
+        let mut state = state_over(vec![provider], Vec::new());
+        state = with_credential(state, "rental:trolleytor", "wk-proxy.ws-proxy");
+        state = with_credential(state, "rental:trolleytor:api", "ak-cli.as-cli");
+        state.auto_start_rentals = true;
+        state.waker = Arc::new(crate::modal_wake::ModalWaker::with_runner(
+            root.path(),
+            move |dir, id, secret| {
+                rec.lock().unwrap().push((dir, id, secret));
+                Ok(())
+            },
+        ));
+
+        let _ = call_router(
+            &state,
+            Method::POST,
+            "/v1/chat/completions",
+            br#"{"model":"rental-p/m","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+        )
+        .await;
+
+        let calls = recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1, "expected exactly one wake deploy");
+        assert_eq!(calls[0].0, stage_dir);
+        assert_eq!(calls[0].1, "ak-cli");
+        assert_eq!(calls[0].2, "as-cli");
     }
 }
