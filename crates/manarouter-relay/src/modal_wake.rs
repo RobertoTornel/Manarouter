@@ -45,9 +45,9 @@ use std::time::{Duration, Instant};
 /// How long one `modal deploy` may run before it is cut off.
 ///
 /// A boot that has to pull an image and load weights can take a while, but a deploy that has not
-/// finished in seven minutes is a broken CLI or a broken credential, and the request's cold-start
+/// finished in ten minutes is a broken CLI or a broken credential, and the request's cold-start
 /// budget is the honest place to discover that — not another long block on the dial path.
-pub const DEPLOY_CAP: Duration = Duration::from_secs(420);
+pub const DEPLOY_CAP: Duration = Duration::from_secs(600);
 
 /// How often the same (provider, account) pair may be re-deployed.
 ///
