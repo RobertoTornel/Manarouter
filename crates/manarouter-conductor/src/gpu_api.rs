@@ -4241,6 +4241,7 @@ image = (
     gpu=GPU,
     scaledown_window=SCALEDOWN_WINDOW,
     timeout=60 * 60,
+    max_containers=1,
     startup_timeout=900,{secret_arg}
 )
 @modal.concurrent(max_inputs={max_inputs})
@@ -5192,6 +5193,42 @@ mod tests {
         let bundle = deployment_bundle("rental-acc-qwen38", &pinned, gpu).expect("bundle");
         assert!(bundle.text.contains("MAX_NUM_SEQS = 54"), "{}", bundle.text);
         assert!(bundle.text.contains("\"--max-num-seqs\",\n        \"54\","));
+    }
+
+    #[test]
+    fn only_one_container_ever_runs_so_a_rented_card_is_billed_once() {
+        // `max_containers` is the one decorator argument that bounds how many cards a deployment
+        // can start, and Modal's default is unbounded: every concurrent request past
+        // `max_inputs` spins up another GPU billed per second. A live run did exactly that and
+        // reached ten RTX PRO 6000 containers at $3.03/hour each from a single client.
+        //
+        // The relay's own `app.py` carried `max_containers=1`, but this generator did not, and
+        // this generator is the file the relay actually deploys: `deploy_deployment` overwrites
+        // the staging copy with `bundle.text` and runs `modal deploy` on it. So the cap in the
+        // repository proved nothing about the running app, and an operator who re-applied a
+        // deployment silently lost it. Pin the rendered text, not the repository file.
+        let deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
+        let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
+        assert!(
+            bundle.text.contains("max_containers=1,"),
+            "the generated app must cap containers at one, or each concurrent request rents another card: {}",
+            bundle.text
+        );
+        // The cap belongs on the function that holds the GPU. A `max_containers` on the
+        // `modal.App` would not bound the serving function's fan-out.
+        let function_at = bundle
+            .text
+            .find("@app.function(")
+            .expect("the bundle declares a function");
+        let cap = bundle
+            .text
+            .find("max_containers=1")
+            .expect("the cap is rendered");
+        assert!(
+            cap > function_at,
+            "the cap must be a decorator argument on `@app.function`, not a statement before it"
+        );
     }
 
     #[test]
