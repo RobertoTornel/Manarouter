@@ -62,6 +62,23 @@ So unlike vLLM, where `thinking_token_budget: 0` is an instruction the engine ho
 zero to send here — a zero budget has nothing to bind to. The relay must not fake one: capping a
 budget the surface does not accept would be inventing a capability this platform lacks.
 
+A zero was actually sent here once, to find out rather than to assume, and it changed nothing.
+That change is now reverted (`ab04ad1`), because the measurement did not support it:
+
+| model | max_tokens | reasoning tokens | content | finish |
+| - | - | - | - | - |
+| gemini-3.8-flash-low | 32 | 29 | `""` | length |
+| gemini-3.8-flash-low | 64 | 60 | `""` | length |
+| gemini-3.8-flash-low | 128 | 64 | `"PONG"` | stop |
+
+The wire body carried `thinkingConfig: {thinkingLevel: "low", thinkingBudget: 0}` — the budget
+really was zero and the surface returned `200`, not an error — and thinking still consumed the whole
+allowance. `thinkingLevel` is what binds; a numeric budget on the same object does not override it.
+Sending both is not merely redundant, it is the shape another Gemini surface rejects outright:
+Google AI Studio answers `400` with "You can only set only one of thinking budget and thinking
+level" when the two appear together. So there is nothing to gain by sending the budget and a
+correctness reason not to.
+
 The honest guidance is therefore about the allowance, not the level: give `gemini-3-flash` 256+
 output tokens for a short answer, or it spends the allowance thinking and returns `content: null`
 with `finish_reason: length`. This is a real constraint on using the model for cheap,
