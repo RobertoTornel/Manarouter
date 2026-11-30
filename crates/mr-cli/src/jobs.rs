@@ -17,6 +17,7 @@
 //!   agent can parse exactly what the lane said; the fallback human view is the same document.
 //! * The HTTP stack is the same bounded hyper/rustls client `provider test` uses.
 
+use bytes::Bytes;
 use std::time::Duration;
 
 use clap::Subcommand;
@@ -286,7 +287,7 @@ async fn request(
         method,
         &url,
         &headers,
-        body.map(str::to_owned),
+        body.map(|b| Bytes::copy_from_slice(b.as_bytes())),
         REQUEST_TIMEOUT,
     )
     .await?;
