@@ -220,7 +220,7 @@ impl ModalWaker {
     /// that says "do not run, but keep holding".
     ///
     /// The deploy itself is detached: the caller holds and re-dials on its own schedule, and a
-    /// `modal deploy` that runs for two minutes must not pin a request for two minutes. The
+    /// `modal deploy` that runs to the cap must not pin a request for the whole cold start. The
     /// detached task is what releases the mark when the CLI comes back.
     pub async fn wake(
         &self,
@@ -357,7 +357,7 @@ impl ModalWaker {
 /// captured through pipes: a pipe no one drains is a deadlock waiting for a long deploy, and the
 /// operator who needs the tail has the directory the bundle is in. The cap is a hard one: a child
 /// that is still running at [`DEPLOY_CAP`] is killed, because a deploy that needs more than
-/// two minutes is not a cold start and the request's budget is the honest place to say so.
+/// ten minutes is not a cold start and the request's budget is the honest place to say so.
 fn run_deploy(dir: PathBuf, token_id: String, token_secret: String) -> Result<(), String> {
     let log_path = dir.join("modal-deploy.last.log");
     let stdout = std::fs::OpenOptions::new()
