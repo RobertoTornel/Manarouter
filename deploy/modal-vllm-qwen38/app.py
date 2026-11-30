@@ -32,10 +32,16 @@ GPU = os.environ.get("GPU", "RTX-PRO-6000")
 # The model own max_position_embeddings, so this is the largest honest context rather than a
 # number its rope table was never trained for.
 MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "262144"))
-MAX_NUM_SEQS = int(os.environ.get("MAX_NUM_SEQS", "6"))
+# 32 slots rather than 6. Measured on this card at 6: kv_cache_usage_perc ~0.35, preemptions 0,
+# 8.6 GiB free - so the six-slot ceiling was starving the GPU, not protecting it. The binding
+# limit is max_num_batched_tokens (8192), which caps how much prefill work is in flight at once;
+# extra slots mostly add decode interleaving, which is what raises utilisation.
+MAX_NUM_SEQS = int(os.environ.get("MAX_NUM_SEQS", "32"))
 MAX_NUM_BATCHED_TOKENS = int(os.environ.get("MAX_NUM_BATCHED_TOKENS", "8192"))
 KV_CACHE_DTYPE = os.environ.get("KV_CACHE_DTYPE", "fp8")
-GPU_MEMORY_UTILIZATION = os.environ.get("GPU_MEMORY_UTILIZATION", "0.90")
+# 0.92 leaves ~8 GiB for the driver and CUDA context on a 96 GiB card. 0.90 measured 88,703 MiB
+# used, so this is a small, safe step rather than a leap to 1.0 (which would OOM the context).
+GPU_MEMORY_UTILIZATION = os.environ.get("GPU_MEMORY_UTILIZATION", "0.92")
 
 # MTP is real here: the checkpoint carries 15 mtp.* tensors and mtp_num_hidden_layers: 1. Measured
 # acceptance at 3 speculative tokens is 50.5% (see README); the knob stays env-driven so the
