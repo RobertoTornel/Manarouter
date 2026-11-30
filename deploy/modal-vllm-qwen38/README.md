@@ -237,6 +237,7 @@ after the last request. Lower it for a service used sporadically. `run_job` uses
 | File | Purpose |
 | --- | --- |
 | `app.py` | The deployment: image, volumes, `@app.server` serving class, `run_job` |
+| `modal_app.py` | Symlink to `app.py`, matching the filename the conductor/relay wake stager deploys |
 | `bench.py` | In-container benchmark; writes `results.jsonl` to the `manarouter-bench-out` Volume |
 | `probe.py` | Prints nvcc / torch / vLLM / transformers / FlashInfer versions for an image |
 | `tools/read_hf.rs` | Prints the vault's `hf:main` token to stdout; the only way to move it into a Modal secret without an editor |
