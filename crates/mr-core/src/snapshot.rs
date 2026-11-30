@@ -2266,7 +2266,23 @@ fn dialect_reasoning_fragment(
                 }
             }
         }),
-        Dialect::ModalVllm => serde_json::json!({ "reasoning_effort": effort }),
+        // Both fields, because on this dialect the effort alone does not bound the thinking.
+        //
+        // Measured through the relay against Qwen3.8-27B: a request stating `max_tokens: 256` with
+        // `reasoning_effort: low` spent 256 of 256 output tokens thinking and answered with
+        // `content: null` and `finish_reason: "length"` — a successful reply carrying no answer,
+        // which is the failure a client reports as the model "shitting the bed". The effort string
+        // is a preference the template may ignore; `thinking_token_budget` is the field vLLM
+        // documents as "Maximum number of tokens allowed for thinking operations", and the one
+        // that forces the reasoning end so an answer follows. So the effort stays for surfaces
+        // that read it and the budget is what actually protects the answer — and because the
+        // budget is a real number in `BUDGET_KEYS`, [`fit_thinking_budget`] lower it under
+        // whatever `max_tokens` the request states, which is what keeps the two halves inside one
+        // allowance.
+        Dialect::ModalVllm => serde_json::json!({
+            "reasoning_effort": effort,
+            "thinking_token_budget": thinking_budget(level),
+        }),
         // Google and Antigravity take thinking inside `generationConfig`. The relay's merge is
         // recursive, so the fragment is shaped exactly as deep as the field it has to reach.
         // `thinkingLevel` is a two-value switch in the Gemini API, so everything from `medium` up
@@ -2357,11 +2373,14 @@ pub const THINKING_HEADROOM_TOKENS: u32 = 4096;
 pub const MIN_THINKING_BUDGET: u32 = 1024;
 
 /// The spellings a dialect may use for a thinking budget.
-const BUDGET_KEYS: [&str; 4] = [
+const BUDGET_KEYS: [&str; 5] = [
     "budget_tokens",
     "budgetTokens",
     "thinking_budget",
     "thinkingBudget",
+    // vLLM spells it this way on its OpenAI surface, as a first-class field of
+    // `ChatCompletionRequest` rather than a vendor extension.
+    "thinking_token_budget",
 ];
 
 /// Does anything in `value` name a thinking budget?
@@ -5502,6 +5521,71 @@ mod tests {
         assert!(
             err.to_string().contains("unknown combo \"missing\""),
             "got {err}"
+        );
+    }
+
+    #[test]
+    fn modal_vllm_carries_a_thinking_budget_beside_the_effort() {
+        // The effort string alone does not bound Qwen3's thinking. Measured through the relay with
+        // the effort and no budget, a request stating max_tokens: 256 spent all 256 tokens thinking
+        // and answered with content: null - a 200 carrying no answer. vLLM's thinking_token_budget
+        // is the field that forces the reasoning end, so the Modal fragment must carry it.
+        let snapshot = compile_one_on(
+            Dialect::ModalVllm,
+            vec![with_levels(
+                "m1",
+                &[ReasoningLevel::Low, ReasoningLevel::High],
+            )],
+            Vec::new(),
+        );
+
+        let step = &snapshot.providers()[0].steps[0];
+        let fragment = step
+            .reasoning_fragment_for(ReasoningLevel::Low)
+            .expect("a named level must compile to a fragment");
+        let parsed: serde_json::Value =
+            serde_json::from_str(fragment).expect("the fragment must be JSON");
+
+        assert_eq!(
+            parsed.get("reasoning_effort").and_then(|v| v.as_str()),
+            Some("low"),
+            "the effort must stay for surfaces that read it"
+        );
+        assert_eq!(
+            parsed.get("thinking_token_budget").and_then(|v| v.as_u64()),
+            Some(1024),
+            "the budget is what actually stops the answer being eaten"
+        );
+    }
+
+    #[test]
+    fn the_modal_thinking_budget_is_fitted_under_a_small_max_tokens() {
+        // The failure the budget exists to prevent, in the other direction: a budget larger than
+        // the request's own allowance would consume it entirely and leave no answer. The fit is
+        // the same one the Anthropic dialects use, which is why the key had to join BUDGET_KEYS.
+        let mut fragment = serde_json::json!({
+            "reasoning_effort": "high",
+            "thinking_token_budget": 131_072_u64,
+        });
+        assert!(fit_thinking_budget(
+            Dialect::ModalVllm,
+            &mut fragment,
+            Some(8192)
+        ));
+        assert_eq!(
+            fragment
+                .get("thinking_token_budget")
+                .and_then(|v| v.as_u64()),
+            Some(4096),
+            "8192 cap less the 4096 headroom the answer needs"
+        );
+
+        // Under the minimum there is no room to both think and answer, so the caller is told to
+        // drop the fragment rather than emit a budget the engine would have to truncate.
+        let mut tight = serde_json::json!({ "thinking_token_budget": 131_072_u64 });
+        assert!(
+            !fit_thinking_budget(Dialect::ModalVllm, &mut tight, Some(2048)),
+            "a 2048 cap leaves less than the 1024 minimum"
         );
     }
 
