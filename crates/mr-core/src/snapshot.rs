@@ -2434,17 +2434,8 @@ fn lower_thinking_budgets(value: &mut serde_json::Value, cap: u32) {
 /// surface a budget too small to be legal must be dropped rather than lowered. vLLM documents
 /// its `thinking_token_budget` as "a non-negative integer or -1 for unlimited", so zero is a
 /// value it honours — which is what lets a small `max_tokens` still get an answer.
-///
-/// Cloud Code (Antigravity) is measured to honour the same zero, and it is the surface this
-/// exists for: at `max_tokens: 32` a dropped fragment answered `content: ""` with
-/// `finish_reason: "length"` and 28 reasoning tokens — the entire allowance spent on thoughts the
-/// caller never sees. Sending `thinkingBudget: 0` instead spends it on the answer.
-///
-/// AI Studio is deliberately *not* included. Measured against it on 2026-11-11, a budget under
-/// 1024 is not a request that surface can complete, so there the fragment is still dropped rather
-/// than zeroed.
 pub const fn accepts_zero_thinking_budget(dialect: Dialect) -> bool {
-    matches!(dialect, Dialect::ModalVllm | Dialect::Antigravity)
+    matches!(dialect, Dialect::ModalVllm)
 }
 
 pub const fn dialect_budget_ceiling(dialect: Dialect) -> Option<u32> {
@@ -5624,49 +5615,6 @@ mod tests {
 
         // Anthropic has a floor of 1024 and rejects a lower budget, so there the fragment is
         // dropped instead of lowered to a number the surface refuses.
-        let mut anthropic = serde_json::json!({
-            "thinking": { "type": "enabled", "budget_tokens": 131_072_u64 },
-        });
-        assert!(
-            !fit_thinking_budget(Dialect::Anthropic, &mut anthropic, Some(2048)),
-            "Anthropic must not be handed a sub-minimum budget"
-        );
-    }
-
-    #[test]
-    fn a_gemini_surface_spends_a_tight_budget_on_the_answer() {
-        // Antigravity answered `max_tokens: 32` with `content: ""`, `finish_reason: length`
-        // and 28 reasoning tokens: the budget fit found no room under its 4096-token headroom,
-        // so it dropped the fragment, and the drop is `no opinion` — the model's default, which
-        // spends the whole allowance thinking. Gemini documents `thinkingBudget: 0` as
-        // "disable thinking", so the honest fit is zero, the same answer Modal vLLM already gave.
-        //
-        // Note what this test does not claim: that the model honours the zero on every card.
-        // It pins the wire shape and the code path, not the upstream's obedience.
-        let mut agy = serde_json::json!({
-            "request": {
-                "generationConfig": {
-                    "thinkingConfig": {
-                        "thinkingLevel": "low",
-                        "thinkingBudget": 131_072_u64,
-                    },
-                },
-            },
-        });
-        assert!(
-            fit_thinking_budget(Dialect::Antigravity, &mut agy, Some(32)),
-            "the fragment survives: a zero budget is legal on Gemini surfaces"
-        );
-        let budget = &agy["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"];
-        assert_eq!(
-            budget, 0,
-            "the budget spends the allowance on the answer, not thinking"
-        );
-        // The effort spelling survives untouched: only budgets are lowered.
-        let level = &agy["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"];
-        assert_eq!(level, "low", "the level is not the field being fitted");
-
-        // Anthropic keeps its floor: the fragment is dropped, not zeroed.
         let mut anthropic = serde_json::json!({
             "thinking": { "type": "enabled", "budget_tokens": 131_072_u64 },
         });
