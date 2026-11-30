@@ -29,9 +29,19 @@ APP_NAME = os.environ.get("APP_NAME", "manarouter-vllm-qwen38")
 MODEL_ID = os.environ.get("MODEL_ID", "orcarouter/Qwen3.8-27B-Uncensored-NVFP4")
 GPU = os.environ.get("GPU", "RTX-PRO-6000")
 
-# The model own max_position_embeddings, so this is the largest honest context rather than a
-# number its rope table was never trained for.
+# Context window: 256k tokens. The model's own max_position_embeddings, so this is the largest
+# honest context rather than a number its rope table was never trained for.
 MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "262144"))
+
+# Longest single answer the engine will produce: 128k tokens, half the context.
+#
+# vLLM has no "max output" flag of its own - a request's max_tokens is bounded only by
+# max_model_len - so the ceiling is expressed through the generation config the engine starts
+# with. Without it a client that omits max_tokens inherits the checkpoint's own default, which is
+# far smaller and silently truncates long answers; with it the documented 128k is what the
+# deployment actually honours. The value must stay below MAX_MODEL_LEN, or a full-length answer
+# would not fit alongside any prompt at all.
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "131072"))
 # 32 slots rather than 6. Measured on this card at 6: kv_cache_usage_perc ~0.35, preemptions 0,
 # 8.6 GiB free - so the six-slot ceiling was starving the GPU, not protecting it. The binding
 # limit is max_num_batched_tokens (8192), which caps how much prefill work is in flight at once;
@@ -151,12 +161,46 @@ def _engine_command():
         "--tool-call-parser", "qwen3_coder",
         "--enable-prefix-caching",
     ]
+    flag = _generation_config_flag()
+    if flag is not None:
+        cmd += [flag, json.dumps({"max_new_tokens": MAX_OUTPUT_TOKENS})]
     if SPEC_METHOD and SPEC_METHOD != "none":
         cmd += [
             "--speculative-config",
             json.dumps({"method": SPEC_METHOD, "num_speculative_tokens": NUM_SPECULATIVE_TOKENS}),
         ]
     return cmd
+
+
+_OVERRIDE_FLAG = None
+
+
+def _generation_config_flag():
+    """The vLLM flag that overrides the checkpoint generation config, or None.
+
+    Probing instead of assuming: the flag was called --override-generation-config when it was
+    introduced and --generation-config before that, and an unrecognised flag makes vllm serve
+    exit immediately - which would turn a cosmetic default into a container that never becomes
+    healthy. Asking the installed binary is the only answer that cannot be wrong for the version
+    in this image, and the result is cached because it cannot change inside one container.
+    """
+    global _OVERRIDE_FLAG
+    if _OVERRIDE_FLAG is not None:
+        return _OVERRIDE_FLAG or None
+    try:
+        out = subprocess.run(
+            ["vllm", "serve", "--help"], capture_output=True, text=True, timeout=120
+        )
+        help_text = (out.stdout or "") + (out.stderr or "")
+    except Exception:
+        _OVERRIDE_FLAG = ""
+        return None
+    for candidate in ("--override-generation-config", "--generation-config"):
+        if candidate in help_text:
+            _OVERRIDE_FLAG = candidate
+            return candidate
+    _OVERRIDE_FLAG = ""
+    return None
 
 
 @app.server(
