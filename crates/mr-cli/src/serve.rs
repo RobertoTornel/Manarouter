@@ -207,6 +207,19 @@ impl Child {
 
 /// What ended the run.
 /// Run `mr serve`.
+/// The ports `serve` spawns on when the configuration could not be loaded.
+///
+/// The spawn needs only the two port numbers, and a process that exits instead is
+/// indistinguishable from a crashed install, so a failed load falls back to the documented
+/// defaults and lets the relay report the real problem in its degraded mode. An explicit flag
+/// still wins: an operator who named a port meant it.
+fn ports_without_configuration(relay_flag: Option<u16>, control_flag: Option<u16>) -> (u16, u16) {
+    (
+        relay_flag.unwrap_or(mr_core::DEFAULT_RELAY_PORT),
+        control_flag.unwrap_or(mr_core::DEFAULT_CONTROL_PORT),
+    )
+}
+
 pub async fn run(cmd: ServeCmd, ctx: &Ctx) -> Result<(), CliError> {
     // Both binaries are resolved *before* anything is spawned. Failing after starting one would leave a
     // stray relay holding the relay port, so the operator's next attempt fails with "address in use" —
@@ -247,10 +260,7 @@ pub async fn run(cmd: ServeCmd, ctx: &Ctx) -> Result<(), CliError> {
                 report it. Fix the configuration and the router picks it up without a restart.",
                 e.message
             ));
-            (
-                cmd.relay_port.unwrap_or(mr_core::DEFAULT_RELAY_PORT),
-                cmd.control_port.unwrap_or(mr_core::DEFAULT_CONTROL_PORT),
-            )
+            ports_without_configuration(cmd.relay_port, cmd.control_port)
         }
     };
     services_already_running(relay_port, control_port)?;
@@ -464,6 +474,25 @@ fn port_label(port: Option<u16>, setting: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_configuration_falls_back_to_the_documented_ports() {
+        // Only the two port numbers are needed to spawn. Falling back to the documented
+        // defaults is what lets the relay bind and answer with the startup error, instead of
+        // `serve` exiting as though the install were broken.
+        let (relay, control) = ports_without_configuration(None, None);
+        assert_eq!(relay, mr_core::DEFAULT_RELAY_PORT);
+        assert_eq!(control, mr_core::DEFAULT_CONTROL_PORT);
+    }
+
+    #[test]
+    fn an_explicit_port_survives_a_failed_configuration() {
+        // A named port is a deliberate choice and must not be replaced by the default just
+        // because the file on disk is unreadable.
+        let (relay, control) = ports_without_configuration(Some(24900), Some(24901));
+        assert_eq!(relay, 24900);
+        assert_eq!(control, 24901);
+    }
+
     #[test]
     fn a_crash_loop_backs_off_and_never_gives_up() {
         // A service that dies immediately must not be restarted in a hot loop: each failed
