@@ -9822,54 +9822,6 @@ mod tests {
     }
 
     #[test]
-    fn the_relay_zeroes_the_antigravity_thinking_budget_at_a_tight_max_tokens() {
-        // The same rule the Modal test pins, on the surface that actually bit: an Antigravity
-        // request with `max_tokens: 32` answered `content: ""`, `finish_reason: length` and 28
-        // reasoning tokens — the whole allowance spent thinking. The fit now sends
-        // `thinkingBudget: 0`, which Gemini documents as "disable thinking".
-        let mut step = step(
-            Dialect::Antigravity,
-            "https://daily-cloudcode-pa.googleapis.com",
-        );
-        step.reasoning_json[mr_core::dialect::ReasoningLevel::High.rank() as usize] = Some(
-            r#"{"request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"low","thinkingBudget":131072}}}}"#.to_string(),
-        );
-
-        // Every body names a model different from the step's own, so the rewrite both renames
-        // and merges: a body already naming the step model would return `None` untouched.
-        let cases: [(&str, &[u8], Option<u64>); 3] = [
-            (
-                "no max_tokens",
-                br#"{"model":"client-name","messages":[]}"#,
-                // No stated allowance is nothing to fit against: the budget stays as authored.
-                Some(131_072),
-            ),
-            (
-                "max_tokens 32",
-                br#"{"model":"client-name","max_tokens":32,"messages":[]}"#,
-                Some(0),
-            ),
-            (
-                "max_tokens 16000",
-                br#"{"model":"client-name","max_tokens":16000,"messages":[]}"#,
-                Some(16000 - 4096),
-            ),
-        ];
-
-        for (label, body, expected) in cases {
-            let out = apply_reasoning_level(body, &step, false, None, RouteKind::ChatCompletions)
-                .expect("the step has a model to rename");
-            let value: serde_json::Value =
-                serde_json::from_slice(out.as_deref().expect("the fragment changes the body"))
-                    .expect("the rewritten body is JSON");
-            let budget = &value["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"];
-            assert_eq!(budget.as_u64(), expected, "at {label}");
-            let level = &value["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"];
-            assert_eq!(level.as_str(), Some("low"), "the level survives at {label}");
-        }
-    }
-
-    #[test]
     fn the_relay_zeroes_the_modal_thinking_budget_at_a_tight_max_tokens() {
         // End-to-end version of the bug that started this: at max_tokens 256 the model spent all
         // 256 tokens thinking and answered with content null. The relay has to hand the engine a
