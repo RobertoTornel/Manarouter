@@ -9763,6 +9763,65 @@ mod tests {
     }
 
     #[test]
+    fn the_modal_budget_follows_the_requests_allowance_at_every_size() {
+        // The four body shapes a real client sends, asserted together so the shape of the rule is
+        // visible in one place: no cap at all, a cap too small to think inside, a cap with room,
+        // and a client that states its own budget.
+        //
+        // The last one is the surprise the ledger form of this test surfaced: a client-stated
+        // `thinking_token_budget` is NOT rewritten, because apply_reasoning_level fits the
+        // *fragment* and then merges, and merge_reasoning leaves an existing scalar alone. That is
+        // the documented rule for every reasoning field (a client is more specific than a
+        // compiled default) and it is why the fix cannot make things worse for anyone already
+        // setting a budget. It is asserted rather than assumed, because it is the one row where
+        // "we always protect the answer" would otherwise be an overclaim.
+        let mut step = step(Dialect::ModalVllm, "http://upstream");
+        step.reasoning_json[mr_core::dialect::ReasoningLevel::High.rank() as usize] =
+            Some(r#"{"reasoning_effort":"high","thinking_token_budget":131072}"#.to_string());
+
+        let cases: [(&str, &[u8], Option<u64>); 4] = [
+            (
+                "no max_tokens",
+                br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                Some(131_072),
+            ),
+            (
+                "max_tokens 256",
+                br#"{"model":"m","max_tokens":256,"messages":[]}"#,
+                Some(0),
+            ),
+            (
+                "max_tokens 16000",
+                br#"{"model":"m","max_tokens":16000,"messages":[]}"#,
+                Some(16000 - 4096),
+            ),
+            (
+                "client set budget",
+                br#"{"model":"m","max_tokens":256,"thinking_token_budget":9999,"messages":[]}"#,
+                Some(9999),
+            ),
+        ];
+
+        for (label, body, expected) in cases {
+            let out = apply_reasoning_level(body, &step, false, None, RouteKind::ChatCompletions)
+                .expect("a Modal step must always rewrite");
+            let value: serde_json::Value =
+                serde_json::from_slice(out.as_deref().expect("the fragment changes the body"))
+                    .expect("the rewritten body is JSON");
+            assert_eq!(
+                value.get("thinking_token_budget").and_then(|v| v.as_u64()),
+                expected,
+                "at {label}"
+            );
+            assert_eq!(
+                value.get("reasoning_effort").and_then(|v| v.as_str()),
+                Some("high"),
+                "the effort is carried at {label}"
+            );
+        }
+    }
+
+    #[test]
     fn the_relay_zeroes_the_modal_thinking_budget_at_a_tight_max_tokens() {
         // End-to-end version of the bug that started this: at max_tokens 256 the model spent all
         // 256 tokens thinking and answered with content null. The relay has to hand the engine a
