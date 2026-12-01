@@ -699,7 +699,6 @@
  * stacking as one column with a paragraph under every control. A plain .field follows the
  * grid's own rhythm; .gpu-form-wide is the one-field-per-row marker. */
 .gpu-rentals .gpu-field { margin-bottom: 12px; }
-.gpu-rentals .gpu-form-wide { grid-column: 1 / -1; }
 @media (max-width: 720px) {
   .gpu-rentals .gpu-knobs { grid-template-columns: minmax(0, 1fr); }
 }
