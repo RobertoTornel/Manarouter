@@ -84,6 +84,28 @@ output tokens for a short answer, or it spends the allowance thinking and return
 with `finish_reason: length`. This is a real constraint on using the model for cheap,
 latency-sensitive calls, and it belongs in the provider's notes rather than in a silent clamp.
 
+## Stale model catalog, measured 2026-12-01
+
+A request for `gemini-3.8-flash-low` answered `404 Requested entity was not found` from the
+upstream — a Google status, not a relay one. Sweeping all 34 configured models settled why:
+
+| Result | Models |
+| - | - |
+| `404` | `gemini-3.8-flash-low` / `-medium` / `-high`, `gemini-4-argon-low` / `-medium` / `-high`, `gpt-oss-120b-medium` |
+| `400` | `gemini-3.1-flash-image` (rejects a text-only turn) |
+| `200` | the other 27, including `gemini-3.8-flash-tiered` |
+
+So authentication is fine and the catalog is not: `gemini-3.8-flash-tiered` answers while the
+three fixed-level 3.8 spellings 404, which reads as Google replacing per-level ids with the tiered
+one. Nothing in the relay is wrong, and no amount of re-login fixes a 404.
+
+There is no supported way to refresh this catalog. `mr models sync` refuses outright —
+"`antigravity` is an OAuth provider and has no stored credential for the CLI to use" — and the
+conductor's `POST /api/providers/{id}/models/sync` reaches `AuthKind::OAuth => {}`, an empty arm
+whose own comment says the conductor cannot mint an OAuth session. Both paths assume a static
+credential; Antigravity mints a token per request inside the relay. Until a sync path runs through
+the relay's OAuth, the model list is whatever was last entered by hand.
+
 ## If a re-login genuinely is needed
 
 `mr` has no `login` subcommand; the OAuth flows live on the conductor's control API and in the
