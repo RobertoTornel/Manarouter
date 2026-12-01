@@ -39,6 +39,22 @@ test('an HTTPS panel probes the relay through the same host on 443', () => {
     'http://127.0.0.1:20900/healthz');
 });
 
+
+test('an HTTPS page on an explicit port probes the relay on its own port, not 443', () => {
+  // tailscale serve puts each service on its own --https= number: the panel on 20901 and
+  // the relay on 20900. Dropping to the bare host would probe a socket nobody is serving.
+  assert.equal(relayProbeUrl(relay('0.0.0.0'), 'pc.nutria-ordinal.ts.net', 'https:', '20901'),
+    'https://pc.nutria-ordinal.ts.net:20900/healthz');
+  assert.equal(relayProbeUrl(relay('127.0.0.1'), 'pc.nutria-ordinal.ts.net', 'https:', '20901'),
+    'https://pc.nutria-ordinal.ts.net:20900/healthz');
+});
+
+test('an HTTPS page served on the default 443 keeps the port-less probe', () => {
+  assert.equal(relayProbeUrl(relay('0.0.0.0'), 'pc.nutria-ordinal.ts.net', 'https:', '443'),
+    'https://pc.nutria-ordinal.ts.net/healthz');
+  assert.equal(relayProbeUrl(relay('0.0.0.0'), 'pc.nutria-ordinal.ts.net', 'https:', ''),
+    'https://pc.nutria-ordinal.ts.net/healthz');
+});
 test('an IPv6 literal stays bracketed, and a missing port yields null', () => {
   assert.equal(relayProbeUrl(relay('fd7a:115c:a1e0::1'), '127.0.0.1'), 'http://[fd7a:115c:a1e0::1]:20900/healthz');
   assert.equal(relayProbeUrl({ host: '127.0.0.1' }), null);

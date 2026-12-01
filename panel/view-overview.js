@@ -337,7 +337,12 @@ export async function renderOverview(mount, ctx) {
   }
 
   async function probeRelay() {
-    const url = relayProbeUrl(ctx.state.ports?.relay, globalThis.location?.hostname, globalThis.location?.protocol);
+    const url = relayProbeUrl(
+      ctx.state.ports?.relay,
+      globalThis.location?.hostname,
+      globalThis.location?.protocol,
+      globalThis.location?.port,
+    );
     relayState = { status: 'probing', url: url || '', ms: null, err: null };
     renderRelay();
 
