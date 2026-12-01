@@ -189,7 +189,11 @@ fn parse_models(body: &str, dialect: mr_core::dialect::Dialect) -> Result<Vec<Fe
         a
     } else {
         v.get("data")
+            // Cloudflare serves its model list from the platform search endpoint, whose
+            // array sits under `result`; accepting it keeps one reader for every list shape
+            // the shipped providers actually serve.
             .or_else(|| v.get("models"))
+            .or_else(|| v.get("result"))
             .and_then(serde_json::Value::as_array)
             .ok_or_else(|| {
                 CliError::failure("the /models response has neither a `data` nor a `models` array")
@@ -405,8 +409,39 @@ async fn sync_one(
             _ => headers = auth_headers(p, secret)?,
         }
     }
-    let base = p.base_url.trim_end_matches('/');
-    let url = format!("{base}/models{query}");
+    // A base URL may name a per-account placeholder (cloudflare-ai addresses
+    // .../accounts/{account_id}/...), and the account supplies the value. Filling it here
+    // mirrors the relay's request-path substitution: a sync that dials the raw template
+    // would ask Cloudflare to route to the literal path %7Baccount_id%7D and report the
+    // provider as broken when only the sync was. The first enabled account's values fill
+    // the template, which is the same account a one-account provider syncs as.
+    let base = {
+        let account = p
+            .accounts
+            .iter()
+            .find(|a| a.enabled && !a.placeholders.is_empty())
+            .or_else(|| p.accounts.first());
+        let template = p.base_url.trim_end_matches('/');
+        match account {
+            Some(a) => match mr_core::placeholders::substitute(template, &a.placeholders) {
+                Ok(filled) => filled,
+                Err(problem) => {
+                    return Err(CliError::failure(problem.message()));
+                }
+            },
+            None => template.to_owned(),
+        }
+    };
+    // An operator override for the models route wins, exactly as it does on the relay's
+    // request path: a provider whose list endpoint is not /models under the base URL
+    // (Cloudflare lists at /ai/models/search) says so in route_overrides, and a sync that
+    // ignored it would report the provider broken when only the path was wrong.
+    let models_path = p
+        .route_overrides
+        .get(mr_core::dialect::RouteKind::Models.as_config_key())
+        .map(|path| path.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| "models".to_owned());
+    let url = format!("{base}/{models_path}{query}");
     let pid = p.id.as_str().to_owned();
 
     let reply = net::request_bounded(
@@ -773,6 +808,42 @@ mod tests {
             let ctx = Ctx { json: true };
             list(&ctx, Some("openai"), &None).unwrap();
         });
+    }
+
+    /// A placeholder base URL is filled from the account's values before the sync dials,
+    /// and a `models` route override replaces the default path. Cloudflare is the shipped
+    /// provider that needs both: its template names `{account_id}` and its list endpoint is
+    /// the platform search route, not `/models`.
+    #[test]
+    fn sync_fills_placeholders_and_follows_the_models_override() {
+        let template = mr_core::catalog::catalog()
+            .get("cloudflare-ai")
+            .expect("cloudflare-ai is shipped")
+            .to_provider();
+        assert!(
+            template.base_url.contains("{account_id}"),
+            "the shipped template names the placeholder",
+        );
+        let mut account = mr_core::model::Account::new("main");
+        account.enabled = true;
+        account
+            .placeholders
+            .insert("account_id".to_owned(), "abc123".to_owned());
+        let filled = mr_core::placeholders::substitute(
+            template.base_url.trim_end_matches('/'),
+            &account.placeholders,
+        )
+        .unwrap();
+        assert_eq!(
+            filled, "https://api.cloudflare.com/client/v4/accounts/abc123",
+            "the account id fills the path segment",
+        );
+        let models_path = template
+            .route_overrides
+            .get(mr_core::dialect::RouteKind::Models.as_config_key())
+            .map(|path| path.trim_end_matches('/').to_owned())
+            .unwrap_or_else(|| "models".to_owned());
+        assert_eq!(models_path, "ai/models/search");
     }
 
     #[test]
