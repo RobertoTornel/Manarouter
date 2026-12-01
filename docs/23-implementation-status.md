@@ -298,8 +298,11 @@ in the conductor, presentation in the panel, and the request path in the relay.
   `GET /api/lanes`, `POST /api/gpu/probe`, `GET /api/gpu/rentals`, `POST /api/gpu/apply` and
   `POST /api/gpu/launch-plan`. `apply` dispatches to `create-account`,
   `create-hf-token`, `create-deployment`, `update-account` (rotate credential or label),
-  `delete-account`, `update-deployment`, `delete-deployment`, and `deploy-deployment`,
-  which stages the generated bundle and runs `modal deploy` on the host when the CLI is present —
+  `delete-account`, `update-deployment`, `delete-deployment`, `deploy-deployment`,
+  `stop-deployment` and `restart-deployment`. `deploy` stages the generated bundle and runs
+  `modal deploy` on the host when the CLI is present; `stop` runs `modal app stop` and
+  `restart` runs `modal app rollover`, each per enabled account, and reports one row per
+  account with the exit code, duration and output tail —
   the explicit, opt-in, potentially costly path; without it the panel hands the operator the command
   and the recorded `base_url` to paste back in.
 * `crates/manarouter-conductor/src/lane_kaggle.rs` — the **Kaggle fine-tune lane**, rewritten onto
