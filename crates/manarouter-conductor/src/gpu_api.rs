@@ -4218,6 +4218,14 @@ SCALEDOWN_WINDOW = {cooldown}
 MAX_MODEL_LEN = {max_len}
 MAX_NUM_SEQS = {max_seqs}
 
+# How many containers the platform keeps warm regardless of idleness.
+#
+# Zero, not one: an always-warm card is billed around the clock whether or not a request
+# arrives, which is roughly $2,180 a month for a card that may sit idle all day. The relay
+# wakes a scaled-to-zero app on demand (`auto_start_rentals`) and holds the request through the
+# boot, so the card is rented when it is used and released when it is not.
+MIN_CONTAINERS = 0
+
 app = modal.App(APP_NAME)
 
 # The vLLM server image. `add_python` pins the interpreter this web-server function body runs
@@ -4241,6 +4249,7 @@ image = (
     gpu=GPU,
     scaledown_window=SCALEDOWN_WINDOW,
     timeout=60 * 60,
+    min_containers=MIN_CONTAINERS,
     max_containers=1,
     startup_timeout=900,{secret_arg}
 )
