@@ -4254,7 +4254,12 @@ image = (
     startup_timeout=900,{secret_arg}
 )
 @modal.concurrent(max_inputs={max_inputs})
-@modal.web_server(port=8000, startup_timeout=60 * 20, requires_proxy_auth=True)
+# The web-server boot budget: how long Modal waits for the port before failing the container.
+# 300 s, per the operator: measured cold boots are ~152 s (twice, 2026-12-01, waker deploy to
+# first PONG), so 300 s holds a 2x margin. The older 306.1 s bench figure included a cold image
+# pull; if that ever happens again the container is killed at the cap and the request fails
+# over visibly rather than holding a broken boot for 20 minutes.
+@modal.web_server(port=8000, startup_timeout=300, requires_proxy_auth=True)
 def serve() -> None:
     args = [
         "vllm",
