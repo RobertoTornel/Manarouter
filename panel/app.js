@@ -255,7 +255,7 @@ const ROUTES = [
   // regex captures the step — the same shape the combos and docs routes use.
   // The GPU lane workbench (Kaggle fine-tune runs, Colab runtimes and jobs, Modal deployment
   // records) lives on this one route; the setup wizard follows it under #/gpu-rentals/new/<step>.
-  { id: 'gpu-rentals', re: /^#\/gpu-rentals(?:\/(.+))?$/, title: 'GPU rentals', navLabel: 'GPU', navTitle: 'Rent GPUs, and drive the lane platforms that host them: Kaggle runs, Colab jobs, Modal deployments.', render: renderGpuRentals }
+  { id: 'gpu-rentals', re: /^#\/gpu-rentals(?:\/(.+))?$/, title: 'GPU rentals', navLabel: 'GPU', navTitle: 'Rent GPUs: Modal deployments and their accounts.', render: renderGpuRentals }
 ];
 
 // Bumped on every route render: a stale view's late rejection must not touch the current route.

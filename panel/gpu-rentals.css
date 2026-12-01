@@ -64,8 +64,6 @@
   gap: 8px;
   margin-top: 10px;
 }
-/* A second action row directly under the first needs less air than a fresh block. */
-.gpu-rentals .gpu-actions-tight { margin-top: 8px; }
 
 /* Headings inside a body. A view that stacks titled blocks cannot rely on the browser's default
  * heading sizes — those are the one thing on this page that was still 26px/15px beside a panel that
@@ -106,17 +104,6 @@
 .gpu-rentals .gpu-requant h3 {
   color: var(--amber);
   border-bottom-color: color-mix(in srgb, var(--amber) 25%, transparent);
-}
-
-/* ---------- plan limits ---------- */
-
-.gpu-rentals .gpu-plan-note { margin-bottom: 10px; }
-
-/* One sentence under the plan table: prose, one size down from body. */
-.gpu-rentals .gpu-ceiling {
-  margin: 8px 0 0;
-  color: var(--tx2);
-  font-size: 12.5px;
 }
 
 /* Provenance — source, when it was checked, a link. Quiet on purpose: it supports the number
@@ -164,7 +151,6 @@
   padding: 10px 16px;
   border-bottom: 1px solid var(--line);
 }
-.gpu-rentals .gpu-list-pad { padding: 14px 16px; }
 .gpu-rentals .gpu-list-card .gpu-section > .hint { margin: 0; padding: 12px 16px 10px; }
 .gpu-rentals .gpu-list-card .gpu-failed { margin: 12px 16px; }
 .gpu-rentals .gpu-list-card .table-scroll {
@@ -185,28 +171,6 @@
   font-weight: 400;
   color: var(--tx3);
   white-space: nowrap;
-}
-.gpu-rentals .gpu-usage {
-  color: var(--tx3);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.gpu-rentals .gpu-head-extras {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-/* ---------- catalogue ---------- */
-
-.gpu-rentals .gpu-catalog-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
 }
 
 .gpu-rentals .gpu-inline-label {
@@ -284,15 +248,6 @@
   font-size: 12px;
 }
 
-/* Warnings are advisory, never failures: amber rule, secondary text, no alarm colour. */
-.gpu-rentals .gpu-warnings { margin: 6px 0 0; padding: 0; list-style: none; font-size: 12px; }
-.gpu-rentals .gpu-warnings li {
-  margin: 0 0 4px;
-  padding-left: 8px;
-  border-left: 2px solid var(--amber);
-  color: var(--tx2);
-}
-
 /* Something is broken: red, and the rule says where it starts. */
 .gpu-rentals .gpu-failed {
   margin-top: 12px;
@@ -317,58 +272,11 @@
  * deliberate constraint, so it must not be painted like an error. */
 .gpu-rentals .gpu-field-off > label { color: var(--tx3); }
 
-/* ---------- platform lanes ---------- */
-
-.gpu-rentals .gpu-lanes { margin-top: 10px; }
-
 /* The lanes table is a table like every other: 13px cells, 9px 12px padding. Only the alignment
  * changes, because a cell may hold a short label and a tall clause at once. */
 .gpu-rentals .tbl-lanes th,
 .gpu-rentals .tbl-lanes td { vertical-align: top; }
 .gpu-rentals .tbl-lanes td { line-height: 1.45; }
-
-.gpu-rentals .gpu-lane-why { display: flex; flex-direction: column; gap: 3px; }
-
-/* Traffic type (requests / batch): muted, mono, small — a label, not data. */
-.gpu-rentals .gpu-lane-traffic {
-  color: var(--tx3);
-  font-family: var(--mono);
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-/* A refusal is the platform's own rule quoted back — a caveat, not a fault, so amber not red. */
-.gpu-rentals .gpu-lane-refusal {
-  margin: 0;
-  padding-left: 8px;
-  border-left: 2px solid var(--amber);
-  color: var(--tx1);
-  font-size: 12px;
-}
-
-.gpu-rentals .gpu-lane-refusal .gpu-lane-clause { font-style: italic; color: var(--tx3); }
-
-.gpu-rentals .gpu-lane-clause { font-style: italic; color: var(--tx2); }
-
-.gpu-rentals .gpu-lane-ok { color: var(--tx3); font-size: 12px; }
-
-.gpu-rentals .gpu-lane-docs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  font-size: 11.5px;
-  color: var(--tx3);
-}
-.gpu-rentals .gpu-lane-docs a:hover { text-decoration: underline; }
-
-.gpu-rentals .gpu-lane-accounts { margin: 6px 0 0; padding-left: 16px; color: var(--tx2); font-size: 12px; }
-.gpu-rentals .gpu-lane-accounts li { margin-bottom: 2px; }
-.gpu-rentals .gpu-lane-accounts .mono { color: var(--tx1); }
-
-/* ---------- per-lane status cards ---------- */
-
-.gpu-rentals .gpu-lane-cards { margin-top: 10px; }
 
 /* One card per platform inside the endpoint card: a hairline between them and no box of their own,
  * so the page keeps one column of text instead of nested cards. */
@@ -381,19 +289,6 @@
 }
 .gpu-rentals .gpu-lane-cards > .gpu-section > .gpu-section:first-of-type { border-top: 0; padding-top: 0; }
 .gpu-rentals .gpu-lane-cards > .gpu-section > .gpu-section:last-of-type { padding-bottom: 2px; }
-
-.gpu-rentals .gpu-lane-status { margin-bottom: 6px; }
-
-/* ---------- the plan probe ---------- */
-
-.gpu-rentals .gpu-plan { margin-top: 10px; }
-
-.gpu-rentals .gpu-plan-controls { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
-.gpu-rentals .gpu-plan-controls select { min-width: 140px; }
-
-/* The plan probe's answer: a detail under the controls, not another box. */
-.gpu-rentals .gpu-plan-result { margin-top: 12px; }
-.gpu-rentals .gpu-plan-result-line { color: inherit; }
 
 .gpu-rentals .gpu-plan-marker {
   display: flex;
@@ -761,10 +656,6 @@
 
 .gpu-rentals .gpu-status { margin: 6px 0 10px; }
 
-/* One width for every card: the rentals page caps its cards at 980px, and the jobs page does
- * the same, so all three cards share their left and right edges. */
-.gpu-rentals .gpu-job-cards { max-width: 980px; }
-
 /* Ruled block titles: the same 11px uppercase label with a hairline under it the rentals page
  * uses (`.gpu-rentals h3`), repeated here rather than widened. The jobs sections follow
  * blocks with no bottom margin (link rows, forms), so the title carries its own top margin;
@@ -800,15 +691,6 @@
   text-transform: uppercase;
 }
 
-.gpu-rentals .gpu-job-toolbar { margin: 8px 0 4px; align-items: center; }
-.gpu-rentals .gpu-job-stat { white-space: nowrap; }
-.gpu-rentals .gpu-workloads-line { display: flex; align-items: baseline; gap: 10px; }
-/* The one line under the workload tags explains them, so it sits just below the row rather than
- * flush against it (the section-wide hint rule zeroes the top margin). */
-.gpu-rentals .gpu-workloads-line + .hint { margin-top: 6px; }
-.gpu-rentals .gpu-workloads { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
-.gpu-rentals .gpu-workload { cursor: default; }
-
 .gpu-rentals .gpu-blank { margin-top: 10px; padding: 8px 0; color: var(--tx3); }
 .gpu-rentals .gpu-blank > .hint, .gpu-rentals .gpu-blank > p { margin: 0; }
 
@@ -817,57 +699,15 @@
  * stacking as one column with a paragraph under every control. A plain .field follows the
  * grid's own rhythm; .gpu-form-wide is the one-field-per-row marker. */
 .gpu-rentals .gpu-field { margin-bottom: 12px; }
-.gpu-rentals .gpu-kaggle-form, .gpu-rentals .gpu-colab-form { margin-top: 4px; }
 .gpu-rentals .gpu-form-wide { grid-column: 1 / -1; }
-
-/* The optional knobs under the identity grid: deadline on the left, the internet toggle beside
- * it. Both are one control tall with a single line of help, so they sit on a shared baseline
- * instead of each taking a full-width row. */
-.gpu-rentals .gpu-knobs {
-  display: grid;
-  grid-template-columns: minmax(150px, 260px) minmax(0, 1fr);
-  align-items: start;
-  gap: 0 24px;
-}
 @media (max-width: 720px) {
   .gpu-rentals .gpu-knobs { grid-template-columns: minmax(0, 1fr); }
 }
 .gpu-rentals .gpu-knobs > .gpu-field { margin-bottom: 12px; }
-.gpu-rentals .gpu-knobs > .gpu-check-field { margin-top: 22px; }
-
-/* A checkbox field has no label line above its control, so it keeps the .check-row geometry and
- * only borrows the field's bottom margin for the grid rhythm. */
-.gpu-rentals .gpu-check-field > label { display: inline-flex; align-items: center; gap: 7px; color: var(--tx2); }
-.gpu-rentals .gpu-check-field > .hint { margin: 3px 0 0; }
-
-.gpu-rentals .gpu-lane-docs { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
-.gpu-rentals .gpu-lane-docs a { color: var(--pink); }
-.gpu-rentals .gpu-lane-docs a:hover { text-decoration: underline; }
-
-.gpu-rentals .gpu-kaggle-contract { margin-top: 10px; }
-
-/* The lane readout: two fact columns side by side (what the lane reports, and the endpoint it
- * reports it from) in the same .kv treatment as the run contract. Below 720px they stack, since
- * two 200px value columns with mono endpoint paths cannot share a narrow card without wrapping
- * into noise. */
-.gpu-rentals .gpu-lane-readout {
-  display: grid;
-  /* The reporting column carries prose-ish values (a billing model, an account list); the endpoint
-   * column carries one mono path. Giving the first column the extra room keeps both to one line. */
-  grid-template-columns: minmax(0, 1.5fr) minmax(180px, 1fr);
-  gap: 12px 28px;
-  align-items: start;
-}
 @media (max-width: 720px) {
   .gpu-rentals .gpu-lane-readout { grid-template-columns: minmax(0, 1fr); }
 }
-/* A hint that explains the readout above it belongs to it: the .kv rows sit flush, so the
- * separation comes from the hint's own top margin rather than from trailing space on the list. */
-.gpu-rentals .gpu-lane-readout + .hint { margin-top: 10px; }
 .gpu-rentals .gpu-fact-block > .gpu-inline-label { display: block; margin-bottom: 6px; }
-.gpu-rentals .gpu-fact-block > .kv { margin: 0; }
-.gpu-rentals .gpu-fact-block > .kv dt { font-size: 12px; }
-.gpu-rentals .gpu-fact-block > .kv dd { font-size: 12.5px; color: var(--tx1); }
 
 /* The card's one caveat: the panel's amber left rule, the same shape .gpu-rentals .gpu-caveat
  * uses for a real caveat rather than a failure. Paragraphs inside it are tight, because it is a
@@ -881,11 +721,6 @@
 }
 .gpu-rentals .gpu-caveat > .hint { margin: 0 0 4px; font-size: 12px; color: var(--tx2); }
 .gpu-rentals .gpu-caveat > .hint:last-child { margin-bottom: 0; }
-
-/* A form's footer follows the fields it submits: the grid gives the last row a bottom margin that
- * would otherwise read as a gap between the form and its one button. */
-.gpu-rentals .gpu-kaggle-form .form-actions,
-.gpu-rentals .gpu-colab-form .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
 
 /* Lifecycle answers under a deployment row. The cells appear inside the table body, so they need
  * the cell metrics (padding, top border) of the table they interrupt; the block itself is the same
