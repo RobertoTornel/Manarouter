@@ -6959,6 +6959,28 @@ fn exhausted_by_body(body: &[u8]) -> Option<BodyRefusal> {
             scope: Some(mr_core::model::CooldownScope::Model),
         });
     }
+    // A refusal that names a spent *bucket* rather than the credential is also a statement about
+    // part of the account, not the whole of it. Mistral's vibe platform bills its paid chat models
+    // against an api_budget bucket that is separate from the -vibe-free allowance the same
+    // credential serves, and it says exactly that: "API budget exhausted." (2303,
+    // billing_api_budget_exhausted) and "You need a subscription to access this API." (2314,
+    // billing_no_api_budget_configured). Neither sentence says the credential is dead - the
+    // account's -vibe-free models keep answering, and the sandbox probe proved the hour-long
+    // account-wide park took them out of rotation along with the spent bucket. Park the model
+    // instead, so every model that draws on the spent bucket cools down together while the
+    // working siblings stay in rotation.
+    if kind_lower == "billing_api_budget_exhausted"
+        || kind_lower == "billing_no_api_budget_configured"
+        || kind_lower == "billing_vibe_budget_exhausted"
+        || message.to_ascii_lowercase().contains("api budget")
+        || message.to_ascii_lowercase().contains("vibe budget")
+    {
+        return Some(BodyRefusal {
+            reason: select::CooldownReason::QuotaExhausted,
+            wait_ms: announced.or(Some(SPENT_BALANCE_PARK_MS)),
+            scope: Some(mr_core::model::CooldownScope::Model),
+        });
+    }
     // A refusal that names money rather than shape is about the account even when it arrives as a
     // 400. Providers do this: a credit balance can run out and come back as a plain `BAD_REQUEST`
     // with a generic code, which reads as "the request is malformed" and is not cooled down, so a
@@ -12772,7 +12794,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     }
 
     #[test]
-    fn a_vibe_budget_exhausted_refusal_parks_the_account_for_an_hour() {
+    fn a_vibe_budget_exhausted_refusal_parks_only_the_cli_models() {
         // Captured live from Mistral's Vibe API (Nov 2026), mid-conversation: two spent accounts,
         // re-probed a minute apart on every request the conversation served, because the body
         // names money as "budget exhausted" — Mistral's own word, carried by no phrase this reader
@@ -12781,7 +12803,11 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let body = br#"{"object":"error","message":"Vibe budget exhausted.","type":"billing_vibe_budget_exhausted","param":null,"code":"2304","raw_status_code":402}"#;
         let refusal = exhausted_by_body(body).expect("a spent budget");
         assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
-        assert_eq!(refusal.scope, None, "the budget belongs to the account");
+        assert_eq!(
+            refusal.scope,
+            Some(mr_core::model::CooldownScope::Model),
+            "the vibe bucket backs the CLI models; the -vibe-free siblings keep serving"
+        );
         assert_eq!(refusal.wait_ms, Some(SPENT_BALANCE_PARK_MS));
     }
 
@@ -12798,6 +12824,40 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             refusal.scope,
             Some(mr_core::model::CooldownScope::Model),
             "the plan limits this model, not the credential"
+        );
+        assert_eq!(refusal.wait_ms, Some(SPENT_BALANCE_PARK_MS));
+    }
+
+    #[test]
+    fn an_api_budget_refusal_parks_only_the_models_that_draw_on_it() {
+        // Captured live from Mistral's Vibe API (Dec 2026): a paid-model 402 said
+        // "API budget exhausted." while the same credential kept serving the -vibe-free
+        // allowance. Parking the account for the hour took the working free models out of
+        // rotation behind a bucket they never draw on - the sandbox probe reproduced it, so
+        // the refusal is scoped to the models the spent bucket backs.
+        let body = br#"{"object":"error","message":"API budget exhausted.","type":"billing_api_budget_exhausted","param":null,"code":"2303","raw_status_code":402}"#;
+        let refusal = exhausted_by_body(body).expect("a spent api budget");
+        assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
+        assert_eq!(
+            refusal.scope,
+            Some(mr_core::model::CooldownScope::Model),
+            "the api bucket backs the paid models only"
+        );
+        assert_eq!(refusal.wait_ms, Some(SPENT_BALANCE_PARK_MS));
+    }
+
+    #[test]
+    fn a_missing_api_subscription_parks_only_the_models_that_need_it() {
+        // Captured live from Mistral's Vibe API (Dec 2026), free accounts: code 2314,
+        // "You need a subscription to access this API." The credential is alive - the same
+        // account answered the -vibe-free models with 200 - so the account must not be parked.
+        let body = br#"{"object":"error","message":"You need a subscription to access this API.","type":"billing_no_api_budget_configured","param":null,"code":"2314","raw_status_code":402}"#;
+        let refusal = exhausted_by_body(body).expect("a missing api budget");
+        assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
+        assert_eq!(
+            refusal.scope,
+            Some(mr_core::model::CooldownScope::Model),
+            "the subscription gates the API surface, not the credential"
         );
         assert_eq!(refusal.wait_ms, Some(SPENT_BALANCE_PARK_MS));
     }
