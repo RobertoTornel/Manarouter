@@ -228,30 +228,23 @@ its unquantised base (`cardData.base_model`), and the base is usually public. Fe
 needs. Manarouter follows that path automatically. `confidence: "unavailable"` is reported only when
 the repository *and* its stated base are both inaccessible.
 
-### 4.4 Which GPUs are listed, and the honest `(Paid)` marker (requirement 10)
+### 4.4 Which GPUs are listed, and where the price is shown (requirement 10)
 
-The catalogue lists every GPU the platform offers. Requirement 10 asks for a `(Paid)` marker on the
-GPUs that do not work on the free plan, **if the operator is on the free plan**.
+The catalogue lists every GPU the platform offers, and the **card picker in the deploy window shows
+each card with its hourly rate** -- `H100 — 80 GiB · $3.95/h`. That is the one place the number
+is actionable: an operator choosing a card is choosing what the deployment costs. The rate is the
+catalogue's published `price_usd_per_hour` where it records one and is derived from
+`price_usd_per_second` where it does not, so the figure shown is the figure the platform bills.
 
-**That marker cannot be implemented as literally stated, and the reason matters.** Modal publishes no
-per-GPU free/paid gating at all: all eleven GPUs carry unconditional per-second prices, and the
-platform's own words are that *using a GPU requires having a valid payment method on file* — which is
-a property of the whole account, not a discriminator between cards. A `(Paid)` badge on eleven GPUs
-would therefore be **fabricated**.
-
-What the panel does instead, and why each part is defensible:
-
-| What is shown | Basis | Provenance |
-|---|---|---|
-| Plan limits per plan — Starter 10 concurrent GPUs / $30 monthly credits; Team 50 / $100 | published plan documentation | `source: "documented"` |
-| `(Paid)` on a GPU **refused on the Starter plan** | observed directly | `source: "observed"` |
-| nothing on a GPU whose plan availability is unknown, with the provenance stated | absence of evidence | `source: "unknown"` |
-
-So exactly **one** card carries `(Paid)` — the H100, which was observed refused on Starter — and the
-rest honestly say `"unknown"`. A test asserts that split, so the honesty cannot silently erode.
-
-`(Paid)` renders **only** for an observed refusal. Unknown is not paid, and the panel does not let a
-guess look like a fact.
+Requirement 10 asked for a `(Paid)` marker on GPUs that do not work on the free plan, **if the
+operator is on the free plan**. That marker cannot be implemented as literally stated.
+**Modal publishes no per-GPU free/paid gating at all**: all eleven GPUs carry unconditional
+per-second prices, and the platform's own words are that *using a GPU requires having a valid
+payment method on file* -- a property of the whole account, not a discriminator between cards. A
+`(Paid)` badge on eleven GPUs would therefore be **fabricated**, and the badge is gone for the same
+reason the standalone catalogue table is: a per-card verdict the platform does not make is not
+information. The plan limits themselves remain on the conductor (`GET /api/gpu/catalog`), for a
+client that wants them.
 
 ### 4.5 Two sizing numbers the operator should not have to guess
 
