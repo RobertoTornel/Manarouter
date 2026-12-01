@@ -318,9 +318,11 @@ in the conductor, presentation in the panel, and the request path in the relay.
   Serving is refused (`501 serving_unavailable`, reason `no_documented_ingress`) because the
   documented API grants no public ingress to an API-created runtime.
 * `panel/gpu-setup-model.js` (pure) and `panel/view-gpu-rentals.js` (the two-mode view).
-* The panel's lane surface is one Kaggle card. `grep -c -i cerebrium panel/view-gpu-rentals.js`
-  returns 2, both inside the comment recording that the lane was removed; there is no bundle button
-  and no attach form left to implement, because neither route exists.
+* The panel's lane surface is the conductor API, not a card: `view-gpu-rentals.js` draws the
+  deployments and accounts tables and reads `GET /api/gpu/rentals` alone. The Kaggle and Colab
+  cards, the launch-plan preview and the GPU catalogue table were removed; their routes remain.
+  `grep -c -i cerebrium panel/view-gpu-rentals.js`
+  still counts the comment recording that the lane was removed.
 * `crates/manarouter-relay/src/batch.rs` — the durable batch lane that mode B dispatches through.
 * `crates/manarouter-relay/src/jobs.rs` — the **custom-job lane** (`/v1/jobs`): submit an arbitrary
   container image + command to a rental backend (`vast`, unverified against the live API) or the

@@ -2,8 +2,9 @@
 
 > **What this page is for.** [25-gpu-rentals.md](25-gpu-rentals.md) explains *what* a rented GPU is
 > for and how Manarouter sizes one. This page documents the *lane* surface — the HTTP routes behind
-> `#/gpu-jobs` and `#/gpu-rentals`, what each wired platform can and cannot do, and which answer
-> means what.
+> the conductor routes themselves, what each wired platform can and cannot do, and which answer
+> means what. These are HTTP routes on the conductor: the panel renders the rental accounts and
+> deployments, not one card per lane, so drive a lane with `curl` (or whatever calls the API).
 
 A **lane** is one external platform that can run a job. Two lanes are wired today, with different
 jobs: **Kaggle** runs *fine-tunes* (a training script submitted as a notebook, collected as files,
@@ -230,27 +231,23 @@ inventing a number.
 
 ## 4. The panel surface
 
-`#/gpu-rentals` renders one lane card, for Kaggle, from `GET /api/gpu/lanes/kaggle/status`. The card
-has its own refresh, so re-reading it does not re-read the rentals, and a failure on this route is
-named with its path and its reason inside its own card rather than being folded into the page-level
-error.
+The rental page (`#/gpu-rentals`) is two tables: the deployments and the accounts. It reads
+`GET /api/gpu/rentals` and nothing else — no per-lane card, and no lane status route. The lane
+routes below are conductor API surface: drive them with `curl`, the `mr` CLI, or a script.
 
-The card quotes the lane's own words: `detail` says what is missing, `notes` carries the platform
-headline (batch-only, session caps, the one-account rule), and `ready` is rendered as a chip only
-when the route actually sent a boolean. The job surface lives one view over, at `#/gpu-jobs`, which
-renders the fine-tune card (submit form mirroring the lane's own refusals, runs table, cancel,
-quota), the Colab card (oauth state, billing, runtimes, sessions, the serving refusal quoted
-verbatim) and the Modal card (which links to the deployment flow — Modal has no lane routes of its
-own). Deploy, run and down still exist only as routes; the cards name the route and fields rather
-than pretending a button exists.
+The lane workbench that drew one card per platform (the Kaggle submit form and runs table, the
+Colab oauth/billing/runtimes/sessions card, the launch-plan preview) was removed from the panel,
+because a card that cannot run the job it describes is a page of prose. `#/gpu-jobs` was retired
+into `#/gpu-rentals` at the same time and now redirects there.
 
-The **launch plan** preview (§9 of [25-gpu-rentals.md](25-gpu-rentals.md)) posts `{schedule}` to
-`POST /api/gpu/launch-plan` and renders each wave with the deployments it holds — a list of indices
-is not an answer. The copy states that a preview starts nothing.
+What the page does keep is the part an operator acts on: the deployment rows carry `Deploy now`,
+`Stop`, `Restart`, `Edit` and `Delete`, and the account rows carry `Edit`, `Delete` and a
+`Deploy` shortcut that opens the window with that account preselected. Both windows report the
+conductor's own words — a refusal is quoted, never paraphrased into a verdict.
 
-Where a lane reports `warnings`, the panel prints them in amber and they block no button. Kaggle
-carries its constraint in `notes` instead, because a one-account rule is a property of the platform
-rather than an objection to the configuration (§5).
+Where a lane reports `warnings`, `GET /api/gpu/lanes/...` returns them and blocks nothing; a lane
+driven from a script sees the same list. Kaggle carries its one-account constraint in `notes`
+rather than as an objection to the configuration (§5).
 
 ---
 
