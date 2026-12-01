@@ -66,7 +66,7 @@ in a header the provider does not expect is a credential leaked to a log for no 
 
 ## Why discovery can lie
 
-`mr models sync <provider>` calls `/v1/models` and records what comes back. Treat it as a starting
+`mr models sync <provider>` calls the provider's list endpoint and records what comes back. Treat it as a starting
 point, not as truth:
 
 - **It lists models you cannot use.** A `/models` endpoint frequently returns the provider's entire
@@ -74,6 +74,13 @@ point, not as truth:
   models that only exist as aliases for a newer version.
 - **It omits models you can.** Some providers gate `/models` behind a scope, or list only a curated
   subset.
+- **The list endpoint may not be `/models`.** Cloudflare serves its model list from the platform
+  search route `/ai/models/search` (keyed as the `models` route override), and its array sits under
+  `result` rather than `data`. The sync follows the provider's `route_overrides` and accepts the
+  list shapes the shipped providers serve.
+- **A placeholder base URL dials the account.** A template like `cloudflare-ai`'s
+  `.../accounts/{account_id}/...` is filled from the first enabled account's placeholders before the
+  sync dials; a missing or unsafe value is an error naming the placeholder, not a 404 from upstream.
 - **It says nothing about capabilities.** There is no standard field for "supports tool calling" or
   "supports vision". A model that appears in `/models` and rejects `tools` is a runtime discovery.
 - **It changes without warning.** A provider can add, remove or rename a model at any time.

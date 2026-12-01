@@ -1209,15 +1209,22 @@ mod tests {
     fn cloudflare_ai_names_its_account_id_as_a_placeholder() {
         // The account id can only travel as an explicit placeholder in the base URL; the relay
         // fills it from the account's `placeholders` map at request time. The base ends at the
-        // account's `/ai/v1` OpenAI-compatible surface, so the route override is the remainder of
-        // the path, and carries no braces — the override is a path the *provider* documents, not
-        // an account value.
+        // account's root, and *every* route override is then a plain relative path under it —
+        // including the model list, which Workers AI serves from the platform search endpoint
+        // (/ai/models/search). A base ending at `/ai/v1` could not express that list route at all:
+        // the only relative path to it would be a `..` segment, so the OpenAI-compatible surface
+        // is named by the two overrides that reach it instead.
         let cloudflare = catalog()
             .get("cloudflare-ai")
             .expect("cloudflare-ai is shipped");
         assert!(
             cloudflare.base_url.contains("{account_id}"),
             "the account id must be an explicit placeholder in the base URL: {}",
+            cloudflare.base_url
+        );
+        assert!(
+            cloudflare.base_url.ends_with("{account_id}"),
+            "the base URL ends at the account root so every route is a relative path: {}",
             cloudflare.base_url
         );
         let key = RouteKind::ChatCompletions.as_config_key();
@@ -1229,7 +1236,15 @@ mod tests {
             !value.contains('{'),
             "the route override must be a plain relative path, got {value:?}"
         );
-        assert_eq!(value, "chat/completions");
+        assert_eq!(value, "ai/v1/chat/completions");
+        let models = cloudflare
+            .route_overrides
+            .get(RouteKind::Models.as_config_key())
+            .expect("cloudflare-ai overrides the models route");
+        assert_eq!(
+            models, "ai/models/search",
+            "the list lives on the platform search route, a sibling of ai/v1"
+        );
     }
 
     #[test]
