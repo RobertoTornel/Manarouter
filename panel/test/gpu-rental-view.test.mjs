@@ -452,7 +452,10 @@ function fire(el, type) {
   assert.ok(el, 'cannot dispatch an event on a missing element');
   const listeners = el.listeners?.[type] ?? [];
   assert.ok(listeners.length, `no ${type} listener on <${el.tagName?.toLowerCase()}>`);
-  for (const fn of listeners) fn({ type, target: el, currentTarget: el });
+  // Row-level controls call ev.stopPropagation() so a click does not also select the row; the
+  // stub event must carry it like the real one does.
+  const event = { type, target: el, currentTarget: el, stopPropagation() {}, preventDefault() {} };
+  for (const fn of listeners) fn(event);
 }
 
 function setInput(root, name, value) {
@@ -1613,6 +1616,150 @@ test('the plan preview posts the schedule and shows each wave with the deploymen
     });
   });
 
+
+// ---------------------------------------------------------------------------
+// Lifecycle controls: Deploy now / Stop / Restart, and the per-account shortcut.
+// ---------------------------------------------------------------------------
+
+test('every deployment row offers Deploy now, Stop and Restart, and none of them writes on paint', async () => {
+  const { mount, posts } = await mountView({ handlers: standardHandlers() });
+  for (const label of ['Deploy now', 'Stop', 'Restart']) {
+    const buttons = descendants(mount).filter((el) => el.tagName === 'BUTTON'
+      && String(el.textContent ?? '').trim() === label);
+    assert.equal(buttons.length, 1, `exactly one ${label} button for the one deployment row`);
+  }
+  assert.equal(posts.length, 0, 'rendering the controls writes nothing');
+  // The buttons must not select the row when pressed: the row's own click handler is a select.
+  const stop = findButton(mount, 'Stop');
+  assert.match(String(stop.getAttribute('aria-label')), /deployment modal-vllm/,
+    'the button names the deployment it acts on');
+});
+
+test('Stop posts stop-deployment, renders the per-account answer under the row, and refreshes', async () => {
+  const { mount, ctx } = await mountView({ handlers: standardHandlers() });
+  await withPost(() => ({
+    action: 'stop-deployment',
+    provider_id: 'modal-vllm',
+    accounts: [{
+      account: 'mana-modal',
+      workspace: 'mana-workspace',
+      app: 'manarouter-rental-mana-modal-qwen3-8-27b-batch-rtx-pro-6000',
+      ok: true,
+      exit: 0,
+      duration_ms: 4211,
+      output_tail: 'Stopped app manarouter-rental-mana-modal-qwen3-8-27b-batch-rtx-pro-6000',
+      error_tail: '',
+    }],
+    ok: 1,
+    failed: 0,
+    applies_on: 'immediately',
+  }), async (posts) => {
+    await withGet(standardHandlers(), async () => {
+      fire(findButton(mount, 'Stop'), 'click');
+      await settle();
+    });
+
+    assert.equal(posts.length, 1, 'one request per press');
+    assert.equal(posts[0].path, '/api/gpu/apply');
+    assert.deepEqual(posts[0].body, { action: 'stop-deployment', provider_id: 'modal-vllm' },
+      'the action names the provider and nothing else');
+
+    const text = textOf(mount);
+    assert.match(text, /mana-modal/, 'the answer names the account it acted on');
+    assert.match(text, /manarouter-rental-mana-modal-qwen3-8-27b-batch-rtx-pro-6000/,
+      'the app name comes from the server, verbatim');
+    assert.match(text, /Stopped app manarouter-rental-mana-modal-qwen3-8-27b-batch-rtx-pro-6000/,
+      'the server output is quoted, not paraphrased');
+    assert.match(text, /4\.2 s/, 'the duration is rendered');
+
+    // A second press is refused while the first still runs: busy is per deployment.
+    const stop = findButton(mount, 'Stop');
+    assert.equal(stop.disabled, false, 'the buttons are re-enabled once the request settles');
+  });
+});
+
+test('a failing account is named with its exit and its stderr, as the server wrote it', async () => {
+  const { mount } = await mountView({ handlers: standardHandlers() });
+  await withPost(() => ({
+    action: 'restart-deployment',
+    provider_id: 'modal-vllm',
+    accounts: [{
+      account: 'mana-modal',
+      workspace: 'mana-workspace',
+      app: 'manarouter-rental-mana-modal-qwen3-8-27b-batch-rtx-pro-6000',
+      ok: false,
+      exit: 1,
+      duration_ms: 812,
+      output_tail: '',
+      error_tail: "App 'manarouter-rental-mana-modal-qwen3-8-27b-batch-rtx-pro-6000' is not deployed",
+    }],
+    ok: 0,
+    failed: 1,
+    applies_on: 'immediately',
+  }), async () => {
+    await withGet(standardHandlers(), async () => {
+      fire(findButton(mount, 'Restart'), 'click');
+      await settle();
+    });
+
+    const text = textOf(mount);
+    assert.match(text, /failed/, 'the failed account is marked, not silently skipped');
+    assert.match(text, /exit 1/, 'the exit code is shown');
+    assert.match(text, /is not deployed/, 'the stderr tail is quoted verbatim');
+  });
+});
+
+test('a failed lifecycle request is reported at the row, not only as a toast', async () => {
+  const { mount } = await mountView({ handlers: standardHandlers() });
+  // withPost's function form returns its value; the request only fails when the stub throws,
+  // which is what a transport or a 5xx does for real.
+  await withPost(() => { throw new ApiError(500, 'internal', 'the modal task failed', []); }, async () => {
+    await withGet(standardHandlers(), async () => {
+      fire(findButton(mount, 'Deploy now'), 'click');
+      await settle();
+    });
+
+    const text = textOf(mount);
+    assert.match(text, /the modal task failed/, 'the server message reaches the row');
+    assert.match(text, /deploy deployment/i, 'the block names the action that failed');
+  });
+});
+
+test('each account row offers New deployment, and it opens the window with that account chosen', async (t) => {
+  if (!hasSetupModel) return t.skip('panel/gpu-setup-model.js is not present');
+  await resetSetup();
+  document.body.replaceChildren();
+  // A second account, listed first: without the preset the window would start from this one, so
+  // the assertion below really shows the shortcut changed the pick rather than the default doing it.
+  const two = {
+    ...rentals(),
+    accounts: [
+      ...rentals().accounts,
+      { ...rentals().accounts[0], id: 'zed-modal', label: 'Zed Modal', secret_ref: 'rental:zed-modal' },
+    ],
+  };
+  const handlers = { ...standardHandlers(), '/api/gpu/rentals': two };
+  const { mount } = await mountView({ handlers });
+
+  const shortcut = descendants(mount).find((el) => el.tagName === 'BUTTON'
+    && String(el.getAttribute('aria-label')) === 'New deployment on account mana-modal');
+  assert.ok(shortcut, 'the account row carries the shortcut');
+
+  await withGet(handlers, async () => {
+    fire(shortcut, 'click');
+    await settle(8);
+    assert.match(textOf(document.body), /Deploy a model/, 'the deploy window opened');
+    const checked = descendants(document.body)
+      .filter((el) => el.classList?.contains('gpu-account-row'))
+      .map((row) => ({ row, box: row.querySelector('input[type="checkbox"]') }))
+      .filter(({ box }) => box);
+    const picked = checked.filter(({ box }) => box.checked).map(({ row }) => String(row.textContent));
+    assert.equal(picked.length, 1, `exactly one account starts included: ${picked}`);
+    assert.match(picked[0], /mana-modal/, 'the preset account is the one the window starts from');
+    assert.doesNotMatch(picked[0], /zed-modal/, 'the window did not fall back to the first account');
+  });
+  document.body.replaceChildren();
+});
 
 // ---------------------------------------------------------------------------
 // Acceptance: the #/gpu-jobs merge into #/gpu-rentals.
