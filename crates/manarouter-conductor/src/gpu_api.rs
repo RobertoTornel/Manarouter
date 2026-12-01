@@ -3055,6 +3055,24 @@ async fn control_deployment(
             command.push_str(arg);
         }
         let run_dir = staging_root.join(account_id);
+        // A staging directory that does not exist means this account never deployed anything: the
+        // per-account row says so and the other accounts still run, exactly like a failed CLI.
+        if let Err(e) = std::fs::create_dir_all(&run_dir) {
+            results.push(json!({
+                "account": account_id,
+                "workspace": workspace,
+                "app": app,
+                "ok": false,
+                "exit": Value::Null,
+                "duration_ms": 0,
+                "output_tail": Value::Null,
+                "error_tail": output_tail(&format!(
+                    "could not create the staging directory {}: {e}",
+                    run_dir.display()
+                )),
+            }));
+            continue;
+        }
         let started = std::time::Instant::now();
         let task_dir = run_dir.clone();
         let status = tokio::task::spawn_blocking(move || {
