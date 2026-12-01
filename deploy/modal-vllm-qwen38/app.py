@@ -72,9 +72,14 @@ SCALEDOWN_WINDOW = int(os.environ.get("SCALEDOWN_WINDOW", "3600"))
 #
 # scaledown_window alone is not enough: it bounds how long a *stopped* container waits, and the
 # platform is free to reclaim earlier under capacity pressure. min_containers is the explicit
-# "keep one warm" instruction, and one is exactly what max_containers already allows, so this costs
-# nothing extra in ceiling while removing the cold start from the common path.
-MIN_CONTAINERS = int(os.environ.get("MIN_CONTAINERS", "1"))
+# "keep N warm" instruction.
+#
+# Zero, not one. An always-warm card is billed around the clock whether or not a request
+# arrives - roughly $2,180 a month for a card that may sit idle all day - and a cold start is
+# the price of not paying that. The relay rents the card when a request needs it
+# (`auto_start_rentals`) and holds the request through the boot, so idle time costs nothing.
+# Raising this to 1 is a deliberate decision to trade money for a warm first byte.
+MIN_CONTAINERS = int(os.environ.get("MIN_CONTAINERS", "0"))
 
 # How long enter() waits for the engine to answer /health before failing the container.
 # Comfortably above the measured ~306 s cold start, and below startup_timeout (45 min), so a
