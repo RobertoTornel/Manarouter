@@ -886,3 +886,28 @@
  * would otherwise read as a gap between the form and its one button. */
 .gpu-rentals .gpu-kaggle-form .form-actions,
 .gpu-rentals .gpu-colab-form .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+
+/* Lifecycle answers under a deployment row. The cells appear inside the table body, so they need
+ * the cell metrics (padding, top border) of the table they interrupt; the block itself is the same
+ * quiet box the record-errors block uses. */
+.gpu-rentals .lifecycle-outcome > .gpu-lifecycle-outcome {
+  margin: 0;
+  padding: 0;
+}
+.gpu-rentals .gpu-lifecycle-outcome > .gpu-inline-label { margin-bottom: 6px; }
+.gpu-rentals .gpu-lifecycle-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0;
+}
+.gpu-rentals .gpu-lifecycle-tail {
+  margin: 4px 0;
+  max-height: 180px;
+  max-width: 72ch;
+}
+/* A failing tail is the CLI's stderr, not the panel's prose: the red left rule marks the
+ * difference without inventing new colors for this one block. */
+.gpu-rentals .gpu-lifecycle-tail-error { border-left: 2px solid var(--red); padding-left: 10px; }
+
