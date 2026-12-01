@@ -112,11 +112,6 @@ function usd(v) {
   return `$${text}`;
 }
 
-function gibFromBytes(bytes) {
-  const n = asNumber(bytes);
-  if (n === null) return '—';
-  return `${(n / 1024 ** 3).toFixed(1)} GiB`;
-}
 
 /** Only http(s) links are bound to an href: a catalogue string must never become a script URL. */
 function safeHref(url) {
@@ -124,13 +119,6 @@ function safeHref(url) {
   return /^https?:\/\//i.test(s) ? s : null;
 }
 
-function externalLink(url, label) {
-  const href = safeHref(url);
-  if (!href) return h('span', { class: 'mono' }, dashes(label || url));
-  // The visible label is a hostname; the title carries the full URL, so a reader can tell which
-  // page on that host is being cited without the cell growing to three lines.
-  return h('a', { href, target: '_blank', rel: 'noopener noreferrer', title: href }, label || href);
-}
 
 // ---------------------------------------------------------------------------
 // The free-tier marker (§5).
@@ -157,21 +145,6 @@ function freePlanMarker(gpu) {
   return { paid: false, text: 'free tier not reported', state, provenance };
 }
 
-/**
- * Exactly one badge is ever drawn here — `(Paid)` — because that is a limitation on what the
- * operator can rent. Every other state is plain grey text: "unknown" is an unlooked-at field, not a
- * problem, and dressing it as a chip would make the row look more substantial without saying more.
- */
-function markerChip(gpu) {
-  const marker = freePlanMarker(gpu);
-  if (marker.paid) return chip('(Paid)', 'chip-amber', marker.provenance);
-  return h('span', { class: 'hint', title: marker.provenance }, marker.text);
-}
-
-/** A card id and its label are the same name when only spacing and hyphens differ. */
-function normalName(value) {
-  return asString(value).toLowerCase().replace(/[\s-]+/g, '');
-}
 
 /** The catalogue's billing unit is the second; the table shows the hour because that is the unit
  *  a person budgets in. The per-second figure stays one hover away rather than in its own column. */
@@ -497,173 +470,10 @@ const KAGGLE_DEADLINE_CAP_SECS = 43200;
 // as a text node through h() — there is deliberately no innerHTML in this file.
 // ---------------------------------------------------------------------------
 
-// The lane status route differs per platform: Colab answers on its own bare route, the others on
-// `/status`. A lane that answers 404 (Modal has no status route) is named for what it is, not
-// blanked — the same honesty the disclosure applies to its lane cards.
-function laneStatusPath(platform) {
-  return platform === 'colab' ? '/api/gpu/lanes/colab' : '/api/gpu/lanes/' + platform + '/status';
-}
-
-/** Run states are the lanes' own snake_case words: quoted as-is, coloured only when known. */
-function stateChip(state) {
-  const text = dashes(state);
-  if (text === 'running') return chip(text, 'chip-green');
-  if (text === 'failed') return chip(text, 'chip-red');
-  if (text === 'expired') return chip(text, 'chip-amber');
-  return chip(text, 'chip-neutral');
-}
-
-/**
- * One readiness line, in the lane's own vocabulary. Only ready:true is green; a refusal or a
- * missing field is plain text, never an invented verdict.
- */
-function readinessChip(status) {
-  if (status?.ready === true) return chip('ready', 'chip-green');
-  if (status?.ready === false) return chip('not ready', 'chip-neutral');
-  const count = listOf(pick(status, 'accounts')).length;
-  if (count > 0) return chip(String(count) + (count === 1 ? ' account' : ' accounts'), 'chip-neutral');
-  return chip('status unknown', 'chip-neutral');
-}
-
-// Colab's workload words come from the status body (WorkloadKind::ALL, lowercase serde).
-function colabWorkloads(status) {
-  const listed = listOf(pick(status, 'workloads')).map((w) => asString(w).trim()).filter(Boolean);
-  return listed.length ? listed : [];
-}
-
-// Colab runtime states are Google's spellings, verbatim (summarize_runtime).
-function colabStateClass(state) {
-  const s = asString(state).trim();
-  if (s === 'ACTIVE') return 'chip-green';
-  if (s === 'PROVISIONING') return 'chip-amber';
-  return 'chip-neutral';
-}
-
-// The Colab job states the registry uses: queued, uploading, executing, fetching, completed, failed.
-function colabJobStateClass(state) {
-  const s = asString(state).trim();
-  if (s === 'completed') return 'chip-green';
-  if (s === 'failed') return 'chip-red';
-  if (s === 'uploading' || s === 'executing' || s === 'fetching') return 'chip-green';
-  return 'chip-neutral';
-}
-
-/** A lane error that only says the credential is missing, not that the route is broken. */
-function credentialProblem(err) {
-  if (!err) return null;
-  const code = asString(err.code).trim();
-  if (code === 'colab_oauth_unavailable' || code === 'http-401' || err.status === 401) return err;
-  return null;
-}
-
-/**
- * A labelled control row with optional, explicitly associated help text — the workbench forms'
- * field treatment (the setup flow's fieldRow(wizard, desc) is a different machine: it renders
- * descriptors from the setup model, not operator-keyed values).
- */
-function jobFieldRow(labelText, control, help, name, { required = false, wide = false } = {}) {
-  const id = 'gpu-job-' + String(name ?? labelText).toLowerCase().replace(/[^a-z0-9]+/g, '-');
-  control.id = id;
-  // Text, number, select and multiline controls share the panel's standard field treatment.
-  // Checkboxes keep their native compact geometry.
-  if (control.tagName !== 'INPUT' || control.getAttribute('type') !== 'checkbox') {
-    control.classList?.add('input');
-  }
-  const row = h('div', { class: wide ? 'field gpu-field gpu-form-wide' : 'field gpu-field' },
-    h('label', { for: id }, labelText), control);
-  if (name) fieldData(control, name);
-  if (required) {
-    control.setAttribute('required', '');
-    control.setAttribute('aria-required', 'true');
-  }
-  if (help) {
-    const helpId = id + '-help';
-    control.setAttribute('aria-describedby', helpId);
-    row.append(h('p', { class: 'hint', id: helpId }, help));
-  }
-  return row;
-}
 
 // --- form helpers: collect + validate, mirroring the backend's refusals -------------------
 
-function textValue(form, name) {
-  return asString(form.querySelector('[data-field="' + name + '"]')?.value).trim();
-}
 
-function kaggleSpecFromForm(form, accountNames) {
-  const deadlineRaw = textValue(form, 'deadline_secs');
-  const spec = {
-    account: accountNames.length === 1 ? accountNames[0] : textValue(form, 'account'),
-    username: textValue(form, 'username'),
-    model: textValue(form, 'model'),
-    script: asString(form.querySelector('[data-field="script"]')?.value),
-    dataset_sources: textValue(form, 'dataset_sources')
-      .split(',').map((s) => s.trim()).filter(Boolean),
-    language: 'python',
-    enable_internet: form.querySelector('[data-field="enable_internet"]')?.checked !== false,
-  };
-  const accelerator = textValue(form, 'accelerator');
-  if (accelerator) spec.accelerator = accelerator;
-  if (deadlineRaw) spec.deadline_secs = Number(deadlineRaw);
-  return spec;
-}
-
-/** Wrap field problems in the error-envelope shape applyFieldErrors reads. */
-function fieldProblems(problems) {
-  return { message: 'Check the marked fields.', details: problems };
-}
-
-/** The same refusals the lane makes, so the operator sees them before a 400 does. */
-function kaggleValidate(spec) {
-  const problems = [];
-  const add = (field, message) => problems.push({ field, message });
-  if (!spec.account) add('account', 'choose or name the kaggle account the run bills to');
-  if (!spec.username) add('username', 'the profile read cannot supply the username');
-  if (!spec.model) add('model', 'name the model to fine-tune');
-  if (!spec.script.trim()) add('script', 'the training script is uploaded verbatim; it is required');
-  if (!spec.dataset_sources.length) add('dataset_sources', 'at least one dataset source is required');
-  const dl = spec.deadline_secs;
-  if (dl !== undefined) {
-    if (!Number.isFinite(dl) || dl < 1) add('deadline_secs', 'deadline must be a positive number of seconds');
-    else if (dl > KAGGLE_DEADLINE_CAP_SECS) add('deadline_secs', 'above the lane\u2019s 12 h cap (43200); the backend refuses, it never clamps');
-  }
-  return problems;
-}
-
-function colabRequestFromForm(form) {
-  const workload = textValue(form, 'workload');
-  const request = {
-    workload,
-    runtime: textValue(form, 'runtime'),
-    output_paths: textValue(form, 'output_paths')
-      .split(',').map((s) => s.trim()).filter(Boolean),
-  };
-  const finetuneId = textValue(form, 'finetune_id');
-  const script = asString(form.querySelector('[data-field="script"]')?.value);
-  if (workload === 'finetune') request.finetune_id = finetuneId;
-  if (workload === 'custom') request.script = script;
-  const label = textValue(form, 'label');
-  if (label) request.label = label;
-  return request;
-}
-
-/** The same refusals validate_session_request makes, surfaced before the 400 is. */
-function colabValidate(request) {
-  const problems = [];
-  const add = (field, message) => problems.push({ field, message });
-  if (request.workload !== 'finetune' && request.workload !== 'custom') add('workload', 'pick a workload the lane names');
-  if (!request.runtime) add('runtime', 'the Google runtime resource name is required');
-  if (request.workload === 'finetune' && !request.finetune_id) add('finetune_id', 'finetune requires a recipe id');
-  if (request.workload === 'custom' && !request.script.trim()) add('script', 'custom requires a script');
-  if (request.output_paths.length > 32) add('output_paths', 'capped at 32 entries');
-  for (const path of request.output_paths) {
-    if (path.startsWith('/') || path.split('/').some((seg) => seg === '..')) {
-      add('output_paths', 'entries must be relative to the runtime home, not ' + path);
-      break;
-    }
-  }
-  return problems;
-}
 
 export async function render(mount, ctx, param = null) {
   navigateFromView = (hash) => ctx.navigate(hash);
@@ -734,23 +544,6 @@ function normaliseHfToken(raw) {
   };
 }
 
-/**
- * A batch's fill policy in one short line. "Batch" on its own does not say whether a half-full batch
- * may go out, and that difference changes the latency a caller sees, so the table states it. A
- * handed-down record that predates the shape says so instead of guessing either policy.
- */
-function modeFillHint(batch) {
-  const shape = objectOf(batch);
-  if (!shape) return h('span', { class: 'hint' }, ' · fill policy not recorded');
-  const size = asNumber(pick(shape, 'size'));
-  const fill = asString(pick(shape, 'fill')).trim() || 'full';
-  const secs = asNumber(pick(shape, 'timeout_secs'));
-  const sizeText = size === null ? 'a batch' : `batches of ${size}`;
-  if (fill === 'timeout') {
-    return h('span', { class: 'hint' }, ` · ${sizeText}, ships after ${secs === null ? 'a timeout' : `${secs}s`} if not full`);
-  }
-  return h('span', { class: 'hint' }, ` · ${sizeText}, waits until full`);
-}
 
 function normaliseDeployment(raw) {
   const deployment = objectOf(pick(raw, 'deployment', 'rental')) ?? raw;
@@ -3938,107 +3731,4 @@ function outcomeBlock(outcome) {
   return box;
 }
 
-// -- Add a HuggingFace token ----------------------------------------------------------------
-//
-// Independent of the accounts: a token is a credential a gated repository needs, and one token may
-// be named by deployments on every account. Its id is operator-chosen; recording the same id twice
-// replaces the vault value in place, which is how a token is rotated.
-async function openHfTokenDialog(view, ctx) {
-  const mod = await import('./gpu-setup-model.js').catch(() => null);
-  const wizard = freshWizard();
-  wizard.mod = mod ?? {};
-  wizard.view = view;
-  const values = { id: '', label: '', secret: '' };
-  const state = { busy: false, error: null, result: null };
-  const root = dialogRoot();
-
-  const done = contentDialog(root, 'Add a HuggingFace token', (body, close) => {
-    function textInput(name, { placeholder = '', type = 'text' } = {}) {
-      const input = h('input', {
-        class: 'input', type, name, placeholder, autocomplete: 'off', spellcheck: 'false',
-        oninput: (e) => { values[name] = e.target.value; },
-      });
-      // Both slots, for the same reason fieldRow sets both: applyFieldErrors reads dataset, a
-      // selector reads the attribute.
-      input.dataset.field = name;
-      input.setAttribute('data-field', name);
-      return input;
-    }
-
-    function paint() {
-      body.replaceChildren();
-      if (state.result) {
-        body.append(
-          h('h3', {}, 'Recorded'),
-          kv([
-            ['Token', state.result.id],
-            ['Vault entry', state.result.vaultId || `hf:${state.result.id}`],
-            ['Fingerprint', state.result.fingerprint || 'not returned'],
-          ]),
-          h('p', { class: 'hint' },
-            'The value is in the vault under its own entry and is never rendered back. A deployment names the token by id, and only a gated repository needs one.'),
-          formActions(button('Done', () => close(true), { className: 'btn btn-primary' })),
-        );
-        return;
-      }
-      body.append(
-        h('p', { class: 'hint' },
-          'A HuggingFace token is not tied to a Modal account. One token may be named by deployments on several accounts, and a public repository needs none.'),
-        h('p', { class: 'hint' },
-          'The token is written to the vault once, under `hf:<id>`. Recording the same id again replaces the stored value, which is how you rotate it.'),
-        field('Token id', textInput('id', { placeholder: 'hf-main' }), {
-          hint: 'A local identifier chosen here. Deployments name it, so it is what identifies the token.',
-        }),
-        field('Label', textInput('label', { placeholder: 'Personal — read' }), { hint: 'Optional. Shown beside the id so two tokens are told apart.' }),
-        field('Token', textInput('secret', { placeholder: 'hf_…', type: 'password' }), {
-          hint: 'Read-only is enough for a gated repository. The value is written once and never read back.',
-        }),
-      );
-      if (state.error) body.append(applyFieldErrors(body, state.error));
-      body.append(formActions(
-        ghostButton('Cancel', () => close(false)),
-        button(state.busy ? 'Saving…' : 'Add token', submit, { className: 'btn btn-primary', disabled: state.busy }),
-      ));
-    }
-
-    async function submit() {
-      if (state.busy) return;
-      const missing = [];
-      if (!values.id.trim()) missing.push({ field: 'id', message: 'A token id is required: deployments name the token by it.' });
-      else if (!/^[a-z0-9][a-z0-9._-]*$/i.test(values.id.trim())) missing.push({ field: 'id', message: 'Letters, digits, dots, dashes and underscores; it becomes a vault entry name.' });
-      if (!values.secret.trim()) missing.push({ field: 'secret', message: 'The token value is required.' });
-      state.error = null;
-      if (missing.length) {
-        state.error = { message: 'The token is not complete.', details: missing };
-        paint();
-        return;
-      }
-      state.busy = true;
-      paint();
-      try {
-        const wire = callModel(wizard, 'hfTokenApplyPayload', null, {
-          hfTokenNew: values.secret.trim(), hfTokenNewLabel: values.id.trim(), hfTokenId: values.id.trim(),
-        });
-        const response = objectOf(await api.post('/api/gpu/apply', wire)) ?? {};
-        const vault = objectOf(response.vault) ?? {};
-        state.result = {
-          id: values.id.trim(),
-          vaultId: asString(pick(vault, 'secret_id', 'id')),
-          fingerprint: asString(pick(vault, 'fingerprint')),
-        };
-        values.secret = '';
-        if (ctx && typeof ctx.toast?.success === 'function') ctx.toast.success('HuggingFace token recorded.');
-        await view?.refresh?.(true);
-      } catch (err) {
-        state.error = err;
-      } finally {
-        state.busy = false;
-        paint();
-      }
-    }
-
-    paint();
-  });
-  await done;
-}
 
