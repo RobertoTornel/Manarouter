@@ -47,9 +47,11 @@ So Manarouter does the honest thing:
 
 **Modal flow: prepare the deployment → explicitly choose how to run it → record the endpoint.** The
 panel generates and shows the `modal_app.py` bundle and command. It can record deployment intent and
-configure the provider without itself starting a GPU. The backend also exposes an explicit
-`deploy-deployment` operation that may invoke the local Modal CLI; this is the costly, opt-in path and
-must remain behind an explicit operator action. The panel's standard setup flow remains reviewable
+configure the provider without itself starting a GPU. The backend also exposes explicit
+`deploy-deployment`, `stop-deployment` and `restart-deployment` operations that may invoke the
+local Modal CLI; these are the costly, opt-in paths and must remain behind explicit operator
+actions. `stop` releases the card by terminating every container (billing stops with it) and
+`restart` rolls containers onto the same deployed app version. The panel's standard setup flow remains reviewable
 and distinguishes a saved provider record from a live Modal app.
 
 Everything else in this document is built on that split: Manarouter computes and plans, and any
