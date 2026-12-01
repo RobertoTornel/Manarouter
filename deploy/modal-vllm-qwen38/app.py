@@ -82,10 +82,11 @@ SCALEDOWN_WINDOW = int(os.environ.get("SCALEDOWN_WINDOW", "3600"))
 MIN_CONTAINERS = int(os.environ.get("MIN_CONTAINERS", "0"))
 
 # How long enter() waits for the engine to answer /health before failing the container.
-# Comfortably above the measured ~306 s cold start, and below startup_timeout (45 min), so a
-# genuinely broken image fails with a readable error instead of hanging until the platform
-# times out.
-ENGINE_READY_TIMEOUT_S = int(os.environ.get("ENGINE_READY_TIMEOUT_S", "1500"))
+# It must sit below startup_timeout (300 s): enter() polling is what keeps the port closed
+# until vLLM actually serves, so the platform's boot budget is the outer bound and this is
+# the inner one. A genuinely broken image fails here with a readable error instead of being
+# killed by the platform cap.
+ENGINE_READY_TIMEOUT_S = int(os.environ.get("ENGINE_READY_TIMEOUT_S", "270"))
 PROBE_INTERVAL_S = 5
 
 
@@ -214,10 +215,11 @@ def _generation_config_flag():
     volumes=VOLUMES,
     secrets=[modal.Secret.from_name("manarouter-hf")],
     port=8000,
-    # A cold start is about 306 s measured (weight load + FlashInfer JIT + CUDA graph capture).
-    # The timeout is generous because a container killed mid-download leaves a half-populated
-    # cache that the next attempt has to redo.
-    startup_timeout=45 * 60,
+    # Boot budget: 300 s, per the operator. Measured cold boots through the waker are ~152 s,
+    # so this holds a 2x margin; the older 45-minute cap kept a broken boot (a bad image pull,
+    # a weight mismatch) pinned and silent for three quarters of an hour before it failed.
+    # A container killed at the cap fails the request visibly, which is the honest failure.
+    startup_timeout=300,
     scaledown_window=SCALEDOWN_WINDOW,
     min_containers=MIN_CONTAINERS,
     max_containers=1,
