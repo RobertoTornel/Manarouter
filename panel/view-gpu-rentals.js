@@ -825,6 +825,8 @@ async function renderInventory(mount, ctx) {
     servingFacts: null,   // GET /api/gpu/lanes/colab/serving — the documented refusal
     servingFactsError: null,
     pollBusy: {},         // run or job id -> true while its poll/cancel request is in flight
+    lifecycleBusy: {},    // provider id -> true while its deploy/stop/restart request is in flight
+    deploymentOutcomes: {}, // provider id -> the last lifecycle answer, rendered under its row
     drafts: {},           // form name -> { field: value }, so a 15 s repaint never wipes typing
     guardArmed: false,
     guardFn: null,
@@ -2308,6 +2310,15 @@ async function renderInventory(mount, ctx) {
         title: 'Delete account',
       }, 'Delete');
       deleteBtn.addEventListener('click', () => { void deleteAccountFlow(view, ctx, account); });
+      // The shortcut that saves a scroll: open the deploy window with this account already chosen.
+      // It is the same window the toolbar opens, only one pick further along, so nothing about the
+      // flow is duplicated here.
+      const deployBtn = h('button', {
+        class: 'btn btn-sm btn-ghost', type: 'button',
+        'aria-label': `New deployment on account ${account.id}`,
+        title: 'Open the deploy window with this account already chosen',
+      }, 'New deployment');
+      deployBtn.addEventListener('click', () => { void openDeployDialog(view, ctx, account.id); });
       const cells = [
         h('td', {},
           h('div', {}, account.label),
@@ -2318,7 +2329,7 @@ async function renderInventory(mount, ctx) {
         h('td', {}, ...credential),
         h('td', { class: 'num' },
           account.maxContainers === null ? '—' : String(account.maxContainers)),
-        h('td', { class: 'actions' }, editBtn, deleteBtn),
+        h('td', { class: 'actions' }, editBtn, deleteBtn, deployBtn),
       ];
       if (perAccount) {
         cells.push(
@@ -2357,6 +2368,35 @@ async function renderInventory(mount, ctx) {
     if (found) return found;
     view.selectedDeploymentId = deployments[0].providerId;
     return deployments[0];
+  }
+
+  // The three lifecycle verbs, one row each. `Deploy now` runs the recorded bundle again; `Stop`
+  // releases the card (and its billing) by terminating every container; `Restart` rolls containers
+  // from the same deployed app version. Busy is tracked per deployment so a second press is
+  // refused while one runs, and the answer is parked on the view keyed by provider so the
+  // repaint after refresh renders it under the row that produced it.
+  function lifecycleButtons(view, ctx, dep) {
+    const busy = Boolean(view.lifecycleBusy[dep.providerId]);
+    const mk = (label, action, title, danger) => {
+      const el = h('button', {
+        class: `btn btn-sm btn-ghost${danger ? ' btn-quiet-danger' : ''}`,
+        type: 'button',
+        'aria-label': `${label} deployment ${dep.providerId}`,
+        title: busy ? `${title} — an action for this deployment is already running` : title,
+        onclick: (ev) => {
+          ev.stopPropagation();
+          void lifecycleFlow(view, ctx, dep, action, label);
+        },
+      }, label);
+      el.disabled = Boolean(busy);
+      if (busy) el.setAttribute('disabled', '');
+      return el;
+    };
+    return [
+      mk('Deploy now', 'deploy-deployment', 'Deploy the recorded bundle now'),
+      mk('Stop', 'stop-deployment', 'Terminate every container and release the card', true),
+      mk('Restart', 'restart-deployment', 'Roll new containers from the same deployed app version'),
+    ];
   }
 
   // The Modal card's record list. Modal has no lane status route (its 404 is named in the lane
@@ -2450,6 +2490,7 @@ async function renderInventory(mount, ctx) {
         return chip(entries.length === 1 ? '1 problem' : `${entries.length} problems`, 'chip-red', title);
       })()),
       h('td', { class: 'actions' },
+        ...lifecycleButtons(view, ctx, dep),
         h('button', {
           class: 'btn btn-sm btn-ghost', type: 'button',
           'aria-label': `Edit deployment ${dep.providerId}`,
@@ -2463,6 +2504,13 @@ async function renderInventory(mount, ctx) {
           onclick: (ev) => { ev.stopPropagation(); void deleteDeploymentFlow(view, ctx, dep); },
         }, 'Delete')));
 
+      // The answer of the last lifecycle action on this row, if one ran since the last paint: what
+      // the conductor printed per account, right where the buttons that produced it are.
+      const outcome = view.deploymentOutcomes?.[dep.providerId];
+      if (outcome) {
+        row.append(h('td', { class: 'lifecycle-outcome', colSpan: row.children.length },
+          outcomeBlock(outcome)));
+      }
       return row;
     });
     modalRecordsBox.append(hint('One row per rental: one model on its own card, with its own mode and sizing. '
@@ -4948,8 +4996,13 @@ function paintDeployResult(wizard, body, ctx, close) {
   body.append(formActions(button('Done', () => close(true), { className: 'btn btn-primary' })));
 }
 
-/** Open the deploy window. */
-async function openDeployDialog(view, ctx) {
+/** Open the deploy window.
+ *
+ * `presetAccountId`, when given, is the account the window starts from — the per-account "New
+ * deployment" shortcut uses it so the operator does not re-pick the account they just clicked
+ * from. It only applies when that account is on the platform the window opens with; otherwise the
+ * window falls back to the first recorded account, exactly as the toolbar entry does. */
+async function openDeployDialog(view, ctx, presetAccountId) {
   const wizard = freshWizard();
   wizard.view = view;
   const root = dialogRoot();
@@ -4974,8 +5027,14 @@ async function openDeployDialog(view, ctx) {
       // The window reuses an account: creating one is the page's own action, so doing it here too
       // would be two forms for one record.
       draftSet(wizard.draft, 'accountMode', 'existing');
-      const first = listOf(wizard.accounts).map(objectOf).filter(Boolean)
-        .find((a) => sameText(pick(a, 'platform'), platformId));
+      const candidates = listOf(wizard.accounts).map(objectOf).filter(Boolean)
+        .filter((a) => sameText(pick(a, 'platform'), platformId));
+      // The preset wins only when it is platform-consistent; `syncAccountToDraft` would otherwise
+      // clear it the moment the account step applies, and a cleared pick is a wrong pick.
+      const preset = asString(presetAccountId).trim()
+        ? candidates.find((a) => sameText(pick(a, 'id'), asString(presetAccountId).trim()))
+        : null;
+      const first = preset ?? candidates[0];
       if (first) draftSet(wizard.draft, 'accountId', asString(pick(first, 'id')));
       wizard.repaint();
     })();
@@ -5508,6 +5567,83 @@ async function deleteDeploymentFlow(view, ctx, dep) {
   } catch (err) {
     if (ctx && typeof ctx.toast?.error === 'function') ctx.toast.error('Could not delete the deployment', err);
   }
+}
+
+/// One lifecycle verb, end to end: press, POST, outcome parked on the view, repaint.
+///
+/// `deploy-deployment` runs the recorded bundle again; `stop-deployment` and `restart-deployment`
+/// target the apps already published for the deployment's enabled accounts. The conductor's answer
+/// is stored whole — the panel renders it and names nothing the server did not say.
+async function lifecycleFlow(view, ctx, dep, action, label) {
+  if (!view) return;
+  if (view.lifecycleBusy[dep.providerId]) return;
+  view.lifecycleBusy[dep.providerId] = true;
+  try {
+    const payload = { action, provider_id: dep.providerId };
+    const body = await api.post('/api/gpu/apply', payload);
+    view.deploymentOutcomes[dep.providerId] = {
+      action,
+      providerId: dep.providerId,
+      body,
+    };
+    const okCount = Number(body?.ok ?? 0);
+    const failed = Number(body?.failed ?? 0);
+    if (ctx && typeof ctx.toast?.success === 'function' && failed === 0) {
+      ctx.toast.success(`${label} ran for ${okCount} account${okCount === 1 ? '' : 's'}.`);
+    } else if (ctx && typeof ctx.toast?.error === 'function' && failed > 0) {
+      ctx.toast.error(`${label} finished with ${failed} account${failed === 1 ? '' : 's'} failing; the per-account output is shown at the row.`);
+    }
+  } catch (err) {
+    // A failed request gets the same treatment as a failed account: the block names it at the row,
+    // so the operator does not have to hold a toast in mind while they scroll.
+    view.deploymentOutcomes[dep.providerId] = {
+      action,
+      providerId: dep.providerId,
+      error: err,
+    };
+    if (ctx && typeof ctx.toast?.error === 'function') ctx.toast.error(`Could not ${label.toLowerCase()} the deployment`, err);
+  } finally {
+    view.lifecycleBusy[dep.providerId] = false;
+    await view.refresh?.(true);
+  }
+}
+
+/// The outcome block under a deployment row: one line per account, plus the conductor's own
+/// `output_tail` / `error_tail`, which are the CLI's words, not the panel's.
+function outcomeBlock(outcome) {
+  const label = String(outcome.action ?? '').replace('-deployment', ' deployment');
+  const box = h('div', { class: 'gpu-lifecycle-outcome' },
+    h('div', { class: 'gpu-inline-label' }, `${label} — last answer`));
+  if (outcome.error) {
+    box.append(errorBlock(outcome.error));
+    return box;
+  }
+  const rows = listOf(pick(outcome.body ?? {}, 'accounts')).map(objectOf).filter(Boolean);
+  if (!rows.length) {
+    box.append(hint('The server answered with no per-account detail.'));
+    return box;
+  }
+  for (const r of rows) {
+    const account = asString(pick(r, 'account')).trim() || 'unknown account';
+    const ok = pick(r, 'ok') === true;
+    const app = asString(pick(r, 'app')).trim();
+    const exit = pick(r, 'exit');
+    const duration = asNumber(pick(r, 'duration_ms'));
+    const line = h('div', { class: 'gpu-lifecycle-line' },
+      h('span', { class: 'mono' }, account),
+      h('span', { class: `chip ${ok ? 'chip-green' : 'chip-red'}` }, ok ? 'ok' : 'failed'),
+      app ? h('span', { class: 'hint mono' }, app) : null,
+      ok ? null : h('span', { class: 'hint' }, `exit ${exit === null || exit === undefined ? '—' : String(exit)}`),
+      duration === null ? null : h('span', { class: 'hint' }, `${(duration / 1000).toFixed(1)} s`));
+    box.append(line);
+    for (const field of ['output_tail', 'error_tail']) {
+      const tail = asString(pick(r, field)).trim();
+      if (tail) {
+        box.append(h('pre', { class: `gpu-pre gpu-lifecycle-tail${field === 'error_tail' ? ' gpu-lifecycle-tail-error' : ''}`, 'aria-label': `${account} ${field}` }, tail));
+      }
+    }
+  }
+  return box;
 }
 
 // -- Add a HuggingFace token ----------------------------------------------------------------

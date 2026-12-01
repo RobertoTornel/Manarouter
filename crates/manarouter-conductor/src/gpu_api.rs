@@ -1642,17 +1642,25 @@ async fn post_apply(
         Some("update-deployment") => update_deployment(&state, &map).await.map(Json),
         Some("delete-deployment") => delete_deployment(&state, &map).await.map(Json),
         Some("deploy-deployment") => deploy_deployment(&state, &map).await.map(Json),
+        Some("stop-deployment") => control_deployment(&state, &map, Lifecycle::Stop)
+            .await
+            .map(Json),
+        Some("restart-deployment") => control_deployment(&state, &map, Lifecycle::Restart)
+            .await
+            .map(Json),
         Some(other) => Err(ApiError::bad(
             "invalid_body",
             format!(
-                "`{other}` is not a known action; use `create-account`, `create-hf-token` or \
-                 `create-deployment`"
+                "`{other}` is not a known action; use `create-account`, `create-hf-token`, \
+                 `create-deployment`, `deploy-deployment`, `stop-deployment` or \
+                 `restart-deployment`"
             ),
         )),
         None => Err(ApiError::bad(
             "invalid_body",
-            "the apply body needs an `action` of `create-account`, `create-hf-token` or \
-             `create-deployment`",
+            "the apply body needs an `action` of `create-account`, `create-hf-token`, \
+             `create-deployment`, `deploy-deployment`, `stop-deployment` or \
+             `restart-deployment`",
         )),
     }
 }
@@ -2803,6 +2811,292 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         "action": "deploy-deployment",
         "provider_id": provider_id,
         "pause_secs": pause_secs,
+        "accounts": results,
+        "ok": ok_count,
+        "failed": results.len() - ok_count,
+        "applies_on": "immediately",
+    }))
+}
+
+/// What a [`control_deployment`] call does to each account's app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    /// `modal app stop <app> -y` — terminate every container and leave the app undeployed.
+    Stop,
+    /// `modal app rollover <app>` — new containers from the same deployed app version.
+    Restart,
+}
+
+impl Lifecycle {
+    /// The action name the response body carries, which is the panel's own verb.
+    fn action(self) -> &'static str {
+        match self {
+            Self::Stop => "stop-deployment",
+            Self::Restart => "restart-deployment",
+        }
+    }
+
+    /// The Modal subcommand this lifecycle runs, appended after `modal app`.
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Restart => "rollover",
+        }
+    }
+
+    /// The argument list for the command, after the app name.
+    ///
+    /// `stop` asks for confirmation on a TTY and aborts without one (`confirm_or_suggest_yes` in
+    /// `modal/cli/utils.py` raises `SystemExit` when stdin is not a terminal), so `-y` is
+    /// mandatory here: this runs in a subprocess with no stdin. `rollover` has no confirmation
+    /// flag at all.
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Stop => &["-y"],
+            Self::Restart => &[],
+        }
+    }
+}
+
+/// The Modal app name a deployment publishes under, per account.
+///
+/// The same derivation the bundle and the recorded `base_url` use (
+/// [`mr_core::rental::modal_app_name`]), so stopping the derived name stops the app that is
+/// actually serving. `deployment.account` must already be the account this name is for: a
+/// multi-account rental publishes one app per account, and stopping only the primary's would
+/// leave the others billing.
+fn deployment_app_name(deployment: &RentalDeployment) -> String {
+    mr_core::rental::modal_app_name(mr_core::rental::DeploymentShape::of(deployment))
+}
+
+/// The last `limit` characters of `text`, prefixed with an ellipsis when it was truncated.
+fn output_tail(text: &str) -> String {
+    let text = text.trim();
+    if text.len() > 1500 {
+        let mut out = text[text.len() - 1500..].to_string();
+        out.insert(0, '…');
+        out
+    } else {
+        text.to_string()
+    }
+}
+
+/// `modal app stop` / `modal app rollover` for every enabled account of a deployment.
+///
+/// The counterpart of [`deploy_deployment`]: the same per-account credential resolution, the same
+/// staging directory, the same sequential loop, and the same shape of answer, so the panel can
+/// render all three verbs with one renderer.
+///
+/// Nothing is written to the config and no container is started: `stop` releases the card and
+/// `rollover` replaces containers of an app that is already deployed. `rollover` on an app Modal
+/// reports as not deployed fails that account's row with Modal's own message rather than deploying
+/// something, because an operator who asks to restart an app that was never deployed must be told
+/// so, not handed a cold start they did not ask for.
+async fn control_deployment(
+    state: &AppState,
+    map: &Map<String, Value>,
+    lifecycle: Lifecycle,
+) -> ApiResult<Value> {
+    let provider_id = match string_field(map, "provider_id") {
+        Some(id) => id,
+        None => {
+            return Err(ApiError::bad(
+                "invalid_body",
+                format!(
+                    "the deployment needs a `provider_id` naming the provider to {}",
+                    lifecycle.verb()
+                ),
+            ))
+        }
+    };
+
+    // Resolved before anything is staged or any CLI is run: a deployment that does not exist must
+    // answer `not_found` / `not_a_rental_deployment` without depending on the modal CLI being
+    // installed, on a credential being present, or on the deployment having an enabled account.
+    let config = state.current_config().await;
+    let provider = config
+        .providers
+        .iter()
+        .find(|p| p.id.as_ref() == provider_id)
+        .ok_or_else(|| {
+            ApiError::not_found(format!("there is no provider with id `{provider_id}`"))
+        })?;
+    let deployment = parse_deployment(provider.id.as_ref(), &provider.extra)
+        .map_err(|e| ApiError::internal(format!("the deployment record could not be read: {e}")))?
+        .ok_or_else(|| {
+            ApiError::bad(
+                "not_a_rental_deployment",
+                format!("provider `{provider_id}` is not a rental deployment"),
+            )
+        })?;
+
+    let account_ids = deployment.enabled_accounts();
+    if account_ids.is_empty() {
+        return Err(ApiError::bad(
+            "invalid_body",
+            "the deployment has no enabled accounts to take action on",
+        ));
+    }
+
+    // The Modal CLI must exist; this is an explicit operator action, so failure is loud.
+    let check = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("modal")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("could not probe the modal CLI: {e}")))?;
+    match check {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(ApiError::bad(
+                "modal_cli_unavailable",
+                "the `modal` CLI exists but `modal --version` failed; log in with `modal login` \
+                 first",
+            ))
+        }
+        Err(e) => {
+            return Err(ApiError::bad(
+                "modal_cli_unavailable",
+                format!(
+                    "the `modal` CLI is not installed on the control plane host (needed to {} \
+                     these accounts): {e}. Install it and `modal login`, then retry",
+                    lifecycle.verb()
+                ),
+            ))
+        }
+    }
+
+    // The same staging root `deploy_deployment` and `modal_wake` use: the config directory is the
+    // one durable, writable location this process is guaranteed to own.
+    let staging_root = state
+        .config_path
+        .parent()
+        .map(|dir| dir.join("gpu-deploys").join(&provider_id))
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/gpu-deploys").join(&provider_id));
+
+    let mut results: Vec<Value> = Vec::with_capacity(account_ids.len());
+    for account_id in &account_ids {
+        // This account's app, not the deployment's primary one: see [`deployment_app_name`].
+        let mut per_account = deployment.clone();
+        per_account.account = account_id.clone();
+        let app = deployment_app_name(&per_account);
+
+        let account = rental_accounts(&config)
+            .iter()
+            .find(|a| a.id == *account_id)
+            .ok_or_else(|| {
+                ApiError::not_found(format!("there is no rental account with id `{account_id}`"))
+            })?;
+        // The API pair authenticates the CLI; fall back to the legacy proxy pair for accounts
+        // written before API tokens existed, exactly as `deploy_deployment` does.
+        let credential_id = account
+            .api_secret_ref
+            .clone()
+            .or_else(|| account.secret_ref.clone())
+            .unwrap_or_else(|| rental_credential_id(account_id));
+        let credential = state
+            .vault
+            .lock()
+            .await
+            .get(&credential_id)
+            .map_err(|e| ApiError::internal(format!("could not read the vault: {e}")))?
+            .ok_or_else(|| {
+                ApiError::bad(
+                    "missing_credential",
+                    format!(
+                        "rental account `{account_id}` has no credential at `{credential_id}` in \
+                         the vault; add the Modal token to the account first"
+                    ),
+                )
+            })?;
+        let (token_id, token_secret) = modal_credential_split(&credential).ok_or_else(|| {
+            ApiError::bad(
+                "invalid_credential",
+                format!(
+                    "the credential for account `{account_id}` at `{credential_id}` is not a \
+                     `wk-<id>.ws-<secret>` pair and cannot be split into MODAL_TOKEN_ID / \
+                     MODAL_TOKEN_SECRET"
+                ),
+            )
+        })?;
+        let env = modal_api_env(token_id, token_secret);
+
+        // A recorded workspace is trusted; otherwise ask Modal under this account's credential. A
+        // failure here is this account's row, not the whole call, so the other accounts still run.
+        let workspace = match account.workspace.as_deref() {
+            Some(workspace) if !workspace.trim().is_empty() => workspace.trim().to_owned(),
+            _ => match modal_workspace_from_credential_env(&env).await {
+                Ok(workspace) => workspace,
+                Err(reason) => {
+                    results.push(json!({
+                        "account": account_id,
+                        "workspace": Value::Null,
+                        "app": app,
+                        "ok": false,
+                        "exit": Value::Null,
+                        "duration_ms": 0,
+                        "output_tail": Value::Null,
+                        "error_tail": output_tail(&reason),
+                    }));
+                    continue;
+                }
+            },
+        };
+
+        // `modal app <verb> <app> [args]`, run through `sh -c` like the deploy command, in the
+        // account's own staging directory with the account's own credential in the environment.
+        // The app name is derived from a slug, so it is `[a-z0-9-]` and cannot break out of the
+        // command string.
+        let mut command = format!("modal app {} {}", lifecycle.verb(), app);
+        for arg in lifecycle.args() {
+            command.push(' ');
+            command.push_str(arg);
+        }
+        let run_dir = staging_root.join(account_id);
+        let started = std::time::Instant::now();
+        let task_dir = run_dir.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&command)
+                .current_dir(&task_dir)
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .env_remove("MODAL_PROFILE")
+                .output()
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("the modal task failed: {e}")))?;
+        let output = match status {
+            Ok(output) => output,
+            Err(e) => {
+                return Err(ApiError::internal(format!(
+                    "could not run `modal app {}` in {}: {e}",
+                    lifecycle.verb(),
+                    run_dir.display()
+                )))
+            }
+        };
+        results.push(json!({
+            "account": account_id,
+            "workspace": workspace,
+            "app": app,
+            "ok": output.status.success(),
+            "exit": output.status.code(),
+            "duration_ms": started.elapsed().as_millis(),
+            "output_tail": output_tail(&String::from_utf8_lossy(&output.stdout)),
+            "error_tail": output_tail(&String::from_utf8_lossy(&output.stderr)),
+        }));
+    }
+
+    let ok_count = results
+        .iter()
+        .filter(|r| r.get("ok") == Some(&json!(true)))
+        .count();
+    Ok(json!({
+        "action": lifecycle.action(),
+        "provider_id": provider_id,
         "accounts": results,
         "ok": ok_count,
         "failed": results.len() - ok_count,
@@ -6600,6 +6894,141 @@ mod tests {
         );
     }
 
+    /// The app name `stop` / `restart` target is the derived one, not a hand-written one.
+    ///
+    /// The relay and the panel both quote `manarouter-…` app names, and `modal_wake` reads the
+    /// staged bundle that carries this same derived name, so a hand-invented name here would stop
+    /// or roll an app nothing deploys.
+    #[test]
+    fn the_deployment_app_name_is_the_derived_modal_name() {
+        let deployment = RentalDeployment::new("Mana Modal", "Qwen/Qwen3.8-27B", "RTX-PRO-6000");
+        assert_eq!(
+            deployment_app_name(&deployment),
+            "manarouter-rental-mana-modal-qwen3-8-27b-streaming-rtx-pro-6000"
+        );
+
+        // A multi-account deployment names apps per account: the caller swaps `account` before
+        // deriving, which is what `control_deployment` does.
+        let mut second = deployment.clone();
+        second.account = "second-rental".to_owned();
+        assert_eq!(
+            deployment_app_name(&second),
+            "manarouter-rental-second-rental-qwen3-8-streaming-rtx-pro-6000"
+        );
+    }
+
+    #[test]
+    fn the_output_tail_is_the_last_lines_and_honest_about_truncation() {
+        assert_eq!(output_tail("done\n"), "done");
+        let long = "x".repeat(1600);
+        let tail = output_tail(&long);
+        assert!(
+            tail.starts_with('\u{2026}'),
+            "a truncated tail is marked: {tail}"
+        );
+        assert_eq!(tail.chars().count(), 1501);
+    }
+
+    #[tokio::test]
+    async fn a_stop_without_a_provider_id_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        for action in ["stop-deployment", "restart-deployment"] {
+            let refused = apply_body(&state, json!({ "action": action }))
+                .await
+                .expect_err("no provider named");
+            assert!(refused.contains("HTTP 400"), "{refused}");
+            assert!(refused.contains("invalid_body"), "{refused}");
+            assert!(refused.contains("provider_id"), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_of_an_unknown_provider_names_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        for action in ["stop-deployment", "restart-deployment"] {
+            let refused = apply_body(&state, json!({ "action": action, "provider_id": "ghost" }))
+                .await
+                .expect_err("no such provider");
+            assert!(refused.contains("HTTP 404"), "{refused}");
+            assert!(
+                refused.contains("there is no provider with id `ghost`"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_of_a_non_rental_provider_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        {
+            let mut config = state.config.write().await;
+            let provider: mr_core::model::Provider = serde_json::from_value(json!({
+                "id": "plain-openai",
+                "dialect": "open-ai",
+                "base_url": "http://127.0.0.1:1/v1",
+            }))
+            .expect("a minimal provider deserialises");
+            config.providers.push(provider);
+        }
+        for action in ["stop-deployment", "restart-deployment"] {
+            let refused = apply_body(
+                &state,
+                json!({ "action": action, "provider_id": "plain-openai" }),
+            )
+            .await
+            .expect_err("not a rental");
+            assert!(refused.contains("HTTP 400"), "{refused}");
+            assert!(refused.contains("not_a_rental_deployment"), "{refused}");
+            assert!(
+                refused.contains("provider `plain-openai` is not a rental deployment"),
+                "{refused}"
+            );
+        }
+        // Nothing was run and nothing changed: the refusal is answerable without the modal CLI,
+        // a credential, or any enabled account.
+        assert_eq!(state.current_config().await.providers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stop_of_a_deployment_without_enabled_accounts_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        {
+            let mut config = state.config.write().await;
+            let mut provider = rental_provider(
+                "rental-off",
+                "mana-modal",
+                "Qwen/Qwen3.8-27B",
+                "RTX-PRO-6000",
+            );
+            // The deployment's only account is toggled off, so there is nothing to act on.
+            if let Some(rental) = provider.extra.get_mut(mr_core::rental::RENTAL_EXTRA_KEY) {
+                if let Some(object) = rental.as_object_mut() {
+                    object.insert(
+                        "accounts".to_owned(),
+                        json!([{ "id": "mana-modal", "enabled": false }]),
+                    );
+                }
+            }
+            config.providers.push(provider);
+        }
+        for action in ["stop-deployment", "restart-deployment"] {
+            let refused = apply_body(
+                &state,
+                json!({ "action": action, "provider_id": "rental-off" }),
+            )
+            .await
+            .expect_err("no enabled account");
+            assert!(refused.contains("HTTP 400"), "{refused}");
+            assert!(
+                refused.contains("no enabled accounts to take action on"),
+                "{refused}"
+            );
+        }
+    }
     /// The config fetch must not use the Hub's `/resolve/` path.
     ///
     /// `/resolve/` answers `307` with a `Location` at `/api/resolve-cache/...` rather than the
