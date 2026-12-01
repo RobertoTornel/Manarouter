@@ -190,7 +190,7 @@ export function describePortChange(ports) {
  * root has no handler, so probing it logged a 404 on every visit to the overview and answered a
  * different question ("is something listening") than the one the panel asks ("is the relay up").
  */
-export function relayProbeUrl(relay, pageHost, pageProtocol = 'http:') {
+export function relayProbeUrl(relay, pageHost, pageProtocol = 'http:', pagePort = '') {
   if (!relay || typeof relay !== 'object') return null;
   const port = relay.running_port ?? relay.port;
   if (port == null || port === '') return null;
@@ -205,11 +205,23 @@ export function relayProbeUrl(relay, pageHost, pageProtocol = 'http:') {
     pageHost !== '127.0.0.1' && pageHost !== 'localhost' && pageHost !== '[::1]';
   if (wildcard || (loopback && pageIsRemote)) host = pageIsRemote ? pageHost : '127.0.0.1';
   // An HTTPS panel is served through a TLS terminator (for example a tailnet's `tailscale serve`),
-  // and the relay answers on the same host's default 443 route — not on its raw listener, which
-  // speaks plain HTTP. Probing `http://` from an HTTPS page would be blocked as mixed content
-  // before it ever left the browser, so the probe inherits the page's scheme and drops the port.
+  // and the relay answers on that same host over HTTPS — not on its raw listener, which speaks
+  // plain HTTP. Probing `http://` from an HTTPS page would be blocked as mixed content before it
+  // ever left the browser, so the probe inherits the page's scheme.
+  //
+  // Which *port* it probes depends on how the terminator is wired, and guessing wrong is not a
+  // harmless detour: it silently reports a healthy relay as down. A terminator with one frontend
+  // for everything serves the relay on the same 443 as the page, so there is no port to add.
+  // `tailscale serve` is not that: each service gets its own `--https=` number (the panel on
+  // 20901, the relay on 20900), one port maps to one listener, and nothing answers on the bare
+  // host. Dropping the port there probes a socket nobody is serving, which is exactly how the
+  // Overview came to report a healthy relay as down. So a page on the default port keeps the
+  // port-less probe, and a page on an explicit port keeps the relay's own number.
   if (pageProtocol === 'https:' && (wildcard || pageIsRemote)) {
-    return `https://${host}/healthz`;
+    const served = pagePort == null ? '' : String(pagePort);
+    return served === '' || served === '443'
+      ? `https://${host}/healthz`
+      : `https://${host}:${port}/healthz`;
   }
   if (host.includes(':') && !(host.startsWith('[') && host.endsWith(']'))) host = `[${host}]`;
   return `http://${host}:${port}/healthz`;
