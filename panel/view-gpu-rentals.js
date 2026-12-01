@@ -798,105 +798,31 @@ async function renderInventory(mount, ctx) {
   const view = {
     alive: true,
     rentals: null,
-    catalog: null,
-    lanes: null,
     rentalsError: null,
-    catalogError: null,
-    lanesError: null,
-    platformId: null,
-    selectedDeploymentId: null,
-    updatedAt: null,
-    quietFailed: false,
-    laneStatuses: null,
-    planBusy: false,
-    planResult: null,
-    // The lane workbench (former #/gpu-jobs): lane statuses for the three platforms, the Kaggle
-    // run registry, Colab's runtimes and job registry, and the Colab serving refusal document.
-    // A lane that is down leaves the others untouched, the same independence the lane cards give
-    // each other.
-    laneStatus: {},        // platform -> lane status body
-    laneStatusError: {},   // platform -> ApiError from GET status
-    runs: null,            // GET /api/gpu/lanes/kaggle/runs body
-    runsError: null,
-    sessions: null,       // GET /api/gpu/lanes/colab/sessions body
-    sessionsError: null,
-    runtimes: null,       // GET /api/gpu/lanes/colab/runtimes body
-    runtimesError: null,
-    servingFacts: null,   // GET /api/gpu/lanes/colab/serving — the documented refusal
-    servingFactsError: null,
-    pollBusy: {},         // run or job id -> true while its poll/cancel request is in flight
-    lifecycleBusy: {},    // provider id -> true while its deploy/stop/restart request is in flight
-    deploymentOutcomes: {}, // provider id -> the last lifecycle answer, rendered under its row
-    drafts: {},           // form name -> { field: value }, so a 15 s repaint never wipes typing
-    guardArmed: false,
-    guardFn: null,
+    lifecycleBusy: {},      // provider id -> a deploy/stop/restart request is in flight
+    deploymentOutcomes: {}, // provider id -> the last lifecycle answer, under its row
   };
 
-  const countEl = h('span', { class: 'count gpu-count', 'aria-live': 'polite' }, 'GPU');
-  const statusEl = h('p', { class: 'hint gpu-status', role: 'status' }, 'Loading GPU rentals…');
-  const usageEl = h('span', { class: 'gpu-usage' });
-  const plansBox = h('div', { class: 'gpu-plans' });
+  const statusEl = h('p', { class: 'hint gpu-status', role: 'status' }, '');
+  const deploymentsBox = h('div', { class: 'gpu-deployments' });
   const accountsBox = h('div', { class: 'gpu-accounts' });
-  const catalogBox = h('div', { class: 'gpu-catalog' });
-  // The lane workbench (merged from the former #/gpu-jobs route): the three compact lane cards
-  // up top, and the Modal card's own surface — its deployment records, the generated bundle with
-  // its honesty line, and the launch-plan preview.
-  const laneTilesBox = h('div', { class: 'gpu-lane-tiles' });
-  const modalRecordsBox = h('div', { class: 'gpu-modal-records' });
-  const bundleBox = h('div', { class: 'gpu-bundle-panel' });
-  const planBox = h('div', { class: 'gpu-plan' });
 
-  // One toolbar for the whole page: the rentals page used to carry its own state lines and the
-  // jobs page its own counts — now the counts read both halves, and the single Refresh re-reads
-  // every surface. The verbs stay on the right: records are added by windows, not by a verb here.
-  const jobStatsEl = h('span', { class: 'gpu-job-stats' });
   const toolbar = h('div', { class: 'toolbar gpu-toolbar' },
     h('span', { class: 'gpu-toolbar-title' }, 'GPU'),
-    countEl,
-    jobStatsEl,
     h('span', { class: 'spacer' }),
-    ghostButton('Refresh', () => refresh(false),
-      'Re-read the rentals, the lane statuses and every registry'),
-    ghostButton('Add HuggingFace token', () => openHfTokenDialog(view, ctx),
-      'Record a HuggingFace token; a gated repository names one token, and one token may serve every account'),
+    ghostButton('Refresh', () => refresh(false), 'Re-read rentals and accounts'),
     button('Deploy model', () => openDeployDialog(view, ctx),
-      { className: 'btn btn-primary', title: 'Choose a model, stream or batch, a card and a quantisation; the window checks that it fits before recording it' }));
+      { className: 'btn btn-primary', title: 'Pick a model, a card and an account; the window checks the fit' }));
 
-  // What is rented comes first, then the lane workbench, then what a rental can be attached to,
-  // then what is available. The lane workbench (merged from the former #/gpu-jobs route) is three
-  // cards: one compact tile per platform lane, and the Kaggle, Colab and Modal section cards that
-  // hold the work each lane drives — the Kaggle submit form and runs, the Colab runtimes, jobs,
-  // start form and Inference block, and the Modal deployment records with their bundle and
-  // honesty lines.
-  const lanesCard = h('section', { class: 'card gpu-section gpu-lanes-card' },
-    cardHead('Lanes'),
-    hint('One card per lane: its live status, the workloads it drives, the counts the toolbar '
-      + 'quotes, and what the host is allowed to be used for. A refusal is the platform\'s rule '
-      + 'quoted back, not this router\'s preference — and not a live quota, which only the '
-      + 'platform counts.'),
-    laneTilesBox);
-  const kaggleCard = section('Kaggle');
-  const colabCard = section('Colab');
-  const modalCard = section('Modal');
-  modalCard.append(modalRecordsBox, bundleBox, planBox);
-
-  // Plan limits are reference material — the tiers each host publishes — so they stay one
-  // collapsed disclosure at the foot of the page, the way the rentals page had them. The
-  // generated deploy command and the launch preview moved up with the Modal card they belong to.
-  const advanced = h('details', { class: 'gpu-advanced' },
-    h('summary', {}, 'Platform details'),
-    hint('Plan tiers, quoted with their sources. The deploy command and the lane policy live on '
-      + 'their own cards above; nothing here is needed to rent a GPU.'),
-    plansBox);
-
-  // The toolbar is the head of the first frame, not a strip floating above three boxes: on the
-  // providers page the counts and the verbs sit inside the same border as the list they describe.
-  // One toolbar for the whole page: the counts read both halves (the rentals and the lane
-  // registries) and the single Refresh re-reads every surface, so the lane cards carry no button.
+  // Two cards, one screen: what is deployed, and what it deploys through. Everything else that
+  // used to live here (lane tiles, Kaggle and Colab forms, the bundle panel, the launch planner,
+  // the platform catalogue and its plan tiers) was reference material, not work — the deploy
+  // window already names the card and its price at the moment of picking, which is the only
+  // moment a price is actionable.
   mount.replaceChildren(
     h('section', { class: 'card gpu-list-card' }, toolbar, statusEl),
-    lanesCard, kaggleCard, colabCard, modalCard,
-    accountsBox, catalogBox, advanced);
+    deploymentsBox,
+    accountsBox);
 
   function setStatus(text) {
     statusEl.textContent = text;
@@ -905,1607 +831,91 @@ async function renderInventory(mount, ctx) {
 
   async function refresh(quiet) {
     if (!view.alive) return;
-    if (!quiet) setStatus('Reading GPU rentals…');
-    const [rentals, catalog, lanes, laneStatuses] = await Promise.allSettled([
-      api.get('/api/gpu/rentals'),
-      api.get('/api/gpu/catalog'),
-      api.get('/api/lanes'),
-      Promise.allSettled(LANE_PLATFORMS.map((platform) => api.get(laneStatusPath(platform)))),
-    ]);
-    if (!view.alive) return;
-    view.rentals = rentals.status === 'fulfilled' ? rentals.value : null;
-    view.rentalsError = rentals.status === 'rejected' ? rentals.reason : null;
-    view.catalog = catalog.status === 'fulfilled' ? catalog.value : null;
-    view.catalogError = catalog.status === 'rejected' ? catalog.reason : null;
-    view.lanes = lanes.status === 'fulfilled' ? lanes.value : null;
-    view.lanesError = lanes.status === 'rejected' ? lanes.reason : null;
-    // The inner `Promise.allSettled` never rejects, so the only useful signal is whether the
-    // wrapper itself settled. When it did not, every lane reports the same reason rather than one
-    // card silently disappearing.
-    if (laneStatuses.status === 'fulfilled' && Array.isArray(laneStatuses.value)) {
-      view.laneStatuses = laneStatuses.value.map((r) => (
-        r.status === 'fulfilled'
-          ? { ok: true, data: r.value }
-          : { ok: false, error: r.reason }
-      ));
-    } else {
-      const reason = laneStatuses.reason instanceof Error
-        ? laneStatuses.reason
-        : new Error('lane status requests did not settle');
-      view.laneStatuses = LANE_PLATFORMS.map(() => ({ ok: false, error: reason }));
+    if (!quiet) setStatus('Reading rentals…');
+    try {
+      view.rentals = await api.get('/api/gpu/rentals');
+      view.rentalsError = null;
+      if (!quiet) setStatus('');
+    } catch (err) {
+      view.rentals = null;
+      view.rentalsError = err;
+      if (!quiet) setStatus('GET /api/gpu/rentals failed.');
     }
-    // Mirror the settled lane statuses into the per-platform maps the lane tiles and section cards
-    // read. A lane that answers 404 (Modal has no status route) is recorded as an error, not blanked.
-    for (let i = 0; i < LANE_PLATFORMS.length; i++) {
-      const platform = LANE_PLATFORMS[i];
-      const entry = view.laneStatuses[i];
-      if (entry && entry.ok) {
-        view.laneStatus[platform] = objectOf(entry.data) ?? {};
-        delete view.laneStatusError[platform];
-      } else {
-        view.laneStatusError[platform] = entry ? entry.error : new Error('no data');
-        delete view.laneStatus[platform];
-      }
-    }
-    // The lane workbench registries: each read is independent, so one that refuses or 404s leaves
-    // the others untouched. Modal has no run/session routes; it answers through the deployments the
-    // rentals read above already holds.
-    const [runsResult, runtimesResult, sessionsResult, servingResult] = await Promise.allSettled([
-      api.get('/api/gpu/lanes/kaggle/runs'),
-      api.get('/api/gpu/lanes/colab/runtimes'),
-      api.get('/api/gpu/lanes/colab/sessions'),
-      api.get('/api/gpu/lanes/colab/serving'),
-    ]);
-    if (!view.alive) return;
-    view.runs = runsResult.status === 'fulfilled' ? (objectOf(runsResult.value) ?? {}) : null;
-    view.runsError = runsResult.status === 'fulfilled' ? null : runsResult.reason;
-    view.runtimes = runtimesResult.status === 'fulfilled' ? (objectOf(runtimesResult.value) ?? {}) : null;
-    view.runtimesError = runtimesResult.status === 'fulfilled' ? null : runtimesResult.reason;
-    view.sessions = sessionsResult.status === 'fulfilled' ? (objectOf(sessionsResult.value) ?? {}) : null;
-    view.sessionsError = sessionsResult.status === 'fulfilled' ? null : sessionsResult.reason;
-    if (servingResult.status === 'fulfilled') {
-      view.servingFacts = objectOf(pick(objectOf(servingResult.value) ?? {}, 'serving'));
-      view.servingFactsError = null;
-    } else {
-      view.servingFacts = null;
-      view.servingFactsError = servingResult.reason;
-    }
-    view.updatedAt = new Date();
-    if (quiet) view.quietFailed = Boolean(view.rentalsError || view.catalogError);
     paint();
   }
 
-  function platformList() {
-    return listOf(pick(view.catalog, 'platforms'));
+  function paint() {
+    paintDeployments();
+    paintAccounts();
   }
 
-  function currentPlatform() {
-    const platforms = platformList();
-    if (!platforms.length) return null;
-    const found = platforms.find((p) => asString(pick(p, 'id')) === view.platformId);
-    if (found) return found;
-    view.platformId = asString(pick(platforms[0], 'id'));
-    return platforms[0];
-  }
-
-  function platformById(id) {
-    return platformList().find((p) => asString(pick(p, 'id')) === id) ?? null;
-  }
-
-  function planLimitsFor(platformId) {
-    for (const platform of platformList()) {
-      if (asString(pick(platform, 'id')) !== platformId) continue;
-      return {
-        platform,
-        limits: listOf(pick(platform, 'plan_limits', 'planLimits')),
-        maxConcurrent: objectOf(pick(platform, 'max_concurrent_containers')),
-      };
-    }
-    return { platform: null, limits: [], maxConcurrent: null };
-  }
-
-  // -- the lane workbench (merged from the former #/gpu-jobs view) -------------------
-  //
-  // One compact card per platform lane, up top in the Lanes section: the live status chip, the
-  // workload words the lane reports, the counts the toolbar quotes, and the lane's policy row from
-  // /api/lanes (shape, inbound, submission, refusals, sources). The platform section cards below
-  // hold the work each lane actually drives: Kaggle's submit form and runs, Colab's runtimes,
-  // jobs and start form, Modal's deployment records with their bundles and honesty lines. A lane
-  // that is down leaves the others untouched, exactly as the old lane cards promised.
-
-  function laneCounts(platform) {
-    // Data-backed: a count that has not been read yet is an em dash, never zero.
-    const n = (value, one, many) => (value == null ? '—' : `${value} ${value === 1 ? one : many}`);
-    if (platform === 'kaggle') {
-      return [['runs', n(view.runs ? listOf(pick(view.runs, 'runs')).length : null, 'run', 'runs')]];
-    }
-    if (platform === 'colab') {
-      const runtimes = view.runtimes ? listOf(pick(view.runtimes, 'runtimes')).length : null;
-      const jobs = view.sessions ? listOf(pick(view.sessions, 'sessions', 'jobs')).length : null;
-      return [
-        ['runtimes', n(runtimes, 'runtime', 'runtimes')],
-        ['jobs', n(jobs, 'job', 'jobs')],
-      ];
-    }
-    const deployments = view.rentals
-      ? listOf(pick(view.rentals, 'deployments')).length
-      : null;
-    return [['deployments', n(deployments, 'deployment', 'deployments')]];
-  }
-
-  /** One lane's policy row from GET /api/lanes: the refusal lines, the sources, the headline. */
-  function lanePolicy(platform) {
-    if (view.lanesError) return { missing: true, reason: 'GET /api/lanes failed' };
-    if (!view.lanes) return { missing: true, reason: 'not read yet' };
-    const lanes = listOf(pick(view.lanes, 'lanes'));
-    const lane = lanes.find((entry) => asString(pick(entry, 'id')).toLowerCase() === platform) ?? null;
-    if (!lane) return { missing: true, reason: 'no row in the lane catalogue' };
-    const refusals = objectOf(pick(lane, 'refusals'));
-    const reasons = [
-      ...listOf(pick(refusals, 'synchronous')).map((r) => ({ r, traffic: 'requests' })),
-      ...listOf(pick(refusals, 'batch')).map((r) => ({ r, traffic: 'batch' })),
-    ];
-    const seen = new Set();
-    const lines = [];
-    for (const item of reasons) {
-      const message = asString(pick(item.r, 'message')).trim();
-      const key = `${item.traffic}\u0000${message}`;
-      if (!message || seen.has(key)) continue;
-      seen.add(key);
-      lines.push(item);
-    }
-    // One link per distinct host, so a lane that cites five pages on one host does not repeat it.
-    const hosts = new Map();
-    for (const url of listOf(pick(lane, 'sources'))) {
-      const href = safeHref(url);
-      if (!href) continue;
-      let host = href;
-      try { host = new URL(href).host.replace(/^www\./, ''); } catch { /* keep the url as the label */ }
-      if (!hosts.has(host)) hosts.set(host, href);
-    }
-    return {
-      missing: false,
-      display: dashes(pick(lane, 'display') || pick(lane, 'id')),
-      shape: asString(pick(lane, 'shape')).trim(),
-      inbound: asString(pick(lane, 'inbound')).trim(),
-      submission: asString(pick(lane, 'submission')).trim(),
-      lines,
-      usable: lines.length === 0,
-      docs: hosts,
-      headline: asString(pick(lane, 'headline')).trim(),
-    };
-  }
-
-  /** The one live status fact a lane tile may show per platform, in the lane's own vocabulary. */
-  function laneTileChip(platform) {
-    if (platform === 'kaggle') {
-      if (view.laneStatus.kaggle) return readinessChip(view.laneStatus.kaggle);
-      return view.laneStatusError.kaggle ? chip('status unknown', 'chip-neutral') : chip('status unknown', 'chip-neutral');
-    }
-    // Colab has no `ready` word: its credential state is the lane's own oauth state, quoted.
-    if (platform === 'colab') {
-      const status = view.laneStatus.colab;
-      if (view.laneStatusError.colab) return chip('status unknown', 'chip-neutral');
-      const oauth = objectOf(pick(status, 'oauth'));
-      const state = asString(pick(oauth, 'state')).trim();
-      if (state) return chip('oauth: ' + state, state === 'ready' ? 'chip-green' : 'chip-neutral');
-      return status ? chip('status known', 'chip-neutral') : chip('status unknown', 'chip-neutral');
-    }
-    // Modal answers 404 on its status route: say so, in the lane's own shape, not as a failure.
-    if (view.laneStatusError.modal) {
-      const err = view.laneStatusError.modal;
-      if (err?.status === 404 || err?.code === 'http-404') return chip('no lane status route', 'chip-neutral');
-      return chip('status unknown', 'chip-neutral');
-    }
-    return chip('status unknown', 'chip-neutral');
-  }
-
-  /** Kaggle's account rows keep the old lane card's shape: label, host, health, failures, probe. */
-  function laneAccountRow(acc) {
-    if (typeof acc === 'string' || typeof acc === 'number') {
-      return h('li', {}, h('span', { class: 'mono' }, asString(acc).trim() || '(unnamed)'));
-    }
-    const box = objectOf(acc);
-    const label = asString(pick(box, 'account', 'label')).trim() || '(unnamed)';
-    const host = asString(pick(box, 'host')).trim();
-    const health = asString(pick(box, 'health')).trim();
-    const probeError = asString(pick(box, 'last_probe_error')).trim();
-    const failures = asNumber(pick(box, 'failure_count', 'failures'));
-    const parts = [h('span', { class: 'mono' }, label)];
-    if (host) parts.push(h('span', { class: 'hint' }, ` · ${host}`));
-    if (health) parts.push(h('span', { class: 'hint' }, ` · ${health}`));
-    if (failures !== null && failures > 0) parts.push(h('span', { class: 'hint mono' }, `failures: ${failures}`));
-    // The lane's own measurement of the last probe, including the sentence a restored account
-    // carries before it has been dialled ("restored from the vault; not probed since …").
-    if (probeError) parts.push(h('span', { class: 'hint gpu-lane-probe' }, ` · ${probeError}`));
-    return h('li', {}, ...parts);
-  }
-
-  /**
-   * The Lanes section: one compact card per platform lane. Status chip, workload words, the
-   * counts the toolbar quotes, the lane's own endpoint, its policy row, and — for Kaggle — the
-   * attached accounts and warnings the old lane card carried.
-   */
-  function paintLanes() {
-    laneTilesBox.replaceChildren();
-    for (const platform of LANE_PLATFORMS) {
-      const title = platform === 'kaggle' ? 'Kaggle' : platform === 'colab' ? 'Colab' : 'Modal';
-      const tile = h('div', { class: 'gpu-lane-tile', 'data-lane': platform });
-      const head = h('div', { class: 'gpu-lane-tile-head' },
-        h('span', { class: 'gpu-lane-tile-name' }, platform.toUpperCase()),
-        laneTileChip(platform));
-      tile.append(head);
-
-      // Workload words: each lane's own, as its status reports them. Static tags — there is
-      // nothing to press, and an inert control that looks pressable is a dead affordance.
-      const status = view.laneStatus[platform];
-      const labels = [];
-      if (platform === 'kaggle') labels.push(asString(pick(status, 'kind')).trim() || 'fine-tune');
-      else if (platform === 'colab') {
-        const kinds = colabWorkloads(status);
-        labels.push(...(kinds.length ? kinds : ['workloads unknown']));
-      } else labels.push('serving (deployments)');
-      const workloads = h('div', { class: 'gpu-workloads' },
-        ...labels.map((label) => chip(label, 'chip-neutral gpu-workload',
-          'Workload this platform currently drives, as its lane reports it')));
-      tile.append(h('div', { class: 'gpu-workloads-line' },
-        h('span', { class: 'gpu-inline-label' }, 'workloads'), workloads));
-
-      // The counts the toolbar quotes: runs, sessions, deployments. Unread stays an em dash.
-      tile.append(h('div', { class: 'gpu-lane-counts' },
-        ...laneCounts(platform).map(([label, value]) =>
-          h('span', { class: 'hint mono gpu-lane-count' }, label + ' ' + value))));
-
-      // The endpoint the lane answers on, quoted in mono the way the old lane card did.
-      tile.append(h('p', { class: 'hint mono gpu-lane-endpoint' }, laneStatusPath(platform).replace(/^\//, 'GET ')));
-
-      // The policy row from /api/lanes: shape, inbound, submission, refusals, sources, headline.
-      const policy = lanePolicy(platform);
-      if (policy.missing) {
-        tile.append(h('p', { class: 'hint' },
-          policy.reason === 'not read yet'
-            ? 'The lane catalogue has not been read yet.'
-            : `${policy.reason === 'no row in the lane catalogue' ? 'GET /api/lanes names no row for ' + title.toLowerCase() : title + ': ' + policy.reason}, so nothing is claimed about its policy`));
-      } else {
-        const rows = [
-          ['shape', policy.shape || '—'],
-          ['inbound', policy.inbound || '—'],
-          ['submission', policy.submission || '—'],
-        ];
-        const policyBox = h('div', { class: 'gpu-fact-block gpu-lane-policy' },
-          h('div', { class: 'gpu-inline-label' }, 'policy'),
-          kv(rows));
-        tile.append(policyBox);
-        if (policy.lines.length) {
-          tile.append(h('div', { class: 'gpu-lane-why' },
-            ...policy.lines.map(({ r, traffic }) => {
-              const clause = asString(pick(r, 'clause')).trim();
-              const source = asString(pick(r, 'source')).trim();
-              const code = asString(pick(r, 'code')).trim();
-              // The code goes in the title, not on the line: it is what the docs and the logs
-              // name the refusal by, and it would be noise next to the sentence a human needs.
-              return h('p', { class: 'gpu-lane-refusal' },
-                h('span', { class: 'gpu-lane-traffic', title: code || null }, traffic),
-                ' ',
-                asString(pick(r, 'message')),
-                clause ? h('q', { class: 'gpu-lane-clause' }, clause) : null,
-                source ? h('span', { class: 'hint' }, ' · ', externalLink(source, 'source')) : null);
-            })));
-        } else {
-          tile.append(h('span', { class: 'gpu-lane-ok' }, 'usable'));
-        }
-        if (policy.docs.size) {
-          tile.append(h('div', { class: 'gpu-lane-docs' },
-            ...[...policy.docs].map(([host, href]) => externalLink(href, host))));
-        }
-        if (policy.headline) {
-          tile.append(h('p', { class: 'hint gpu-lane-headline' }, `${policy.display}: ${policy.headline}`));
-        }
-
-        // Kaggle only: the attached accounts and the lane's own warnings and note, carried over
-        // from the old lane card. Colab and Modal keep their live detail in their own section.
-        if (platform === 'kaggle') {
-          const kStatus = view.laneStatus.kaggle ?? {};
-          const kErr = view.laneStatusError.kaggle;
-          if (kErr) {
-            tile.append(h('p', { class: 'hint' },
-              'The kaggle lane status has not been read, so its accounts stay unknown.'));
-          } else if (status) {
-            const accounts = listOf(pick(status, 'accounts'));
-            const warnings = listOf(pick(status, 'warnings')).map(objectOf).filter(Boolean);
-            const detail = asString(pick(status, 'detail')).trim();
-            const note = asString(pick(status, 'notes', 'note')).trim();
-            if (detail) tile.append(h('p', { class: 'hint' }, detail));
-            if (note) tile.append(h('p', { class: 'hint' }, note));
-            if (warnings.length) {
-              const warningLines = [];
-              for (const w of warnings) {
-                const code = asString(pick(w, 'code')).trim();
-                const msg = asString(pick(w, 'message', 'reason', 'text')).trim();
-                warningLines.push(code ? `${code}: ${msg}` : msg);
-              }
-              tile.append(h('ul', { class: 'gpu-warnings' },
-                ...warningLines.map((l) => h('li', {}, l))));
-            }
-            if (accounts.length) {
-              tile.append(h('div', { class: 'gpu-fact-block' },
-                h('div', { class: 'gpu-inline-label' }, 'accounts'),
-                h('ul', { class: 'gpu-lane-accounts' }, ...accounts.map(laneAccountRow))));
-            } else {
-              tile.append(h('p', { class: 'hint' },
-                'The conductor has no account attached for this lane. Attach a kaggle rental '
-                + 'account and store its KGAT token in the vault; the lane submits fine-tune '
-                + 'jobs through Kaggle\'s hosted MCP API.'));
-            }
-          }
-        }
-      }
-      laneTilesBox.append(tile);
-    }
-  }
-
-  // --- draft preservation: the 15 s poll repaints the forms, and a repaint must never wipe a
-  // half-written submission. The baseline is captured at render time, so pre-filled values (a
-  // readonly account name, a default workload) do not arm the leave guard on their own.
-  function wireDraft(form, formName) {
-    const readField = (el) => (el.type === 'checkbox' ? Boolean(el.checked) : String(el.value ?? ''));
-    const initial = {};
-    for (const el of form.querySelectorAll('[data-field]')) {
-      initial[el.dataset.field] = readField(el);
-    }
-    const capture = () => {
-      const next = {};
-      for (const el of form.querySelectorAll('[data-field]')) {
-        next[el.dataset.field] = readField(el);
-      }
-      const edited = Object.entries(next).some(([field, value]) => value !== initial[field]);
-      view.drafts[formName] = edited ? next : null;
-      syncLeaveGuard();
-    };
-    // Listen on the controls as well as the form: events bubble in a real browser, but the
-    // panel's no-jsdom tests dispatch on the control itself.
-    form.addEventListener('input', capture);
-    for (const el of form.querySelectorAll('[data-field]')) {
-      el.addEventListener('input', capture);
-      el.addEventListener('change', capture);
-    }
-    const saved = view.drafts[formName];
-    if (!saved) return;
-    for (const el of form.querySelectorAll('[data-field]')) {
-      const value = saved[el.dataset.field];
-      if (value === undefined) continue;
-      if (el.type === 'checkbox') el.checked = Boolean(value);
-      else el.value = String(value);
-    }
-  }
-
-  function clearDraft(formName) {
-    delete view.drafts[formName];
-    syncLeaveGuard();
-  }
-
-  // The guard arms only while some form carries an edit, and disarms the moment the operator
-  // clears the form or a submit succeeds: leaving with typed input asks, leaving without does not.
-  function syncLeaveGuard() {
-    const hasDraft = Object.values(view.drafts).some((draft) => draft && Object.values(draft)
-      .some((value) => value !== '' && value !== false));
-    if (hasDraft && !view.guardArmed) {
-      view.guardArmed = true;
-      view.guardFn = () => ctx.confirm?.({
-        title: 'Leave without submitting?',
-        message: 'You have unsaved GPU form input. Leaving this page will discard it.',
-        confirmLabel: 'Leave and discard',
-        cancelLabel: 'Stay on this page',
-        danger: true,
-      });
-      ctx.leaveGuard = view.guardFn;
-    } else if (!hasDraft && view.guardArmed) {
-      view.guardArmed = false;
-      if (ctx.leaveGuard === view.guardFn) ctx.leaveGuard = null;
-      view.guardFn = null;
-    }
-  }
-
-  // --- kaggle section --------------------------------------------------------------------
-
-  function paintKaggle() {
-    kaggleCard.replaceChildren(h('h2', {}, 'Kaggle'));
-    const status = view.laneStatus.kaggle;
-    const err = view.laneStatusError.kaggle;
-
-    if (err) {
-      kaggleCard.append(hint('GET ' + laneStatusPath('kaggle') + ' failed. Everything else this card '
-        + 'could say stays unknown: nothing is assumed from the failure.'));
-      kaggleCard.append(errorBlock(err));
-    } else if (status) {
-      const accountNames = listOf(pick(status, 'accounts'))
-        .map((a) => (objectOf(a) ? asString(pick(a, 'account', 'id')) : asString(a)).trim())
-        .filter(Boolean);
-      // One structured readout: the credential beside the endpoint it came from. Readiness is
-      // the tile's chip; the card carries the credential and the lane's note, not a second copy.
-      const credential = pick(status, 'credential_configured');
-      const credentialWord = credential === true ? 'yes' : credential === false ? 'no' : dashes(credential);
-      const note = asString(pick(status, 'notes')).trim();
-      if (credentialWord !== '—' || note !== '—') {
-        const rows = [];
-        if (note !== '—') rows.push(['note', note]);
-        if (credentialWord !== '—') rows.push(['credential', credentialWord]);
-        if (rows.length) kaggleCard.append(h('div', { class: 'gpu-fact-block' },
-          h('div', { class: 'gpu-inline-label' }, 'lane'), kv(rows)));
-      }
-
-      // The job contract is the lane's own list of what a run needs, quoted as it was sent.
-      const contract = objectOf(pick(status, 'job_contract'));
-      const entries = Object.entries(contract ?? {});
-      if (entries.length) {
-        kaggleCard.append(h('div', { class: 'gpu-kaggle-contract' },
-          h('div', { class: 'gpu-inline-label' }, 'run contract'),
-          kv(entries.map(([k, v]) => [k, dashes(v)]))));
-      }
-
-      const sources = objectOf(pick(status, 'sources'));
-      if (sources) {
-        const docs = Object.entries(sources)
-          .map(([label, url]) => externalLink(url, label))
-          .filter(Boolean);
-        if (docs.length) kaggleCard.append(h('div', { class: 'gpu-lane-docs' }, ...docs));
-      }
-
-      // The submit form exists only because POST /api/gpu/lanes/kaggle/run exists. When the lane
-      // says no credential is configured it still renders: the backend refuses a submit with its
-      // own sentence, which this page quotes rather than pre-empts.
-      paintKaggleForm(accountNames);
-    } else {
-      // No status body and no error: an unknown state, never a verdict.
-      kaggleCard.append(h('p', { class: 'hint' }, 'No status reported. Nothing is assumed.'));
-    }
-
-    paintKaggleRuns();
-  }
-
-  function paintKaggleForm(accountNames) {
-    kaggleCard.append(h('h3', {}, 'Submit a fine-tune run'));
-
-    const errorsBox = h('div', { class: 'form-errors' });
-    errorsBox.setAttribute('role', 'alert');
-    errorsBox.hidden = true;
-
-    let accountControl = null;
-    if (accountNames.length === 1) {
-      accountControl = h('input', { type: 'text', value: accountNames[0] });
-      accountControl.setAttribute('readonly', '');
-    } else if (accountNames.length > 1) {
-      accountControl = h('select', {},
-        ...accountNames.map((name) => h('option', { value: name }, name)));
-    } else {
-      accountControl = h('input', { type: 'text', placeholder: 'kaggle account name' });
-    }
-    fieldData(accountControl, 'account');
-
-    // Identity on one grid row, the long fields on their own, the two optional knobs on the last:
-    // the same .grid-fields rhythm the provider and key forms use, instead of one column of
-    // full-width boxes with a sentence under each.
-    const account = jobFieldRow('Account', accountControl, null, 'account');
-    const username = jobFieldRow('Kaggle username', h('input', { type: 'text', placeholder: 'your kaggle username' }), null, 'username');
-    const model = jobFieldRow('Model', h('input', { type: 'text', placeholder: 'e.g. Qwen/Qwen3-32B' }), null, 'model');
-    const accelerator = jobFieldRow('Accelerator', h('input', { type: 'text', placeholder: 'e.g. NVIDIA_TESLA_T4, empty is CPU' }),
-      null, 'accelerator');
-    const datasets = jobFieldRow('Dataset sources', h('input', { type: 'text', placeholder: 'owner/dataset, owner/other' }),
-      'At least one; an empty list is refused.', 'dataset_sources', { wide: true });
-    const script = jobFieldRow('Training script', h('textarea', { rows: 4, placeholder: 'python source, uploaded verbatim' }),
-      'Uploaded verbatim; mount these datasets and write checkpoints under /kaggle/working.', 'script', { wide: true });
-    const deadline = jobFieldRow('Deadline (seconds)', h('input', { type: 'number', min: 1, max: String(KAGGLE_DEADLINE_CAP_SECS) }),
-      'Empty means the 12 h default (43200); more is refused, never clamped.', 'deadline_secs');
-
-    const internet = h('input', { type: 'checkbox' });
-    internet.checked = true;
-    fieldData(internet, 'enable_internet');
-    const internetRow = h('div', { class: 'field gpu-field gpu-check-field' },
-      h('label', {}, internet, ' enable internet'),
-      h('p', { class: 'hint' }, 'Sent as set here.'));
-
-    const submitBtn = button('Submit run', () => void submitKaggle(),
-      { className: 'btn btn-primary', title: 'POST /api/gpu/lanes/kaggle/run' });
-    const form = h('form', { class: 'gpu-kaggle-form' },
-      h('div', { class: 'grid-fields' },
-        account, username, model, accelerator, datasets, script),
-      h('div', { class: 'gpu-knobs' }, deadline, internetRow),
-      errorsBox,
-      h('div', { class: 'form-actions' }, submitBtn));
-    form.addEventListener('submit', (event) => {
-      event?.preventDefault?.();
-      void submitKaggle();
-    });
-    wireDraft(form, 'kaggle');
-    kaggleCard.append(form);
-
-    async function submitKaggle() {
-      clearFieldErrors(form);
-      const spec = kaggleSpecFromForm(form, accountNames);
-      const problems = kaggleValidate(spec);
-      if (problems.length) {
-        applyFieldErrors(form, fieldProblems(problems));
-        return;
-      }
-      submitBtn.disabled = true;
-      try {
-        const reply = objectOf(await api.post('/api/gpu/lanes/kaggle/run', spec)) ?? {};
-        const runId = asString(pick(reply, 'run_id', 'runId')).trim();
-        const state = asString(pick(reply, 'state')).trim();
-        const slug = asString(pick(reply, 'slug')).trim();
-        ctx.toast?.success?.('Submitted kaggle run ' + (runId || '(no id)') + ' — state '
-          + (state || 'unknown') + (slug ? ', slug ' + slug : ''));
-        await refresh(true);
-        if (runId) void pollRun(runId);
-        clearDraft('kaggle');
-      } catch (err) {
-        ctx.toast?.error?.(errorMessage(err), err);
-      } finally {
-        submitBtn.disabled = false;
-      }
-    }
-  }
-
-  function paintKaggleRuns() {
-    kaggleCard.append(h('h3', {}, 'Kaggle runs'));
-
-    if (view.runsError) {
-      kaggleCard.append(hint('GET /api/gpu/lanes/kaggle/runs failed.'));
-      kaggleCard.append(errorBlock(view.runsError));
-      return;
-    }
-    if (!view.runs) {
-      kaggleCard.append(hint('The runs list has not been read yet.'));
-      return;
-    }
-    const runs = listOf(pick(view.runs, 'runs')).map(objectOf).filter(Boolean);
-    if (!runs.length) {
-      // An empty registry is an answer, not an error: the lane has been asked and holds nothing.
-      kaggleCard.append(h('div', { class: 'gpu-blank' },
-        emptyState('No kaggle runs', 'Nothing has been submitted through this conductor yet. '
-          + 'The list only shows runs this process knows about.')));
-      return;
-    }
-    kaggleCard.append(dataTable([
-      { label: 'Run' },
-      { label: 'State' },
-      { label: 'Model' },
-      { label: 'Slug' },
-      { label: 'Submitted', num: true },
-      { label: '' },
-    ], runs.map((run) => kaggleRunRow(run)), 'tbl-kaggle-runs'));
-  }
-
-  function kaggleRunRow(run) {
-    const runId = asString(pick(run, 'run_id', 'runId')).trim();
-    const state = asString(pick(run, 'state')).trim();
-    const model = dashes(pick(run, 'model'));
-    const slug = dashes(pick(run, 'slug'));
-    const submitted = pick(run, 'submitted_at', 'submittedAt');
-
-    // The list route reports submitted_at as a string; the poll route as epoch seconds. Both
-    // render — the epoch value as an age, the string verbatim.
-    let submittedLabel = '—';
-    let submittedTitle = '';
-    const asInt = asNumber(submitted);
-    if (asInt !== null) {
-      submittedLabel = formatAge(asInt * 1000);
-      submittedTitle = String(submitted);
-    } else {
-      const text = asString(submitted).trim();
-      if (text) {
-        submittedLabel = text;
-        submittedTitle = text;
-      }
-    }
-
-    const pollBtn = ghostButton('Poll', () => void pollRun(runId),
-      'Read the run\u2019s state from the lane (GET /api/gpu/lanes/kaggle/run/{id})');
-    const cancelBtn = ghostButton('Cancel', () => void cancelRun(runId),
-      'Ask the lane to cancel this run (POST …/run/{id}/cancel; it needs a session id from a poll first)');
-    if (runId) {
-      pollBtn.setAttribute('aria-label', 'Poll kaggle run ' + runId);
-      cancelBtn.setAttribute('aria-label', 'Cancel kaggle run ' + runId);
-    }
-
-    const row = h('tr', {},
-      h('td', {}, h('span', { class: 'mono', title: runId }, truncateMiddle(runId, 10, 6))),
-      h('td', {}, stateChip(state)),
-      h('td', {}, h('span', {}, model)),
-      h('td', {}, h('span', { class: 'mono' }, slug)),
-      h('td', { class: 'num' }, h('span', { title: submittedTitle || null }, submittedLabel)),
-      h('td', { class: 'actions' }, pollBtn, cancelBtn));
-    if (runId) row.dataset.runId = runId;
-    return row;
-  }
-
-  async function pollRun(runId) {
-    const id = asString(runId).trim();
-    if (!id || view.pollBusy[id]) return;
-    view.pollBusy[id] = true;
-    try {
-      const run = objectOf(await api.get('/api/gpu/lanes/kaggle/run/' + encodeURIComponent(id))) ?? {};
-      const state = asString(pick(run, 'state')).trim();
-      const detail = asString(pick(run, 'detail')).trim();
-      const hasSession = asString(pick(run, 'kernel_session_id')).trim() !== '';
-      ctx.toast?.info?.('Kaggle run ' + id + ' is ' + (state || 'in an unknown state')
-        + (detail ? ' — ' + detail : '')
-        + (hasSession ? '' : ' (no session id yet; a cancel before one exists is refused)'));
-      await refresh(true);
-    } catch (err) {
-      ctx.toast?.error?.(errorMessage(err), err);
-    } finally {
-      delete view.pollBusy[id];
-    }
-  }
-
-  async function cancelRun(runId) {
-    const id = asString(runId).trim();
-    if (!id || view.pollBusy[id]) return;
-    const ok = await ctx.confirm?.({
-      title: 'Cancel kaggle run',
-      message: 'Ask the lane to cancel run ' + id + '?',
-      warnLines: ['The lane refuses a cancel before the run has a session id; poll the run once first.'],
-      confirmLabel: 'Cancel run',
-      danger: true,
-    });
-    if (!ok) return;
-    view.pollBusy[id] = true;
-    try {
-      const reply = objectOf(await api.post('/api/gpu/lanes/kaggle/run/' + encodeURIComponent(id) + '/cancel', {})) ?? {};
-      const state = asString(pick(reply, 'state')).trim();
-      const cancelled = pick(reply, 'cancelled');
-      ctx.toast?.success?.('Cancel answered for run ' + id + ' — state ' + (state || 'unknown')
-        + (cancelled === true ? ' (cancelled)' : ''));
-      await refresh(true);
-    } catch (err) {
-      // The 409 before the first poll arrives here as the lane's own sentence, quoted verbatim.
-      ctx.toast?.error?.(errorMessage(err), err);
-    } finally {
-      delete view.pollBusy[id];
-    }
-  }
-
-  // --- colab section -----------------------------------------------------------------------
-
-  function paintColab() {
-    colabCard.replaceChildren(h('h2', {}, 'Colab'));
-    const status = view.laneStatus.colab;
-    const err = view.laneStatusError.colab;
-
-    if (err) {
-      // A missing or failing backend is named for what it is, with the real error attached.
-      const missing = err?.status === 404 || err?.code === 'http-404';
-      if (missing) {
-        colabCard.append(h('div', { class: 'gpu-blank' },
-          emptyState('Backend not yet available',
-            'GET /api/gpu/lanes/colab answered 404 — the conductor has no Colab lane yet. '
-            + 'This card stays here so the gap is visible instead of silent.')));
-      } else {
-        colabCard.append(hint('GET /api/gpu/lanes/colab failed. Everything else this card could say '
-          + 'stays unknown: nothing is assumed from the failure.'));
-      }
-      colabCard.append(errorBlock(err));
-      return;
-    }
-    if (!status) {
-      colabCard.append(h('p', { class: 'hint' }, 'No status reported. Nothing is assumed.'));
-      return;
-    }
-
-    // --- oauth, billing, capabilities ------------------------------------------------------
-    // The lane's fact readout: values in .kv rows. Readiness is the tile's chip; the card
-    // carries the credential state and the capabilities, each beside the fact it came from.
-    const oauth = objectOf(pick(status, 'oauth'));
-    const oauthState = asString(pick(oauth, 'state')).trim();
-    const billing = objectOf(pick(status, 'billing'));
-    const laneRows = [];
-    if (oauthState) laneRows.push(['oauth', chip(oauthState, oauthState === 'ready' ? 'chip-green' : 'chip-neutral')]);
-    if (billing) {
-      laneRows.push(['billing', h('span', { class: 'mono' }, dashes(pick(billing, 'model')) + ' · compute units remaining '
-        + dashes(pick(billing, 'compute_units_remaining')))]);
-    }
-    const capabilities = objectOf(pick(status, 'capabilities'));
-    const capRows = capabilities
-      ? Object.entries(capabilities)
-        .filter(([k]) => k !== 'serving')
-        .map(([k, v]) => [k, v === true ? 'yes' : v === false ? 'no' : dashes(v)])
-      : [];
-    colabCard.append(h('div', { class: 'gpu-lane-readout' },
-      h('div', { class: 'gpu-fact-block' },
-        h('div', { class: 'gpu-inline-label' }, 'lane'),
-        laneRows.length ? kv(laneRows) : hint('No lane facts reported.')),
-      h('div', { class: 'gpu-fact-block' },
-        h('div', { class: 'gpu-inline-label' }, 'capabilities'),
-        capRows.length ? kv(capRows) : hint('No capabilities reported.'))));
-
-    // --- the one caveat: no credential ------------------------------------------------------
-    // The oauth help, the missing-scope line and the lane's own 401 for the two list routes all
-    // say the same thing. They are quoted once here, in the panel's amber caveat treatment, and
-    // the sections below say what is unlisted rather than repeating the sentence.
-    const oauthHelp = asString(pick(oauth, 'help')).trim();
-    const requiredScope = asString(pick(oauth, 'required_scope')).trim();
-    const oauthDetail = asString(pick(oauth, 'detail')).trim();
-    const listProblem = credentialProblem(view.runtimesError) ?? credentialProblem(view.sessionsError);
-    const billingNote = asString(pick(billing, 'note')).trim();
-    const credentialLine = listProblem
-      ? errorMessage(listProblem)
-      : [oauthHelp, requiredScope ? 'The credential lacks the scope the lane needs: ' + requiredScope + '.' : '',
-        oauthDetail].filter(Boolean).join(' ');
-    if (credentialLine || billingNote) {
-      const caveat = h('div', { class: 'gpu-caveat' });
-      if (credentialLine) caveat.append(h('p', { class: 'hint' }, credentialLine));
-      if (billingNote) caveat.append(h('p', { class: 'hint' }, billingNote));
-      colabCard.append(caveat);
-    }
-
-    // --- inference: a runtime can host a server; the lane itself cannot be routed to ---------
-    //
-    // The operator's use of Colab is not jobs-only: a GPU runtime can HOST an inference server
-    // (vLLM/Ollama in the runtime's own environment). The session-issued URL is reachable only
-    // through that session's proxy token, so Manarouter routes to it only after the operator
-    // records the endpoint as a provider base_url — the same pattern as the Modal
-    // "bundle -> manual deploy -> paste base_url" flow. The refusal line below is read live
-    // from the serving document: nothing in this block is hardcoded from the backend's answer.
-    paintColabInference();
-
-    // --- runtimes + jobs ---------------------------------------------------------------------
-    paintColabRuntimes(Boolean(listProblem));
-    paintColabSessions(Boolean(listProblem));
-  }
-
-  function paintColabInference() {
-    colabCard.append(h('h3', {}, 'Inference'));
-    colabCard.append(h('div', { class: 'gpu-inference' },
-      h('p', { class: 'hint' },
-        'A Colab runtime can host an inference server — vLLM or Ollama running in the runtime\'s '
-        + 'own environment — and the session\'s proxy URL is reachable only through that session. '
-        + 'The lane itself cannot accept routed traffic: it creates runtimes, it does not serve '
-        + 'requests behind one.'),
-      servingLine(),
-      h('p', { class: 'hint' },
-        'To serve through the relay, record the session URL as a provider base_url — the same '
-        + 'pattern as a Modal deploy bundle — at ',
-        h('a', { href: '#/providers' }, 'Providers'),
-        '. The relay routes to it once the endpoint is recorded; nothing here auto-routes.')));
-  }
-
-  /** The serving refusal, read live: the reason and explanation come from the backend's document. */
-  function servingLine() {
-    const serving = view.servingFacts;
-    if (serving) {
-      const reason = asString(pick(serving, 'reason')).trim();
-      const explanation = asString(pick(serving, 'explanation')).trim();
-      const wouldChange = asString(pick(serving, 'would_change_when')).trim();
-      const supported = pick(serving, 'supported');
-      if (supported === false || reason) {
-        const parts = [
-          'GET /api/gpu/lanes/colab/serving reports ',
-          reason ? `${reason}` : 'a refusal',
-          explanation ? ' — ' + explanation : '',
-        ];
-        if (wouldChange) parts.push(' It would change when ' + wouldChange + '.');
-        return h('p', { class: 'hint' }, parts.join(''));
-      }
-      // The document answered and does not refuse: say what it said, in its own words.
-      return h('p', { class: 'hint' },
-        'GET /api/gpu/lanes/colab/serving reports serving as '
-        + (supported === true ? 'supported' : dashes(supported))
-        + (explanation ? ': ' + explanation : '. Nothing more is claimed.'));
-    }
-    if (view.servingFactsError) {
-      return h('p', { class: 'hint' },
-        'GET /api/gpu/lanes/colab/serving failed, so the lane\'s serving refusal stays unknown: '
-        + errorMessage(view.servingFactsError));
-    }
-    return h('p', { class: 'hint' },
-      'The serving document has not been read yet, so the lane\'s refusal stays unknown.');
-  }
-
-  function paintColabRuntimes(credentialMissing) {
-    colabCard.append(h('h3', {}, 'Runtimes'));
-    colabCard.append(hint('Created only by an explicit operator action, never to satisfy a job. This '
-      + 'card lists what exists; create and delete stay deliberate REST calls.'));
-
-    if (view.runtimesError) {
-      if (credentialMissing && credentialProblem(view.runtimesError)) {
-        // Already quoted once in the card's caveat: naming the failed route twice is noise.
-        colabCard.append(h('div', { class: 'gpu-blank' },
-          emptyState('Runtimes unlisted', 'GET /api/gpu/lanes/colab/runtimes needs the credential above, '
-            + 'so no runtime list could be read.')));
-      } else {
-        colabCard.append(hint('GET /api/gpu/lanes/colab/runtimes failed.'));
-        colabCard.append(errorBlock(view.runtimesError));
-      }
-    } else if (!view.runtimes) {
-      colabCard.append(hint('The runtime list has not been read yet.'));
-    } else {
-      const runtimes = listOf(pick(view.runtimes, 'runtimes')).map(objectOf).filter(Boolean);
-      if (!runtimes.length) {
-        colabCard.append(h('div', { class: 'gpu-blank' },
-          emptyState('No colab runtimes', 'The lane lists none. A runtime is created only by an '
-            + 'explicit operator action; nothing here auto-creates one.')));
-      } else {
-        colabCard.append(dataTable([
-          { label: 'Runtime' },
-          { label: 'State' },
-          { label: 'GPU' },
-          { label: 'Connected' },
-          { label: '' },
-        ], runtimes.map((r) => colabRuntimeRow(r)), 'tbl-colab-runtimes'));
-      }
-    }
-  }
-
-  function colabRuntimeRow(runtime) {
-    const id2 = asString(pick(runtime, 'id')).trim();
-    const name = dashes(pick(runtime, 'name'));
-    const state = asString(pick(runtime, 'state')).trim();
-    const connected = pick(runtime, 'connected');
-    const spec = objectOf(pick(runtime, 'spec'));
-    const gpuWord = spec ? [asString(pick(spec, 'accelerator')), asString(pick(spec, 'shape'))].map((w) => w.trim()).filter(Boolean).join(' ') : '';
-    const openBtn = ghostButton('Open', () => void openRuntime(id2),
-      'Fetch one runtime (GET /api/gpu/lanes/colab/runtimes/{id})');
-    const deleteBtn = ghostButton('Delete', () => void deleteRuntime(id2),
-      'Delete the runtime (DELETE /api/gpu/lanes/colab/runtimes/{id})');
-    if (id2) {
-      openBtn.setAttribute('aria-label', 'Open colab runtime ' + id2);
-      deleteBtn.setAttribute('aria-label', 'Delete colab runtime ' + id2);
-    }
-    const row = h('tr', {},
-      h('td', {}, h('span', { class: 'mono', title: name }, truncateMiddle(name, 14, 6))),
-      h('td', {}, chip(dashes(state), colabStateClass(state))),
-      h('td', {}, gpuWord ? h('span', { class: 'mono' }, gpuWord) : dashes(null)),
-      h('td', {}, connected === true ? 'yes' : connected === false ? 'no' : '—'),
-      h('td', { class: 'actions' }, openBtn, deleteBtn));
-    if (id2) row.dataset.runtimeId = id2;
-    return row;
-  }
-
-  function paintColabSessions(credentialMissing) {
-    colabCard.append(h('h3', {}, 'Colab jobs'));
-
-    if (view.sessionsError) {
-      if (credentialMissing && credentialProblem(view.sessionsError)) {
-        colabCard.append(h('div', { class: 'gpu-blank' },
-          emptyState('Jobs unlisted', 'GET /api/gpu/lanes/colab/sessions needs the credential above, '
-            + 'so the registry could not be read.')));
-      } else {
-        colabCard.append(hint('GET /api/gpu/lanes/colab/sessions failed.'));
-        colabCard.append(errorBlock(view.sessionsError));
-      }
-    } else if (!view.sessions) {
-      colabCard.append(hint('The job registry has not been read yet.'));
-    } else {
-      const sessions = listOf(pick(view.sessions, 'sessions', 'jobs')).map(objectOf).filter(Boolean);
-      if (!sessions.length) {
-        colabCard.append(h('div', { class: 'gpu-blank' },
-          emptyState('No colab jobs', 'Nothing has been submitted through this conductor yet. The '
-            + 'registry is this process’s own state only.')));
-      } else {
-        colabCard.append(dataTable([
-          { label: 'Job' },
-          { label: 'State' },
-          { label: 'Workload' },
-          { label: 'Runtime' },
-          { label: 'Created', num: true },
-          { label: '' },
-        ], sessions.map((job) => colabJobRow(job)), 'tbl-colab-jobs'));
-      }
-    }
-
-    paintColabSubmit();
-  }
-
-  function colabJobRow(job) {
-    const id = asString(pick(job, 'id')).trim();
-    const state = asString(pick(job, 'state')).trim();
-    const workload = dashes(pick(job, 'workload'));
-    const runtime = dashes(pick(job, 'runtime'));
-    const created = pick(job, 'created_at');
-    const createdMs = asNumber(created);
-    const createdLabel = createdMs !== null ? formatAge(createdMs) : dashes(created);
-    const viewBtn = ghostButton('View', () => void openColabJob(id),
-      'Fetch one job with its event log (GET /api/gpu/lanes/colab/sessions/{id})');
-    const cancelBtn = ghostButton('Cancel', () => void cancelColabJob(id),
-      'Forget the job and best-effort interrupt its kernel (DELETE /api/gpu/lanes/colab/sessions/{id})');
-    if (id) {
-      viewBtn.setAttribute('aria-label', 'View colab job ' + id);
-      cancelBtn.setAttribute('aria-label', 'Cancel colab job ' + id);
-    }
-    const row = h('tr', {},
-      h('td', {}, h('span', { class: 'mono', title: id }, truncateMiddle(id, 10, 6))),
-      h('td', {}, chip(state === '—' ? '—' : state, colabJobStateClass(state))),
-      h('td', {}, h('span', {}, workload)),
-      h('td', {}, h('span', { class: 'mono', title: runtime }, truncateMiddle(runtime, 12, 4))),
-      h('td', { class: 'num' }, createdLabel),
-      h('td', { class: 'actions' }, viewBtn, cancelBtn));
-    if (id) row.dataset.jobId = id;
-    return row;
-  }
-
-  function paintColabSubmit() {
-    const status = view.laneStatus.colab;
-    const capabilities = objectOf(pick(status, 'capabilities'));
-    const kinds = colabWorkloads(status);
-
-    colabCard.append(h('h3', {}, 'Start a colab job'));
-
-    // The submit form renders whenever the lane names a job workload, but only enabled when the
-    // lane says a job capability exists. The runtime field stays an honest text input: the panel
-    // deliberately has no runtime picker, because a job can only start on a runtime that is
-    // already connected, and the lane refuses anything else with its own sentence.
-    const jobCapable = capabilities ? capabilities.job_finetune === true || capabilities.job_custom === true : true;
-    if (!jobCapable || !kinds.length) {
-      colabCard.append(hint('The lane does not name a drivable workload yet, so the form stays inert; '
-        + 'nothing is invented.'));
-    }
-
-    const errorsBox = h('div', { class: 'form-errors' });
-    errorsBox.setAttribute('role', 'alert');
-    errorsBox.hidden = true;
-
-    const workloadSel = h('select', {},
-      ...kinds.map((kind) => h('option', { value: kind }, kind)));
-    if (!kinds.length) {
-      workloadSel.disabled = true;
-      workloadSel.append(h('option', { value: '' }, 'workloads unknown'));
-    }
-    fieldData(workloadSel, 'workload');
-    const runtimeIn = h('input', { type: 'text', placeholder: 'runtimes/… (a connected runtime id)' });
-    fieldData(runtimeIn, 'runtime');
-    const runtimeRow = jobFieldRow('Runtime', runtimeIn,
-      'An already-connected Google runtime name; anything else is refused.', 'runtime', { wide: true });
-    const finetuneId = jobFieldRow('Fine-tune id', h('input', { type: 'text' }), null, 'finetune_id');
-    const script = jobFieldRow('Script', h('textarea', { rows: 5, placeholder: 'python source (custom workload only)' }),
-      'Required for custom; finetune takes its script from the recipe id.', 'script', { wide: true });
-    const outputs = jobFieldRow('Output paths', h('input', { type: 'text', placeholder: 'comma-separated, relative to the runtime home' }),
-      'At most 32, relative to the runtime home.', 'output_paths');
-    const labelIn = h('input', { type: 'text', placeholder: 'a display name for the registry' });
-    fieldData(labelIn, 'label');
-    const labelRow = jobFieldRow('Label', labelIn, null, 'label');
-
-    const submitBtn = button('Start job', () => void submitColab(),
-      { className: 'btn btn-primary', title: 'POST /api/gpu/lanes/colab/sessions' });
-    const form = h('form', { class: 'gpu-colab-form' },
-      h('div', { class: 'grid-fields' },
-        jobFieldRow('Workload', workloadSel, null, 'workload'),
-        finetuneId, labelRow, outputs, runtimeRow, script),
-      errorsBox,
-      h('div', { class: 'form-actions' }, submitBtn));
-    form.addEventListener('submit', (event) => {
-      event?.preventDefault?.();
-      void submitColab();
-    });
-    if (!jobCapable || !kinds.length) {
-      submitBtn.disabled = true;
-      submitBtn.setAttribute('disabled', '');
-    }
-    wireDraft(form, 'colab');
-    colabCard.append(form);
-
-    async function submitColab() {
-      if (!jobCapable || !kinds.length) return;
-      clearFieldErrors(form);
-      const request = colabRequestFromForm(form);
-      const problems = colabValidate(request);
-      if (problems.length) {
-        applyFieldErrors(form, fieldProblems(problems));
-        return;
-      }
-      submitBtn.disabled = true;
-      try {
-        const reply = objectOf(await api.post('/api/gpu/lanes/colab/sessions', request)) ?? {};
-        const jobId = asString(pick(reply, 'id')).trim();
-        const state = asString(pick(reply, 'state')).trim();
-        ctx.toast?.success?.('Started colab job ' + (jobId || '(no id)') + ' — state ' + (state || 'unknown'));
-        await refresh(true);
-        if (jobId) void pollColabJob(jobId);
-        clearDraft('colab');
-      } catch (err) {
-        ctx.toast?.error?.(errorMessage(err), err);
-      } finally {
-        submitBtn.disabled = false;
-      }
-    }
-  }
-
-  async function openRuntime(runtimeId) {
-    const id = asString(runtimeId).trim();
-    if (!id) return;
-    try {
-      const runtime = objectOf(await api.get('/api/gpu/lanes/colab/runtimes/' + encodeURIComponent(id))) ?? {};
-      const state = asString(pick(runtime, 'state')).trim();
-      const connected = pick(runtime, 'connected');
-      ctx.toast?.info?.('Runtime ' + id + ' is ' + (state || 'in an unknown state')
-        + (connected === true ? ', connected' : connected === false ? ', not connected' : ''));
-      await refresh(true);
-    } catch (err) {
-      ctx.toast?.error?.(errorMessage(err), err);
-    }
-  }
-
-  async function deleteRuntime(runtimeId) {
-    const id = asString(runtimeId).trim();
-    if (!id) return;
-    const ok = await ctx.confirm?.({
-      title: 'Delete colab runtime',
-      message: 'Delete runtime ' + id + '?',
-      warnLines: ['A runtime bills Colab compute units while it exists; deleting stops that. This lane never auto-creates one.'],
-      confirmLabel: 'Delete runtime',
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await api.del('/api/gpu/lanes/colab/runtimes/' + encodeURIComponent(id));
-      ctx.toast?.success?.('Runtime ' + id + ' deleted.');
-      await refresh(true);
-    } catch (err) {
-      ctx.toast?.error?.(errorMessage(err), err);
-    }
-  }
-
-  async function openColabJob(jobId) {
-    const id = asString(jobId).trim();
-    if (!id) return;
-    try {
-      const job = objectOf(await api.get('/api/gpu/lanes/colab/sessions/' + encodeURIComponent(id))) ?? {};
-      const state = asString(pick(job, 'state')).trim();
-      const error = asString(pick(job, 'error')).trim();
-      ctx.toast?.info?.('Colab job ' + id + ' is ' + (state || 'in an unknown state')
-        + (error ? ' — ' + error : ''));
-      await refresh(true);
-    } catch (err) {
-      ctx.toast?.error?.(errorMessage(err), err);
-    }
-  }
-
-  async function cancelColabJob(jobId) {
-    const id = asString(jobId).trim();
-    if (!id || view.pollBusy['colab:' + id]) return;
-    const ok = await ctx.confirm?.({
-      title: 'Cancel colab job',
-      message: 'Forget job ' + id + '?',
-      warnLines: ['This deletes the registry record and best-effort interrupts the kernel; outputs already fetched stay.'],
-      confirmLabel: 'Cancel job',
-      danger: true,
-    });
-    if (!ok) return;
-    view.pollBusy['colab:' + id] = true;
-    try {
-      await api.del('/api/gpu/lanes/colab/sessions/' + encodeURIComponent(id));
-      ctx.toast?.success?.('Colab job ' + id + ' cancelled.');
-      await refresh(true);
-    } catch (err) {
-      ctx.toast?.error?.(errorMessage(err), err);
-    } finally {
-      delete view.pollBusy['colab:' + id];
-    }
-  }
-
-  async function pollColabJob(jobId) {
-    const id = asString(jobId).trim();
-    if (!id || view.pollBusy['colab:' + id]) return;
-    view.pollBusy['colab:' + id] = true;
-    try {
-      const job = objectOf(await api.get('/api/gpu/lanes/colab/sessions/' + encodeURIComponent(id))) ?? {};
-      const state = asString(pick(job, 'state')).trim();
-      const error = asString(pick(job, 'error')).trim();
-      ctx.toast?.info?.('Colab job ' + id + ' is ' + (state || 'in an unknown state')
-        + (error ? ' — ' + error : ''));
-      await refresh(true);
-    } catch (err) {
-      ctx.toast?.error?.(errorMessage(err), err);
-    } finally {
-      delete view.pollBusy['colab:' + id];
-    }
-  }
-
-  /**
-   * Preview a launch plan: POST /api/gpu/launch-plan with { schedule } and render the answer.
-   * This is a PREVIEW ONLY — it does not start any deployment.
-   */
-  async function planLaunch() {
-    if (view.planBusy) return;
-    const select = planBox.querySelector('select');
-    const schedule = select ? asString(select.value).trim() : 'sequential';
-    if (!schedule) return;
-    view.planBusy = true;
-    view.planResult = null;
-    paintPlan();
-    try {
-      const result = await api.post('/api/gpu/launch-plan', { schedule });
-      view.planResult = objectOf(result) ?? result;
-    } catch (err) {
-      // Show the error in the plan box
-      view.planResult = { error: err };
-    } finally {
-      view.planBusy = false;
-      paintPlan();
-    }
-  }
-
-  /**
-   * Render the launch-plan preview result.
-   *
-   * Response shape (from gpu_api.rs launch_plan_body):
-   *   schedule (string), max_live (number), waves [{cards, deployments:[indices]}],
-   *   problems [{field, message}], malformed [{provider, message}], deployments[{index,provider,repo,gpu,gpu_count,account}]
-   */
-  function paintPlan() {
-    const controls = planBox.querySelector('.gpu-plan-controls');
-    if (controls) {
-      const btn = controls.querySelector('button');
-      if (btn) {
-        btn.disabled = view.planBusy;
-        btn.textContent = view.planBusy ? 'Planning…' : 'Plan launch';
-      }
-    }
-
-    if (!view.planResult) return;
-
-    // Clear previous result (keep controls)
-    const existingResult = planBox.querySelector('.gpu-plan-result');
-    if (existingResult) existingResult.remove();
-
-    const box = h('div', { class: 'gpu-plan-result' });
-
-    // Error case
-    if (view.planResult.error) {
-      box.append(h('p', { class: 'hint' }, 'The plan request could not be completed.'));
-      box.append(errorBlock(view.planResult.error));
-      planBox.append(box);
-      return;
-    }
-
-    const plan = objectOf(view.planResult) ?? {};
-    const schedule = asString(pick(plan, 'schedule')).trim();
-    const maxLive = asNumber(pick(plan, 'max_live'));
-    const note = asString(pick(plan, 'note')).trim();
-    const waves = listOf(pick(plan, 'waves')).map(objectOf).filter(Boolean);
-    const problems = listOf(pick(plan, 'problems')).map(objectOf).filter(Boolean);
-    const malformed = listOf(pick(plan, 'malformed')).map(objectOf).filter(Boolean);
-    const deployments = listOf(pick(plan, 'deployments')).map(objectOf).filter(Boolean);
-
-    // Build a map: index → deployment
-    const depMap = new Map();
-    for (const d of deployments) {
-      const idx = asNumber(pick(d, 'index'));
-      if (idx !== null) depMap.set(idx, d);
-    }
-
-    // Summary line: schedule, max_live, note
-    const summaryParts = [];
-    if (schedule) summaryParts.push(`schedule: ${schedule}`);
-    if (maxLive !== null) summaryParts.push(`max live: ${maxLive}`);
-    if (note) summaryParts.push(note);
-    if (summaryParts.length) {
-      box.append(h('p', { class: 'hint' }, summaryParts.join(' · ')));
-    }
-
-    // Malformed deployments
-    if (malformed.length) {
-      const parts = [];
-      for (const m of malformed) {
-        const provider = asString(pick(m, 'provider')).trim();
-        const msg = asString(pick(m, 'message')).trim();
-        parts.push(h('p', { class: 'hint' }, `Deployment "${provider}": ${msg}`));
-      }
-      box.append(h('div', { class: 'gpu-plan-malformed' }, ...parts));
-    }
-
-    // Problems as amber warnings: "field: message"
-    if (problems.length) {
-      for (const p of problems) {
-        const field = asString(pick(p, 'field')).trim();
-        const message = asString(pick(p, 'message', 'reason', 'text')).trim();
-        box.append(h('p', { class: 'hint gpu-plan-result-line' }, field ? `${field}: ${message}` : message));
-      }
-    }
-
-    // Waves table
-    if (waves.length === 0 && problems.length === 0 && !malformed.length) {
-      box.append(h('p', { class: 'hint' }, 'No deployments are configured to launch.'));
-    } else if (waves.length === 0 && !malformed.length) {
-      // Problems exist but no waves — that's valid, no deployments planned
-      // (already shown problems above)
-    } else {
-      const waveRows = waves.map((wave) => {
-        const cardCount = asNumber(pick(wave, 'cards'));
-        const depIndices = listOf(pick(wave, 'deployments'));
-        const depNames = [];
-        for (const rawIdx of depIndices) {
-          const idx = asNumber(rawIdx);
-          const dep = idx !== null ? depMap.get(idx) : null;
-          if (dep) {
-            const provider = asString(pick(dep, 'provider')).trim();
-            const repo = asString(pick(dep, 'repo')).trim();
-            const gpu = asString(pick(dep, 'gpu')).trim();
-            const gpuCount = asNumber(pick(dep, 'gpu_count'));
-            const account = asString(pick(dep, 'account')).trim();
-            const name = [provider, repo, gpu].filter(Boolean).join(' / ');
-            depNames.push(name || `index ${idx}`);
-          } else {
-            depNames.push(`index ${rawIdx}`);
-          }
-        }
-        return h('tr', {},
-          h('td', { class: 'num' }, asString(cardCount === null ? cardCount : cardCount)),
-          h('td', {}, h('span', { class: 'mono' }, depNames.join(', '))));
-      });
-      box.append(h('h4', {}, 'Launch waves'));
-      box.append(dataTable(
-        [{ label: 'Cards', num: true }, { label: 'Deployments' }],
-        waveRows));
-    }
-
-    planBox.append(box);
-  }
-
-  function paintPlans() {
-    plansBox.replaceChildren();
-    if (view.catalogError) {
-      plansBox.append(section('Plan limits', failedEndpoint('GET /api/gpu/catalog', view.catalogError)));
-      return;
-    }
-    const platforms = platformList();
-    if (!platforms.length) {
-      plansBox.append(section('Plan limits',
-        emptyState('No platform catalogue to read.',
-          'GET /api/gpu/catalog returned no platforms, so there is nothing to say about plan limits. '
-          + 'The panel will not invent a price or a concurrency number.')));
-      return;
-    }
-    const cards = [];
-    for (const platform of platforms) {
-      const { limits, maxConcurrent } = planLimitsFor(asString(pick(platform, 'id')));
-      const platformLabel = dashes(pick(platform, 'label') || pick(platform, 'id'));
-      const body = [];
-      body.push(h('p', { class: 'hint gpu-plan-note' },
-        `The plan boundary that matters is concurrency and included credits, not which cards exist. `
-        + `Every number below is quoted from the platform's own documentation, with its source next to it.`));
-      const ceiling = maxConcurrent ? asNumber(pick(maxConcurrent, 'free')) : null;
-      if (!limits.length) {
-        // No plan rows: the free-plan ceiling is the only documented constraint left to quote.
-        if (ceiling !== null) {
-          const src = asString(pick(maxConcurrent, 'source')).trim();
-          body.push(h('p', { class: 'gpu-ceiling' },
-            'Free-plan container concurrency: ',
-            h('strong', { class: 'num' }, String(ceiling)),
-            h('span', { class: 'hint' }, src ? ` · source: ${src}` : '')));
-        }
-        body.push(emptyState('No documented plan limits for this platform.',
-          'The catalogue reported the platform without plan_limits, so the plan table is left out '
-          + 'rather than filled with guesses.'));
-      } else {
-        const rows = limits.map((limit) => {
-          const seats = asNumber(pick(limit, 'seats'));
-          const concurrency = asNumber(pick(limit, 'gpu_concurrency'));
-          const perMonth = asNumber(pick(limit, 'usd_per_month'));
-          const credits = asNumber(pick(limit, 'included_credits_usd'));
-          return h('tr', {},
-            h('td', {}, h('span', { class: 'mono' }, dashes(pick(limit, 'label') || pick(limit, 'id')))),
-            h('td', { class: 'num' }, perMonth === null ? '—' : `${usd(perMonth)}/mo`),
-            h('td', { class: 'num' }, credits === null ? '—' : usd(credits)),
-            h('td', { class: 'num' }, concurrency === null ? '—' : `${concurrency} GPU${concurrency === 1 ? '' : 's'}`),
-            h('td', { class: 'num' }, seats === null ? '—' : String(seats)),
-            h('td', {}, provenanceCell(limit)));
-        });
-        body.push(dataTable([
-          { label: 'Plan' },
-          { label: '$/month', num: true },
-          { label: 'Included credits', num: true },
-          { label: 'GPU concurrency', num: true },
-          { label: 'Seats', num: true },
-          { label: 'Source' },
-        ], rows));
-      }
-      cards.push(section(`Plan limits — ${platformLabel}`, ...body));
-    }
-    plansBox.append(...cards);
-  }
-
-  // -- the numbers -------------------------------------------------------------
-
-  // The conductor reports one instance-wide total and no per-account column. The accounts are
-  // separate, so the figure is the sum of them, stated once rather than pretending to be a shared
-  // ledger.
-  function paintNumbers() {
-    if (view.rentalsError) {
-      countEl.textContent = '—';
-      usageEl.textContent = '';
-      return;
-    }
-    const deployments = listOf(pick(view.rentals, 'deployments')).map(normaliseDeployment);
-    const accounts = listOf(pick(view.rentals, 'accounts')).map(normaliseAccount);
-    const usage = objectOf(pick(view.rentals, 'usage')) ?? {};
-    const usageError = asString(pick(usage, 'error')).trim();
-    const requests = asNumber(pick(usage, 'gpu_requests', 'requests'));
-    const seconds = asNumber(pick(usage, 'gpu_seconds'));
-    const cost = asNumber(pick(usage, 'cost_usd', 'cost'));
-    const gpus = platformList().flatMap((p) => listOf(pick(p, 'gpus')));
-    const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-
-    // The card count belongs to the catalogue, which prints it on its own head; repeating it here
-    // made the toolbar count a sentence nobody reads twice.
-    countEl.textContent = `${count(accounts.length, 'account', 'accounts')} · `
-      + `${count(deployments.length, 'rental', 'rentals')}`;
-
-    const requestsPart = requests === null
-      ? null
-      : `across ${count(requests, 'request', 'requests')}`;
-    usageEl.textContent = `Instance usage ${cost === null ? '—' : usd(cost)}`
-      + (requestsPart ? ` ${requestsPart}` : '')
-      + ` · GPU time ${seconds === null ? '—' : formatUptime(seconds)}`;
-    usageEl.title = usageError
-      || 'One total for this instance: the sum of every rental\'s own account, not a shared ledger.';
-  }
-
-  // -- rental accounts ---------------------------------------------------------
-
-  function paintAccounts() {
-    accountsBox.replaceChildren();
-    const card = h('section', { class: 'card gpu-section' },
-      cardHead('Rental accounts', h('div', { class: 'gpu-head-extras' },
-        usageEl,
-        ghostButton('Add Modal account', () => openAccountDialog(view, ctx),
-          'Record an account and its credential; the deployment window names it by id'))));
+  function paintDeployments() {
+    deploymentsBox.replaceChildren();
+    const card = h('section', { class: 'card gpu-section' }, cardHead('Deployments'));
     if (view.rentalsError) {
       card.append(failedEndpoint('GET /api/gpu/rentals', view.rentalsError));
-      accountsBox.append(card);
-      return;
-    }
-    const accounts = listOf(pick(view.rentals, 'accounts')).map(normaliseAccount);
-    card.append(hint(
-      'An account is one platform credential under one vault id. An account can host several '
-      + 'rentals — the same credential, the same vault entry and the same billing account pay for '
-      + 'each — and a rental always names the one account it bills through. A HuggingFace token is '
-      + 'not part of an account: it is its own record, named only by the rentals whose repository is '
-      + 'gated, so one token can serve every account. The secret is never rendered, only a '
-      + 'fingerprint, which is what tells two keys apart.'));
-    if (!accounts.length) {
-      card.append(emptyState('No rental accounts yet.',
-        'A rental account is a platform credential (Modal: a token id and its secret) plus the Modal '
-        + 'workspace its apps deploy into. Record it once, then point as many rentals at it as you '
-        + 'like: the credential is shared by reference, never copied into a rental.'));
-      accountsBox.append(card);
-      return;
-    }
-    // The conductor reports usage as one instance-wide total with no per-account filter. Four
-    // columns of em dashes are noise, so they appear only when an account actually carries a
-    // number; otherwise one line says where the total lives.
-    const perAccount = accounts.some((a) => a.gpuRequests !== null || a.gpuSeconds !== null
-      || a.costUsd !== null);
-    const rows = accounts.map((account) => {
-      const plan = planLimitsFor(account.platform);
-      const planLimit = plan.limits.find((l) => asString(pick(l, 'id')) === account.plan);
-      // An account records `free | paid | unknown`, which is a billing classification, not a plan
-      // tier id. A tier row is matched only when the ids happen to agree; otherwise the honest note
-      // is that no tier was recorded, not that the catalogue failed to report one.
-      const planNote = planLimit
-        ? `${asNumber(pick(planLimit, 'gpu_concurrency')) ?? '—'} GPU concurrency · source: ${dashes(pick(planLimit, 'source'))}`
-        : plan.limits.length
-          ? 'plan tier not recorded; see Platform details'
-          : 'plan limits not reported for this platform';
-      const credential = [];
-      if (account.fingerprint) {
-        credential.push(h('span', { class: 'mono', title: 'Credential fingerprint (never the value)' },
-          truncateMiddle(account.fingerprint, 10, 6)));
-      } else if (account.hasCredential === true) {
-        credential.push(h('span', { class: 'hint' }, 'credential stored'));
-      } else if (account.tokenRef) {
-        credential.push(h('span', { class: 'mono' }, account.tokenRef));
-      } else {
-        credential.push(h('span', { class: 'hint' }, 'no credential fingerprint reported'));
-      }
-      const editBtn = h('button', {
-        class: 'btn btn-sm btn-ghost', type: 'button',
-        'aria-label': `Edit rental account ${account.id}`,
-        title: 'Edit account',
-      }, 'Edit');
-      editBtn.addEventListener('click', () => { void editAccountDialog(view, ctx, account); });
-      const deleteBtn = h('button', {
-        class: 'btn btn-sm btn-ghost btn-quiet-danger', type: 'button',
-        'aria-label': `Delete rental account ${account.id}`,
-        title: 'Delete account',
-      }, 'Delete');
-      deleteBtn.addEventListener('click', () => { void deleteAccountFlow(view, ctx, account); });
-      // The shortcut that saves a scroll: open the deploy window with this account already chosen.
-      // It is the same window the toolbar opens, only one pick further along, so nothing about the
-      // flow is duplicated here.
-      const deployBtn = h('button', {
-        class: 'btn btn-sm btn-ghost', type: 'button',
-        'aria-label': `New deployment on account ${account.id}`,
-        title: 'Open the deploy window with this account already chosen',
-      }, 'New deployment');
-      deployBtn.addEventListener('click', () => { void openDeployDialog(view, ctx, account.id); });
-      const cells = [
-        h('td', {},
-          h('div', {}, account.label),
-          account.id && account.id !== account.label ? h('span', { class: 'hint mono' }, account.id) : null),
-        h('td', {}, mono(account.platform)),
-        h('td', {}, h('span', {}, dashes(account.plan)), h('span', { class: 'hint', title: planNote }, ` · ${planNote}`)),
-        h('td', {}, mono(account.workspace)),
-        h('td', {}, ...credential),
-        h('td', { class: 'num' },
-          account.maxContainers === null ? '—' : String(account.maxContainers)),
-        h('td', { class: 'actions' }, editBtn, deleteBtn, deployBtn),
-      ];
-      if (perAccount) {
-        cells.push(
-          h('td', { class: 'num' }, account.gpuRequests === null ? '—' : String(account.gpuRequests)),
-          h('td', { class: 'num' }, account.gpuSeconds === null ? '—' : formatUptime(account.gpuSeconds)),
-          h('td', { class: 'num' }, account.costUsd === null ? '—' : usd(account.costUsd)));
-      }
-      return h('tr', {}, ...cells);
-    });
-    card.append(dataTable([
-      { label: 'Account' },
-      { label: 'Platform' },
-      { label: 'Plan' },
-      { label: 'Workspace' },
-      { label: 'Credential' },
-      { label: 'Container ceiling', num: true },
-      { label: '' },
-      ...(perAccount ? [
-        { label: 'GPU requests', num: true },
-        { label: 'GPU time', num: true },
-        { label: 'Cost', num: true },
-      ] : []),
-    ], rows));
-    if (!perAccount) {
-      card.append(hint('Usage is reported as one instance-wide total: the sum of each rental\'s own '
-        + 'account. The accounts are separate; only the reading beside the title above adds them up.'));
-    }
-    accountsBox.append(card);
-  }
-
-  // -- deployments -------------------------------------------------------------
-
-  function selectedDeployment(deployments) {
-    if (!deployments.length) return null;
-    const found = deployments.find((d) => d.providerId === view.selectedDeploymentId);
-    if (found) return found;
-    view.selectedDeploymentId = deployments[0].providerId;
-    return deployments[0];
-  }
-
-  // The three lifecycle verbs, one row each. `Deploy now` runs the recorded bundle again; `Stop`
-  // releases the card (and its billing) by terminating every container; `Restart` rolls containers
-  // from the same deployed app version. Busy is tracked per deployment so a second press is
-  // refused while one runs, and the answer is parked on the view keyed by provider so the
-  // repaint after refresh renders it under the row that produced it.
-  function lifecycleButtons(view, ctx, dep) {
-    const busy = Boolean(view.lifecycleBusy[dep.providerId]);
-    const mk = (label, action, title, danger) => {
-      const el = h('button', {
-        class: `btn btn-sm btn-ghost${danger ? ' btn-quiet-danger' : ''}`,
-        type: 'button',
-        'aria-label': `${label} deployment ${dep.providerId}`,
-        title: busy ? `${title} — an action for this deployment is already running` : title,
-        onclick: (ev) => {
-          ev.stopPropagation();
-          void lifecycleFlow(view, ctx, dep, action, label);
-        },
-      }, label);
-      el.disabled = Boolean(busy);
-      if (busy) el.setAttribute('disabled', '');
-      return el;
-    };
-    return [
-      mk('Deploy now', 'deploy-deployment', 'Deploy the recorded bundle now'),
-      mk('Stop', 'stop-deployment', 'Terminate every container and release the card', true),
-      mk('Restart', 'restart-deployment', 'Roll new containers from the same deployed app version'),
-    ];
-  }
-
-  // The Modal card's record list. Modal has no lane status route (its 404 is named in the lane
-  // tile), and it owns no job-submission route: the only write is /api/gpu/apply, which records a
-  // deployment, and the full flow lives behind the deploy window on this same page. The card
-  // summarises what is already recorded — the records table, the bundle and its honesty line,
-  // and the launch preview — and invents no submit/cancel verbs.
-  function paintModalRecords() {
-    modalRecordsBox.replaceChildren();
-    if (view.laneStatusError.modal && !(view.laneStatusError.modal?.status === 404
-      || view.laneStatusError.modal?.code === 'http-404')) {
-      modalRecordsBox.append(errorBlock(view.laneStatusError.modal));
-    }
-    if (view.rentalsError) {
-      modalRecordsBox.append(failedEndpoint('GET /api/gpu/rentals', view.rentalsError));
+      deploymentsBox.append(card);
       return;
     }
     const deployments = listOf(pick(view.rentals, 'deployments')).map(normaliseDeployment);
+    // A record the conductor could not read is named where the table would be: an operator
+    // who pasted a broken rental block must not see an empty page and wonder.
+    for (const entry of listOf(pick(view.rentals, 'errors'))) {
+      const line = typeof entry === 'string' ? entry.trim() : messageOf(entry).trim();
+      if (line) card.append(h('p', { class: 'hint gpu-record-error' }, line));
+    }
     if (!deployments.length) {
-      modalRecordsBox.append(emptyState('No GPU rentals yet.',
-        'A rental is a GPU on a host, configured as a provider so the relay can route to it. Pick '
-        + 'the platform, the account, the model and the card, and the panel writes the app file '
-        + 'and the command that deploys it.'));
+      card.append(emptyState('No deployments yet.',
+        'Deploy model writes the app file and the command that runs it on a rented card.'));
+      deploymentsBox.append(card);
       return;
     }
-    const problemText = (entry) => {
-      const field = asString(pick(entry, 'field', 'gpu')).trim();
-      const message = asString(pick(entry, 'message', 'reason')).trim() || 'problem not described';
-      return field ? `${field}: ${message}` : message;
-    };
-    const rows = deployments.map((dep) => {
-      const sizing = dep.sizing ?? {};
-      const confidence = asString(pick(sizing, 'confidence')).toLowerCase();
-      const sessions = asNumber(pick(sizing, 'simultaneous_sessions_at_max_len'));
-      const poolTokens = asNumber(pick(sizing, 'kv_pool_tokens'));
-      const isSelected = dep.providerId === view.selectedDeploymentId;
-      const row = h('tr', {
-        class: `row-click${isSelected ? ' row-selected' : ''}`,
-        tabindex: '0',
-        'data-deployment-id': dep.providerId,
-        title: 'Show this deployment\'s bundle',
-        onclick: () => select(dep.providerId),
-        onkeydown: (ev) => {
-          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); select(dep.providerId); }
-        },
-      },
-      h('td', {}, h('span', { class: 'mono' }, dashes(dep.providerId))),
-      h('td', {}, (() => {
-        const accts = Array.isArray(dep.accounts) && dep.accounts.length ? dep.accounts : [{ id: dep.accountId, enabled: true }];
-        return h('div', { class: 'gpu-dep-accounts' },
-          ...accts.map((entry) => {
-            const chip = h('button', {
-              type: 'button',
-              class: 'gpu-dep-account' + (entry.enabled ? ' is-on' : ' is-off'),
-              title: `${entry.id} — ${entry.enabled ? 'enabled for this model (click to disable)' : 'disabled for this model (click to enable)'}`,
-              'aria-label': `${entry.enabled ? 'Disable' : 'Enable'} account ${entry.id} for this deployment`,
-              onclick: (ev) => {
-                ev.stopPropagation();
-                void toggleDeploymentAccount(view, ctx, dep, entry.id);
-              },
-            }, h('span', { class: 'mono' }, entry.id), h('span', { class: 'gpu-dep-account-state' }, entry.enabled ? 'on' : 'off'));
-            return chip;
-          }));
-      })()),
-      h('td', {}, h('span', { class: 'mono' }, dashes(dep.repo)),
-        dep.maxModelLen === null ? null : h('span', { class: 'hint' }, ` · ${formatCompact(dep.maxModelLen)} ctx`)),
-      h('td', {},
-        h('span', { class: 'mono' }, dashes(dep.gpu)),
-        dep.gpuCount && dep.gpuCount !== 1 ? h('span', { class: 'hint' }, ` ×${dep.gpuCount}`) : null),
-      h('td', {}, chip(dashes(dep.mode), 'chip-neutral'),
-        dep.mode === 'batch' ? modeFillHint(dep.batch) : null),
-      h('td', {}, mono(dep.weightQuant)),
-      h('td', {}, mono(dep.kvCacheDtype)),
-      h('td', { class: 'num', title: 'Derived from the sizing estimate; the vLLM startup line is authoritative' },
-        sessions === null ? '—' : `~${sessions}`,
-        dep.maxNumSeqs === null ? null : h('span', { class: 'hint' }, ` of ${dep.maxNumSeqs}`)),
-      h('td', { class: 'num' },
-        poolTokens === null
-          ? (confidence === 'unavailable' ? h('span', { class: 'hint' }, 'unavailable') : '—')
-          : h('span', { class: 'mono' }, formatCompact(poolTokens))),
-      h('td', {},
-        dep.enabled === false
-          ? chip('disabled', 'chip-neutral', 'Switched off on purpose: not a failure')
-          : dep.enabled === true
-            ? chip('enabled', 'chip-green', 'This provider is routable')
-            : chip('state not reported', 'chip-neutral')),
-      h('td', {}, (() => {
-        const entries = [...dep.problems, ...dep.hardwareProblems];
-        if (!entries.length) return h('span', { class: 'hint' }, 'none');
-        const title = entries.map(problemText).join(' · ');
-        return chip(entries.length === 1 ? '1 problem' : `${entries.length} problems`, 'chip-red', title);
-      })()),
-      h('td', { class: 'actions' },
-        ...lifecycleButtons(view, ctx, dep),
-        h('button', {
-          class: 'btn btn-sm btn-ghost', type: 'button',
-          'aria-label': `Edit deployment ${dep.providerId}`,
-          title: 'Edit deployment',
-          onclick: (ev) => { ev.stopPropagation(); void editDeploymentDialog(view, ctx, dep); },
-        }, 'Edit'),
-        h('button', {
-          class: 'btn btn-sm btn-ghost btn-quiet-danger', type: 'button',
-          'aria-label': `Delete deployment ${dep.providerId}`,
-          title: 'Delete deployment',
-          onclick: (ev) => { ev.stopPropagation(); void deleteDeploymentFlow(view, ctx, dep); },
-        }, 'Delete')));
 
-      // The answer of the last lifecycle action on this row, if one ran since the last paint: what
-      // the conductor printed per account, right where the buttons that produced it are.
+    const rows = deployments.map((dep) => {
+      const accts = Array.isArray(dep.accounts) && dep.accounts.length
+        ? dep.accounts : [{ id: dep.accountId, enabled: true }];
+      const row = h('tr', { 'data-deployment-id': dep.providerId },
+        h('td', {},
+          h('span', { class: 'mono' }, dashes(dep.repo)),
+          dep.mode === 'batch' ? h('span', { class: 'hint' }, ' · batch') : null,
+          dep.weightQuant ? h('span', { class: 'hint mono' }, ' · ' + dep.weightQuant) : null),
+        h('td', {},
+          h('span', { class: 'mono' }, dashes(dep.gpu)),
+          dep.gpuCount && dep.gpuCount !== 1 ? h('span', { class: 'hint' }, ' ×' + dep.gpuCount) : null),
+        h('td', {}, h('div', { class: 'gpu-dep-accounts' },
+          ...accts.map((entry) => h('button', {
+            type: 'button',
+            class: 'gpu-dep-account' + (entry.enabled ? ' is-on' : ' is-off'),
+            title: entry.id + ' — ' + (entry.enabled
+              ? 'enabled for this model (click to disable)'
+              : 'disabled for this model (click to enable)'),
+            onclick: (ev) => {
+              ev.stopPropagation();
+              void toggleDeploymentAccount(view, ctx, dep, entry.id);
+            },
+          },
+          h('span', { class: 'mono' }, entry.id),
+          h('span', { class: 'gpu-dep-account-state' }, entry.enabled ? 'on' : 'off'))))),
+        h('td', {},
+          dep.enabled === false
+            ? chip('disabled', 'chip-neutral', 'Switched off on purpose: not a failure')
+            : dep.enabled === true
+              ? chip('enabled', 'chip-green', 'Routable')
+              : chip('state not reported', 'chip-neutral')),
+        h('td', { class: 'actions' },
+          ...lifecycleButtons(view, ctx, dep),
+          h('button', {
+            class: 'btn btn-sm btn-ghost', type: 'button',
+            'aria-label': 'Edit deployment ' + dep.providerId,
+            onclick: () => { void editDeploymentDialog(view, ctx, dep); },
+          }, 'Edit'),
+          h('button', {
+            class: 'btn btn-sm btn-ghost btn-quiet-danger', type: 'button',
+            'aria-label': 'Delete deployment ' + dep.providerId,
+            onclick: () => { void deleteDeploymentFlow(view, ctx, dep); },
+          }, 'Delete')));
+
+      // The answer of the last lifecycle action, right under the buttons that produced it.
       const outcome = view.deploymentOutcomes?.[dep.providerId];
       if (outcome) {
         row.append(h('td', { class: 'lifecycle-outcome', colSpan: row.children.length },
@@ -2513,220 +923,63 @@ async function renderInventory(mount, ctx) {
       }
       return row;
     });
-    modalRecordsBox.append(hint('One row per rental: one model on its own card, with its own mode and sizing. '
-      + 'The card belongs to that row, never to the page. Select a row to see the app file and the '
-      + 'command that deploys it; changing a card means a new deployment record, not a page-wide setting.'));
-    modalRecordsBox.append(dataTable([
-      { label: 'Provider' },
-      { label: 'Account' },
+
+    card.append(dataTable([
       { label: 'Model' },
       { label: 'Card' },
-      { label: 'Mode' },
-      { label: 'Quant' },
-      { label: 'KV dtype' },
-      { label: 'Sessions', num: true },
-      { label: 'KV pool', num: true },
+      { label: 'Accounts' },
       { label: 'State' },
-      { label: 'Problems' },
       { label: '' },
     ], rows));
-    const recordErrors = listOf(pick(view.rentals, 'errors'))
-      .map((entry) => (typeof entry === 'string' ? entry.trim() : messageOf(entry)))
-      .filter((entry) => entry && entry !== '—');
-    if (recordErrors.length) {
-      modalRecordsBox.append(h('div', { class: 'gpu-failed gpu-record-errors' },
-        h('h3', {}, 'Deployment records that could not be read'),
-        h('ul', {}, ...recordErrors.map((entry) => h('li', {}, entry)))));
-    }
-    modalRecordsBox.append(hint('Sessions and KV pool are estimates, marked with ~. The vLLM startup line '
-      + '("GPU KV cache size: N tokens") is authoritative; these are the defaults written into the '
-      + 'provider and can be overridden.'));
-
-    // Plan-launch preview control (PREVIEW ONLY: does not start anything)
-    const planControls = h('div', { class: 'gpu-plan-controls' });
-    const planSchedule = h('select', {
-      class: 'input',
-      'aria-label': 'Launch schedule mode',
-      onchange: () => { paintPlan(); },
-    });
-    for (const opt of ['sequential', 'batched:2', 'batched:4', 'batched:8']) {
-      planSchedule.append(h('option', { value: opt }, opt));
-    }
-    planSchedule.value = 'sequential';
-    const planBtn = h('button', {
-      class: 'btn btn-primary',
-      type: 'button',
-      disabled: view.planBusy,
-      title: 'Preview: shows how the deployments would be ordered into waves; does not start anything.',
-      onclick: () => planLaunch(),
-    }, view.planBusy ? 'Planning…' : 'Plan launch');
-    planControls.append(planSchedule, h('span', { class: 'spacer' }), planBtn);
-    planBox.replaceChildren(h('p', { class: 'hint' },
-      'Preview only: shows how the configured deployments would be ordered into launch waves. '
-      + 'Does not start any deployment.'));
-    planBox.append(planControls);
+    deploymentsBox.append(card);
   }
 
-  function select(providerId) {
-    view.selectedDeploymentId = providerId;
-    paintModalRecords();
-    paintBundle();
-  }
-
-  /** The toolbar's job counts: one line, the same numbers the lane tiles quote. */
-  function paintJobStats() {
-    const n = (v) => (v == null ? '—' : String(v));
-    const runCount = view.runs ? listOf(pick(view.runs, 'runs')).length : null;
-    const jobCount = view.sessions ? listOf(pick(view.sessions, 'sessions', 'jobs')).length : null;
-    const deployCount = view.rentals ? listOf(pick(view.rentals, 'deployments')).length : null;
-    jobStatsEl.replaceChildren(
-      h('span', { class: 'hint mono gpu-job-stat' }, 'kaggle runs ' + n(runCount)),
-      h('span', { class: 'hint mono gpu-job-stat' }, 'colab jobs ' + n(jobCount)),
-      h('span', { class: 'hint mono gpu-job-stat' }, 'modal deployments ' + n(deployCount)));
-  }
-
-  function paintBundle() {
-    bundleBox.replaceChildren();
-    if (view.rentalsError || view.catalogError) return;
-    const deployments = listOf(pick(view.rentals, 'deployments')).map(normaliseDeployment);
-    const dep = selectedDeployment(deployments);
-    const platform = dep ? platformById(platformIdOfAccount(dep.accountId)) : currentPlatform();
-    const fallbackPlatform = platform ?? currentPlatform();
-    const title = dep ? `Deployment bundle — ${dep.providerId}` : 'Deployment bundle';
-    if (!dep) {
-      bundleBox.append(section(title,
-        bundlePanel(
-          { filename: 'modal_app.py', command: asString(pick(objectOf(pick(fallbackPlatform, 'deployment')) ?? {}, 'cli')).trim() },
-          fallbackPlatform,
-          { emptyNote: 'No deployment yet, so there is no generated app file to show. The setup flow '
-            + 'writes one at the review step, and the command below is what deploys it.' })));
-      return;
-    }
-    const bundle = {
-      filename: dep.bundleFilename || 'modal_app.py',
-      text: typeof dep.bundle === 'string' ? dep.bundle : asString(pick(objectOf(dep.bundle) ?? {}, 'text')),
-      command: dep.command || asString(pick(objectOf(dep.bundle) ?? {}, 'command')),
-      notes: listOf(pick(objectOf(dep.bundle) ?? {}, 'notes')),
-    };
-    bundleBox.append(section(title,
-      bundlePanel(bundle, fallbackPlatform, {
-        emptyNote: 'The deployment record does not carry its generated app text, so the panel shows '
-          + 'the command only rather than reconstructing a file it cannot see. Re-run the setup flow '
-          + 'to regenerate the bundle.',
-      })));
-  }
-
-  function platformIdOfAccount(accountId) {
-    const accounts = listOf(pick(view.rentals, 'accounts')).map(normaliseAccount);
-    const found = accounts.find((a) => a.id === accountId);
-    return found ? found.platform : null;
-  }
-
-  // -- catalogue ---------------------------------------------------------------
-
-  function paintCatalog() {
-    catalogBox.replaceChildren();
-    const cardCount = h('span', { class: 'hint' });
+  function paintAccounts() {
+    accountsBox.replaceChildren();
     const card = h('section', { class: 'card gpu-section' },
-      cardHead('GPU catalogue', cardCount));
-    if (view.catalogError) {
-      card.append(failedEndpoint('GET /api/gpu/catalog', view.catalogError));
-      catalogBox.append(card);
+      cardHead('Accounts', ghostButton('Add account',
+        () => openAccountDialog(view, ctx),
+        'Record a platform account and its credential')));
+    if (view.rentalsError) return; // the deployments card already names the failure
+    const accounts = listOf(pick(view.rentals, 'accounts')).map(normaliseAccount);
+    if (!accounts.length) {
+      card.append(emptyState('No accounts yet.',
+        'An account is one platform credential; a deployment bills through it.'));
+      accountsBox.append(card);
       return;
     }
-    const platforms = platformList();
-    if (!platforms.length) {
-      card.append(emptyState('No GPU catalogue yet.',
-        'GET /api/gpu/catalog reported no platforms, so there are no cards, prices or free-plan '
-        + 'facts to show. The panel leaves the table out rather than inventing a card.'));
-      catalogBox.append(card);
-      return;
-    }
-    const platform = currentPlatform();
-    const select = h('select', {
-      class: 'input',
-      'data-field': 'platform',
-      'aria-label': 'GPU platform',
-      onchange: (ev) => { view.platformId = ev.target.value; paintCatalog(); },
-    });
-    for (const p of platforms) {
-      select.append(h('option', { value: asString(pick(p, 'id')) }, dashes(pick(p, 'label') || pick(p, 'id'))));
-    }
-    select.value = asString(pick(platform, 'id'));
-    card.append(h('div', { class: 'gpu-catalog-head' },
-      h('label', { class: 'gpu-inline-label' }, 'Platform', select),
-      safeHref(pick(platform, 'docs_url'))
-        ? h('span', { class: 'hint' }, ' · ', externalLink(pick(platform, 'docs_url'), 'pricing documentation'))
-        : null));
-    card.append(hint('Prices are per card. The free-plan column is what the platform states about '
-      + 'renting that card for nothing, with its source beside it.'));
-
-    const gpus = listOf(pick(platform, 'gpus'));
-    cardCount.textContent = `${gpus.length} card${gpus.length === 1 ? '' : 's'}`;
-    if (!gpus.length) {
-      card.append(emptyState('No cards reported for this platform.',
-        'The catalogue knows the platform but not its cards, so no price or VRAM is shown.'));
-      catalogBox.append(card);
-      return;
-    }
-    const rows = gpus.map((gpu) => {
-      const vramGib = asNumber(pick(gpu, 'vram_gib'));
-      const vramBytes = pick(gpu, 'vram_bytes');
-      // The id and the label are the same card under two spellings ("T4", "RTX PRO 6000"); print
-      // the readable one, and the id only when it says something the label does not.
-      const id = asString(pick(gpu, 'id')).trim();
-      const label = asString(pick(gpu, 'label')).trim();
-      const sameName = normalName(id) === normalName(label);
-      return h('tr', {},
-        h('td', {},
-          sameName
-            ? h('span', {}, dashes(label || id))
-            : h('span', {}, dashes(label || id), h('span', { class: 'hint mono' }, ` ${id}`))),
-        h('td', { class: 'num', title: vramBytes ? asString(vramBytes) + ' bytes' : null },
-          vramGib === null ? gibFromBytes(vramBytes) : `${vramGib} GiB`),
-        h('td', { class: 'num', title: secondsTitle(gpu) }, usd(pick(gpu, 'price_usd_per_hour'))),
-        h('td', {}, markerChip(gpu)),
-        h('td', {}, provenanceCell(gpu)));
-    });
+    const rows = accounts.map((account) => h('tr', {},
+      h('td', {}, account.label,
+        account.id && account.id !== account.label
+          ? h('span', { class: 'hint mono' }, account.id) : null),
+      h('td', {}, mono(account.platform)),
+      h('td', {}, mono(account.workspace)),
+      h('td', { class: 'actions' },
+        h('button', {
+          class: 'btn btn-sm btn-ghost', type: 'button',
+          'aria-label': 'Edit account ' + account.id,
+          onclick: () => { void editAccountDialog(view, ctx, account); },
+        }, 'Edit'),
+        h('button', {
+          class: 'btn btn-sm btn-ghost btn-quiet-danger', type: 'button',
+          'aria-label': 'Delete account ' + account.id,
+          onclick: () => { void deleteAccountFlow(view, ctx, account); },
+        }, 'Delete'),
+        h('button', {
+          class: 'btn btn-sm btn-ghost', type: 'button',
+          'aria-label': 'New deployment on account ' + account.id,
+          title: 'Open the deploy window with this account already chosen',
+          onclick: () => { void openDeployDialog(view, ctx, account.id); },
+        }, 'Deploy'))));
     card.append(dataTable([
-      { label: 'Card' },
-      { label: 'VRAM', num: true },
-      { label: '$/hour', num: true },
-      { label: 'Free plan' },
-      { label: 'Source' },
+      { label: 'Account' },
+      { label: 'Platform' },
+      { label: 'Workspace' },
+      { label: '' },
     ], rows));
-    catalogBox.append(card);
+    accountsBox.append(card);
   }
 
-  function paint() {
-    paintNumbers();
-    if (view.rentalsError || view.catalogError) {
-      const which = [view.rentalsError ? 'GET /api/gpu/rentals' : null,
-        view.catalogError ? 'GET /api/gpu/catalog' : null].filter(Boolean).join(' and ');
-      setStatus(`${which} failed. What is shown below comes from whichever endpoint answered.`);
-    } else {
-      // Nothing to report. A line saying "Updated 7:06:23 PM" was the first thing under the toolbar
-      // on every visit, reporting that the page had worked. The refresh button carries the same
-      // answer when it is asked for, so the line exists only when an endpoint failed.
-      setStatus('');
-    }
-    paintJobStats();
-    paintPlans();
-    // A failure inside the disclosure must not be hidden behind a closed summary.
-    if (view.catalogError || view.lanesError) advanced.open = true;
-    paintAccounts();
-    paintModalRecords();
-    paintBundle();
-    paintCatalog();
-    paintLanes();
-    paintKaggle();
-    paintColab();
-    paintPlan();
-  }
-
-  // The dialogs re-read the page after they record something, through the same function the
-  // Refresh button uses: one fetch path, so a record made in a window cannot leave the list showing
-  // a state the next refresh would contradict.
   view.refresh = refresh;
   await refresh(false);
 
@@ -3756,7 +2009,7 @@ function resolveOptions(wizard, desc) {
   return { options, reason: null };
 }
 
-function gpuChoices(catalog, platformId) {
+export function gpuChoices(catalog, platformId) {
   const platforms = listOf(pick(catalog, 'platforms')).map(objectOf).filter(Boolean);
   const scoped = platformId ? platforms.filter((p) => sameText(pick(p, 'id'), platformId)) : platforms;
   const source = scoped.length ? scoped : platforms;
@@ -3768,7 +2021,14 @@ function gpuChoices(catalog, platformId) {
       const vram = asNumber(pick(gpu, 'vram_bytes')) ?? (asNumber(pick(gpu, 'vram_gib')) !== null
         ? asNumber(pick(gpu, 'vram_gib')) * 1024 ** 3 : null);
       const label = asString(pick(gpu, 'label', 'name')) || id;
-      out.push({ value: id, label: `${label} — ${vram === null ? 'VRAM not reported' : bytesShort(vram)}` });
+      // The rate belongs beside the name: an operator picking a card is picking a price.
+      // The catalogue records the hour where the platform publishes one; derive only when
+      // it does not, so the number the picker shows is the number the platform bills.
+      const perHour = asNumber(pick(gpu, 'price_usd_per_hour', 'usd_per_hour'));
+      const perSecond = asNumber(pick(gpu, 'price_usd_per_second'));
+      const hourly = perHour ?? (perSecond === null ? null : perSecond * 3600);
+      const rate = hourly === null ? '' : ` · ${usd(hourly)}/h`;
+      out.push({ value: id, label: `${label} — ${vram === null ? 'VRAM not reported' : bytesShort(vram)}${rate}` });
     }
   }
   return out;
@@ -5608,6 +3868,34 @@ async function lifecycleFlow(view, ctx, dep, action, label) {
   }
 }
 
+/// The three lifecycle verbs, one row each. `Deploy now` runs the recorded bundle again; `Stop`
+/// releases the card (and its billing); `Restart` rolls new containers from the same app
+/// version. Busy is tracked per deployment so a second press is refused while one runs, and the
+/// answer is parked on the view keyed by provider so the repaint renders it under its row.
+function lifecycleButtons(view, ctx, dep) {
+  const busy = Boolean(view.lifecycleBusy[dep.providerId]);
+  const mk = (label, action, title, danger) => {
+    const el = h('button', {
+      class: `btn btn-sm btn-ghost${danger ? ' btn-quiet-danger' : ''}`,
+      type: 'button',
+      'aria-label': `${label} deployment ${dep.providerId}`,
+      title: busy ? `${title} — an action for this deployment is already running` : title,
+      onclick: (ev) => {
+        ev.stopPropagation();
+        void lifecycleFlow(view, ctx, dep, action, label);
+      },
+    }, label);
+    el.disabled = Boolean(busy);
+    if (busy) el.setAttribute('disabled', '');
+    return el;
+  };
+  return [
+    mk('Deploy now', 'deploy-deployment', 'Deploy the recorded bundle now'),
+    mk('Stop', 'stop-deployment', 'Terminate every container and release the card', true),
+    mk('Restart', 'restart-deployment', 'Roll new containers from the same deployed app version'),
+  ];
+}
+
 /// The outcome block under a deployment row: one line per account, plus the conductor's own
 /// `output_tail` / `error_tail`, which are the CLI's words, not the panel's.
 function outcomeBlock(outcome) {
@@ -5618,7 +3906,11 @@ function outcomeBlock(outcome) {
     box.append(errorBlock(outcome.error));
     return box;
   }
-  const rows = listOf(pick(outcome.body ?? {}, 'accounts')).map(objectOf).filter(Boolean);
+  // The conductor's apply answer names its per-account rows applies_on; the older spelling
+  // is read too so a cached or hand-built answer still renders.
+  const bodyBox = objectOf(outcome.body ?? {});
+  const rawRows = pick(bodyBox, 'applies_on') ?? pick(bodyBox, 'accounts');
+  const rows = listOf(rawRows).map(objectOf).filter(Boolean);
   if (!rows.length) {
     box.append(hint('The server answered with no per-account detail.'));
     return box;
@@ -5749,3 +4041,4 @@ async function openHfTokenDialog(view, ctx) {
   });
   await done;
 }
+
