@@ -518,7 +518,8 @@ impl Mistral {
 /// (`usage_percentage` is *used*, `initial_budget` the cap, `reset_at` the wall): the exact
 /// shapes `_billing.py`'s pydantic models validate.
 fn combine_vendor(subscription: Option<&Value>, budget: Option<&Value>) -> Option<UsageQuota> {
-    let budget = budget.and_then(|value| value.get("vibe_budget"));
+    let payload = budget?;
+    let budget = payload.get("vibe_budget");
     let plan = subscription
         .and_then(|sub| {
             sub.get("plan_name")
@@ -536,12 +537,29 @@ fn combine_vendor(subscription: Option<&Value>, budget: Option<&Value>) -> Optio
                 .map(str::to_owned)
         });
 
-    let budget = budget?;
-    let percent = budget
+    let vibe = budget?;
+    let vibe_percent = vibe
         .get("usage_percentage")
         .and_then(number)
-        .filter(|percent| *percent >= 0.0)?;
-    let initial = budget.get("initial_budget").and_then(number);
+        .filter(|percent| *percent >= 0.0);
+    // The platform answers TWO budgets from this one call. The Vibe Code allowance can read 0%
+    // used while every completion is refused 402 `billing_api_budget_exhausted` (code 2303), so
+    // the window has to be the API budget whenever it exists: it is the one a chat request spends.
+    let api_percent = payload
+        .get("api_budget")
+        .and_then(|value| value.get("usage_percentage"))
+        .and_then(number)
+        .filter(|percent| *percent >= 0.0);
+    // The window is the budget a completion actually spends: the API budget when the platform
+    // reports one, and the Vibe allowance only on the older payloads that carry no API row. A
+    // `vibe_budget` at 0% is not evidence that the account can answer - it is the CLI's own
+    // allowance, and a chat completion draws on `api_budget`.
+    let (spend_row, percent) = match (api_percent, vibe_percent) {
+        (Some(api_percent), _) => (payload.get("api_budget")?, api_percent),
+        (None, Some(vibe_percent)) => (vibe, vibe_percent),
+        (None, None) => return None,
+    };
+    let initial = spend_row.get("initial_budget").and_then(number);
     // `usage_percentage` is used. With a stated initial budget the counts are real; without one
     // the percent stands alone against 100, the same convention every percent-only provider uses.
     let total = initial.filter(|total| *total > 0.0).unwrap_or(100.0);
@@ -550,16 +568,16 @@ fn combine_vendor(subscription: Option<&Value>, budget: Option<&Value>) -> Optio
     } else {
         percent
     };
-    let reset = budget
+    let reset = spend_row
         .get("reset_at")
-        .or_else(|| budget.get("payg_enabled"))
+        .or_else(|| spend_row.get("payg_enabled"))
         .cloned()
         .unwrap_or(Value::Null);
     let mut quota = UsageQuota::from_usage(used, total, &reset).with_source(SUBSCRIPTION_PATH);
     if let Some(plan) = plan {
         quota = quota.with_display_name(plan);
     }
-    let payg = budget
+    let payg = vibe
         .get("payg_enabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
@@ -567,6 +585,21 @@ fn combine_vendor(subscription: Option<&Value>, budget: Option<&Value>) -> Optio
         quota = quota.with_detail(crate::quota::types::QuotaDetail {
             name: "pay_as_you_go_enabled".to_owned(),
             used: 1.0,
+        });
+    }
+    // Both buckets ride along as detail rows: the window above is whichever one a completion
+    // spends, and the operator still needs to see the other to know what is left and why a request
+    // is being refused when the window reads empty but this row does not.
+    if let Some(api_percent) = api_percent {
+        quota = quota.with_detail(crate::quota::types::QuotaDetail {
+            name: "api_budget".to_owned(),
+            used: api_percent,
+        });
+    }
+    if let Some(vibe_percent) = vibe_percent {
+        quota = quota.with_detail(crate::quota::types::QuotaDetail {
+            name: "vibe_budget".to_owned(),
+            used: vibe_percent,
         });
     }
     Some(quota)
@@ -788,6 +821,40 @@ mod tests {
             Some(mistral::USER_AGENT),
             "quota reads carry the Vibe identity"
         );
+    }
+
+    #[tokio::test]
+    async fn a_spent_api_budget_is_reported_beside_an_untouched_vibe_allowance() {
+        // Captured live (Dec 2026) from an EDU account whose every completion was refused
+        // 402 "API budget exhausted." The Vibe Code allowance had not been touched at all, so a
+        // reader that folded only `vibe_budget` into the window showed 127.5 of 127.5 remaining —
+        // a full tank on an account that could not answer one request. The two budgets are
+        // independent and both must survive the read.
+        let subscription = r#"{"plan_name": "EDU", "payg_enabled": false}"#;
+        let budget = r#"{"vibe_budget": {"usage_percentage": 0.0, "initial_budget": 127.5, "reset_at": "2027-01-01T00:00:00Z", "payg_enabled": false}, "api_budget": {"usage_percentage": 100.0, "initial_budget": 12.75, "reset_at": "2027-01-01T00:00:00Z", "payg_enabled": false}}"#;
+        let http = Arc::new(
+            FakeHttp::default()
+                .queue(SUBSCRIPTION_PATH, 200, subscription)
+                .queue(BUDGET_PATH, 200, budget),
+        );
+        let quota = Mistral::new()
+            .fetch(&context(Arc::clone(&http)))
+            .await
+            .expect("the vendor reads answer");
+        // The window is the API budget, because that is what a completion spends: 100% of a
+        // 12.75 EUR allowance is gone, and the account cannot answer. The untouched 127.5 EUR
+        // Vibe allowance is still reported beside it, so the screen cannot imply capacity
+        // the request path will not serve.
+        assert_eq!(quota.used, 12.75, "the API budget is the spent one");
+        assert_eq!(quota.total, 12.75);
+        assert_eq!(quota.remaining, 0.0, "no API budget is left");
+        assert_eq!(quota.remaining_percentage, 0.0);
+        let api = quota
+            .details
+            .iter()
+            .find(|detail| detail.name == "api_budget")
+            .expect("the spent API budget is reported");
+        assert_eq!(api.used, 100.0, "the API budget is fully spent");
     }
 
     #[tokio::test]
