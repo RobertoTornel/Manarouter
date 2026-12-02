@@ -133,6 +133,51 @@ give. What identifies a deployment is the tuple (account, repository, mode, card
 deployments that agree on all five are the same provider and the second is refused as a duplicate,
 while disagreeing on any of them produces a distinct provider id, app name and endpoint.
 
+### 3.1 The platform decides which fields exist
+
+The form's **Platform** select offers the platforms this build knows by name
+(`RentalPlatform::KNOWN`: `modal` and `kaggle`), and the rest of the form follows from it rather than
+showing every field to everybody:
+
+* **Modal** needs a **workspace**, because the workspace is the first half of the derived endpoint URL,
+  plus the proxy pair (`wk-...` / `ws-...`) and optionally the API pair (`ak-...` / `as-...`). Both
+  Modal credentials are two halves joined by a dot, and each half is validated for its own prefix.
+* **Kaggle** needs **no workspace** and takes **one opaque token** — the `key` value from
+  `kaggle.json`. It has no halves to check and no dashboard pair to split, so the Modal shape is not
+  applied to it: judging a Kaggle token by Modal's rules would refuse valid tokens with a message
+  about a dashboard the platform does not have. The conductor therefore validates the credential
+  against the platform that will actually use it.
+
+A Kaggle account serves the **fine-tune lane** (`POST /api/gpu/lanes/kaggle/run`); it does not host
+serving deployments, because Kaggle notebooks have no public inference ingress. That is a property of
+the platform, not a gap: the deployment wizard only offers platforms whose GPUs the catalog lists, and
+the catalog lists Modal's. Colab is not a rental platform at all — it has no `RentalPlatform` variant,
+because its credential is a single OAuth grant at the fixed vault id `colab:oauth` rather than a
+per-account token, so it is configured once in the vault and appears as the `colab` lane
+(`GET /api/gpu/lanes/colab`), never as a row in the Accounts table.
+
+### 3.2 A per-account spend ceiling, and what it is measured against
+
+An account may declare `quota_usd`: the amount the operator is willing to spend on it per month.
+It is optional, and **absent is not zero** — an account with no declared ceiling shows its spend and
+no bar, rather than reading as unlimited or as spent.
+
+The Accounts table's **Quota (30d)** column measures the account's attributed GPU spend against that
+ceiling. Attribution is real, not apportioned: the relay records which rental account dialled each
+GPU-billed request (ledger schema v9, `gpu_usage.account_id`), so an account's figure is the sum of
+rows that actually served through it. Rows the ledger cannot tie to an account — written before
+attribution existed, or by a lane that dials none — are reported as a single **unattributed** figure
+under the table instead of being divided across accounts. The bars can therefore under-report what an
+account spent; they never invent a share.
+
+Deleting a deployment that a combo still routes through used to be refused with nothing the operator
+could act on from that page: the button is on the deployment row and the blocking combo is on another
+screen. The confirmation now **names the combos** that hold the provider (`combo_ids` on the rentals
+row) and says the step will be dropped; accepting it sends `force`, and the conductor removes the
+provider and retains the now-dangling step from those combos in one write, answering with
+`detached_from_combos`. Removing the step is what keeps the combo routable — a combo that kept a step
+naming a deleted provider would fail every request through it.
+
 **Hugging Face tokens are their own list, not account state.** A token is created on its own page —
 `Add HuggingFace token`, the same shape as adding an account — and stored at `hf:<id>`. A deployment
 that needs one names it; a token can be used by deployments on several accounts, several tokens can
@@ -147,7 +192,7 @@ conductor reports — with three actions above it:
 | Action | What it opens |
 |---|---|
 | **Deploy model** | the deployment window: account, model, mode, batch size and fill policy (batch only), sessions (streaming only), card, card count, model quantisation, KV cache dtype, then the fit report and the bundle. |
-| **Add Modal account** | the same form `#/providers` uses to add a provider: id, label, plan, workspace, proxy token and secret, each with a hint, validated in place. |
+| **Add account** | the same form `#/providers` uses to add a provider: id, label, **platform**, plan, workspace (Modal only), the monthly quota, then the credential that platform actually takes — the Modal proxy pair and optional API pair, or a Kaggle KGAT token. Each with a hint, validated in place. |
 | **Add HuggingFace token** | the same shape again, for a token: id, label, value. The value is written once and only a fingerprint is ever shown back. |
 
 The window is where the fit check runs. Nothing is applied until the numbers agree, and a sizing that

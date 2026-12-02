@@ -32,6 +32,9 @@ pub struct GpuBilling {
     pub provider_id: String,
     pub model: String,
     pub price_per_second: Option<f64>,
+    /// The rental account this request dials, when one is known. Billing is per account so a
+    /// per-account allowance can be reported; `None` stays a stored `NULL`, not a zero.
+    pub account_id: Option<String>,
     pub started: Instant,
 }
 
@@ -58,6 +61,7 @@ impl Drop for KvBudgetLease {
                     duration_ms,
                     gpu_seconds,
                     cost_usd: billing.price_per_second.map(|price| price * gpu_seconds),
+                    account_id: billing.account_id.clone(),
                     created_at: mr_core::ids::Millis::now(),
                 };
                 if let Err(error) = billing.store.record_gpu_usage(&record) {
@@ -308,6 +312,7 @@ mod tests {
             provider_id: "modal-a".to_string(),
             model: "qwen".to_string(),
             price_per_second: Some(2.0),
+            account_id: Some("acct-a".to_string()),
             started: Instant::now(),
         };
         let request_id = "r1".to_string();
