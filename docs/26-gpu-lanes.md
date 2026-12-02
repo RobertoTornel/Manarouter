@@ -56,7 +56,8 @@ about these routes.
 operator's `KGAT_…` API token from the encrypted vault at submit time, through the kaggle rental
 account's `secret_ref` (default `rental:<account id>`, §7); the token is only ever placed in the
 `Authorization` header of the MCP call and is never logged, returned or stored in a run record. Colab
-reads its OAuth grant the same way, from the vault id `colab:oauth`. The removed lanes' own `lane:`
+reads its OAuth grant the same way, from the vault id `colab:oauth` — written by the panel's Add
+account window (platform `colab`) through `POST /api/gpu/apply`, §3b. The removed lanes' own `lane:`
 vault namespace went with them (§9).
 
 ---
@@ -132,6 +133,25 @@ facts came from; `notes` is the headline fact (batch-only, session caps).
   never appears in any logged string; a transport failure is a `502 kaggle_transport` naming the
   host, and an HTTP-200 `isError` reply whose text is `Unauthenticated` is a
   `401 kaggle_unauthenticated` — never a stored run.
+
+- **Live test (2026-12-02)**: a CPU smoke job (`maitwo/ft-mr-smoke-b`, no accelerator, dataset
+  `uciml/iris`, a script that writes one marker file) was submitted through the lane and
+  **accepted** by Kaggle — `save_notebook` returned success and the run was recorded. Two wire
+  facts had to be fixed first: the live `tools/list` schema spells every value
+  `<name>Nullable` beside a `has<Name>` flag (the flat `{"slug": ...}` form is what Kaggle
+  answered with the generic `An error occurred invoking 'save_notebook'.`), and the
+  execution-type enum member is `SaveAndRunAll` (`batch` is not a member). The job's
+  `dataset_sources` are sent as `datasetDataSourcesSetter`; the pre-fix request built
+  `modelDataSourcesSetter: []` and never mounted the data at all.
+- **Live limitation (same test)**: polling the run is refused by Kaggle with
+  `Permission 'kernels.get' was denied` — for this credential and, observed directly, for an
+  anonymous call to `get_notebook_info` as well. Submission works; the read-back tools
+  (`get_notebook_session_status`, `get_notebook_info`) are denied upstream. That is a
+  credential-scope or account-class fact on Kaggle's side (the token demonstrably passes auth —
+  `get_accelerator_quota` answers live with the same bearer), not a shape the lane can fix; it
+  is recorded here because a run that cannot be polled is a run the panel cannot report past
+  `submitted`. Cancelling before the first successful poll is refused by design
+  (`session_id_unknown`).
 
 **Run status** checks the deadline *before* asking Kaggle: a run that has outlived its window is
 marked expired and answers `504 kaggle_deadline_exceeded`, because the kernel's own state can lag by
@@ -221,11 +241,35 @@ the named output files. A `finetune` job carries a fine-tune recipe id; a `custo
 script and output paths directly. The proxy token is refreshed from a fresh runtime read when it
 expires and is never rendered outside the upstream call.
 
-**Credential.** One vault document at `colab:oauth`: `{access_token, refresh_token?, expires_at?,
-scopes?}`. Write calls (runtime create/delete) require the full `https://www.googleapis.com/auth/colaboratory`
-scope when scopes are asserted — a read-only grant is refused for them before any network call.
-There is no CU-balance endpoint; the lane reports `compute_units_remaining: “unknown”` rather than
-inventing a number.
+**Credential.** One vault document at `colab:oauth`: `{client_id?, client_secret?, refresh_token?,
+access_token, expires_at?, scopes}`. `access_token` is required; `expires_at` is epoch
+milliseconds; `scopes`, when non-empty, is a list of scope URLs. Write calls (runtime create/delete)
+require the full `https://www.googleapis.com/auth/colaboratory` scope when scopes are asserted — a
+read-only grant is refused for them before any network call. There is no CU-balance endpoint; the
+lane reports `compute_units_remaining: "unknown"` rather than inventing a number.
+
+**Writing the grant: the panel, not a hand-edited vault.** `colab` is a rental platform
+(`mr_core::rental::RentalPlatform::Colab`), so the grant is recorded the same way every other
+platform credential is: the **Add account** window on `#/gpu-rentals`, choosing platform
+`Colab` and filling in the OAuth grant fields. That posts `POST /api/gpu/apply` with action
+`create-account` and an `account.oauth_grant` object; the conductor validates it and writes it to
+`colab:oauth` in the same vault transaction as the account record, so a refused request leaves no
+orphaned secret. The response carries only the lane's verdict — `state`, `scopes`,
+`can_refresh`, the credential id and its fingerprint — and **never the token**, and the window
+shows that verdict, so "recorded" cannot read as "ready" when it is not.
+
+By hand, the same write is one action:
+
+```json
+{"action": "create-account", "account": {"id": "colab-main", "platform": "colab",
+  "plan": "free", "oauth_grant": {"access_token": "…", "refresh_token": "…",
+  "scopes": ["https://www.googleapis.com/auth/colaboratory",
+             "https://www.googleapis.com/auth/colaboratory.readonly"]}}}
+```
+
+The grant is refused at the door without an `access_token`; every other field is optional. Because
+a grant expires, an account may be re-created with the same id and a fresh grant, which overwrites
+`colab:oauth` — that is how the credential is rotated.
 
 ---
 

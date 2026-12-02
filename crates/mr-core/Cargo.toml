@@ -52,5 +52,13 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 webpki-roots = { workspace = true }
 http-body-util = { workspace = true }
+# JWT signature verification for the Mistral Vibe CLI OIDC flow (crates/mr-core/src/oauth/
+# mistral_oidc.rs): the webpki ring algorithms below wrap `ring::signature` verifiers, so the
+# RSA/ECDSA JWS checks reuse the crypto backend rustls already builds against.
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring", "alloc"] }
+rustls-pki-types = "1.12"
 
 [dev-dependencies]
+# The OIDC module's tests sign ES256 JWTs to exercise the JWS verification path; ring's
+# signing-side API is the pair to the verification algorithms the module itself uses.
+ring = "0.17"

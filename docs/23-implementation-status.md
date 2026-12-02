@@ -323,6 +323,12 @@ in the conductor, presentation in the panel, and the request path in the relay.
   cards, the launch-plan preview and the GPU catalogue table were removed; their routes remain.
   `grep -c -i cerebrium panel/view-gpu-rentals.js`
   still counts the comment recording that the lane was removed.
+* The one panel form that writes a lane credential is the **Add account** window on
+  `#/gpu-rentals`: choosing platform `Colab` turns it into the OAuth grant form, and submitting it
+  posts `create-account` with `account.oauth_grant`. The conductor validates the grant and writes
+  it to `colab:oauth` in the same vault transaction as the account, answering with the lane's own
+  verdict (`colab_lane.state`) so the window can show `ready`, `scope_insufficient` or
+  `credential_error` rather than a silent success.
 * `crates/manarouter-relay/src/batch.rs` — the durable batch lane that mode B dispatches through.
 * `crates/manarouter-relay/src/jobs.rs` — the **custom-job lane** (`/v1/jobs`): submit an arbitrary
   container image + command to a rental backend (`vast`, unverified against the live API) or the
@@ -542,11 +548,23 @@ write the credential they were given to the encrypted vault under `lane:<platfor
 accounts came back; those lanes and the shared `lane_vault.rs` helper were removed with them. Kaggle
 never used it — its credential was the `kaggle` CLI's own login. Kaggle now stores its token the
 way the removed lanes did: as a rental-account secret (`rental:<account id>`), and Colab stores its
-OAuth grant at `colab:oauth`. [26-gpu-lanes.md](26-gpu-lanes.md) §9 records the removal.
+OAuth grant at `colab:oauth`. That grant is written by the panel: `colab` is a
+`RentalPlatform`, so the **Add account** window records one and the conductor validates it and
+writes it in the same vault transaction as the account. Nothing has to be placed in the vault by hand
+any more, and the lane reaches `ready` (or reports `scope_insufficient` / `credential_error` by
+name) instead of reporting `needs_oauth` forever. [26-gpu-lanes.md](26-gpu-lanes.md) §3b carries the
+wire shape; §9 records the removal.
 
-Test totals on this revision: `cargo test --workspace` → 2 522 passing with 5 ignored (the
+Test totals on this revision: `cargo test --workspace` → 2 573 passing with 5 ignored (the
 Colab module's `no_run` doctest, one vendored-crate doctest and three quota doctests marked
-`no_run`), and `node --test panel/test/*.test.mjs` → 457 passing.
+`no_run`), and `node --test panel/test/*.test.mjs` → 451 passing. The Colab grant write adds its
+own focused tests: the platform round-trip in `mr-core` (`rental.rs`), grant validation in
+`colab_api.rs`, and the write path plus the lane-status flip in `gpu_api.rs`. The edit-window
+work adds the deployment/account-dialog tests in `panel/test/gpu-rental-view.test.mjs` and the
+update-semantics tests in `gpu_api.rs` (accounts-only requests, untouched optionals kept,
+touched empties cleared), and the Kaggle lane's `save_notebook` builder was re-proven against
+the live `tools/list` schema (the `*Nullable`/`has*` spelling and the `SaveAndRunAll`
+enum member).
 
 The gate for the OpenAI surface work was `cargo fmt --all -- --check`, `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo test --workspace`, and the two Node suites above, all clean on

@@ -321,6 +321,10 @@ pub enum RentalPlatform {
     Modal,
     /// Kaggle notebooks.
     Kaggle,
+    /// Consumer Google Colab: one OAuth grant per operator, stored once at the lane's fixed vault
+    /// id `colab:oauth` and read by the `colab` lane. A Colab account records the grant, not a
+    /// per-account API token; it holds no workspace and hosts no serving deployments.
+    Colab,
     /// Any other platform, by its own slug.
     #[serde(untagged)]
     Custom(String),
@@ -332,6 +336,7 @@ impl RentalPlatform {
         match self {
             Self::Modal => "modal".to_string(),
             Self::Kaggle => "kaggle".to_string(),
+            Self::Colab => "colab".to_string(),
             Self::Custom(name) => format!("custom:{name}"),
         }
     }
@@ -343,6 +348,7 @@ impl RentalPlatform {
         match lower.as_str() {
             "modal" => Self::Modal,
             "kaggle" => Self::Kaggle,
+            "colab" => Self::Colab,
             _ => match lower.strip_prefix("custom:") {
                 Some(rest) => Self::Custom(rest.to_string()),
                 None => Self::Custom(trimmed.to_string()),
@@ -351,7 +357,7 @@ impl RentalPlatform {
     }
 
     /// Every platform this build knows by name, for a panel's dropdown.
-    pub const KNOWN: [&'static str; 2] = ["modal", "kaggle"];
+    pub const KNOWN: [&'static str; 3] = ["modal", "kaggle", "colab"];
 }
 
 /// What an account is expected to cost.
@@ -1492,6 +1498,7 @@ mod tests {
         for platform in [
             RentalPlatform::Modal,
             RentalPlatform::Kaggle,
+            RentalPlatform::Colab,
             RentalPlatform::Custom("runpod".to_string()),
         ] {
             assert_eq!(RentalPlatform::parse(&platform.as_str()), platform);
@@ -1523,6 +1530,32 @@ mod tests {
             serde_json::to_string(&RentalPlatform::Kaggle).unwrap(),
             "\"kaggle\""
         );
+        // The Colab lane's platform id is a plain lowercase word, and it is a known platform
+        // rather than a Custom slug.
+        assert_eq!(
+            serde_json::to_string(&RentalPlatform::Colab).unwrap(),
+            "\"colab\""
+        );
+    }
+
+    #[test]
+    fn colab_is_a_known_platform_and_not_a_custom_slug() {
+        assert!(RentalPlatform::KNOWN.contains(&"colab"));
+        assert_eq!(RentalPlatform::KNOWN.len(), 3);
+        // Case and padding are the same forgiving parse every platform gets, and a near-miss
+        // (`colabs`) is still a custom slug rather than being guessed as Colab.
+        assert_eq!(RentalPlatform::parse("  Colab "), RentalPlatform::Colab);
+        assert_eq!(
+            RentalPlatform::parse("colabs"),
+            RentalPlatform::Custom("colabs".to_string())
+        );
+        // The account records the lane's fixed credential, not a per-account token ref: a Colab
+        // account is still a real account and still has to point at a credential.
+        let mut account = RentalAccount::new("colab-main");
+        account.platform = RentalPlatform::Colab;
+        assert!(!account.has_credential());
+        account.secret_ref = Some("colab:oauth".to_string());
+        assert!(account.has_credential());
     }
 
     #[test]
