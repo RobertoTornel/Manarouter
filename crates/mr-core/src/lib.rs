@@ -173,5 +173,7 @@ pub const SNAPSHOT_VERSION: u32 = 30;
 /// money window can be measured without fabricating a zero. Version 8 adds the
 /// model each `account_spend` row was dialled with, so a pooled window — the
 /// Antigravity spend pools — can be measured over one pool's slice of the ledger
-/// instead of the account's whole traffic.
-pub const SCHEMA_VERSION: u32 = 8;
+/// instead of the account's whole traffic. Version 9 adds the rental account each
+/// `gpu_usage` row was served by, so a per-account spend allowance can be reported against
+/// the GPU ledger; rows written before it keep `NULL` and read as unattributed.
+pub const SCHEMA_VERSION: u32 = 9;

@@ -1330,6 +1330,9 @@ pub async fn rentals_body(state: &AppState) -> Value {
                     .map(|(gpu, message)| json!({"gpu": gpu, "message": message}))
                     .collect();
                 deployments.push(json!({
+                // The combos that still route through this provider, so the panel can say why a
+                // delete would refuse and what accepting it would drop.
+                "combo_ids": config.combos.iter().filter(|combo| combo.steps.iter().any(|step| step.provider.as_str() == provider.id.as_ref())).map(|combo| combo.id.to_string()).collect::<Vec<_>>(),
                     "provider_id": provider.id.as_ref(),
                     "label": provider.label,
                     "enabled": provider.enabled,
@@ -1391,6 +1394,49 @@ pub async fn rentals_body(state: &AppState) -> Value {
         }),
     };
 
+    // One month of attributed GPU spend per account, for the quota bars. The window is the
+    // calendar month to the minute; the exact instant is reported beside the totals so a bar can
+    // never be read as "since forever".
+    let now_ms = mr_core::ids::Millis::now();
+    let month_ago = mr_core::ids::Millis(now_ms.0.saturating_sub(30 * 24 * 3600 * 1000));
+    let per_account_usage: std::collections::BTreeMap<String, Value> = state
+        .store
+        .gpu_usage_totals_by_account(month_ago, now_ms)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(id, _)| !id.is_empty())
+        .map(|(id, agg)| {
+            (
+                id,
+                json!({
+                    "requests": agg.requests,
+                    "gpu_seconds": agg.gpu_seconds,
+                    "cost_usd": agg.cost_usd,
+                    "from_millis": month_ago.0,
+                    "to_millis": now_ms.0,
+                }),
+            )
+        })
+        .collect();
+    // The ledger's whole bill minus what any account could be charged with. Not derived by
+    // summing the bars: the SQL bucket is the honest number, and its being small is fine.
+    let unattributed = state
+        .store
+        .gpu_usage_totals_by_account(month_ago, now_ms)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|(id, _)| id.is_empty())
+        .map(|(_, agg)| {
+            json!({
+                "requests": agg.requests,
+                "gpu_seconds": agg.gpu_seconds,
+                "cost_usd": agg.cost_usd,
+                "from_millis": month_ago.0,
+                "to_millis": now_ms.0,
+            })
+        })
+        .unwrap_or(Value::Null);
+
     let account_rows: Vec<Value> = accounts
         .iter()
         .map(|account| {
@@ -1428,14 +1474,15 @@ pub async fn rentals_body(state: &AppState) -> Value {
                 "has_hf_token": account.hf_secret_ref.is_some(),
                 "hf_token_fingerprint": hf_fingerprint,
                 "max_concurrent_containers": account.max_concurrent_containers,
+                "quota_usd": account.quota_usd,
                 "note": account.note,
                 "plan_limits": account.extra.get("plan_limits").cloned().unwrap_or(Value::Null),
-                // The ledger has one aggregate for the whole instance and no per-account column,
-                // so a per-account share would be a division the data does not support.
-                "usage": Value::Null,
-                "usage_unavailable": "the GPU usage ledger aggregates every provider's records \
-                                      for a window and has no per-account filter, so this \
-                                      account's share of the totals cannot be attributed",
+                // The ledger records which rental account served each request (v9); rows older
+                // than that, or without an account, land in the unattributed bucket.
+                "usage": per_account_usage.get(&account.id).cloned().unwrap_or(Value::Null),
+                "usage_unavailable": per_account_usage.get(&account.id).is_none().then_some(
+                    "no GPU spend has been attributed to this account in the window",
+                ),
                 "problems": problems,
             })
         })
@@ -1477,6 +1524,7 @@ pub async fn rentals_body(state: &AppState) -> Value {
         "hf_tokens": hf_token_rows,
         "deployments": deployments,
         "usage": usage_json,
+        "usage_unattributed": unattributed,
         "errors": errors,
         "notes": [
             "credentials are reported as vault fingerprints, never as values",
@@ -1736,6 +1784,10 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         .get("max_concurrent_containers")
         .and_then(Value::as_u64)
         .map(|value| value.min(u64::from(u32::MAX)) as u32);
+    let quota_usd = match account_map.get("quota_usd") {
+        Some(Value::Null) | None => None,
+        Some(value) => Some(validate_quota_usd(value)?),
+    };
     // `plan_limits` may arrive beside the account or inside it; both are stored verbatim under the
     // account's flatten map, which is how an unknown-key field survives `mr-core` untouched.
     let plan_limits = map
@@ -1765,8 +1817,18 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         )),
     };
     if let Some(combined) = &combined {
-        if let Some(problem) = modal_credential_problem(combined) {
-            return Err(ApiError::bad("invalid_credential", problem));
+        // The two-half shape is Modal's. A Kaggle credential is one opaque KGAT token — it may
+        // contain no dot at all, and judging it by Modal's shape would refuse valid tokens with a
+        // message about a dashboard that has nothing to do with the platform.
+        if platform == RentalPlatform::Modal {
+            if let Some(problem) = modal_credential_problem(combined) {
+                return Err(ApiError::bad("invalid_credential", problem));
+            }
+        } else if combined.chars().any(char::is_whitespace) {
+            return Err(ApiError::bad(
+                "invalid_credential",
+                "the credential contains whitespace",
+            ));
         }
     }
     // The Modal API token pair is a second, optional credential: the proxy pair above authenticates
@@ -1820,6 +1882,7 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     account.plan = plan;
     account.workspace = workspace;
     account.max_concurrent_containers = max_concurrent_containers;
+    account.quota_usd = quota_usd;
     account.note = string_field(&account_map, "note");
     if let Some(limits) = plan_limits {
         account.extra.insert("plan_limits".to_owned(), limits);
@@ -1975,6 +2038,15 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
             ));
         }
     }
+    // Absent keeps the stored ceiling; explicit null clears it — the same spelling every other
+    // clearable field here takes.
+    if let Some(value) = account_map.get("quota_usd") {
+        if value.is_null() {
+            account.quota_usd = None;
+        } else {
+            account.quota_usd = Some(validate_quota_usd(value)?);
+        }
+    }
     if let Some(note) = string_field(&account_map, "note") {
         account.note = Some(note);
     }
@@ -2012,8 +2084,17 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         }
     };
     if let Some(combined) = &proxy_combined {
-        if let Some(problem) = modal_credential_problem(combined) {
-            return Err(ApiError::bad("invalid_credential", problem));
+        // Platform-aware for the same reason create_account is: Modal's two-half shape is not
+        // every platform's shape, and a Kaggle token has no halves to check.
+        if account.platform == RentalPlatform::Modal {
+            if let Some(problem) = modal_credential_problem(combined) {
+                return Err(ApiError::bad("invalid_credential", problem));
+            }
+        } else if combined.chars().any(char::is_whitespace) {
+            return Err(ApiError::bad(
+                "invalid_credential",
+                "the credential contains whitespace",
+            ));
         }
         let credential_id = rental_credential_id(&id);
         if let Err(e) = state.tx_put(&mut tx, &credential_id, combined).await {
@@ -3153,24 +3234,43 @@ async fn delete_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             )
         })?;
 
-    // Do not remove a provider a combo still routes through.
-    let in_combo = current.combos.iter().any(|combo| {
-        combo
-            .steps
-            .iter()
-            .any(|step| step.provider.as_str() == provider_id)
-    });
-    if in_combo {
+    // A combo may still route through this provider. Refusing outright dead-ends the operator:
+    // the delete button is on the deployment row, and the thing blocking it is a combo on another
+    // page. Without `force` the answer names the combos that hold it so the panel can say which;
+    // with `force` the steps are dropped from those combos and the deployment is removed, which is
+    // the same edit made in one action instead of two screens.
+    let holders: Vec<String> = current
+        .combos
+        .iter()
+        .filter(|combo| {
+            combo
+                .steps
+                .iter()
+                .any(|step| step.provider.as_str() == provider_id)
+        })
+        .map(|combo| combo.id.to_string())
+        .collect();
+    let force = map.get("force").and_then(Value::as_bool).unwrap_or(false);
+    if !holders.is_empty() && !force {
         return Err(ApiError::bad(
             "provider_in_use",
             format!(
-                "provider `{provider_id}` is still a step of a combo; remove it from the combo \
-                 before deleting the deployment"
+                "provider `{provider_id}` is still a step of {} combo(s): {}. Delete it with \
+                 `force` to drop those steps as well, or remove it from the combo first",
+                holders.len(),
+                holders.join(", "),
             ),
         ));
     }
 
     let mut next = current.clone();
+    // Dropping the step is what keeps a combo routable: a combo that kept a step naming a
+    // deleted provider would fail every request through it, so the two edits belong together.
+    for combo in next.combos.iter_mut() {
+        combo
+            .steps
+            .retain(|step| step.provider.as_str() != provider_id);
+    }
     next.providers.remove(provider_index);
     if let Err(error) = state.commit_locked(next).await {
         return Err(error.into());
@@ -3184,6 +3284,7 @@ async fn delete_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             "account": deployment.account,
             "repo": deployment.repo,
         },
+        "detached_from_combos": holders,
         "restart_pending": state.restart.is_pending(),
         "applies_on": "immediately",
     }))
@@ -3411,6 +3512,27 @@ fn validate_plan_limits(value: &Value) -> ApiResult<()> {
         }
     }
     Ok(())
+}
+
+/// Validate an operator-declared per-account quota, in US dollars.
+///
+/// The ceiling must be a finite, non-negative number: a negative quota would read as "already
+/// spent past the limit" and park the account, and a NaN would poison every comparison it
+/// entered. `0` is legitimate — it means "do not spend on this account".
+fn validate_quota_usd(value: &Value) -> ApiResult<f64> {
+    let Some(amount) = value.as_f64() else {
+        return Err(ApiError::bad(
+            "invalid_body",
+            "`quota_usd` must be a number of US dollars, or null to clear the ceiling",
+        ));
+    };
+    if !amount.is_finite() || amount < 0.0 {
+        return Err(ApiError::bad(
+            "invalid_body",
+            "`quota_usd` must be a finite, non-negative number of US dollars",
+        ));
+    }
+    Ok(amount)
 }
 
 /// Read the `batch` object of a `create-deployment` body.

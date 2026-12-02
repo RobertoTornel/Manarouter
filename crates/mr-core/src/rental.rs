@@ -505,6 +505,13 @@ pub struct RentalAccount {
     /// this is `None` rather than a guess.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_containers: Option<u32>,
+    /// The operator's spend ceiling for this account, in US dollars per calendar month.
+    ///
+    /// The allowance the operator is willing to lose on this account; the ledger measures the
+    /// account's attributed GPU spend against it. `None` means no ceiling was declared — the
+    /// account is reported without a quota bar rather than being treated as unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_usd: Option<f64>,
     /// Operator note, shown in the panel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -530,6 +537,7 @@ impl RentalAccount {
             api_secret_ref: None,
             hf_secret_ref: None,
             max_concurrent_containers: None,
+            quota_usd: None,
             note: None,
             extra: Map::new(),
         }

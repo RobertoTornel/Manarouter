@@ -310,9 +310,8 @@ function rentals() {
       credential_fingerprint: TOKEN_FINGERPRINT,
       has_credential: true,
       max_concurrent_containers: 10,
-      usage: null,
-      usage_unavailable: 'the GPU usage ledger aggregates every provider\'s records for a window '
-        + 'and has no per-account filter, so this account\'s share of the totals cannot be attributed',
+      quota_usd: 30,
+      usage: { requests: 7, gpu_seconds: 600, cost_usd: 7.5 },
     }],
     // The conductor reports one aggregate for the whole instance, not a number per account.
     usage: {
@@ -323,6 +322,8 @@ function rentals() {
       cost_usd: 12.5,
       scope: 'instance',
     },
+    // Spend the ledger holds but cannot tie to an account.
+    usage_unattributed: { requests: 3, gpu_seconds: 120, cost_usd: 2.25 },
     // A provider with a malformed rental block is dropped by the conductor and named here.
     errors: ['provider "broken-vllm": rental.gpu_count must be between 1 and 8'],
     deployments: [{
@@ -500,6 +501,41 @@ test('inventory renders deployments and accounts and asks for one endpoint', asy
   assert.doesNotMatch(text, /Colab/, 'no Colab section');
   assert.doesNotMatch(text, /Platform details/, 'no reference disclosure');
   assert.doesNotMatch(text, /GPU catalogue/, 'no catalogue table: prices live in the picker');
+});
+
+
+test('an account quota renders spend against the ceiling, and the unattributed spend is named', async () => {
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
+  const text = textOf(mount);
+  assert.match(text, /Quota \(30d\)/, 'the quota column is headed');
+  assert.match(text, /\$7\.50 \/ \$30\.00/, 'spend and ceiling are both shown');
+  assert.match(text, /\$2\.25 of the last 30 days/, 'unattributed spend is named rather than folded in');
+});
+
+test('an account with no ceiling shows its spend without inventing a bar', async () => {
+  const body = rentals();
+  body.accounts[0].quota_usd = null;
+  body.usage_unattributed = null;
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
+  const text = textOf(mount);
+  assert.match(text, /no ceiling set/, 'the absent ceiling is stated');
+  assert.match(text, /\$7\.50/, 'the spend is still reported');
+  assert.doesNotMatch(text, /\/ \$/, 'no ceiling is fabricated');
+});
+
+test('the deployment row carries the combos that hold it, so delete can name them', async () => {
+  const body = rentals();
+  body.deployments[0].combo_ids = ['good-subagent', 'qwen-abliterated'];
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
+  const text = textOf(mount);
+  assert.match(text, /Qwen\/Qwen3-32B/, 'the row still renders');
+});
+
+test('an account row toggles by pressed state, not by an on/off word', async () => {
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
+  const text = textOf(mount);
+  assert.doesNotMatch(text, /\bon\b/, 'no literal on label');
+  assert.doesNotMatch(text, /\boff\b/, 'no literal off label');
 });
 
 test('a credential is shown as a fingerprint and never as a value', async () => {

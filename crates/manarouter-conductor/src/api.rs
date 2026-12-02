@@ -189,7 +189,12 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         .merge(activity_api::routes())
         .merge(gpu_api::routes())
         .merge(lane_kaggle::routes())
-        .merge(crate::colab_api::routes(crate::colab_api::ColabState::new()))
+        // The Colab lane reads its OAuth grant from the vault, so it needs the resolver wired to
+        // the running state's vault. Built with ColabState::new() it has no credential source and
+        // reports "needs_oauth" forever, no matter what the operator stores.
+        .merge(crate::colab_api::routes(
+            crate::colab_api::ColabState::with_vault_resolver(state.vault.clone()),
+        ))
         // --- a client pointed at the wrong port gets told which one to use ---
         //
         // Registered before the `/api/{*rest}` catch-all, and before the panel's static fallback

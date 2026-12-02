@@ -93,6 +93,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_V6,
     MIGRATION_V7,
     MIGRATION_V8,
+    MIGRATION_V9,
 ];
 
 /// Schema v1: four tables, their indexes, and the revision/tombstone columns every row carries
@@ -333,6 +334,17 @@ ALTER TABLE account_spend ADD COLUMN cost_cents INTEGER;
 /// of the longest window.
 const MIGRATION_V8: &str = r#"
 ALTER TABLE account_spend ADD COLUMN model TEXT;
+"#;
+
+/// Schema v9 records which rental account served each GPU-billed request.
+///
+/// A rental deployment fronts several accounts as one provider, and the ledger until now
+/// recorded only the provider, so an account's share of the spend could not be reported — and
+/// a per-account allowance could not be enforced. Nullable, because a request that predates
+/// the column, or one whose account the caller did not know, is an *unknown* attribution, not
+/// a zero: sums keep counting it, attribution lists simply leave it out.
+const MIGRATION_V9: &str = r#"
+ALTER TABLE gpu_usage ADD COLUMN account_id TEXT;
 "#;
 
 /// Compile-time guarantee that every migration has a schema version and vice versa.
@@ -693,6 +705,7 @@ fn row_to_raw_usage(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawUsage> {
 /// One self-hosted endpoint billing record, persisted independently of public token rates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuUsageRecord {
+    pub account_id: Option<String>,
     pub usage_id: String,
     pub provider_id: String,
     pub model: String,
@@ -1844,7 +1857,7 @@ impl Store {
         let guard = self.guard()?;
         guard.execute(
             "INSERT INTO gpu_usage (usage_id, provider_id, model, duration_ms, gpu_seconds, \
-             cost_usd, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             cost_usd, created_at, account_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
              ON CONFLICT(usage_id) DO NOTHING",
             params![
                 record.usage_id,
@@ -1854,6 +1867,7 @@ impl Store {
                 record.gpu_seconds,
                 record.cost_usd,
                 record.created_at.as_millis(),
+                record.account_id,
             ],
         )?;
         Ok(())
@@ -1876,6 +1890,37 @@ impl Store {
                 },
             )
             .map_err(Into::into)
+    }
+
+    /// Aggregate self-hosted GPU billing per rental account over `[from, to)`.
+    ///
+    /// Rows with no recorded account — written before attribution existed, or by a caller that
+    /// did not know — sum under the empty string, which callers render as "unattributed" rather
+    /// than pretending every dollar belongs to a named account.
+    pub fn gpu_usage_totals_by_account(
+        &self,
+        from: Millis,
+        to: Millis,
+    ) -> Result<Vec<(String, GpuUsageAggregate)>> {
+        let guard = self.guard()?;
+        let mut stmt = guard.prepare(
+            "SELECT COALESCE(account_id, ''), COUNT(*), COALESCE(SUM(gpu_seconds), 0), \
+             COALESCE(SUM(cost_usd), 0) FROM gpu_usage WHERE created_at >= ?1 AND created_at < ?2 \
+             GROUP BY 1 ORDER BY 4 DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![from.as_millis(), to.as_millis()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    GpuUsageAggregate {
+                        requests: row.get(1)?,
+                        gpu_seconds: row.get(2)?,
+                        cost_usd: row.get(3)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// The usage rows that occurred in `[from, to)`, newest first, up to `limit`.
@@ -3007,6 +3052,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         {
             // Same reason as the v7 arm: a v8 column that already exists (a crash between the
             // ALTER and the version bump) is a completed migration, not a failure.
+        } else if (current as usize) + offset == 8
+            && table_has_column(&tx, "gpu_usage", "account_id")?
+        {
+            // Same reason again: the v9 ALTER either landed or it did not, and a landed column
+            // means the migration is done regardless of what the version says.
         } else {
             tx.execute_batch(migration)?;
         }
@@ -3378,6 +3428,63 @@ mod tests {
         let window = store.key_window_usage("key-a", t(0)).expect("query");
         assert_eq!(window.requests, 1);
         assert_eq!(window.total_tokens(), 7);
+    }
+
+    // -- the GPU billing ledger ---------------------------------------------------------
+
+    #[test]
+    fn gpu_spend_is_attributed_to_the_account_that_served_it() {
+        let store = Store::open_in_memory().expect("open");
+        let mut first = GpuUsageRecord {
+            usage_id: "u1".to_string(),
+            provider_id: "rental-a".to_string(),
+            model: "qwen".to_string(),
+            duration_ms: 1_000,
+            gpu_seconds: 1.0,
+            cost_usd: Some(2.0),
+            account_id: Some("acct-a".to_string()),
+            created_at: t(10_000),
+        };
+        store.record_gpu_usage(&first).expect("record");
+        first.usage_id = "u2".to_string();
+        first.gpu_seconds = 3.0;
+        first.cost_usd = Some(6.0);
+        store.record_gpu_usage(&first).expect("record");
+        // A row with no account is unknown attribution, not a zero: it must not be charged to a
+        // named account, and it must not vanish from the instance total either.
+        store
+            .record_gpu_usage(&GpuUsageRecord {
+                usage_id: "u3".to_string(),
+                provider_id: "batch-lane".to_string(),
+                model: "qwen".to_string(),
+                duration_ms: 2_000,
+                gpu_seconds: 2.0,
+                cost_usd: Some(4.0),
+                account_id: None,
+                created_at: t(10_000),
+            })
+            .expect("record unattributed");
+
+        let by_account = store
+            .gpu_usage_totals_by_account(t(0), t(20_000))
+            .expect("query");
+        let named = by_account
+            .iter()
+            .find(|(id, _)| id == "acct-a")
+            .expect("the named account");
+        assert_eq!(named.1.requests, 2);
+        assert_eq!(named.1.cost_usd, 8.0);
+        let unnamed = by_account
+            .iter()
+            .find(|(id, _)| id.is_empty())
+            .expect("the unattributed bucket");
+        assert_eq!(unnamed.1.requests, 1);
+        assert_eq!(unnamed.1.cost_usd, 4.0);
+
+        // The whole bill still adds up: attribution splits the ledger, it does not shrink it.
+        let all = store.gpu_usage_totals(t(0), t(20_000)).expect("totals");
+        assert_eq!(all.requests, 3);
+        assert_eq!(all.cost_usd, 12.0);
     }
 
     // -- the per-account spend ledger --------------------------------------------------
