@@ -11862,7 +11862,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         );
         assert_eq!(
             out.get("user-agent").unwrap(),
-            "mistral-client-python/Mistral-Vibe/3.1.4"
+            "mistral-client-python/Mistral-Vibe/3.2.0"
         );
         // And a bare provider still gets it from the same constant, not from a template.
         let bare = provider_plan();

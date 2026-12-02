@@ -241,7 +241,7 @@ oauth_authorize_url = "https://auth.mistral.ai/oauth2/auth"
 oauth_token_url = "https://auth.mistral.ai/oauth2/token"
 oauth_client_id = "88df79e3-3a98-4624-92fe-c607ecf06f1d"
 oauth_scopes = "openid email profile offline_access"
-headers = { "user-agent" = "mistral-client-python/Mistral-Vibe/3.1.4" }
+headers = { "user-agent" = "mistral-client-python/Mistral-Vibe/3.2.0" }
 
 [[providers]]
 id = "claude-code"
