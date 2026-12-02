@@ -5162,6 +5162,7 @@ async fn attempt_step(
                 provider_id: step.provider_id.as_str().to_owned(),
                 model: step.model.clone(),
                 price_per_second: provider.price_per_second,
+                account_id: Some(account.id.as_str().to_owned()),
                 started: std::time::Instant::now(),
             }),
         ) {

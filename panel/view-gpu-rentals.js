@@ -490,6 +490,45 @@ export async function render(mount, ctx, param = null) {
   await renderInventory(mount, ctx);
 }
 
+/**
+ * The spend the ledger holds but cannot tie to an account, when any exists: rows written before
+ * attribution landed, or a lane that dials no account. Quoted from the API's own unattributed
+ * aggregate — the panel never sums the bars and calls the rest a guess.
+ */
+function unattributedNote(accounts, rentals) {
+  const unattributed = asNumber(pick(objectOf(pick(rentals, 'usage_unattributed')) ?? {}, 'cost_usd'));
+  if (!Number.isFinite(unattributed) || unattributed <= 0) return null;
+  return h('p', { class: 'hint gpu-quota-note' },
+    '$' + unattributed.toFixed(2) + ' of the last 30 days\' GPU spend is not attributed to any '
+    + 'account (older ledger rows, or a lane that dials none).');
+}
+
+/**
+ * One account's quota cell: spend this month against the ceiling, as a bar when a ceiling was
+ * declared and a plain figure when not. The spend is what the ledger could attribute to this
+ * account; rows written before attribution existed land in the unattributed bucket, so the bar
+ * can under-report rather than invent.
+ */
+function quotaCell(account) {
+  const spent = Number.isFinite(account.costUsd) ? account.costUsd : 0;
+  if (!Number.isFinite(account.quotaUsd) || account.quotaUsd <= 0) {
+    return h('div', { class: 'gpu-quota-cell' },
+      h('span', { class: 'mono' }, '$' + spent.toFixed(2)),
+      h('span', { class: 'hint' }, 'no ceiling set'));
+  }
+  const share = Math.min(1, spent / account.quotaUsd);
+  const pct = Math.round(share * 100);
+  const cell = h('div', { class: 'gpu-quota-cell' },
+    h('div', { class: 'gpu-quota-bar', role: 'progressbar',
+      'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct),
+      'aria-label': 'Spent $' + spent.toFixed(2) + ' of $' + account.quotaUsd.toFixed(2) },
+      h('div', { class: 'gpu-quota-fill' + (share >= 1 ? ' is-over' : share >= 0.8 ? ' is-near' : ''),
+        style: 'width:' + Math.max(2, Math.round(share * 100)) + '%' })),
+    h('span', { class: 'mono gpu-quota-figures' },
+      '$' + spent.toFixed(2) + ' / $' + account.quotaUsd.toFixed(2)));
+  return cell;
+}
+
 function normaliseAccount(raw) {
   const id = asString(pick(raw, 'id', 'account_id', 'slug')).trim();
   const token = asString(pick(raw, 'secret_ref', 'credential_ref')).trim();
@@ -514,6 +553,9 @@ function normaliseAccount(raw) {
     hasCredential: asBool(pick(raw, 'has_credential', 'credential_present')),
     hasHfToken: asBool(pick(raw, 'has_hf_token', 'hasHfToken')),
     maxContainers: asNumber(pick(raw, 'max_concurrent_containers', 'container_ceiling', 'max_containers')),
+    // The operator's spend ceiling for this account, in USD per month. Absent means undeclared:
+    // the row shows no bar rather than pretending the account is unlimited.
+    quotaUsd: asNumber(pick(raw, 'quota_usd', 'quotaUsd')),
     note: asString(pick(raw, 'note')).trim(),
     gpuRequests: asNumber(pick(raw, 'gpu_requests', 'requests')) ?? asNumber(pick(usage, 'gpu_requests')),
     gpuSeconds: asNumber(pick(raw, 'gpu_seconds')) ?? asNumber(pick(usage, 'gpu_seconds')),
@@ -568,6 +610,7 @@ function normaliseDeployment(raw) {
     shutdownCooldownSecs: asNumber(pick(deployment, 'shutdown_cooldown_secs')),
     baseUrl: asString(pick(raw, 'base_url', 'baseUrl')).trim(),
     startupFlags: listOf(pick(deployment, 'startup_flags')).map(asString),
+    comboIds: listOf(pick(raw, 'combo_ids', 'comboIds')).map(asString).filter(Boolean),
     accounts: listOf(pick(raw, 'accounts'))
       .map(objectOf)
       .filter(Boolean)
@@ -679,6 +722,7 @@ async function renderInventory(mount, ctx) {
           ...accts.map((entry) => h('button', {
             type: 'button',
             class: 'gpu-dep-account' + (entry.enabled ? ' is-on' : ' is-off'),
+            'aria-pressed': String(entry.enabled),
             title: entry.id + ' — ' + (entry.enabled
               ? 'enabled for this model (click to disable)'
               : 'disabled for this model (click to enable)'),
@@ -687,8 +731,7 @@ async function renderInventory(mount, ctx) {
               void toggleDeploymentAccount(view, ctx, dep, entry.id);
             },
           },
-          h('span', { class: 'mono' }, entry.id),
-          h('span', { class: 'gpu-dep-account-state' }, entry.enabled ? 'on' : 'off'))))),
+          entry.id)))),
         h('td', {},
           dep.enabled === false
             ? chip('disabled', 'chip-neutral', 'Switched off on purpose: not a failure')
@@ -747,6 +790,7 @@ async function renderInventory(mount, ctx) {
           ? h('span', { class: 'hint mono' }, account.id) : null),
       h('td', {}, mono(account.platform)),
       h('td', {}, mono(account.workspace)),
+      h('td', {}, quotaCell(account)),
       h('td', { class: 'actions' },
         h('button', {
           class: 'btn btn-sm btn-ghost', type: 'button',
@@ -768,8 +812,11 @@ async function renderInventory(mount, ctx) {
       { label: 'Account' },
       { label: 'Platform' },
       { label: 'Workspace' },
+      { label: 'Quota (30d)', title: 'Attributed GPU spend this month against the ceiling you set; the spend the ledger could not tie to an account is reported below the table.' },
       { label: '' },
     ], rows));
+    const note = unattributedNote(accounts, view.rentals);
+    if (note) card.append(note);
     accountsBox.append(card);
   }
 
@@ -1630,7 +1677,7 @@ function accountsMultiRow(wizard, desc) {
         if (idx >= 0) next[idx] = { id, enabled: !next[idx].enabled };
         commit(next);
       },
-    }, enabled ? 'on' : 'off');
+    }, id);
     list.append(h('div', { class: 'gpu-account-row' }, check, h('span', { class: 'mono' }, id), toggleBtn));
   }
 
@@ -3096,21 +3143,22 @@ async function openDeployDialog(view, ctx, presetAccountId) {
   view?.refresh?.(true);
 }
 
-// -- Add a Modal account --------------------------------------------------------------------
+// -- Add an account -------------------------------------------------------------------------
 //
 // Shaped like the provider form in #/providers: one labelled field per value, its hint under it, a
 // secret that is written once and only ever shown back as a fingerprint, and problems pinned to the
-// field that caused them.
+// field that caused them. The platform decides which fields exist: Modal needs a workspace and the
+// two-half proxy pair; Kaggle needs one opaque KGAT token and no workspace.
 async function openAccountDialog(view, ctx) {
   const mod = await import('./gpu-setup-model.js').catch(() => null);
   const wizard = freshWizard();
   wizard.mod = mod ?? {};
   wizard.view = view;
-  const values = { id: '', label: '', platform: 'modal', plan: 'unknown', workspace: '', tokenId: '', tokenSecret: '', apiTokenId: '', apiTokenSecret: '' };
+  const values = { id: '', label: '', platform: 'modal', plan: 'unknown', workspace: '', token: '', tokenId: '', tokenSecret: '', apiTokenId: '', apiTokenSecret: '', quotaUsd: '' };
   const root = dialogRoot();
   const state = { busy: false, error: null, result: null };
 
-  const done = contentDialog(root, 'Add a Modal account', (body, close) => {
+  const done = contentDialog(root, 'Add an account', (body, close) => {
     const fields = h('div', { class: 'form-fields' });
     const actions = h('div', { class: 'dialog-actions' });
 
@@ -3124,6 +3172,17 @@ async function openAccountDialog(view, ctx) {
       input.dataset.field = name;
       input.setAttribute('data-field', name);
       return input;
+    }
+
+    function platformSelect() {
+      const options = [
+        { value: 'modal', label: 'Modal', hint: 'Serving: deployments run Modal apps and bill per second.' },
+        { value: 'kaggle', label: 'Kaggle', hint: 'Fine-tune lane: notebook runs bill Kaggle\'s weekly GPU quota.' },
+      ];
+      return h('select', {
+        class: 'input', name: 'platform',
+        onchange: (e) => { values.platform = e.target.value; state.error = null; paint(); },
+      }, ...options.map((o) => h('option', { value: o.value, selected: o.value === values.platform }, o.label)));
     }
 
     function paint() {
@@ -3149,11 +3208,17 @@ async function openAccountDialog(view, ctx) {
         field('Account id', textInput('id', { placeholder: 'mana-modal' }), {
           hint: 'A local identifier, and the name of the vault entry. Letters, digits, dashes.',
         }),
-        field('Label', textInput('label', { placeholder: 'Modal — mana' }), { hint: 'Optional. Shown on the list so two accounts are told apart by something other than an id.' }),
-        field('Platform', h('input', { class: 'input', value: 'modal', readonly: true, disabled: true })),
-        field('Modal workspace', textInput('workspace', { placeholder: 'mana' }), {
-          hint: 'Not a secret: the first half of every endpoint URL this workspace publishes.',
+        field('Label', textInput('label', { placeholder: values.platform === 'kaggle' ? 'Kaggle — main' : 'Modal — mana' }), { hint: 'Optional. Shown on the list so two accounts are told apart by something other than an id.' }),
+        field('Platform', platformSelect(), {
+          hint: values.platform === 'kaggle'
+            ? 'A Kaggle account serves the fine-tune lane (POST /api/gpu/lanes/kaggle/run); it does not host serving deployments.'
+            : 'A Modal account hosts serving deployments.',
         }),
+        ...(values.platform === 'modal' ? [
+          field('Modal workspace', textInput('workspace', { placeholder: 'mana' }), {
+            hint: 'Not a secret: the first half of every endpoint URL this workspace publishes.',
+          }),
+        ] : []),
         field('Plan', (() => {
           const ids = Array.isArray(mod?.PLAN_IDS) ? mod.PLAN_IDS : ['unknown'];
           const select = h('select', { class: 'input', onchange: (e) => { values.plan = e.target.value; } },
@@ -3162,18 +3227,27 @@ async function openAccountDialog(view, ctx) {
           select.setAttribute('data-field', 'plan');
           return select;
         })(), { hint: 'Unknown is a real answer and is never rendered as free or as paid.' }),
-        field('Modal proxy token id', textInput('tokenId', { placeholder: 'wk-…', type: 'password' }), {
-          hint: 'The `wk-…` half of the proxy token pair, sent as `Modal-Key`. Stored in the vault.',
+        field('Monthly quota (USD)', textInput('quotaUsd', { placeholder: '30', type: 'text' }), {
+          hint: 'Optional ceiling you are willing to spend on this account per month. The Accounts table measures attributed GPU spend against it. Empty means no ceiling.',
         }),
-        field('Modal proxy token secret', textInput('tokenSecret', { placeholder: 'ws-…', type: 'password' }), {
-          hint: 'The `ws-…` half, sent as `Modal-Secret`. Both halves are written as one entry.',
-        }),
-        field('Modal API key', textInput('apiTokenId', { placeholder: 'ak-…', type: 'password' }), {
-          hint: 'Optional. The `ak-…` half of the Modal *API* token pair (the CLI/API credential), a different pair from the proxy tokens above. Written to its own vault entry.',
-        }),
-        field('Modal API secret', textInput('apiTokenSecret', { placeholder: 'as-…', type: 'password' }), {
-          hint: 'Optional. The `as-…` half. Provide both halves or neither.',
-        }),
+        ...(values.platform === 'kaggle' ? [
+          field('Kaggle KGAT token', textInput('token', { placeholder: '…', type: 'password' }), {
+            hint: 'One opaque token: kaggle.json\'s "key" value. Stored whole in the vault.',
+          }),
+        ] : [
+          field('Modal proxy token id', textInput('tokenId', { placeholder: 'wk-…', type: 'password' }), {
+            hint: 'The `wk-…` half of the proxy token pair, sent as `Modal-Key`. Stored in the vault.',
+          }),
+          field('Modal proxy token secret', textInput('tokenSecret', { placeholder: 'ws-…', type: 'password' }), {
+            hint: 'The `ws-…` half, sent as `Modal-Secret`. Both halves are written as one entry.',
+          }),
+          field('Modal API key', textInput('apiTokenId', { placeholder: 'ak-…', type: 'password' }), {
+            hint: 'Optional. The `ak-…` half of the Modal *API* token pair (the CLI/API credential), a different pair from the proxy tokens above. Written to its own vault entry.',
+          }),
+          field('Modal API secret', textInput('apiTokenSecret', { placeholder: 'as-…', type: 'password' }), {
+            hint: 'Optional. The `as-…` half. Provide both halves or neither.',
+          }),
+        ]),
       );
       body.append(
         h('p', { class: 'hint' },
@@ -3193,16 +3267,27 @@ async function openAccountDialog(view, ctx) {
     }
     async function submit() {
       if (state.busy) return;
+      const isKaggle = values.platform === 'kaggle';
       const missing = [];
       if (!values.id.trim()) missing.push({ field: 'id', message: 'An account id is required.' });
       else if (!/^[a-z0-9][a-z0-9._-]*$/i.test(values.id.trim())) missing.push({ field: 'id', message: 'Letters, digits, dots, dashes and underscores; it becomes a vault entry name.' });
-      if (!values.workspace.trim()) missing.push({ field: 'workspace', message: 'The Modal workspace is required: without it no endpoint URL can be derived.' });
-      if (!values.tokenId.trim()) missing.push({ field: 'tokenId', message: 'The proxy token id is required.' });
-      if (!values.tokenSecret.trim()) missing.push({ field: 'tokenSecret', message: 'The proxy token secret is required.' });
-      if (values.apiTokenId.trim() && !/^ak-/.test(values.apiTokenId.trim())) missing.push({ field: 'apiTokenId', message: 'Modal API keys start with ak-.' });
-      if (values.apiTokenSecret.trim() && !/^as-/.test(values.apiTokenSecret.trim())) missing.push({ field: 'apiTokenSecret', message: 'Modal API secrets start with as-.' });
-      if (values.apiTokenId.trim() || values.apiTokenSecret.trim()) {
-        if (!values.apiTokenId.trim() || !values.apiTokenSecret.trim()) missing.push({ field: 'apiTokenId', message: 'Provide both the API key and the API secret, or neither.' });
+      if (isKaggle) {
+        if (!values.token.trim()) missing.push({ field: 'token', message: 'The Kaggle KGAT token is required: the "key" value of kaggle.json.' });
+      } else {
+        if (!values.workspace.trim()) missing.push({ field: 'workspace', message: 'The Modal workspace is required: without it no endpoint URL can be derived.' });
+        if (!values.tokenId.trim()) missing.push({ field: 'tokenId', message: 'The proxy token id is required.' });
+        if (!values.tokenSecret.trim()) missing.push({ field: 'tokenSecret', message: 'The proxy token secret is required.' });
+        if (values.apiTokenId.trim() && !/^ak-/.test(values.apiTokenId.trim())) missing.push({ field: 'apiTokenId', message: 'Modal API keys start with ak-.' });
+        if (values.apiTokenSecret.trim() && !/^as-/.test(values.apiTokenSecret.trim())) missing.push({ field: 'apiTokenSecret', message: 'Modal API secrets start with as-.' });
+        if (values.apiTokenId.trim() || values.apiTokenSecret.trim()) {
+          if (!values.apiTokenId.trim() || !values.apiTokenSecret.trim()) missing.push({ field: 'apiTokenId', message: 'Provide both the API key and the API secret, or neither.' });
+        }
+      }
+      const quotaRaw = values.quotaUsd.trim();
+      let quotaValue;
+      if (quotaRaw) {
+        quotaValue = Number(quotaRaw);
+        if (!Number.isFinite(quotaValue) || quotaValue < 0) missing.push({ field: 'quotaUsd', message: 'The quota must be a non-negative number of dollars, or empty for no ceiling.' });
       }
       state.error = null;
       if (missing.length) {
@@ -3213,7 +3298,21 @@ async function openAccountDialog(view, ctx) {
       state.busy = true;
       paint();
       try {
-        const payload = { accountMode: 'new', accountId: values.id.trim(), accountLabel: values.label.trim(), platform: 'modal', plan: values.plan, workspace: values.workspace.trim(), tokenId: values.tokenId.trim(), tokenSecret: values.tokenSecret, apiTokenId: values.apiTokenId.trim(), apiTokenSecret: values.apiTokenSecret.trim() };
+        const credential = isKaggle
+          ? { token: values.token }
+          : { token_id: values.tokenId.trim(), token_secret: values.tokenSecret };
+        const payload = {
+          accountMode: 'new',
+          accountId: values.id.trim(),
+          accountLabel: values.label.trim(),
+          platform: values.platform,
+          plan: values.plan,
+          workspace: values.workspace.trim(),
+          quotaUsd: quotaRaw ? quotaValue : undefined,
+          ...credential,
+          apiTokenId: values.apiTokenId.trim(),
+          apiTokenSecret: values.apiTokenSecret.trim(),
+        };
         const wire = {
           action: 'create-account',
           account: {
@@ -3221,9 +3320,11 @@ async function openAccountDialog(view, ctx) {
             label: payload.accountLabel,
             platform: payload.platform,
             plan: payload.plan,
-            workspace: payload.workspace,
-            token_id: payload.tokenId,
-            token_secret: payload.tokenSecret,
+            workspace: payload.workspace || undefined,
+            quota_usd: payload.quotaUsd,
+            token_id: payload.token_id,
+            token_secret: payload.token_secret,
+            token: payload.token,
             api_token_id: payload.apiTokenId || undefined,
             api_token_secret: payload.apiTokenSecret || undefined,
           },
@@ -3238,11 +3339,12 @@ async function openAccountDialog(view, ctx) {
           apiVaultId: asString(pick(objectOf(response.api_vault) ?? {}, 'credential_id')),
           apiFingerprint: asString(pick(objectOf(response.api_vault) ?? {}, 'fingerprint')),
         };
+        values.token = '';
         values.tokenId = '';
         values.tokenSecret = '';
         values.apiTokenId = '';
         values.apiTokenSecret = '';
-        if (ctx && typeof ctx.toast?.success === 'function') ctx.toast.success('Modal account recorded.');
+        if (ctx && typeof ctx.toast?.success === 'function') ctx.toast.success((isKaggle ? 'Kaggle' : 'Modal') + ' account recorded.');
         await view?.refresh?.(true);
       } catch (err) {
         state.error = err;
@@ -3266,9 +3368,10 @@ async function editAccountDialog(view, ctx, existing) {
   const values = {
     id: existing?.id ?? '',
     label: existing?.label ?? '',
-    platform: 'modal',
+    platform: existing?.platform ?? 'modal',
     plan: existing?.plan ?? 'unknown',
     workspace: existing?.workspace ?? '',
+    quotaUsd: Number.isFinite(existing?.quotaUsd) ? String(existing.quotaUsd) : '',
     tokenId: '',
     tokenSecret: '',
     apiTokenId: '',
@@ -3277,7 +3380,7 @@ async function editAccountDialog(view, ctx, existing) {
   const root = dialogRoot();
   const state = { busy: false, error: null, result: null };
 
-  const done = contentDialog(root, 'Edit Modal account', (body, close) => {
+  const done = contentDialog(root, 'Edit account', (body, close) => {
     const fields = h('div', { class: 'form-fields' });
     const actions = h('div', { class: 'dialog-actions' });
 
@@ -3313,8 +3416,10 @@ async function editAccountDialog(view, ctx, existing) {
       fields.replaceChildren(
         field('Account id', textInput('id', { readonly: true })),
         field('Label', textInput('label'), { hint: 'Shown on the list.' }),
-        field('Platform', h('input', { class: 'input', value: 'modal', readonly: true, disabled: true })),
-        field('Modal workspace', textInput('workspace'), { hint: 'Not a secret: the first half of every endpoint URL this workspace publishes.' }),
+        field('Platform', h('input', { class: 'input', value: values.platform, readonly: true, disabled: true })),
+        ...(values.platform === 'modal' ? [
+          field('Modal workspace', textInput('workspace'), { hint: 'Not a secret: the first half of every endpoint URL this workspace publishes.' }),
+        ] : []),
         field('Plan', (() => {
           const ids = Array.isArray(mod?.PLAN_IDS) ? mod.PLAN_IDS : ['unknown'];
           const select = h('select', { class: 'input', onchange: (e) => { values.plan = e.target.value; } },
@@ -3323,18 +3428,23 @@ async function editAccountDialog(view, ctx, existing) {
           select.setAttribute('data-field', 'plan');
           return select;
         })(), { hint: 'Unknown is a real answer and is never rendered as free or as paid.' }),
-        field('Modal proxy token id (blank = keep)', textInput('tokenId', { placeholder: 'wk-…', type: 'password' }), {
-          hint: 'Only to rotate. Leave blank to keep the stored pair.',
+        field('Monthly quota (USD)', textInput('quotaUsd', { placeholder: '30' }), {
+          hint: 'Ceiling you are willing to spend on this account per month. Empty clears it; the Accounts table measures attributed GPU spend against it.',
         }),
-        field('Modal proxy token secret', textInput('tokenSecret', { placeholder: 'ws-…', type: 'password' }), {
-          hint: 'Provide both halves to rotate, or leave both blank.',
-        }),
-        field('Modal API key (blank = keep)', textInput('apiTokenId', { placeholder: 'ak-…', type: 'password' }), {
-          hint: 'Optional, separate pair. Leave blank to keep.',
-        }),
-        field('Modal API secret', textInput('apiTokenSecret', { placeholder: 'as-…', type: 'password' }), {
-          hint: 'Provide both halves to rotate, or leave both blank.',
-        }),
+        ...(values.platform === 'modal' ? [
+          field('Modal proxy token id (blank = keep)', textInput('tokenId', { placeholder: 'wk-…', type: 'password' }), {
+            hint: 'Only to rotate. Leave blank to keep the stored pair.',
+          }),
+          field('Modal proxy token secret', textInput('tokenSecret', { placeholder: 'ws-…', type: 'password' }), {
+            hint: 'Provide both halves to rotate, or leave both blank.',
+          }),
+          field('Modal API key (blank = keep)', textInput('apiTokenId', { placeholder: 'ak-…', type: 'password' }), {
+            hint: 'Optional, separate pair. Leave blank to keep.',
+          }),
+          field('Modal API secret', textInput('apiTokenSecret', { placeholder: 'as-…', type: 'password' }), {
+            hint: 'Provide both halves to rotate, or leave both blank.',
+          }),
+        ] : []),
       );
       body.append(
         h('p', { class: 'hint' },
@@ -3388,7 +3498,8 @@ async function editAccountDialog(view, ctx, existing) {
             id: values.id,
             label: values.label.trim(),
             plan: values.plan,
-            workspace: values.workspace.trim(),
+            workspace: values.workspace.trim() || undefined,
+            quota_usd: values.quotaUsd.trim() === '' ? null : Number(values.quotaUsd),
           },
         };
         if (proxyPair) {
@@ -3411,7 +3522,7 @@ async function editAccountDialog(view, ctx, existing) {
         values.tokenSecret = '';
         values.apiTokenId = '';
         values.apiTokenSecret = '';
-        if (ctx && typeof ctx.toast?.success === 'function') ctx.toast.success('Modal account updated.');
+        if (ctx && typeof ctx.toast?.success === 'function') ctx.toast.success('Account updated.');
         await view?.refresh?.(true);
       } catch (err) {
         state.error = err;
@@ -3604,18 +3715,33 @@ async function toggleDeploymentAccount(view, ctx, dep, accountId) {
 }
 
 /// Delete a deployment after confirmation.
+/// Delete a deployment, with the combos that hold it named before anything is thrown away.
+///
+/// The conductor refuses while a combo still routes through the provider, which dead-ends the
+/// operator: the button is here and the combo is on another page. So the confirmation names the
+/// combos, and accepting it sends `force` to drop those steps in the same write.
 async function deleteDeploymentFlow(view, ctx, dep) {
+  const holders = listOf(dep.comboIds).map((id) => String(id)).filter(Boolean);
+  const inCombos = holders.length
+    ? ` It is a step of ${holders.length} combo${holders.length === 1 ? '' : 's'} (${holders.join(', ')}), which will drop that step.`
+    : '';
   const ok = await (ctx.confirm ? ctx.confirm({
     title: `Delete deployment “${dep.providerId}”?`,
-    message: 'The provider and route are removed. Any combo still using this provider must drop it '
-      + 'first.',
+    message: 'The provider and route are removed.' + inCombos
+      + ' Any client still asking for this model will fail until it is pointed elsewhere.',
     confirmLabel: 'Delete deployment',
+    danger: true,
   }) : Promise.resolve(true));
   if (!ok) return;
   try {
     const payload = { action: 'delete-deployment', provider_id: dep.providerId };
+    if (holders.length) payload.force = true;
     await api.post('/api/gpu/apply', payload);
-    if (ctx && typeof ctx.toast?.success === 'function') ctx.toast.success('Deployment deleted.');
+    if (ctx && typeof ctx.toast?.success === 'function') {
+      ctx.toast.success(holders.length
+        ? `Deployment deleted; dropped its step from ${holders.length} combo${holders.length === 1 ? '' : 's'}.`
+        : 'Deployment deleted.');
+    }
     await view?.refresh?.(true);
   } catch (err) {
     if (ctx && typeof ctx.toast?.error === 'function') ctx.toast.error('Could not delete the deployment', err);

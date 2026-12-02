@@ -1680,6 +1680,9 @@ impl BatchLane {
                 provider_id: plan.provider_id.clone(),
                 model: plan.model.clone(),
                 price_per_second: plan.price_per_second,
+                // A batch lane does not pick an account per item; the attribution stays unknown
+                // rather than credited to whichever account happens to be first.
+                account_id: None,
                 started: Instant::now(),
             });
             let denial = match self.pool.reserve(
