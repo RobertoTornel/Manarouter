@@ -3154,7 +3154,10 @@ async function openAccountDialog(view, ctx) {
   const wizard = freshWizard();
   wizard.mod = mod ?? {};
   wizard.view = view;
-  const values = { id: '', label: '', platform: 'modal', plan: 'unknown', workspace: '', token: '', tokenId: '', tokenSecret: '', apiTokenId: '', apiTokenSecret: '', quotaUsd: '' };
+  // One value per field. The Colab fields are the OAuth grant: `accessToken` is required, the
+  // rest are optional, and `scopes` is a comma-separated list because a line input is a plain
+  // string. A token is never echoed back into this window after a save.
+  const values = { id: '', label: '', platform: 'modal', plan: 'unknown', workspace: '', token: '', tokenId: '', tokenSecret: '', apiTokenId: '', apiTokenSecret: '', quotaUsd: '', accessToken: '', refreshToken: '', clientId: '', clientSecret: '', scopes: '' };
   const root = dialogRoot();
   const state = { busy: false, error: null, result: null };
 
@@ -3175,19 +3178,50 @@ async function openAccountDialog(view, ctx) {
     }
 
     function platformSelect() {
+      // Three platforms, three credential shapes: Modal's two-half proxy pair, Kaggle's one opaque
+      // KGAT token, and Colab's OAuth grant. The hint is the platform's own contract, not a
+      // description of the form below it.
       const options = [
         { value: 'modal', label: 'Modal', hint: 'Serving: deployments run Modal apps and bill per second.' },
         { value: 'kaggle', label: 'Kaggle', hint: 'Fine-tune lane: notebook runs bill Kaggle\'s weekly GPU quota.' },
+        { value: 'colab', label: 'Colab', hint: 'Consumer Google Colab: the credential is one OAuth grant, stored at the lane\'s fixed vault entry (colab:oauth).' },
       ];
-      return h('select', {
+      const select = h('select', {
         class: 'input', name: 'platform',
         onchange: (e) => { values.platform = e.target.value; state.error = null; paint(); },
       }, ...options.map((o) => h('option', { value: o.value, selected: o.value === values.platform }, o.label)));
+      // Same dual slot as the other controls: applyFieldErrors reads the dataset, a selector the
+      // attribute.
+      select.dataset.field = 'platform';
+      select.setAttribute('data-field', 'platform');
+      return select;
+    }
+
+    /**
+     * The lane's verdict, worded for an operator. `ready` says the lane can act; the refusal
+     * states name themselves because the conductor's message is the honest one and quoting it
+     * beats paraphrasing it.
+     */
+    function laneStateText(result) {
+      if (result.laneState === 'ready') return 'ready';
+      if (result.laneState === 'scope_insufficient') return 'scope_insufficient';
+      if (result.laneState === 'needs_oauth') return 'needs_oauth';
+      return result.laneState || 'unknown';
     }
 
     function paint() {
       body.replaceChildren();
       if (state.result) {
+        // A Colab grant is only "recorded" when the lane can use it: the verdict below is the
+        // lane's own answer (the same document GET /api/gpu/lanes/colab reports), so a grant the
+        // lane cannot use is never dressed up as a success.
+        const laneLine = state.result.laneState
+          ? [
+              ['Colab lane', laneStateText(state.result)],
+              ...(state.result.laneScopes.length ? [['Scopes', state.result.laneScopes.join(', ')]] : []),
+              ...(state.result.laneCanRefresh == null ? [] : [['Can refresh', state.result.laneCanRefresh ? 'yes' : 'no']]),
+            ]
+          : [];
         body.append(
           h('h3', {}, 'Recorded'),
           kv([
@@ -3196,10 +3230,15 @@ async function openAccountDialog(view, ctx) {
             ['Workspace', state.result.workspace],
             ['Vault entry', state.result.vaultId || 'written'],
             ['Fingerprint', state.result.fingerprint || 'not returned'],
+            ...laneLine,
             ...(state.result.apiVaultId ? [['API credential', state.result.apiVaultId], ['API fingerprint', state.result.apiFingerprint || 'not returned']] : []),
           ]),
           h('p', { class: 'hint' },
             'The credential is in the vault. It is never rendered back, and no response carries it. Deployments now name this account by id.'),
+          ...(state.result.laneState === 'needs_oauth' || state.result.laneState === 'credential_error'
+            ? [h('p', { class: 'hint' },
+                'The lane reports it cannot use this grant yet — check the access token, then see GET /api/gpu/lanes/colab for the exact reason.'),]
+            : []),
           formActions(button('Done', () => close(true), { className: 'btn btn-primary' })),
         );
         return;
@@ -3212,7 +3251,9 @@ async function openAccountDialog(view, ctx) {
         field('Platform', platformSelect(), {
           hint: values.platform === 'kaggle'
             ? 'A Kaggle account serves the fine-tune lane (POST /api/gpu/lanes/kaggle/run); it does not host serving deployments.'
-            : 'A Modal account hosts serving deployments.',
+            : values.platform === 'colab'
+              ? 'A Colab account records one OAuth grant for the Colab lane; it does not host serving deployments.'
+              : 'A Modal account hosts serving deployments.',
         }),
         ...(values.platform === 'modal' ? [
           field('Modal workspace', textInput('workspace', { placeholder: 'mana' }), {
@@ -3230,7 +3271,23 @@ async function openAccountDialog(view, ctx) {
         field('Monthly quota (USD)', textInput('quotaUsd', { placeholder: '30', type: 'text' }), {
           hint: 'Optional ceiling you are willing to spend on this account per month. The Accounts table measures attributed GPU spend against it. Empty means no ceiling.',
         }),
-        ...(values.platform === 'kaggle' ? [
+        ...(values.platform === 'colab' ? [
+          field('Colab OAuth access token', textInput('accessToken', { placeholder: 'ya29.…', type: 'password' }), {
+            hint: 'Required. The access token minted for the consumer Colab scopes (colaboratory and colaboratory.readonly). Written to the vault at colab:oauth and never echoed back.',
+          }),
+          field('Refresh token', textInput('refreshToken', { placeholder: '1//…', type: 'password' }), {
+            hint: 'Optional. Lets the lane renew the access token after it expires.',
+          }),
+          field('Client id', textInput('clientId', { placeholder: '…-apps.googleusercontent.com' }), {
+            hint: 'Optional. Only needed when the lane has to refresh the token itself.',
+          }),
+          field('Client secret', textInput('clientSecret', { placeholder: '…', type: 'password' }), {
+            hint: 'Optional. Only needed together with the client id, for a refresh.',
+          }),
+          field('Scopes', textInput('scopes', { placeholder: 'https://www.googleapis.com/auth/colaboratory, https://www.googleapis.com/auth/colaboratory.readonly' }), {
+            hint: 'Optional. Comma-separated scope URLs this grant holds. Leave blank if you do not know them: the lane pre-flights its write calls and reports a missing scope by name.',
+          }),
+        ] : values.platform === 'kaggle' ? [
           field('Kaggle KGAT token', textInput('token', { placeholder: '…', type: 'password' }), {
             hint: 'One opaque token: kaggle.json\'s "key" value. Stored whole in the vault.',
           }),
@@ -3268,10 +3325,17 @@ async function openAccountDialog(view, ctx) {
     async function submit() {
       if (state.busy) return;
       const isKaggle = values.platform === 'kaggle';
+      const isColab = values.platform === 'colab';
       const missing = [];
       if (!values.id.trim()) missing.push({ field: 'id', message: 'An account id is required.' });
       else if (!/^[a-z0-9][a-z0-9._-]*$/i.test(values.id.trim())) missing.push({ field: 'id', message: 'Letters, digits, dots, dashes and underscores; it becomes a vault entry name.' });
-      if (isKaggle) {
+      if (isColab) {
+        // The lane's one hard requirement: a grant with an access token. Everything else is
+        // optional — a client id without a secret, or a refresh token without a client id, is
+        // accepted and the lane says what it can do with it.
+        if (!values.accessToken.trim()) missing.push({ field: 'accessToken', message: 'The OAuth access token is required: without it the Colab lane stays needs_oauth.' });
+        if (values.clientSecret.trim() && !values.clientId.trim()) missing.push({ field: 'clientId', message: 'A client secret is only used to refresh, and a refresh needs the client id with it.' });
+      } else if (isKaggle) {
         if (!values.token.trim()) missing.push({ field: 'token', message: 'The Kaggle KGAT token is required: the "key" value of kaggle.json.' });
       } else {
         if (!values.workspace.trim()) missing.push({ field: 'workspace', message: 'The Modal workspace is required: without it no endpoint URL can be derived.' });
@@ -3298,9 +3362,11 @@ async function openAccountDialog(view, ctx) {
       state.busy = true;
       paint();
       try {
-        const credential = isKaggle
-          ? { token: values.token }
-          : { token_id: values.tokenId.trim(), token_secret: values.tokenSecret };
+        const credential = isColab
+          ? {}
+          : isKaggle
+            ? { token: values.token }
+            : { token_id: values.tokenId.trim(), token_secret: values.tokenSecret };
         const payload = {
           accountMode: 'new',
           accountId: values.id.trim(),
@@ -3313,6 +3379,18 @@ async function openAccountDialog(view, ctx) {
           apiTokenId: values.apiTokenId.trim(),
           apiTokenSecret: values.apiTokenSecret.trim(),
         };
+        // The Colab credential is the grant document itself. Optional fields are sent only when
+        // the operator typed them: an absent field is the lane's "I do not know this" state, and
+        // an empty string would claim the grant holds an empty value instead.
+        const oauthGrant = {
+          access_token: values.accessToken.trim(),
+          ...(values.refreshToken.trim() ? { refresh_token: values.refreshToken.trim() } : {}),
+          ...(values.clientId.trim() ? { client_id: values.clientId.trim() } : {}),
+          ...(values.clientSecret.trim() ? { client_secret: values.clientSecret.trim() } : {}),
+          ...(values.scopes.trim()
+            ? { scopes: values.scopes.split(',').map((scope) => scope.trim()).filter(Boolean) }
+            : {}),
+        };
         const wire = {
           action: 'create-account',
           account: {
@@ -3322,29 +3400,52 @@ async function openAccountDialog(view, ctx) {
             plan: payload.plan,
             workspace: payload.workspace || undefined,
             quota_usd: payload.quotaUsd,
-            token_id: payload.token_id,
-            token_secret: payload.token_secret,
-            token: payload.token,
-            api_token_id: payload.apiTokenId || undefined,
-            api_token_secret: payload.apiTokenSecret || undefined,
+            // Colab's credential is the grant above; the Modal/Kaggle token fields are that
+            // platform's shape and are not sent beside it.
+            ...(isColab
+              ? { oauth_grant: oauthGrant }
+              : {
+                  token_id: payload.token_id,
+                  token_secret: payload.token_secret,
+                  token: payload.token,
+                  api_token_id: payload.apiTokenId || undefined,
+                  api_token_secret: payload.apiTokenSecret || undefined,
+                }),
           },
         };
         const response = objectOf(await api.post('/api/gpu/apply', wire)) ?? {};
+        // The lane's verdict about the grant just written: state, scopes, can_refresh. For
+        // Colab this is the difference between "recorded" and "the lane can use it", and the
+        // recorded card says which one happened.
+        const lane = objectOf(response.colab_lane) ?? {};
         state.result = {
           id: asString(pick(response, 'account_id')) || payload.accountId,
           plan: payload.plan,
           workspace: payload.workspace,
-          vaultId: asString(pick(objectOf(response.vault) ?? {}, 'secret_id', 'id')),
-          fingerprint: asString(pick(objectOf(response.vault) ?? {}, 'fingerprint')),
+          vaultId: asString(pick(objectOf(response.vault) ?? {}, 'secret_id', 'id'))
+            || asString(pick(objectOf(response.lane_vault) ?? {}, 'credential_id')),
+          fingerprint: asString(pick(objectOf(response.vault) ?? {}, 'fingerprint'))
+            || asString(pick(objectOf(response.lane_vault) ?? {}, 'fingerprint')),
           apiVaultId: asString(pick(objectOf(response.api_vault) ?? {}, 'credential_id')),
           apiFingerprint: asString(pick(objectOf(response.api_vault) ?? {}, 'fingerprint')),
+          laneState: isColab ? asString(pick(lane, 'state')) : '',
+          laneScopes: isColab ? listOf(pick(lane, 'scopes')).map(asString) : [],
+          laneCanRefresh: isColab ? pick(lane, 'can_refresh') : null,
         };
         values.token = '';
         values.tokenId = '';
         values.tokenSecret = '';
         values.apiTokenId = '';
         values.apiTokenSecret = '';
-        if (ctx && typeof ctx.toast?.success === 'function') ctx.toast.success((isKaggle ? 'Kaggle' : 'Modal') + ' account recorded.');
+        values.accessToken = '';
+        values.refreshToken = '';
+        values.clientId = '';
+        values.clientSecret = '';
+        values.scopes = '';
+        const platformLabel = isColab ? 'Colab' : isKaggle ? 'Kaggle' : 'Modal';
+        if (ctx && typeof ctx.toast?.success === 'function') {
+          ctx.toast.success(platformLabel + ' account recorded.');
+        }
         await view?.refresh?.(true);
       } catch (err) {
         state.error = err;
@@ -3376,6 +3477,9 @@ async function editAccountDialog(view, ctx, existing) {
     tokenSecret: '',
     apiTokenId: '',
     apiTokenSecret: '',
+    // Rotation inputs start blank on purpose: blank means keep the stored pair, and the
+    // stored credential is shown below as a fingerprint, never as a value.
+    kaggleToken: '',
   };
   const root = dialogRoot();
   const state = { busy: false, error: null, result: null };
@@ -3390,6 +3494,12 @@ async function editAccountDialog(view, ctx, existing) {
         readonly, disabled: readonly,
         oninput: (e) => { values[name] = e.target.value; },
       });
+      // Open on the stored value: a field the operator never touches round-trips unchanged,
+      // and the dialog shows what is recorded instead of an empty form.
+      if (values[name] !== undefined && values[name] !== null && values[name] !== '') {
+        input.value = String(values[name]);
+        input.setAttribute('value', String(values[name]));
+      }
       input.dataset.field = name;
       input.setAttribute('data-field', name);
       return input;
@@ -3420,6 +3530,17 @@ async function editAccountDialog(view, ctx, existing) {
         ...(values.platform === 'modal' ? [
           field('Modal workspace', textInput('workspace'), { hint: 'Not a secret: the first half of every endpoint URL this workspace publishes.' }),
         ] : []),
+        ...(values.platform === 'kaggle' ? [
+          field('Kaggle KGAT token (blank = keep)', textInput('kaggleToken', { placeholder: '…', type: 'password' }), {
+            hint: existing?.hasCredential
+              ? 'Only to rotate. A token is stored; leave blank to keep it.'
+              : 'The "key" value of kaggle.json. This account has no stored token yet.',
+          }),
+        ] : []),
+        field('Stored credential', h('div', { class: 'hint mono' },
+          existing?.fingerprint
+            ? 'fingerprint ' + existing.fingerprint
+            : (values.platform === 'kaggle' && !existing?.hasCredential ? 'none stored yet' : 'stored in the vault, shown only as a fingerprint'))),
         field('Plan', (() => {
           const ids = Array.isArray(mod?.PLAN_IDS) ? mod.PLAN_IDS : ['unknown'];
           const select = h('select', { class: 'input', onchange: (e) => { values.plan = e.target.value; } },
@@ -3465,6 +3586,7 @@ async function editAccountDialog(view, ctx, existing) {
       const missing = [];
       const proxyPair = values.tokenId.trim() || values.tokenSecret.trim();
       const apiPair = values.apiTokenId.trim() || values.apiTokenSecret.trim();
+      const kaggleRotate = values.platform === 'kaggle' && values.kaggleToken.trim() !== '';
       if (proxyPair && (!values.tokenId.trim() || !values.tokenSecret.trim())) {
         missing.push({ field: 'tokenId', message: 'Provide both proxy-token halves to rotate, or neither.' });
       }
@@ -3506,6 +3628,9 @@ async function editAccountDialog(view, ctx, existing) {
           payload.account.token_id = values.tokenId.trim();
           payload.account.token_secret = values.tokenSecret.trim();
         }
+        if (kaggleRotate) {
+          payload.account.token = values.kaggleToken.trim();
+        }
         if (apiPair) {
           payload.account.api_token_id = values.apiTokenId.trim();
           payload.account.api_token_secret = values.apiTokenSecret.trim();
@@ -3522,6 +3647,7 @@ async function editAccountDialog(view, ctx, existing) {
         values.tokenSecret = '';
         values.apiTokenId = '';
         values.apiTokenSecret = '';
+        values.kaggleToken = '';
         if (ctx && typeof ctx.toast?.success === 'function') ctx.toast.success('Account updated.');
         await view?.refresh?.(true);
       } catch (err) {
@@ -3566,6 +3692,10 @@ async function editDeploymentDialog(view, ctx, dep) {
   const wizard = freshWizard();
   wizard.mod = mod ?? {};
   wizard.view = view;
+  // The dialog opens on the deployment's stored values: every input shows what is
+  // recorded, greyed inputs are the fields the operator cannot change here, and the
+  // inputs are prefilled so saving without touching a field keeps it. An empty optional
+  // input is sent as null (clear); an absent field is never sent (keep).
   const values = {
     providerId: dep?.providerId ?? '',
     repo: dep?.repo ?? '',
@@ -3579,27 +3709,50 @@ async function editDeploymentDialog(view, ctx, dep) {
     baseUrl: dep?.baseUrl ?? '',
     startupFlags: Array.isArray(dep?.startupFlags) ? dep.startupFlags.join('\n') : '',
   };
+  // What the deployment actually bills through, shown greyed under the editable fields: the
+  // accounts are changed from the row (click an account chip) or by toggling, not from this
+  // dialog, and the window must not pretend to edit what it cannot.
+  const accountList = Array.isArray(dep?.accounts) && dep.accounts.length
+    ? dep.accounts
+    : [{ id: dep?.accountId, enabled: true }];
   const root = dialogRoot();
   const state = { busy: false, error: null, result: null };
+  // Fields the operator actually edited, by name. A field never touched is not sent as a
+  // clear: "blank because I never opened it" and "blank because I emptied it" are
+  // different intents, and the conductor needs the second one only.
+  const touched = {};
 
   const done = contentDialog(root, 'Edit deployment', (body, close) => {
     const fields = h('div', { class: 'form-fields' });
     const actions = h('div', { class: 'dialog-actions' });
 
-    function textInput(name, { placeholder = '', type = 'text' } = {}) {
+    function textInput(name, { placeholder = '', type = 'text', readonly = false } = {}) {
       const input = h('input', {
         class: 'input', type, name, placeholder, autocomplete: 'off', spellcheck: 'false',
-        oninput: (e) => { values[name] = e.target.value; },
+        readonly, disabled: readonly,
+        oninput: (e) => { values[name] = e.target.value; touched[name] = true; },
       });
+      // The stored value goes in through both slots: the property is what a real DOM
+      // renders and what the stub in the tests reads, and the attribute keeps the field
+      // discoverable the way applyFieldErrors finds it.
+      if (values[name] !== undefined && values[name] !== null && values[name] !== '') {
+        input.value = String(values[name]);
+        input.setAttribute('value', String(values[name]));
+      }
       input.dataset.field = name;
       input.setAttribute('data-field', name);
       return input;
     }
-    function numberInput(name, { placeholder = '' } = {}) {
+    function numberInput(name, { placeholder = '', readonly = false } = {}) {
       const input = h('input', {
         class: 'input', type: 'number', name, placeholder, min: '0', step: '1', inputmode: 'numeric',
-        oninput: (e) => { values[name] = e.target.value; },
+        readonly, disabled: readonly,
+        oninput: (e) => { values[name] = e.target.value; touched[name] = true; },
       });
+      if (values[name] !== undefined && values[name] !== null && values[name] !== '') {
+        input.value = String(values[name]);
+        input.setAttribute('value', String(values[name]));
+      }
       input.dataset.field = name;
       input.setAttribute('data-field', name);
       return input;
@@ -3631,17 +3784,32 @@ async function editDeploymentDialog(view, ctx, dep) {
         field('Max model len (blank = auto)', numberInput('maxModelLen')),
         field('Max num seqs (blank = default)', numberInput('maxNumSeqs')),
         field('Shutdown cooldown s (blank = default)', numberInput('shutdownCooldown')),
-        field('Endpoint URL override (blank = derive)', textInput('baseUrl'), { hint: 'Only needed when `modal deploy` printed a different URL.' }),
+        field('Endpoint URL override (blank = derive)', textInput('baseUrl'), { hint: 'Only needed when `modal deploy` printed a different URL. Blank keeps the derived URL.' }),
         field('vLLM startup flags (one per line)',
           h('textarea', {
             class: 'input', rows: '5', 'data-field': 'startupFlags',
             'aria-label': 'vLLM startup flags, one per line',
-            oninput: (e) => { values.startupFlags = e.target.value; },
+            oninput: (e) => { values.startupFlags = e.target.value; touched.startupFlags = true; },
           }), { hint: 'Each line becomes one argument passed to `vllm serve` (e.g. --enable-prefix-caching, --gpu-memory-utilization 0.9, --max-num-batched-tokens).' }),
+      );
+      // Prefill the flags textarea through the property and the attribute both, the way the
+      // inputs above do — a field the operator did not touch must still show what is stored.
+      const flagsArea = fields.querySelector('textarea[data-field="startupFlags"]');
+      if (flagsArea) {
+        flagsArea.value = values.startupFlags;
+      }
+      // Greyed, not editable: the accounts this deployment bills through. Click a chip on
+      // the row to enable or disable one; this window only edits the model.
+      fields.append(
+        field('Accounts (set on the deployment row)', h('div', { class: 'gpu-dep-accounts' },
+          ...accountList.map((entry) => h('span', {
+            class: 'gpu-dep-account' + (entry.enabled !== false ? ' is-on' : ' is-off'),
+          }, entry.id + (entry.enabled === false ? ' (off)' : '')))),
+        { hint: 'Greyed on purpose: this window edits the model, not the account set. Click an account chip on the deployment row to toggle it.' }),
       );
       body.append(
         h('p', { class: 'hint' },
-          'Changing the model, GPU or count revalidates against the catalog. Startup flags are passed verbatim after the generated vLLM arguments.'),
+          'Only the fields you change are written: everything else keeps its stored value. Changing the model, GPU or count revalidates against the catalog. Startup flags are passed verbatim after the generated vLLM arguments.'),
         fields,
       );
       if (state.error) body.append(applyFieldErrors(body, state.error));
@@ -3658,6 +3826,11 @@ async function editDeploymentDialog(view, ctx, dep) {
       state.error = null;
       state.busy = true;
       paint();
+      // Only the new information overrides. The dialog was opened on the stored record, so
+      // each field the operator actually touched is sent, and a field left as it opened is
+      // sent too (same value, no drift). Optional numeric fields and the endpoint override
+      // distinguish "cleared here" (null) from "never mentioned" (absent), which the
+      // conductor honors: null clears the stored optional, absence keeps it.
       const deployment = {
         repo: values.repo.trim(),
         gpu: values.gpu.trim(),
@@ -3665,12 +3838,29 @@ async function editDeploymentDialog(view, ctx, dep) {
         weight_quant: values.weightQuant.trim() || 'none',
         kv_cache_dtype: values.kvCacheDtype.trim() || 'auto',
       };
-      if (values.maxModelLen !== '') deployment.max_model_len = Math.max(0, Math.trunc(Number(values.maxModelLen) || 0));
-      if (values.maxNumSeqs !== '') deployment.max_num_seqs = Math.max(1, Math.trunc(Number(values.maxNumSeqs) || 1));
-      if (values.shutdownCooldown !== '') deployment.shutdown_cooldown_secs = Math.max(0, Math.trunc(Number(values.shutdownCooldown) || 0));
-      if (values.baseUrl.trim()) deployment.base_url = values.baseUrl.trim();
+      if (values.maxModelLen !== '') {
+        deployment.max_model_len = Math.max(0, Math.trunc(Number(values.maxModelLen) || 0));
+      } else if (touched.maxModelLen) {
+        deployment.max_model_len = null;
+      }
+      if (values.maxNumSeqs !== '') {
+        deployment.max_num_seqs = Math.max(1, Math.trunc(Number(values.maxNumSeqs) || 1));
+      } else if (touched.maxNumSeqs) {
+        deployment.max_num_seqs = null;
+      }
+      if (values.shutdownCooldown !== '') {
+        deployment.shutdown_cooldown_secs = Math.max(0, Math.trunc(Number(values.shutdownCooldown) || 0));
+      } else if (touched.shutdownCooldown) {
+        deployment.shutdown_cooldown_secs = null;
+      }
+      if (values.baseUrl.trim()) {
+        deployment.base_url = values.baseUrl.trim();
+      } else if (touched.baseUrl) {
+        deployment.base_url = null;
+      }
       const flags = values.startupFlags.split('\n').map((s) => s.trim()).filter(Boolean);
       if (flags.length) deployment.startup_flags = flags;
+      else if (touched.startupFlags) deployment.startup_flags = [];
       const payload = { action: 'update-deployment', provider_id: values.providerId, deployment };
       try {
         const response = objectOf(await api.post('/api/gpu/apply', payload)) ?? {};

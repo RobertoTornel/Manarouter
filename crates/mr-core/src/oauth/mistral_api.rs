@@ -14,6 +14,18 @@
 //!
 //! The sign-in URLs are validated against the CLI's published browser/API base
 //! URLs, following its gateway. The private API key is never logged.
+//!
+//! # Two credential shapes, one platform
+//!
+//! The CLI 3.2.0 also supports a plain OIDC login (its auth_oidc module) whose
+//! credential is a signed ID token rather than an extracted API key, and Mistral
+//! bills that one against the subscription's Vibe allowance instead of the
+//! organization's api_budget. Both flows live under this platform id because they
+//! are the same provider and the same login page; the difference is which
+//! credential the exchange yields. The OIDC half is
+//! [super::mistral_oidc], which this type delegates to whenever a flow reaches
+//! its loopback redirect. An account is one or the other, decided by what its
+//! stored token set carries, and nothing about the API-key path changes.
 
 use async_trait::async_trait;
 use http::{HeaderName, HeaderValue};
@@ -238,8 +250,14 @@ impl OAuthPlatform for MistralApi {
         "Mistral Vibe CLI browser sign-in, exchanging the completed sign-in for the platform API key."
     }
 
+    /// Both flows start at a browser, but only one comes home: the *screen* login finishes on
+    /// Mistral's own page and is polled, while the *OIDC* login redirects to the fixed 8766
+    /// loopback port. Declaring loopback true is what lets the panel offer the OIDC flow at all
+    /// (the session layer refuses every platform that does not bind a loopback redirect). The
+    /// default stays `screen` - the conductor prefers a screen flow when a platform has both -
+    /// so existing operators see no change.
     fn begins_with_loopback(&self) -> bool {
-        false
+        true
     }
 
     fn begins_with_screen_login(&self) -> bool {
@@ -247,28 +265,30 @@ impl OAuthPlatform for MistralApi {
     }
 
     fn redirect_ports(&self) -> RedirectPorts {
-        // Screen login never binds a local listener. An inert zero port keeps the
-        // trait requirement without advertising a callback.
+        // The OIDC half binds the CLI's registered 8766. There is no fallback: the issuer
+        // compares the redirect URI byte for byte, so a second port would be a flow that
+        // cannot complete. The screen login ignores these values entirely.
         RedirectPorts {
             host: "127.0.0.1",
-            primary: 0,
+            primary: 8766,
             fallback: None,
-            path: "/",
+            path: "/callback",
         }
     }
 
     fn requires_pkce(&self) -> bool {
-        false
+        // Both flows use S256: the screen login mints its own verifier in
+        // `screen_login_start`, and the OIDC half requires the one the session layer
+        // generates here.
+        true
     }
 
     fn validates_redirect_port(&self) -> bool {
-        false
+        true
     }
 
-    fn authorization_url(&self, _state: &str, _pkce: Option<&Pkce>, _port: u16) -> Result<String> {
-        Err(oauth_error(
-            "Mistral Vibe API signs in on Mistral's own page; there is no loopback redirect",
-        ))
+    fn authorization_url(&self, state: &str, pkce: Option<&Pkce>, port: u16) -> Result<String> {
+        super::mistral_oidc::OidcFlow.authorization_url(state, pkce, port)
     }
 
     async fn exchange_code(
@@ -277,9 +297,24 @@ impl OAuthPlatform for MistralApi {
         _pkce: Option<&Pkce>,
         _port: u16,
     ) -> Result<TokenSet> {
+        // The OIDC exchange needs the `state` (the nonce is bound to it), so it is reached
+        // through `exchange_code_with_state` only. Reaching this method means a caller dropped
+        // the state, which would make the nonce check meaningless.
         Err(oauth_error(
-            "Mistral Vibe API signs in on Mistral's own page; there is no authorization code",
+            "Mistral Vibe API OIDC exchange requires the redirect state",
         ))
+    }
+
+    async fn exchange_code_with_state(
+        &self,
+        code: &str,
+        state: &str,
+        pkce: Option<&Pkce>,
+        _port: u16,
+    ) -> Result<TokenSet> {
+        super::mistral_oidc::OidcFlow
+            .finish(code, state, pkce)
+            .await
     }
     async fn screen_login_start(&self) -> Result<ScreenLogin> {
         let pkce = Pkce::generate();
@@ -336,7 +371,33 @@ impl OAuthPlatform for MistralApi {
             )),
         }
     }
-    async fn refresh(&self, _refresh_token: &str) -> Result<TokenSet> {
+    async fn refresh(&self, refresh_token: &str) -> Result<TokenSet> {
+        // `refresh_with_context` is the only refresh entry the session layer calls for this
+        // platform; this bare form exists for the trait's tests. An OIDC credential must be
+        // refreshed with its stored context (the previous token set carries the subject and
+        // nonce the new ID token is checked against), and an API key cannot be refreshed at
+        // all, so both shapes refuse here with the reason spelled out.
+        let _ = refresh_token;
+        Err(oauth_failure(
+            crate::oauth::refresh::FailureClass::Permanent,
+            "mistral-vibe-api",
+            "Mistral Vibe API credentials need their previous token context to refresh; use refresh_with_context",
+        ))
+    }
+
+    async fn refresh_with_context(
+        &self,
+        refresh_token: &str,
+        previous: &TokenSet,
+    ) -> Result<TokenSet> {
+        if super::mistral_oidc::is_oidc_credential(previous) {
+            // The OIDC grant refreshes normally: a new access token, a rotated ID token,
+            // validated against the stored subject and nonce. The tenant headers ride along
+            // unchanged from the previous token set.
+            return super::mistral_oidc::OidcFlow
+                .refresh(refresh_token, previous)
+                .await;
+        }
         Err(oauth_failure(
             crate::oauth::refresh::FailureClass::Permanent,
             "mistral-vibe-api",
@@ -364,6 +425,11 @@ impl OAuthPlatform for MistralApi {
     }
 
     fn apply_credential(&self, tokens: &TokenSet) -> Vec<(HeaderName, HeaderValue)> {
+        if super::mistral_oidc::is_oidc_credential(tokens) {
+            // The OIDC credential speaks with the ID token plus the tenant headers the
+            // workspace walk pinned at sign-in; the API key is never sent.
+            return super::mistral_oidc::oidc_credential_headers(tokens);
+        }
         header("authorization", &format!("Bearer {}", tokens.access_token))
             .into_iter()
             .collect()

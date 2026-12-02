@@ -1780,6 +1780,93 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
              action and name it from the deployment's `hf_token` field",
         ));
     }
+    // A Colab account is one OAuth grant for the whole lane, not a per-account API token. The
+    // grant document is the lane's fixed contract (see `colab_api::ColabGrantDocument`); its
+    // credential belongs at the lane's own vault id so the lane's resolver finds it, and the
+    // account record's `secret_ref` names the same id so the panel and the ledger agree. The
+    // remaining grant fields ride the account map's `extra` — the same flatten map that keeps
+    // unknown account keys, so nothing new has to be invented in `mr-core` to hold them.
+    let colab_grant = if platform == RentalPlatform::Colab {
+        let grant_map = account_map
+            .get("oauth_grant")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                ApiError::bad(
+                    "invalid_body",
+                    "a Colab account needs an `oauth_grant` object with at least an `access_token`; it is written to the vault and never echoed back",
+                )
+            })?;
+        // The document is validated field by field before anything is serialised, so a wrong
+        // type is refused with the field's name rather than stored and discovered later as a
+        // lane that reports `credential_error`.
+        for (field, value) in grant_map {
+            if !matches!(
+                field.as_str(),
+                "client_id"
+                    | "client_secret"
+                    | "refresh_token"
+                    | "access_token"
+                    | "expires_at"
+                    | "scopes"
+            ) {
+                return Err(ApiError::bad(
+                    "invalid_body",
+                    format!(
+                        "`{field}` is not a field of the Colab grant document; the lane reads `client_id`, `client_secret`, `refresh_token`, `access_token`, `expires_at` and `scopes`",
+                    ),
+                ));
+            }
+            if field == "scopes" {
+                let Some(scopes) = value.as_array() else {
+                    return Err(ApiError::bad(
+                        "invalid_body",
+                        "the grant field `scopes` must be a list of scope URLs",
+                    ));
+                };
+                if scopes.iter().any(|scope| !scope.is_string()) {
+                    return Err(ApiError::bad(
+                        "invalid_body",
+                        "the grant field `scopes` must be a list of scope URLs, and every entry must be a string",
+                    ));
+                }
+                continue;
+            }
+            if let Some(problem) = crate::colab_api::grant_field_problem(field, value) {
+                return Err(ApiError::bad("invalid_body", problem));
+            }
+        }
+        let document: crate::colab_api::ColabGrantDocument =
+            serde_json::from_value(Value::Object(grant_map.clone())).map_err(|e| {
+                ApiError::bad(
+                    "invalid_body",
+                    format!("the grant document is not the shape the lane reads: {e}"),
+                )
+            })?;
+        // serde's type error names the type it wanted but not always the field; the operator sees
+        // one line, so the field is restated explicitly.
+        if let Some(problem) = crate::colab_api::grant_document_field_problems(&document) {
+            return Err(ApiError::bad("invalid_body", problem));
+        }
+        if let Err(error) = crate::colab_api::validate_grant_document(&document) {
+            return Err(ApiError::bad("invalid_credential", error.to_string()));
+        }
+        Some(document)
+    } else {
+        None
+    };
+    // A Colab credential is the grant above. The Modal/Kaggle token fields are that platform's
+    // shape, and accepting them here would write a `rental:<id>` entry the lane never reads,
+    // so the request is told which field its platform actually takes.
+    if colab_grant.is_some()
+        && (account_map.contains_key("token")
+            || account_map.contains_key("token_id")
+            || account_map.contains_key("token_secret"))
+    {
+        return Err(ApiError::bad(
+            "invalid_body",
+            "a Colab account takes its credential as `oauth_grant`, not as the Modal and Kaggle token fields: `token`, `token_id`, `token_secret`",
+        ));
+    }
     let max_concurrent_containers = account_map
         .get("max_concurrent_containers")
         .and_then(Value::as_u64)
@@ -1931,6 +2018,28 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         }
         account.api_secret_ref = Some(api_credential_id.clone());
     }
+    // The Colab grant is written to the lane's fixed vault id, inside the same transaction as
+    // the account record, so a failed commit rolls the secret back and never leaves an
+    // orphaned grant behind. Overwriting an existing grant is allowed: `Vault::put` replaces in
+    // place, and the id is derived from the lane, never from the caller, so the value at it can
+    // only be a previous Colab grant — this is how the grant is rotated.
+    let mut lane_vault = None;
+    if let Some(document) = &colab_grant {
+        let serialized = serde_json::to_string(document).map_err(|e| {
+            ApiError::internal(format!("the grant document could not be serialised: {e}"))
+        })?;
+        let lane_id = crate::colab_api::COLAB_CREDENTIAL_ID.to_owned();
+        if let Err(e) = state.tx_put(&mut tx, &lane_id, &serialized).await {
+            state.tx_rollback(tx).await;
+            return Err(ApiError::internal(format!(
+                "the OAuth grant could not be written to the vault: {e}"
+            )));
+        }
+        // The account's own credential ref names the lane id, so the account and the lane read
+        // the same document and the panel's fingerprint answer describes the right secret.
+        account.secret_ref = Some(lane_id.clone());
+        lane_vault = Some(lane_id);
+    }
     let next = with_account(&current, &account);
     if let Err(error) = state.commit_locked(next).await {
         state.tx_rollback(tx).await;
@@ -1950,6 +2059,26 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
             .and_then(|id| vault.fingerprint_of(id))
             .map(str::to_owned)
     };
+    // The lane's own verdict about the grant just written, taken from the lane's resolver.
+    // This is what makes "recorded" an observable claim: the panel shows this state, and it is
+    // the same document `GET /api/gpu/lanes/colab` reports.
+    let lane_state = if let Some(lane_id) = &lane_vault {
+        let mut lane_state = crate::colab_api::ColabState::with_vault_resolver(state.vault.clone());
+        lane_state = lane_state.with_credential_id(lane_id.clone());
+        crate::colab_api::lane_oauth_state(&lane_state).await
+    } else {
+        Value::Null
+    };
+    let lane_vault_value = match &lane_vault {
+        Some(id) => {
+            let fingerprint = {
+                let vault = state.vault.lock().await;
+                vault.fingerprint_of(id).map(str::to_owned)
+            };
+            json!({ "credential_id": id, "fingerprint": fingerprint })
+        }
+        None => Value::Null,
+    };
     Ok(json!({
         "action": "create-account",
         "account": {
@@ -1965,6 +2094,8 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
             "credential_id": credential_id,
             "fingerprint": fingerprint,
         },
+        "lane_vault": lane_vault_value,
+        "colab_lane": lane_state,
         "api_vault": account.api_secret_ref.as_ref().map(|id| json!({
             "credential_id": id,
             "fingerprint": api_fingerprint,
@@ -2307,10 +2438,36 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             )
         })?;
 
-    let deployment_map = object_body(
-        map.get("deployment").cloned().unwrap_or(Value::Null),
-        "deployment",
-    )?;
+    // The deployment map is optional: an accounts-only request — the panel's per-model account
+    // toggle posts `accounts` and nothing else — carries no `deployment` object, and refusing it
+    // made the toggle impossible. An empty map changes no model field and the account logic below
+    // does the work; a non-object `deployment` is still a bad request.
+    let deployment_map = match map.get("deployment") {
+        Some(Value::Object(deployment_map)) => deployment_map.clone(),
+        Some(Value::Null) | None => Map::new(),
+        Some(_) => {
+            return Err(ApiError::bad(
+                "invalid_body",
+                "the deployment body must be a JSON object",
+            ))
+        }
+    };
+
+    // Absent vs explicit-null. `string_field` trims and drops empty strings, so a field the panel
+    // always sends — the edit window posts every input it holds, and a blank optional input is an
+    // empty string — could not be distinguished from a field nobody mentioned. Sending `null`
+    // instead clears an optional; sending nothing keeps what is stored. The `if let` sites below
+    // all read this map, so one lookup here is what makes "only the new information overrides"
+    // hold for the whole form.
+    fn clearable_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<Option<&'a Value>> {
+        map.get(key).map(|value| {
+            if value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty()) {
+                None
+            } else {
+                Some(value)
+            }
+        })
+    }
 
     if let Some(repo) = string_field(&deployment_map, "repo") {
         if let Some(problem) = repo_problem(&repo) {
@@ -2318,8 +2475,8 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         }
         deployment.repo = repo;
     }
-    if let Some(revision) = string_field(&deployment_map, "revision") {
-        deployment.revision = Some(revision);
+    if let Some(revision) = clearable_field(&deployment_map, "revision") {
+        deployment.revision = revision.and_then(Value::as_str).map(str::to_owned);
     }
     if let Some(gpu_id) = string_field(&deployment_map, "gpu") {
         let Some(gpu) = gpu_by_id(&gpu_id) else {
@@ -2418,8 +2575,8 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         }
     }
 
-    if let Some(value) = deployment_map.get("hf_secret_name") {
-        if value.is_null() {
+    if let Some(value) = clearable_field(&deployment_map, "hf_secret_name") {
+        if value.is_none() {
             deployment.hf_secret_name = None;
         } else {
             let name = string_field(&deployment_map, "hf_secret_name").ok_or_else(|| {
@@ -2495,7 +2652,15 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     // Rebuild the provider's account set from the deployment's account list. Only *enabled*
     // accounts join the provider: the relay fails over across exactly those, and a toggled-off
     // account stays in the record but is skipped here.
-    let parsed_accounts = parse_deployment_accounts(map.get("accounts"), &deployment.account)?;
+    //
+    // A request that omits `accounts` keeps the deployment's stored list: an edit of one field
+    // (the model, the card, a startup flag) must not silently drop the second account a
+    // multi-account deployment was built with. An explicit list — including the single-account
+    // form — still replaces it.
+    let parsed_accounts = match map.get("accounts") {
+        Some(_) => parse_deployment_accounts(map.get("accounts"), &deployment.account)?,
+        None => deployment.accounts.clone(),
+    };
     let has_explicit_accounts = parsed_accounts.is_some();
     deployment.accounts = parsed_accounts.clone();
     let selected = parsed_accounts
@@ -2551,14 +2716,73 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         .extra
         .insert(mr_core::rental::RENTAL_EXTRA_KEY.to_owned(), extra);
 
-    if let Some(url) = string_field(&deployment_map, "base_url") {
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err(ApiError::bad(
-                "invalid_body",
-                "`base_url` must start with `http://` or `https://`",
-            ));
+    // The endpoint override: a value replaces it, an empty string or `null` clears it back to
+    // the URL derived from the account's workspace — the same "only the new information
+    // overrides" rule the rest of this form follows. A multi-account deployment that clears its
+    // template goes back to it, and one that was recorded with a concrete URL keeps it until the
+    // operator clears it.
+    if let Some(value) = deployment_map.get("base_url") {
+        let url = value.as_str().map(str::trim).filter(|url| !url.is_empty());
+        match url {
+            Some(url) => {
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return Err(ApiError::bad(
+                        "invalid_body",
+                        "`base_url` must start with `http://` or `https://`",
+                    ));
+                }
+                provider.base_url = url.to_owned();
+            }
+            None => {
+                // Clearing back to the derived URL: recompute it the way create would, from the
+                // account the deployment now names and the multi-account rule. Refuse rather than
+                // guess when the platform cannot derive one.
+                let first = accounts.first().ok_or_else(|| {
+                    ApiError::bad(
+                        "invalid_body",
+                        "there is no enabled account to derive the endpoint URL from",
+                    )
+                })?;
+                let derived = if accounts.len() > 1 {
+                    mr_core::rental::MULTI_ACCOUNT_RENTAL_URL_TEMPLATE.to_owned()
+                } else {
+                    let workspace = first
+                        .workspace
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|workspace| !workspace.is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad(
+                                "invalid_body",
+                                format!(
+                                "rental account `{}` has no recorded workspace, so the endpoint \
+                                 URL cannot be derived; clear `base_url` only after recording the \
+                                 workspace on the account",
+                                first.id
+                            ),
+                            )
+                        })?;
+                    let shape = mr_core::rental::DeploymentShape {
+                        account_id: &first.id,
+                        repo: &deployment.repo,
+                        mode: deployment.mode,
+                        gpu: &deployment.gpu,
+                        gpu_count: deployment.gpu_count,
+                    };
+                    let Some(url) = mr_core::rental::modal_base_url(workspace, shape) else {
+                        return Err(ApiError::bad(
+                            "invalid_body",
+                            format!(
+                                "the endpoint URL could not be derived for account `{}`",
+                                first.id
+                            ),
+                        ));
+                    };
+                    url
+                };
+                provider.base_url = derived;
+            }
         }
-        provider.base_url = url;
     }
     if has_explicit_accounts {
         // Keep the identity of an account that already exists so its ledger rows, cached quota
@@ -6498,6 +6722,147 @@ mod tests {
             "accounts must keep their ids when relisted"
         );
     }
+
+    #[tokio::test]
+    async fn an_update_without_a_deployment_map_changes_only_the_accounts() {
+        // The panel's per-model account toggle posts `accounts` and nothing else. The old
+        // handler refused that shape outright ("the deployment body must be a JSON object"),
+        // which is the report behind "I can't change the accounts": the one write the row
+        // offers was the one write the server rejected.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        for (id, credential) in [
+            ("mana-modal", "wk-one-id.ws-one-secret"),
+            ("second-rental", "wk-two-id.ws-two-secret"),
+        ] {
+            create_modal_account(&state, id, "mana", credential).await;
+        }
+        let created = apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "accounts": ["mana-modal"],
+                "deployment": {
+                    "repo": "Qwen/Q",
+                    "gpu": "H100",
+                    "gpu_count": 1,
+                    "max_model_len": 32768,
+                },
+            }),
+        )
+        .await
+        .expect("create a single-account deployment");
+        let provider_id = created["provider_id"].as_str().expect("provider id");
+        let model_len_before = {
+            let config = state.current_config().await;
+            let provider = config
+                .providers
+                .iter()
+                .find(|p| p.id.as_ref() == provider_id)
+                .unwrap();
+            provider.models[0].context_length
+        };
+
+        apply_body(
+            &state,
+            json!({
+                "action": "update-deployment",
+                "provider_id": provider_id,
+                "accounts": ["mana-modal", "second-rental"],
+            }),
+        )
+        .await
+        .expect("update the account list alone");
+
+        let config = state.current_config().await;
+        let provider = config
+            .providers
+            .iter()
+            .find(|p| p.id.as_ref() == provider_id)
+            .unwrap();
+        assert_eq!(
+            provider.accounts.len(),
+            2,
+            "the relisted account set replaces the stored one"
+        );
+        assert_eq!(
+            provider.models[0].context_length, model_len_before,
+            "a model field the request never mentioned is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_keeps_untouched_optionals_and_clears_only_touched_empties() {
+        // The edit window sends every field it holds; a field the operator emptied must
+        // clear, and one they never touched must keep its stored value. The wire spelling
+        // is explicit null (the panel converts a touched-empty input to null and omits an
+        // untouched one).
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        create_modal_account(&state, "mana-modal", "mana", "wk-one-id.ws-one-secret").await;
+        let created = apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "account_id": "mana-modal",
+                "deployment": {
+                    "repo": "Qwen/Q",
+                    "gpu": "H100",
+                    "gpu_count": 1,
+                    "max_model_len": 32768,
+                    "max_num_seqs": 16,
+                    "startup_flags": ["--enable-prefix-caching"],
+                },
+            }),
+        )
+        .await
+        .expect("create the deployment");
+        let provider_id = created["provider_id"].as_str().expect("provider id");
+
+        // The repo changes, max_num_seqs is explicitly cleared, and the other optionals are
+        // not mentioned at all.
+        apply_body(
+            &state,
+            json!({
+                "action": "update-deployment",
+                "provider_id": provider_id,
+                "deployment": {
+                    "repo": "Qwen/Q2",
+                    "gpu": "H100",
+                    "gpu_count": 1,
+                    "max_num_seqs": null,
+                },
+            }),
+        )
+        .await
+        .expect("update with a null clear");
+
+        let config = state.current_config().await;
+        let provider = config
+            .providers
+            .iter()
+            .find(|p| p.id.as_ref() == provider_id)
+            .unwrap();
+        let deployment = mr_core::rental::parse_deployment(provider.id.as_ref(), &provider.extra)
+            .expect("deployment parses")
+            .expect("is a rental deployment");
+        assert_eq!(deployment.repo, "Qwen/Q2");
+        assert_eq!(
+            deployment.max_num_seqs, None,
+            "explicit null clears the stored value"
+        );
+        assert_eq!(
+            deployment.max_model_len,
+            Some(32768),
+            "an optional the request never mentioned keeps its value"
+        );
+        assert_eq!(
+            deployment.startup_flags,
+            vec!["--enable-prefix-caching".to_owned()],
+            "untouched startup flags survive"
+        );
+    }
+
     #[tokio::test]
     async fn a_deployment_honors_per_model_account_toggles() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7773,6 +8138,299 @@ mod tests {
         let config = state.current_config().await;
         assert!(config.rental_accounts.is_empty(), "nothing was recorded");
         assert!(config.huggingface_tokens.is_empty());
+    }
+
+    // --- the Colab grant write path -------------------------------------------
+
+    /// The exact grant document the Colab tests below store. Values are obviously fake:
+    /// a real grant never enters this repository.
+    fn fake_colab_grant() -> Value {
+        json!({
+            "access_token": "fake-access-token",
+            "refresh_token": "fake-refresh-token",
+            "client_id": "fake-client-id",
+            "expires_at": 4_102_444_800_000i64,
+            // Both scopes: the status read requires the readonly one, runtime writes the full
+            // one. This is the grant an operator mints for Manarouter.
+            "scopes": [
+                crate::colab_api::COLAB_SCOPE_FULL,
+                crate::colab_api::COLAB_SCOPE_READONLY,
+            ],
+        })
+    }
+
+    #[tokio::test]
+    async fn a_colab_account_writes_the_lane_grant_to_the_vault_and_reports_the_lane_state() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+
+        let created = apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": {
+                    "id": "colab-main",
+                    "platform": "colab",
+                    "plan": "free",
+                    "oauth_grant": fake_colab_grant(),
+                },
+            }),
+        )
+        .await
+        .expect("create the Colab account");
+
+        // The account is recorded as a real rental account on the Colab platform.
+        assert_eq!(created["account"]["platform"], "colab");
+        assert_eq!(created["account"]["has_credential"], true);
+        // The vault answer names the lane id, never a value.
+        assert_eq!(
+            created["lane_vault"]["credential_id"],
+            crate::colab_api::COLAB_CREDENTIAL_ID
+        );
+        assert!(created["lane_vault"]["fingerprint"].is_string());
+        // The lane verdict rides the answer, and it is the same document the status route
+        // reports: with a token present the lane is ready, and the token itself never reaches
+        // the response.
+        assert_eq!(created["colab_lane"]["state"], "ready");
+        assert_eq!(
+            created["colab_lane"]["credential_id"],
+            crate::colab_api::COLAB_CREDENTIAL_ID
+        );
+        let text = created.to_string();
+        assert!(
+            !text.contains("fake-access-token"),
+            "the token reached the response: {text}"
+        );
+        assert!(
+            !text.contains("fake-refresh-token"),
+            "the refresh token reached the response: {text}"
+        );
+
+        // The vault really holds the grant document, and the account names it.
+        let stored = {
+            let vault = state.vault.lock().await;
+            vault
+                .get(crate::colab_api::COLAB_CREDENTIAL_ID)
+                .expect("read the stored grant")
+        };
+        let stored: crate::colab_api::ColabGrantDocument =
+            serde_json::from_str(&stored.expect("the grant is stored"))
+                .expect("a valid grant document");
+        assert_eq!(stored.access_token.as_deref(), Some("fake-access-token"));
+        assert_eq!(stored.refresh_token.as_deref(), Some("fake-refresh-token"));
+        assert_eq!(
+            stored.scopes,
+            vec![
+                crate::colab_api::COLAB_SCOPE_FULL.to_owned(),
+                crate::colab_api::COLAB_SCOPE_READONLY.to_owned(),
+            ]
+        );
+
+        let config = state.current_config().await;
+        assert_eq!(config.rental_accounts.len(), 1);
+        assert_eq!(config.rental_accounts[0].platform.as_str(), "colab");
+        assert_eq!(
+            config.rental_accounts[0].secret_ref.as_deref(),
+            Some(crate::colab_api::COLAB_CREDENTIAL_ID)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_colab_account_without_a_grant_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+
+        let refused = apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": { "id": "colab-main", "platform": "colab" },
+            }),
+        )
+        .await
+        .expect_err("a Colab account without a grant");
+        assert!(refused.contains("HTTP 400"), "{refused}");
+        assert!(refused.contains("oauth_grant"), "{refused}");
+
+        let config = state.current_config().await;
+        assert!(config.rental_accounts.is_empty(), "nothing was recorded");
+        let vault = state.vault.lock().await;
+        assert!(
+            vault
+                .get(crate::colab_api::COLAB_CREDENTIAL_ID)
+                .expect("read the vault")
+                .is_none(),
+            "no grant was written"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_colab_grant_without_an_access_token_is_refused_with_the_field_named() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+
+        let mut grant = fake_colab_grant();
+        grant["access_token"] = Value::Null;
+        let refused = apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": {
+                    "id": "colab-main",
+                    "platform": "colab",
+                    "oauth_grant": grant,
+                },
+            }),
+        )
+        .await
+        .expect_err("a grant with no access token");
+        assert!(refused.contains("HTTP 400"), "{refused}");
+        assert!(refused.contains("access_token"), "{refused}");
+
+        // A wrongly-typed field is refused by name — here by the document parse itself, which
+        // names `expires_at` and the type it wanted. Nothing is stored either way.
+        let mut typed = fake_colab_grant();
+        typed["expires_at"] = json!("2030-01-01");
+        let wrong_type = apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": {
+                    "id": "colab-main",
+                    "platform": "colab",
+                    "oauth_grant": typed,
+                },
+            }),
+        )
+        .await
+        .expect_err("a string expires_at");
+        assert!(wrong_type.contains("HTTP 400"), "{wrong_type}");
+        assert!(wrong_type.contains("expires_at"), "{wrong_type}");
+
+        let config = state.current_config().await;
+        assert!(config.rental_accounts.is_empty());
+        let vault = state.vault.lock().await;
+        assert!(
+            vault
+                .get(crate::colab_api::COLAB_CREDENTIAL_ID)
+                .expect("read the vault")
+                .is_none(),
+            "no refused grant leaked into the vault"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_commit_rolls_the_colab_grant_back() {
+        // An unknown plan is refused after the grant has been validated but before the commit;
+        // the vault write must not survive it.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        let refused = apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": {
+                    "id": "colab-main",
+                    "platform": "colab",
+                    "plan": "enterprise",
+                    "oauth_grant": fake_colab_grant(),
+                },
+            }),
+        )
+        .await
+        .expect_err("an unknown plan is refused");
+        assert!(refused.contains("HTTP 400"), "{refused}");
+        let vault = state.vault.lock().await;
+        assert!(
+            vault
+                .get(crate::colab_api::COLAB_CREDENTIAL_ID)
+                .expect("read the vault")
+                .is_none(),
+            "a refused request must not leave a grant behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_colab_account_refuses_the_modal_and_kaggle_token_fields() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        let refused = apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": {
+                    "id": "colab-main",
+                    "platform": "colab",
+                    "oauth_grant": fake_colab_grant(),
+                    "token": "wk-should-not-be-here.ws-nope",
+                },
+            }),
+        )
+        .await
+        .expect_err("Modal-shaped fields on a Colab account");
+        assert!(refused.contains("HTTP 400"), "{refused}");
+        assert!(refused.contains("oauth_grant"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn storing_the_colab_grant_flips_the_lane_status_to_ready() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+
+        let before = get_lane_status(&state).await;
+        assert_eq!(before["oauth"]["state"], "needs_oauth");
+
+        apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": {
+                    "id": "colab-main",
+                    "platform": "colab",
+                    "oauth_grant": fake_colab_grant(),
+                },
+            }),
+        )
+        .await
+        .expect("create the Colab account");
+
+        let after = get_lane_status(&state).await;
+        assert_eq!(after["oauth"]["state"], "ready");
+        assert_eq!(
+            after["oauth"]["credential_id"],
+            crate::colab_api::COLAB_CREDENTIAL_ID
+        );
+        assert_eq!(
+            after["oauth"]["scopes"][0],
+            crate::colab_api::COLAB_SCOPE_FULL
+        );
+        let text = after.to_string();
+        assert!(
+            !text.contains("fake-access-token"),
+            "the token reached the status: {text}"
+        );
+    }
+
+    /// `GET /api/gpu/lanes/colab` through the same router wiring production uses, so the test
+    /// exercises the merged route rather than the handler in isolation.
+    async fn get_lane_status(state: &AppState) -> Value {
+        use tower::ServiceExt;
+        let app = crate::api::router(state.clone());
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/gpu/lanes/colab")
+                    .body(axum::body::Body::empty())
+                    .expect("build the request"),
+            )
+            .await
+            .expect("the status route answers");
+        assert_eq!(response.status(), 200);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read the status body");
+        serde_json::from_slice(&bytes).expect("status JSON")
     }
 
     #[tokio::test]

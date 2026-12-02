@@ -825,6 +825,7 @@ use codex::Codex;
 use copilot::Copilot;
 use cursor::Cursor;
 use mistral_api::MistralApi;
+mod mistral_oidc;
 use zcode::Zcode;
 
 static CLAUDE: Claude = Claude;

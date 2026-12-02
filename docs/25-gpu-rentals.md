@@ -151,10 +151,23 @@ showing every field to everybody:
 A Kaggle account serves the **fine-tune lane** (`POST /api/gpu/lanes/kaggle/run`); it does not host
 serving deployments, because Kaggle notebooks have no public inference ingress. That is a property of
 the platform, not a gap: the deployment wizard only offers platforms whose GPUs the catalog lists, and
-the catalog lists Modal's. Colab is not a rental platform at all — it has no `RentalPlatform` variant,
-because its credential is a single OAuth grant at the fixed vault id `colab:oauth` rather than a
-per-account token, so it is configured once in the vault and appears as the `colab` lane
-(`GET /api/gpu/lanes/colab`), never as a row in the Accounts table.
+the catalog lists Modal's.
+
+* **Colab** is a rental platform (`RentalPlatform::Colab`, `as_str` = `colab`) whose credential is
+  the **OAuth grant** the `colab` lane reads, filled in as `access_token` (required),
+  `refresh_token`, `client_id`, `client_secret` and `scopes` (comma-separated in the form, a list
+  on the wire). It needs **no workspace** and hosts no serving deployments
+  (`GET /api/gpu/lanes/colab/serving` refuses with `no_documented_ingress`).
+
+  The grant is validated before anything is written and then stored at the lane's fixed vault id
+  `colab:oauth` in the **same transaction** as the account record — the account's `secret_ref` names
+  that id — so a refused request never leaves an orphaned secret behind, and re-creating the account
+  with the same id rotates the grant in place. The write goes through the ordinary
+  `POST /api/gpu/apply` action `create-account` with an `account.oauth_grant` object, which keeps
+  **one write path** for every platform's account form. The response carries the lane's own verdict
+  (`colab_lane.state`, `scopes`, `can_refresh`) and never the token, and the panel's Add-account
+  window shows it, so a stored grant that the lane cannot use is reported as
+  `scope_insufficient`/`credential_error` instead of a silent success.
 
 ### 3.2 A per-account spend ceiling, and what it is measured against
 

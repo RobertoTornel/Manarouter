@@ -722,3 +722,227 @@ test('a card without a rate still renders its name, without inventing a price', 
 test('render() accepts a missing param without throwing', async () => {
   await assert.doesNotReject(() => mountView({ param: null, handlers: { '/api/gpu/rentals': rentals() } }));
 });
+
+// ---------------------------------------------------------------------------
+// The edit windows: the stored record opens in the fields, only the new
+// information overrides, and the accounts are named where they can be changed.
+// ---------------------------------------------------------------------------
+
+function editButton(mount, ariaPrefix, rowMatch) {
+  const row = descendants(mount).find((el) => el.tagName === 'TR' && rowMatch(el));
+  assert.ok(row, 'the row renders');
+  const btn = descendants(row).find((el) => el.tagName === 'BUTTON'
+    && String(el.getAttribute?.('aria-label') ?? '').startsWith(ariaPrefix));
+  assert.ok(btn, 'the row offers Edit');
+  return btn;
+}
+
+/** The newest dialog on the shared body stub: earlier tests may have left windows open,
+ *  so queries are scoped to the window this test opened, never to the whole body. */
+function newestDialog() {
+  const body = globalThis.document.body;
+  const dlg = body.children[body.children.length - 1];
+  assert.ok(dlg, 'a dialog is open');
+  return dlg;
+}
+
+const deploymentRow = (el) => String(el.getAttribute?.('data-deployment-id') ?? '') === 'modal-vllm';
+const accountRow = (el) => textOf(el).includes('Mana Modal');
+
+test('the edit-deployment window opens on the stored values, not blank', async () => {
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
+  const btn = editButton(mount, 'Edit deployment', deploymentRow);
+  await withGet({ '/api/gpu/rentals': rentals() }, async () => {
+    fire(btn, 'click');
+    await settle(3);
+  });
+  const dlg = newestDialog();
+  const repo = dlg.querySelector('[data-field="repo"]');
+  assert.ok(repo, 'the model field exists');
+  assert.equal(String(repo.value ?? ''), 'Qwen/Qwen3-32B', 'the stored repo is prefilled');
+  const maxLen = dlg.querySelector('[data-field="maxModelLen"]');
+  assert.equal(String(maxLen.value ?? ''), '32768', 'the stored max model len is prefilled');
+});
+
+test('saving the edit-deployment window without changes writes the same values back and touches no optional', async () => {
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
+  const btn = editButton(mount, 'Edit deployment', deploymentRow);
+  const reply = { action: 'update-deployment', provider_id: 'modal-vllm', bundle: { id: 'b2' }, applies_on: 'immediately' };
+  const posts = [];
+  const originalPost = api.post;
+  api.post = async (p, body) => { posts.push({ path: p, body }); return reply; };
+  try {
+    await withGet({ '/api/gpu/rentals': rentals() }, async () => {
+      fire(btn, 'click');
+      await settle(3);
+      const dlg = newestDialog();
+      const save = descendants(dlg).find((el) => el.tagName === 'BUTTON'
+        && String(el.textContent ?? '').trim() === 'Save deployment');
+      fire(save, 'click');
+      await settle(3);
+    });
+  } finally {
+    api.post = originalPost;
+  }
+  assert.equal(posts.length, 1, 'one write');
+  const sent = posts[0].body;
+  assert.equal(sent.action, 'update-deployment');
+  assert.equal(sent.deployment.repo, 'Qwen/Qwen3-32B', 'the untouched repo round-trips');
+  assert.equal(sent.deployment.max_model_len, 32768, 'the untouched optional round-trips');
+  assert.equal(sent.deployment.max_num_seqs, 8, 'a stored optional round-trips unchanged');
+  assert.ok(!('base_url' in sent.deployment), 'an empty override the operator never touched is omitted, not cleared');
+  assert.ok(!('shutdown_cooldown_secs' in sent.deployment) || sent.deployment.shutdown_cooldown_secs === 120, 'cooldown either round-trips or is omitted');
+});
+
+test('a cleared optional is sent as null, so the conductor clears only what the operator emptied', async () => {
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
+  const btn = editButton(mount, 'Edit deployment', deploymentRow);
+  const posts = [];
+  const originalPost = api.post;
+  api.post = async (p, body) => { posts.push({ path: p, body }); return { bundle: { id: 'b3' } }; };
+  try {
+    await withGet({ '/api/gpu/rentals': rentals() }, async () => {
+      fire(btn, 'click');
+      await settle(3);
+      const dlg = newestDialog();
+      setInput(dlg, 'maxNumSeqs', '');
+      setInput(dlg, 'repo', 'Qwen/Q2');
+      const save = descendants(dlg).find((el) => el.tagName === 'BUTTON'
+        && String(el.textContent ?? '').trim() === 'Save deployment');
+      fire(save, 'click');
+      await settle(3);
+    });
+  } finally {
+    api.post = originalPost;
+  }
+  const sent = posts[0].body;
+  assert.equal(sent.deployment.max_num_seqs, null, 'the emptied field is an explicit null');
+  assert.equal(sent.deployment.max_model_len, 32768, 'a field never touched keeps its value');
+  assert.equal(sent.deployment.repo, 'Qwen/Q2', 'the edited field carries the new value');
+});
+
+test('the edit-deployment window names the accounts greyed instead of pretending to edit them', async () => {
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
+  const btn = editButton(mount, 'Edit deployment', deploymentRow);
+  await withGet({ '/api/gpu/rentals': rentals() }, async () => {
+    fire(btn, 'click');
+    await settle(3);
+  });
+  const text = textOf(newestDialog());
+  assert.match(text, /mana-modal/, 'the account the deployment bills through is named');
+  assert.match(text, /set on the deployment row/, 'the window says where accounts change');
+  const accountControl = newestDialog().querySelector('[data-field="accounts"]');
+  assert.equal(accountControl, null, 'no account field is submitted from this window');
+});
+
+test('the edit-account window opens on the stored values and shows the credential only as a fingerprint', async () => {
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
+  const btn = editButton(mount, 'Edit account', accountRow);
+  await withGet({ '/api/gpu/rentals': rentals() }, async () => {
+    fire(btn, 'click');
+    await settle(3);
+  });
+  const dlg = newestDialog();
+  const label = dlg.querySelector('[data-field="label"]');
+  assert.equal(String(label.value ?? ''), 'Mana Modal', 'the stored label is prefilled');
+  const quota = dlg.querySelector('[data-field="quotaUsd"]');
+  assert.equal(String(quota.value ?? ''), '30', 'the stored ceiling is prefilled');
+  const text = textOf(dlg);
+  assert.match(text, /f8a1c2d3/, 'the credential is named by its fingerprint');
+  assert.ok(!text.includes(TOKEN_SECRET), 'the credential value never reaches the window');
+  const rotate = dlg.querySelector('[data-field="tokenId"]');
+  assert.equal(String(rotate.value ?? ''), '', 'rotation inputs start blank: blank means keep');
+});
+// ---------------------------------------------------------------------------
+// The add-account window: Colab is a platform, and its credential is the OAuth grant.
+// ---------------------------------------------------------------------------
+
+/** Open the Add account window and hand back the dialog. */
+async function openAddAccount() {
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
+  let dlg;
+  await withGet({ '/api/gpu/rentals': rentals() }, async () => {
+    fire(findButton(mount, 'Add account'), 'click');
+    await settle(3);
+    dlg = newestDialog();
+  });
+  assert.ok(dlg, 'the Add account window opens');
+  return dlg;
+}
+
+/** Switch the window to a platform and let it repaint. */
+function choosePlatform(dlg, platform) {
+  const select = dlg.querySelector('[data-field="platform"]');
+  assert.ok(select, 'the platform select exists');
+  select.value = platform;
+  fire(select, 'change');
+}
+
+test('the Add account window offers Colab and its fields are the OAuth grant', async () => {
+  const dlg = await openAddAccount();
+  choosePlatform(dlg, 'colab');
+  const text = textOf(dlg);
+  // The grant's fields exist, and the required one is named as required.
+  for (const name of ['accessToken', 'refreshToken', 'clientId', 'clientSecret', 'scopes']) {
+    assert.ok(dlg.querySelector(`[data-field="${name}"]`), `the ${name} field is offered`);
+  }
+  assert.match(text, /access token is required|Required/, 'the required token says so');
+  assert.match(text, /colab:oauth/, 'the window names the vault entry the grant lands in');
+  // The Modal/Kaggle shapes are not on this platform's form.
+  assert.equal(dlg.querySelector('[data-field="tokenId"]'), null, 'no Modal proxy id field');
+  assert.equal(dlg.querySelector('[data-field="token"]'), null, 'no Kaggle token field');
+});
+
+test('a Colab account posts the grant through create-account and shows the lane verdict', async () => {
+  const dlg = await openAddAccount();
+  choosePlatform(dlg, 'colab');
+  const reply = {
+    account_id: 'colab-main',
+    vault: { credential_id: 'colab:oauth', fingerprint: 'grant-fp-0123abcd' },
+    lane_vault: { credential_id: 'colab:oauth', fingerprint: 'grant-fp-0123abcd' },
+    colab_lane: { state: 'ready', scopes: ['https://www.googleapis.com/auth/colaboratory'], can_refresh: false },
+  };
+  let sent;
+  await withPost(reply, async (posts) => {
+    setInput(dlg, 'id', 'colab-main');
+    setInput(dlg, 'accessToken', 'fake-access-token');
+    setInput(dlg, 'refreshToken', 'fake-refresh-token');
+    setInput(dlg, 'scopes', 'https://www.googleapis.com/auth/colaboratory');
+    const save = descendants(dlg).find((el) => el.tagName === 'BUTTON'
+      && String(el.textContent ?? '').trim() === 'Add account');
+    fire(save, 'click');
+    await settle(3);
+    sent = posts[0];
+  });
+  assert.equal(sent.path, '/api/gpu/apply', 'one write path: the create-account action');
+  const account = sent.body.account;
+  assert.equal(account.platform, 'colab');
+  assert.equal(account.oauth_grant.access_token, 'fake-access-token', 'the grant rides the account');
+  assert.equal(account.oauth_grant.refresh_token, 'fake-refresh-token');
+  assert.deepEqual(
+    account.oauth_grant.scopes,
+    ['https://www.googleapis.com/auth/colaboratory'],
+    'the scope list is sent as a list'
+  );
+  assert.ok(!('token' in account) && !('token_id' in account), 'no Modal/Kaggle credential shape rides along');
+  // The verdict is shown, not a silent success: the recorded card names the lane state.
+  const text = textOf(newestDialog());
+  assert.match(text, /ready/, 'the lane verdict is on the recorded card');
+  assert.ok(!text.includes('fake-access-token'), 'the token is never echoed back');
+});
+
+test('an incomplete Colab grant is refused locally with the field named', async () => {
+  const dlg = await openAddAccount();
+  choosePlatform(dlg, 'colab');
+  await withPost({ account_id: 'nope' }, async () => {
+    setInput(dlg, 'id', 'colab-main');
+    // No access token.
+    const save = descendants(dlg).find((el) => el.tagName === 'BUTTON'
+      && String(el.textContent ?? '').trim() === 'Add account');
+    fire(save, 'click');
+    await settle(3);
+  });
+  const text = textOf(newestDialog());
+  assert.match(text, /access token/i, 'the refusal names the missing token');
+  assert.doesNotMatch(text, /Recorded/, 'nothing was recorded');
+});

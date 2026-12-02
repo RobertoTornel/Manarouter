@@ -1215,13 +1215,26 @@ mod tests {
     /// The fine-tune payload carries the live save_notebook schema fields and the full slug.
     #[test]
     fn the_save_notebook_payload_matches_the_live_schema() {
+        // Field names follow the live `tools/list` schema, which spells each value
+        // `<name>Nullable` beside a `has<Name>` flag, and whose execution-type enum member
+        // is `SaveAndRunAll`. The flat `{"slug": …}` form is what Kaggle answered with
+        // `An error occurred invoking 'save_notebook'.`.
         let job = job_spec("kaggle-main", None);
         let request = fine_tune_request(&job, "mana/ft-test").unwrap();
-        assert_eq!(request["slug"], "mana/ft-test");
-        assert_eq!(request["kernelType"], "script");
-        assert_eq!(request["kernelExecutionType"], "batch");
-        assert_eq!(request["enableGpu"], true);
-        assert!(request["text"].as_str().unwrap().contains("train()"));
+        assert_eq!(request["slugNullable"], "mana/ft-test");
+        assert_eq!(request["hasSlug"], true);
+        assert_eq!(request["kernelTypeNullable"], "script");
+        assert_eq!(request["kernelExecutionTypeNullable"], "SaveAndRunAll");
+        assert_eq!(request["enableGpuNullable"], true);
+        assert!(request["textNullable"]
+            .as_str()
+            .unwrap()
+            .contains("train()"));
+        assert_eq!(
+            request["datasetDataSourcesSetter"],
+            json!(["mana/train-data"]),
+            "the job's datasets must be sent, or the kernel mounts nothing"
+        );
         assert!(request["modelDataSourcesSetter"].is_array());
     }
 

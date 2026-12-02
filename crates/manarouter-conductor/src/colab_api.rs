@@ -331,9 +331,12 @@ impl CredentialResolver for NoCredentialResolver {
 
 /// The shape of the vault document that holds the Colab OAuth grant.
 ///
-/// Written by whoever obtains the grant (the operator's tooling, or a future OAuth flow); read
-/// here, never re-written, never logged.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Written by whoever obtains the grant — today the operator, through the panel's rental-account
+/// form (`POST /api/gpu/apply` action `create-account`, platform `colab`), which validates it with
+/// [`validate_grant_document`] and stores it at [`COLAB_CREDENTIAL_ID`]. Read here, never
+/// rewritten by this module, never logged, never echoed: a `Debug` or `Serialize` of a grant is
+/// a credential on the wire, so nothing in this file produces one.
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ColabGrantDocument {
     #[serde(default)]
     pub client_id: Option<String>,
@@ -348,6 +351,159 @@ pub struct ColabGrantDocument {
     pub expires_at: Option<i64>,
     #[serde(default)]
     pub scopes: Vec<String>,
+}
+
+/// Validate one field of an incoming grant document before it is stored.
+///
+/// The rule is deliberately narrow, because this is a credential write: a field that is present
+/// must have the type the document declares, and an absent field stays absent rather than being
+/// normalised into an empty string. The value itself is never echoed — the message names the
+/// field and what was wrong with it, never what it contained.
+///
+/// `pub(crate)` because the credential write path lives in `gpu_api` (one write path for every
+/// platform's account form), and validation belongs to this module, which owns the document.
+pub(crate) fn grant_field_problem(field: &str, value: &Value) -> Option<String> {
+    // `expires_at` is the document's only numeric field; everything else is a string.
+    if field == "expires_at" {
+        return match value {
+            Value::Null => None,
+            Value::Number(number) if number.is_i64() || number.is_u64() => None,
+            _ => Some(
+                "the grant field `expires_at` must be an integer count of milliseconds since the Unix epoch"
+                    .to_owned(),
+            ),
+        };
+    }
+    match value {
+        Value::Null => None,
+        Value::String(text) if text.trim().is_empty() => Some(format!(
+            "the grant field `{field}` is present but empty; omit it instead, so the lane can tell an absent field from a blank one"
+        )),
+        Value::String(_) => None,
+        _ => Some(format!(
+            "the grant field `{field}` must be a string, so the grant document keeps the shape the lane reads"
+        )),
+    }
+}
+
+/// Validate a whole incoming grant document, before anything is written to the vault.
+///
+/// The single rule a caller cannot work around: **an `access_token` is required**. Without one
+/// the lane has nothing to send and reports `needs_oauth` forever, which is exactly the state
+/// this write exists to end — so a document with no token is refused at the door rather than
+/// stored and discovered later as a lane that never becomes ready. `scopes`, when present, must
+/// be a list of strings: the lane pre-flights its write calls against that list.
+pub fn validate_grant_document(document: &ColabGrantDocument) -> Result<(), ColabError> {
+    let Some(token) = document.access_token.as_deref() else {
+        return Err(ColabError::Bad(
+            "the grant document needs an `access_token`: the OAuth access token the lane sends as a bearer credential. Mint one with the documented Google OAuth flow for the consumer Colab scopes first"
+                .to_owned(),
+        ));
+    };
+    if token.trim().is_empty() {
+        return Err(ColabError::Bad(
+            "the grant document's `access_token` is empty; paste the token itself".to_owned(),
+        ));
+    }
+    if token.chars().any(char::is_whitespace) {
+        return Err(ColabError::Bad(
+            "the grant document's `access_token` contains whitespace; it is sent verbatim in the Authorization header, so a stray space or newline would corrupt the request"
+                .to_owned(),
+        ));
+    }
+    if let Some(problem) = document
+        .client_id
+        .as_deref()
+        .filter(|value| value.trim().is_empty())
+        .map(|_| "the grant field `client_id` is present but empty; omit it instead".to_owned())
+    {
+        return Err(ColabError::Bad(problem));
+    }
+    Ok(())
+}
+
+/// Name every field of a parsed grant document whose value does not have the type the
+/// document declares.
+///
+/// serde reports a type mismatch as "invalid type: string, expected i64" — the type, but not
+/// always the field. A credential refusal is read once, in a dialog, so each problem is named
+/// by its field. Values are never included: the field name and the expected type are enough to
+/// fix a form, and the message must stay safe to render next to the value it refused.
+pub fn grant_document_field_problems(document: &ColabGrantDocument) -> Option<String> {
+    let mut problems: Vec<String> = Vec::new();
+    let mut string_field = |name: &str, value: &Option<String>| {
+        if value
+            .as_deref()
+            .map(str::trim)
+            .map(str::is_empty)
+            .unwrap_or(false)
+        {
+            problems.push(format!(
+                "the grant field `{name}` is present but empty; omit it instead, so the lane can tell an absent field from a blank one"
+            ));
+        }
+    };
+    string_field("client_id", &document.client_id);
+    string_field("client_secret", &document.client_secret);
+    string_field("refresh_token", &document.refresh_token);
+    string_field("access_token", &document.access_token);
+    if let Some(expires_at) = document.expires_at {
+        if expires_at < 0 {
+            problems.push(
+                "the grant field `expires_at` must be a count of milliseconds since the Unix epoch, not a negative number"
+                    .to_owned(),
+            );
+        }
+    }
+    if document.scopes.iter().any(|scope| scope.trim().is_empty()) {
+        problems.push(
+            "the grant field `scopes` must be a list of scope URLs, and none of them may be blank"
+                .to_owned(),
+        );
+    }
+    if problems.is_empty() {
+        None
+    } else {
+        Some(problems.join("; "))
+    }
+}
+
+/// What the lane reports about the stored grant, and nothing else.
+///
+/// Shared by the status route and by the write path's answer, so the panel cannot be told
+/// "recorded" by one and shown `needs_oauth` by the other. The secret material never reaches
+/// this function: it takes the resolver's verdict, not the grant.
+pub(crate) async fn lane_oauth_state(state: &ColabState) -> Value {
+    match state.resolver.resolve(false).await {
+        Ok(grant) => json!({
+            "state": "ready",
+            "credential_id": state.credential_id,
+            "can_refresh": grant.can_refresh,
+            "scopes": grant.scopes,
+        }),
+        Err(ColabError::NoCredential(_)) => {
+            let help = format!(
+                "store the OAuth grant in the vault (id `{}`) or wire a CredentialResolver; no default client is embedded",
+                state.credential_id,
+            );
+            json!({
+                "state": "needs_oauth",
+                "credential_id": state.credential_id,
+                "help": help,
+            })
+        }
+        Err(ColabError::ScopeInsufficient { required, present }) => json!({
+            "state": "scope_insufficient",
+            "credential_id": state.credential_id,
+            "required_scope": required,
+            "present_scopes": present,
+        }),
+        Err(e) => json!({
+            "state": "credential_error",
+            "credential_id": state.credential_id,
+            "detail": e.to_string(),
+        }),
+    }
 }
 
 /// The vault-backed resolver, for the documented grant document.
@@ -1198,36 +1354,9 @@ pub fn routes(state: ColabState) -> Router<AppState> {
 /// Answers from local state only: no Google call, no credential requirement, so a UI can render
 /// the lane before the operator has configured anything.
 async fn status(State(state): State<ColabState>) -> Json<Value> {
-    let credential = match state.resolver.resolve(false).await {
-        Ok(grant) => json!({
-            "state": "ready",
-            "credential_id": state.credential_id,
-            "can_refresh": grant.can_refresh,
-            "scopes": grant.scopes,
-        }),
-        Err(ColabError::NoCredential(_)) => {
-            let help = format!(
-                "store the OAuth grant in the vault (id `{}`) or wire a CredentialResolver; no default client is embedded",
-                state.credential_id
-            );
-            json!({
-                "state": "needs_oauth",
-                "credential_id": state.credential_id,
-                "help": help,
-            })
-        }
-        Err(ColabError::ScopeInsufficient { required, present }) => json!({
-            "state": "scope_insufficient",
-            "credential_id": state.credential_id,
-            "required_scope": required,
-            "present_scopes": present,
-        }),
-        Err(e) => json!({
-            "state": "credential_error",
-            "credential_id": state.credential_id,
-            "detail": e.to_string(),
-        }),
-    };
+    // The same helper the credential write answers with, so the status route and the write
+    // path can never disagree about whether this lane is ready.
+    let credential = lane_oauth_state(&state).await;
     let job_count = state.jobs.read().await.len();
     Json(json!({
         "lane": "colab",
@@ -1934,6 +2063,81 @@ mod tests {
         let vault = vault_with(json!({ "access_token": "test-access-token" })).await;
         let resolver = VaultCredentialResolver::new(vault);
         assert!(resolver.resolve(true).await.is_ok());
+    }
+
+    // --- grant validation ------------------------------------------------------
+
+    #[test]
+    fn a_grant_without_an_access_token_is_refused_with_the_field_named() {
+        let err =
+            validate_grant_document(&ColabGrantDocument::default()).expect_err("no access token");
+        assert!(matches!(err, ColabError::Bad(_)));
+        assert!(err.to_string().contains("access_token"), "{err}");
+        // An empty token is the same refusal, never a stored empty string.
+        let empty = ColabGrantDocument {
+            access_token: Some("   ".to_owned()),
+            ..ColabGrantDocument::default()
+        };
+        let err = validate_grant_document(&empty).expect_err("a blank access token");
+        assert!(err.to_string().contains("access_token"), "{err}");
+    }
+
+    #[test]
+    fn a_grant_with_a_newline_in_its_token_is_refused_before_it_can_corrupt_a_header() {
+        let document = ColabGrantDocument {
+            access_token: Some("fake-access-token\n".to_owned()),
+            ..ColabGrantDocument::default()
+        };
+        let err = validate_grant_document(&document).expect_err("a token with a newline");
+        assert!(err.to_string().contains("whitespace"), "{err}");
+    }
+
+    #[test]
+    fn a_complete_fake_grant_passes_validation() {
+        let document = ColabGrantDocument {
+            client_id: Some("fake-client-id".to_owned()),
+            client_secret: Some("fake-client-secret".to_owned()),
+            refresh_token: Some("fake-refresh-token".to_owned()),
+            access_token: Some("fake-access-token".to_owned()),
+            expires_at: Some(4_102_444_800_000),
+            scopes: vec![COLAB_SCOPE_FULL.to_owned()],
+        };
+        assert!(validate_grant_document(&document).is_ok());
+        assert!(grant_document_field_problems(&document).is_none());
+    }
+
+    #[test]
+    fn grant_field_problems_name_the_field_and_never_the_value() {
+        let blank = ColabGrantDocument {
+            refresh_token: Some("   ".to_owned()),
+            ..ColabGrantDocument::default()
+        };
+        let problem = grant_document_field_problems(&blank).expect("a blank field is a problem");
+        assert!(problem.contains("refresh_token"), "{problem}");
+        assert!(
+            !problem.contains("   "),
+            "the value leaked into the refusal: {problem}"
+        );
+
+        // A present-but-blank scope is named, so the operator can fix the list.
+        let blank_scope = ColabGrantDocument {
+            access_token: Some("fake-access-token".to_owned()),
+            scopes: vec![COLAB_SCOPE_FULL.to_owned(), "  ".to_owned()],
+            ..ColabGrantDocument::default()
+        };
+        let problem =
+            grant_document_field_problems(&blank_scope).expect("a blank scope is a problem");
+        assert!(problem.contains("scopes"), "{problem}");
+    }
+
+    #[test]
+    fn an_expires_at_that_is_not_an_integer_millisecond_count_is_refused_by_field_name() {
+        assert!(grant_field_problem("expires_at", &json!("2030-01-01")).is_some());
+        assert!(grant_field_problem("expires_at", &json!(1.5)).is_some());
+        assert!(grant_field_problem("expires_at", &json!(4_102_444_800_000i64)).is_none());
+        // A string field that arrives as a number is refused by name, and the other way round.
+        assert!(grant_field_problem("access_token", &json!(12_345)).is_some());
+        assert!(grant_field_problem("access_token", &json!("fake-access-token")).is_none());
     }
 
     // --- session request validation -------------------------------------------
