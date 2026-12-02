@@ -260,27 +260,51 @@ pub fn save_notebook_request(job: &FineTuneJob, slug: &str) -> Result<Value, Str
             "`{slug}` is not a full Kaggle notebook slug; it needs the `{{username}}/{{kernel-slug}}` form and the username must come from configuration, never be invented"
         ));
     }
+    // The live `tools/list` schema (probed 2026-12-02) spells every field `<name>Nullable`
+    // and pairs it with a `<name>` + `has<Name>` trio. The older spelling sent `slug`/
+    // `newTitle` and `kernelExecutionType: "batch"`, which is not in the schema's enum
+    // (`Unspecified | SaveAndRunAll | InterActive | QuickSave`) — Kaggle answered the generic
+    // `An error occurred invoking 'save_notebook'.`. TheNullable form is what the server accepts.
+    let has_accelerator = job.accelerator.as_deref().is_some_and(|a| !a.is_empty());
     let mut request = json!({
-        "slug": slug,
-        "newTitle": job.model,
-        "text": render_training_script(job)?,
-        "language": job.language,
-        "kernelType": "script",
-        "isPrivate": true,
-        "enableGpu": job.accelerator.as_deref().is_some_and(|a| !a.is_empty()),
-        "enableTpu": false,
-        "enableInternet": job.enable_internet,
-        "sessionTimeoutSeconds": MAX_SESSION_TIMEOUT_SECONDS,
-        "kernelExecutionType": "batch",
-        "machineShape": job.accelerator.clone().unwrap_or_default(),
+        "slugNullable": slug,
+        "hasSlug": true,
+        "newTitleNullable": job.model,
+        "hasNewTitle": true,
+        "textNullable": render_training_script(job)?,
+        "hasText": true,
+        "languageNullable": job.language,
+        "hasLanguage": true,
+        "kernelTypeNullable": "script",
+        "hasKernelType": true,
+        "isPrivateNullable": true,
+        "hasIsPrivate": true,
+        "enableGpuNullable": has_accelerator,
+        "hasEnableGpu": true,
+        "enableTpuNullable": false,
+        "hasEnableTpu": true,
+        "enableInternetNullable": job.enable_internet,
+        "hasEnableInternet": true,
+        "sessionTimeoutSecondsNullable": MAX_SESSION_TIMEOUT_SECONDS,
+        "hasSessionTimeoutSeconds": true,
+        // `SaveAndRunAll` is the enum's save-and-run value; `batch` is not a member.
+        "kernelExecutionTypeNullable": "SaveAndRunAll",
+        "hasKernelExecutionType": true,
+        // The datasets the kernel mounts. The field is `datasetDataSourcesSetter`; the
+        // pre-fix request built `modelDataSourcesSetter: []` and never sent the job's data at
+        // all, so a training run would have started with nothing mounted.
+        "datasetDataSourcesSetter": job.dataset_sources,
         "modelDataSourcesSetter": [],
     });
-    if !job.accelerator.as_deref().is_some_and(|a| !a.is_empty()) {
+    if !has_accelerator {
         // On CPU the accelerator fields carry nothing; drop the empty GPU shape rather than send
         // a string the schema may reject.
         if let Some(object) = request.as_object_mut() {
-            object.remove("machineShape");
+            object.remove("machineShapeNullable");
         }
+    } else {
+        request["machineShapeNullable"] = job.accelerator.clone().into();
+        request["hasMachineShape"] = true.into();
     }
     Ok(request)
 }
@@ -588,14 +612,15 @@ mod tests {
         // files into downloadable artefacts.
         let job = sample_job();
         let request = save_notebook_request(&job, "mana/ft-test").unwrap();
-        let text = request["text"].as_str().unwrap();
+        let text = request["textNullable"].as_str().unwrap();
         assert!(text.contains("train("), "the job text is a training script");
         assert!(
             text.contains("/kaggle/working"),
             "checkpoints land in the output dir"
         );
-        assert!(request["slug"].as_str().unwrap().contains('/'));
-        assert_eq!(request["kernelExecutionType"], "batch");
+        assert!(request["slugNullable"].as_str().unwrap().contains('/'));
+        // SaveAndRunAll is the schema's save-and-run member; "batch" is not in the enum.
+        assert_eq!(request["kernelExecutionTypeNullable"], "SaveAndRunAll");
     }
 
     #[test]
@@ -662,18 +687,28 @@ mod tests {
 
     #[test]
     fn save_notebook_carries_the_live_schema_fields() {
+        // Field names and the enum member are read from the live `tools/list` schema
+        // (probed 2026-12-02): every value field is `<name>Nullable` and is paired with a
+        // `has<Name>` flag. Sending the flat names is what produced the server's generic
+        // `An error occurred invoking 'save_notebook'.` and no run at all.
         let request = save_notebook_request(&sample_job(), "mana/ft-test").unwrap();
-        assert_eq!(request["slug"], "mana/ft-test");
-        assert_eq!(request["newTitle"], "test-model");
-        assert_eq!(request["language"], "python");
-        assert_eq!(request["kernelType"], "script");
-        assert_eq!(request["isPrivate"], true);
-        assert_eq!(request["enableGpu"], true);
-        assert_eq!(request["enableTpu"], false);
-        assert_eq!(request["enableInternet"], true);
-        assert_eq!(request["sessionTimeoutSeconds"], 43_200);
-        assert_eq!(request["kernelExecutionType"], "batch");
-        assert_eq!(request["machineShape"], "NVIDIA_TESLA_T4");
+        assert_eq!(request["slugNullable"], "mana/ft-test");
+        assert_eq!(request["hasSlug"], true);
+        assert_eq!(request["newTitleNullable"], "test-model");
+        assert_eq!(request["languageNullable"], "python");
+        assert_eq!(request["kernelTypeNullable"], "script");
+        assert_eq!(request["isPrivateNullable"], true);
+        assert_eq!(request["enableGpuNullable"], true);
+        assert_eq!(request["enableTpuNullable"], false);
+        assert_eq!(request["enableInternetNullable"], true);
+        assert_eq!(request["sessionTimeoutSecondsNullable"], 43_200);
+        assert_eq!(request["kernelExecutionTypeNullable"], "SaveAndRunAll");
+        assert_eq!(request["machineShapeNullable"], "NVIDIA_TESLA_T4");
+        assert_eq!(
+            request["datasetDataSourcesSetter"],
+            json!(["mana/train-data"]),
+            "the job's datasets are actually sent: a kernel with nothing mounted cannot train"
+        );
         assert!(request["modelDataSourcesSetter"].is_array());
     }
 
@@ -692,8 +727,12 @@ mod tests {
         let mut job = sample_job();
         job.accelerator = None;
         let request = save_notebook_request(&job, "mana/ft-test").unwrap();
-        assert_eq!(request["enableGpu"], false);
-        assert!(request.get("machineShape").is_none());
+        assert_eq!(request["enableGpuNullable"], false);
+        assert!(
+            request.get("machineShapeNullable").is_none(),
+            "no accelerator means no GPU shape to send"
+        );
+        assert!(request.get("hasMachineShape").is_none());
     }
 
     #[test]

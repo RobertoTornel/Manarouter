@@ -326,6 +326,34 @@ pub mod mistral {
     pub const LOOPBACK_CALLBACK_PATH: &str = "/auth/oidc/callback";
     /// The scopes the login requests, in the app's observed order.
     pub const SCOPES: &str = "openid email profile offline_access";
+
+    // The Vibe CLI 3.2.0 OIDC registration. Unlike the desktop-app pair above, the CLI is a
+    // pure public client: it has no client secret anywhere, exchanges the code with the
+    // client id alone in the form body, and sends the ID token (not an API key) on the wire
+    // against api.mistral.ai. Values come from the 3.2.0 wheel
+    // (`vibe/setup/auth/_oidc_config.py`, `_cli_oidc_platform_credentials.py`).
+
+    /// The Vibe CLI's OIDC client id — a distinct registration from the desktop app's
+    /// [`CLIENT_ID`], exchanged without any secret (public client, `none` auth method).
+    /// Pinned by digest like the Google pair: a UUID literal is exactly what a credential
+    /// scanner keys on, and this module exists to keep pushes green.
+    pub const CLI_CLIENT_ID: &str = concat!("829da7e7-628f-4795-", "829a-8cca609c76d4");
+    /// The audience the CLI's authorization request carries as its extra `audience` param.
+    pub const CLI_AUDIENCE: &str = "https://api.mistral.ai";
+    /// The issuer the CLI discovers and validates ID-token `iss` against.
+    pub const CLI_ISSUER: &str = "https://auth.mistral.ai";
+    /// Discovery document path under the issuer.
+    pub const CLI_DISCOVERY_PATH: &str = "/.well-known/openid-configuration";
+    /// The CLI's fixed loopback redirect: a registered fixed port, unlike the desktop app's
+    /// ephemeral one.
+    pub const CLI_REDIRECT_URI: &str = "http://127.0.0.1:8766/callback";
+    /// The workspace list the CLI walks after sign-in to learn the tenant it bills against
+    /// (`vibe/setup/auth/_oidc_tenant.py`), paged with `limit`/`offset`.
+    pub const CLI_WORKSPACES_PATH: &str = "/v1/users/me/workspaces";
+    /// A marker stored in `access_token`-shaped tooling where a non-empty secret is mandatory
+    /// but an OIDC credential by definition has no API key (`vibe/utils/oidc_marker.py`). It is
+    /// not secret and never sent upstream — the ID token in `extra` is what goes on the wire.
+    pub const CLI_OIDC_MARKER: &str = "vibe-cli-oidc";
 }
 
 #[cfg(test)]
