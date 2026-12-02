@@ -3264,13 +3264,7 @@ async fn delete_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     }
 
     let mut next = current.clone();
-    // Dropping the step is what keeps a combo routable: a combo that kept a step naming a
-    // deleted provider would fail every request through it, so the two edits belong together.
-    for combo in next.combos.iter_mut() {
-        combo
-            .steps
-            .retain(|step| step.provider.as_str() != provider_id);
-    }
+    let emptied = detach_provider(&mut next, &provider_id);
     next.providers.remove(provider_index);
     if let Err(error) = state.commit_locked(next).await {
         return Err(error.into());
@@ -3285,9 +3279,36 @@ async fn delete_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             "repo": deployment.repo,
         },
         "detached_from_combos": holders,
+        // Combos that existed only to route to this provider. They were deleted with it, and the
+        // answer says so rather than leaving the operator to notice they are gone.
+        "deleted_combos": emptied,
         "restart_pending": state.restart.is_pending(),
         "applies_on": "immediately",
     }))
+}
+
+/// Remove `provider_id` from every combo, and drop the combos that leaves empty.
+///
+/// A combo keeping a step that names a deleted provider would fail every request through it, so the
+/// step always goes. A combo whose *only* step it was would then be empty, which the config
+/// validator refuses ("combo has no steps") — so it is removed too, rather than turning a
+/// deployment delete into a validation failure the operator has no way to act on from that page.
+///
+/// Returns the removed combos as `{"id", "name"}` so the answer can name what went with it.
+fn detach_provider(config: &mut mr_core::config::Config, provider_id: &str) -> Vec<Value> {
+    for combo in config.combos.iter_mut() {
+        combo
+            .steps
+            .retain(|step| step.provider.as_str() != provider_id);
+    }
+    let emptied: Vec<Value> = config
+        .combos
+        .iter()
+        .filter(|combo| combo.steps.is_empty())
+        .map(|combo| json!({"id": combo.id.to_string(), "name": combo.name}))
+        .collect();
+    config.combos.retain(|combo| !combo.steps.is_empty());
+    emptied
 }
 
 /// Validate a weight-quant and KV-cache-dtype combo against a GPU.
@@ -4959,6 +4980,72 @@ fn with_account(config: &Config, account: &RentalAccount) -> Config {
 
 #[cfg(test)]
 mod tests {
+    /// A deleted provider must leave no dangling step, and a combo it emptied must go with it.
+    ///
+    /// The validator refuses a combo with no steps, so leaving one behind would turn a deployment
+    /// delete into "the configuration is not valid" — a failure the operator cannot fix from the
+    /// page they pressed the button on.
+    #[test]
+    fn detaching_a_provider_drops_its_step_and_the_combos_it_empties() {
+        use mr_core::model::{Combo, ComboStep};
+
+        fn step(provider: &str) -> ComboStep {
+            ComboStep::new(provider, format!("{provider}/m"))
+        }
+
+        let only_this = Combo::new("only-this", step("gone"));
+        let mut keeps_going = Combo::new("keeps-going", step("gone"));
+        keeps_going.steps.push(step("stays"));
+        let untouched = Combo::new("untouched", step("stays"));
+
+        let mut config = Config::default();
+        config.combos = vec![only_this, keeps_going, untouched];
+
+        let emptied = detach_provider(&mut config, "gone");
+
+        let names: Vec<String> = emptied
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["only-this"],
+            "the emptied combo is reported once"
+        );
+
+        let survivors: Vec<String> = config.combos.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(
+            survivors,
+            vec!["keeps-going", "untouched"],
+            "the empty combo is gone and the others remain"
+        );
+        // No combo may still name the deleted provider: that is the dangling step this guards.
+        for combo in &config.combos {
+            assert!(
+                combo.steps.iter().all(|s| s.provider.as_str() != "gone"),
+                "combo {} kept a step naming the deleted provider",
+                combo.name
+            );
+        }
+        // The shared combo is left with exactly the step that was not the deleted one.
+        assert_eq!(config.combos[0].steps.len(), 1);
+        assert_eq!(config.combos[0].steps[0].provider.as_str(), "stays");
+    }
+
+    /// Deleting a provider no combo routes through is a plain removal, with nothing to report.
+    #[test]
+    fn detaching_a_provider_nothing_routes_through_changes_no_combo() {
+        use mr_core::model::{Combo, ComboStep};
+
+        let step = ComboStep::new("elsewhere", "elsewhere/m");
+        let mut config = Config::default();
+        config.combos = vec![Combo::new("c", step)];
+
+        let emptied = detach_provider(&mut config, "nothing-uses-this");
+        assert!(emptied.is_empty(), "nothing was emptied");
+        assert_eq!(config.combos.len(), 1, "the combo is untouched");
+        assert_eq!(config.combos[0].steps.len(), 1);
+    }
     /// A slow `modal token info` must not stall the runtime.
     ///
     /// The workspace lookup shells out to the Modal CLI. It used to run `Command::output()`

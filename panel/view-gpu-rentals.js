@@ -3723,7 +3723,7 @@ async function toggleDeploymentAccount(view, ctx, dep, accountId) {
 async function deleteDeploymentFlow(view, ctx, dep) {
   const holders = listOf(dep.comboIds).map((id) => String(id)).filter(Boolean);
   const inCombos = holders.length
-    ? ` It is a step of ${holders.length} combo${holders.length === 1 ? '' : 's'} (${holders.join(', ')}), which will drop that step.`
+    ? ` It is a step of ${holders.length} combo${holders.length === 1 ? '' : 's'} (${holders.join(', ')}), which will drop that step; a combo whose only step this is goes with it.`
     : '';
   const ok = await (ctx.confirm ? ctx.confirm({
     title: `Delete deployment “${dep.providerId}”?`,
@@ -3736,10 +3736,19 @@ async function deleteDeploymentFlow(view, ctx, dep) {
   try {
     const payload = { action: 'delete-deployment', provider_id: dep.providerId };
     if (holders.length) payload.force = true;
-    await api.post('/api/gpu/apply', payload);
+    const body = await api.post('/api/gpu/apply', payload);
     if (ctx && typeof ctx.toast?.success === 'function') {
-      ctx.toast.success(holders.length
-        ? `Deployment deleted; dropped its step from ${holders.length} combo${holders.length === 1 ? '' : 's'}.`
+      // Name what the server said it removed. A combo that existed only to reach this provider
+      // is gone too, and an operator who is not told that will go looking for it later.
+      const gone = listOf(body?.deleted_combos).length;
+      const dropped = holders.length
+        ? `dropped its step from ${holders.length} combo${holders.length === 1 ? '' : 's'}`
+        : '';
+      const also = gone
+        ? `${dropped ? '; ' : ''}removed ${gone} combo${gone === 1 ? '' : 's'} left empty`
+        : '';
+      ctx.toast.success(dropped || also
+        ? `Deployment deleted; ${dropped}${also}.`
         : 'Deployment deleted.');
     }
     await view?.refresh?.(true);
