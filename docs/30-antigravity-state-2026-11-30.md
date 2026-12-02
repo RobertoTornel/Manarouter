@@ -116,3 +116,22 @@ wrong tool for an OAuth platform — there is no secret to paste.
 
 Before starting one, confirm the account is actually failing: check `account_health`, then send a
 request. A re-login does not fix a 429, and it does not fix reasoning that eats the answer.
+
+## Short-burst 429s are a rate limit, not the weekly quota (measured 2026-12-02)
+
+Between 07:02 and 07:35 UTC both accounts answered `429 RESOURCE_EXHAUSTED` for
+`gemini-4-hydrogen-high` (99 refusals logged, two bursts of a few minutes each), while
+`retrieveUserQuota` kept reporting the weekly window at 99.7% / 100% remaining with a reset
+six days out. Both are true: the weekly allowance is nearly untouched, and the *per-minute*
+burst cap is what exhausted. `RESOURCE_EXHAUSTED` is the one status Google sends for both, so
+the weekly numbers cannot refute a short-burst refusal and a re-login cannot fix either.
+
+The relay handled it as designed: hold and retry silently up to the 15 s ceiling, then stop
+and let the combo's sibling steps carry the request. Two minutes of quiet and the next
+request answered `200` again (multi-turn, correct recall, `finish_reason: stop`), so nothing
+is parked and nothing needs an operator.
+
+Consequence for diagnosis: a 429 storm on one model, with the weekly window nearly full, is
+burst pacing. Wait it out or lower the client's request rate; do not re-login, and do not
+read the weekly total as contradicting the refusal.
+
