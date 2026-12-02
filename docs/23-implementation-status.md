@@ -555,6 +555,15 @@ any more, and the lane reaches `ready` (or reports `scope_insufficient` / `crede
 name) instead of reporting `needs_oauth` forever. [26-gpu-lanes.md](26-gpu-lanes.md) §3b carries the
 wire shape; §9 records the removal.
 
+Verified live on 2026-12-02 after the release rebuild and service restart: an accounts-only
+`update-deployment` (a row's account toggle, no `deployment` map) succeeds instead of answering
+"the deployment body must be a JSON object"; a partial edit naming only `max_num_seqs` keeps the stored
+account list and every other optional; `{"base_url": null}` clears the field and re-derives it (the
+multi-account template when the deployment spans several accounts, the account's own Modal URL when it
+spans one), with the original concrete URL restorable in the same way. The Kaggle GPU quota read back
+unchanged after the CPU smoke job (0s of 108000s used, refresh 2026-12-05), which is the evidence that the
+smoke test spent no accelerator time.
+
 Test totals on this revision: `cargo test --workspace` → 2 573 passing with 5 ignored (the
 Colab module's `no_run` doctest, one vendored-crate doctest and three quota doctests marked
 `no_run`), and `node --test panel/test/*.test.mjs` → 451 passing. The Colab grant write adds its
