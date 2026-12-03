@@ -1201,9 +1201,14 @@ mod tests {
         assert_eq!(json["error"]["code"], "deadline_exceeds_cap");
     }
 
-    /// A job without datasets is refused before any credential is read or any call is made.
+    /// A job that mounts nothing reaches the credential check, not a dataset refusal.
+    ///
+    /// This used to assert the opposite: the route refused any job without `dataset_sources`,
+    /// which made an abliteration or benchmark run unsubmittable. The training requirement now
+    /// lives in `FineTuneJob::validate_as_training`, so the observable contract here is that the
+    /// *account* is what gets checked first - proof the dataset gate is gone from this path.
     #[tokio::test]
-    async fn a_job_without_datasets_is_refused_before_any_network_work() {
+    async fn a_job_without_datasets_reaches_the_credential_check() {
         let (app_state, _state_dir) = kaggle_state();
         let mut job = job_spec("no-such-account", None);
         job.dataset_sources.clear();
@@ -1222,7 +1227,10 @@ mod tests {
             .await
             .unwrap();
         let json: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json["error"]["code"], "invalid_job");
+        assert_eq!(
+            json["error"]["code"], "unknown_account",
+            "with no dataset gate in the way, the account is the first thing checked"
+        );
     }
 
     /// An account this config does not know is a 400, not a 500.
