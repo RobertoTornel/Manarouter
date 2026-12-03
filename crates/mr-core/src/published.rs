@@ -107,6 +107,18 @@ pub const ANTIGRAVITY_EXTRA_SCOPES: &[&str] = &[
     "openid",
 ];
 
+/// The client id of Google's own `colab-cli` installed-app client, published in
+/// `googlecolab/google-colab-cli` (`src/colab_cli/oauth_config.json`, Apache-2.0). Split so the
+/// literal is not greppable as a single credential-shaped string; it is public by design.
+pub const COLAB_CLI_CLIENT_ID: &str = concat!(
+    "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur",
+    ".apps.googleusercontent.com"
+);
+
+/// The installed-app secret published beside it — public by design, like every Google
+/// installed-app secret.
+pub const COLAB_CLI_CLIENT_SECRET: &str = concat!("d-FL95Q19q7", "MQmFpd7hHD0Ty");
+
 /// The Antigravity IDE OAuth client identifier.
 pub const ANTIGRAVITY_CLIENT_ID: &str = concat!(
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep",

@@ -564,10 +564,31 @@ spans one), with the original concrete URL restorable in the same way. The Kaggl
 unchanged after the CPU smoke job (0s of 108000s used, refresh 2026-12-05), which is the evidence that the
 smoke test spent no accelerator time.
 
-Test totals on this revision: `cargo test --workspace` → 2 573 passing with 5 ignored (the
+The Colab **browser sign-in** landed on 2026-12-03: `POST /api/gpu/lanes/colab/login` starts the
+loopback/PKCE attempt on Google's published colab-cli installed-app client, and
+`POST /api/gpu/lanes/colab/login/complete` (naming the `session_id` the start returned) redeems the
+code, resolves the account's identity and writes the grant to `colab:oauth` — so the operator no
+longer mints a token by hand. The panel exposes it as **Sign in with Google** in the Add account
+window for the Colab platform. Two behaviours were fixed by the live run rather than assumed: the
+full `colaboratory` scope satisfies a read (it is a superset of `colaboratory.readonly`, which
+Google's consent screen does not return separately), and the completion names its session so a
+retried or stray call can never consume a live sign-in.
+
+Consumer Colab also refuses a user credential that names no quota project. Google's own colab-cli
+pins **its** project id (`1014160490159`) on every call because it talks to
+`colab.pa.googleapis.com`, where Google pays; a third-party client cannot borrow it
+(`403 Caller does not have required permission to use project 1014160490159`). The grant therefore
+carries an optional `quota_project`, sent as `x-goog-user-project`; the operator points it at their
+own Cloud project with the Colaboratory API enabled. Absent, the published value is sent and the 403
+names the project to fix.
+
+Test totals on this revision: `cargo test --workspace` → 2 587 passing with 5 ignored (the
 Colab module's `no_run` doctest, one vendored-crate doctest and three quota doctests marked
-`no_run`), and `node --test panel/test/*.test.mjs` → 451 passing. The Colab grant write adds its
-own focused tests: the platform round-trip in `mr-core` (`rental.rs`), grant validation in
+`no_run`), and `node --test panel/test/*.test.mjs` → 451 passing. The Colab browser sign-in adds
+its own tests: the scope-superset and quota-project rules in `colab_api.rs`, the platform's
+authorization-URL and token-response shape in `mr-core`'s `oauth/colab.rs`, and the lane's login
+routes. The Colab grant write keeps its own focused tests too: the platform round-trip in
+`mr-core` (`rental.rs`), grant validation in
 `colab_api.rs`, and the write path plus the lane-status flip in `gpu_api.rs`. The edit-window
 work adds the deployment/account-dialog tests in `panel/test/gpu-rental-view.test.mjs` and the
 update-semantics tests in `gpu_api.rs` (accounts-only requests, untouched optionals kept,

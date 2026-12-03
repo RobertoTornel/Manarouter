@@ -986,6 +986,11 @@ mod tests {
         let catalogue = crate::catalog::catalog();
         let mut checked = 0;
         for platform in crate::oauth::platforms() {
+            // A lane platform has no provider entry and no quota fetcher by design: its spend is
+            // reported by the lane itself, not read from a vendor billing endpoint.
+            if crate::oauth::LANE_PLATFORMS.contains(&platform.id()) {
+                continue;
+            }
             let provider = catalogue
                 .all()
                 .iter()

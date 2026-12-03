@@ -682,7 +682,7 @@ pub(crate) fn token_set_from_response(
         KEY_ID_TOKEN_EXPIRES_AT.into(),
         millis_value(validated.id_token_expires_at),
     );
-    if let Some(tenant) = previous.and_then(|t| tenant_of(t)) {
+    if let Some(tenant) = previous.and_then(tenant_of) {
         extra.insert(KEY_TENANT.into(), tenant.to_value());
     }
     tokens
@@ -1058,7 +1058,7 @@ async fn refresh_tokens(
             .extra
             .get(KEY_ID_TOKEN_EXPIRES_AT)
             .and_then(millis_from)
-            .unwrap_or_else(|| previous.expires_at);
+            .unwrap_or(previous.expires_at);
         ValidatedIdToken {
             subject: previous
                 .extra_str(KEY_SUBJECT)
@@ -1217,15 +1217,6 @@ mod tests {
 
     fn base64url_json(value: &Value) -> String {
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(value).unwrap())
-    }
-
-    fn token(header: Value, claims: Value, signature: String) -> String {
-        format!(
-            "{}{}.{}",
-            base64url_json(&header),
-            base64url_json(&claims),
-            signature
-        )
     }
 
     fn endpoints() -> OidcEndpoints {
