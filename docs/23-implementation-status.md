@@ -582,7 +582,17 @@ carries an optional `quota_project`, sent as `x-goog-user-project`; the operator
 own Cloud project with the Colaboratory API enabled. Absent, the published value is sent and the 403
 names the project to fix.
 
-Test totals on this revision: `cargo test --workspace` → 2 587 passing with 5 ignored (the
+The Antigravity **capacity 503** fix landed on 2026-12-03. Google answers a model it cannot place
+at that instant with `503 UNAVAILABLE`, `reason: MODEL_CAPACITY_EXHAUSTED` — a cold pool for one
+model, which refills in seconds, and *not* the reset-aware `RESOURCE_EXHAUSTED`. The relay read the
+reason as a spent window, classified it `Backoff`, and because `advance_step` is true for everything
+that is not `RateLimited`, it failed the request over and surfaced it in 0.7 s while the capacity was
+available and the silent-hold budget went unused. The body is now recognised as a per-model throttle
+and held. Measured live, 20 sequential requests to `gemini-4-hydrogen-high`: 14 `200` / 6 surfaced
+`503` before, **19 `200` / 1** after, with the remaining one holding the full 15 s ceiling and then
+surfacing as intended; a burst of 6 concurrent answers 6/6.
+
+Test totals on this revision: `cargo test --workspace` → 2 589 passing with 5 ignored (the
 Colab module's `no_run` doctest, one vendored-crate doctest and three quota doctests marked
 `no_run`), and `node --test panel/test/*.test.mjs` → 451 passing. The Colab browser sign-in adds
 its own tests: the scope-superset and quota-project rules in `colab_api.rs`, the platform's

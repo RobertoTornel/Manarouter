@@ -135,3 +135,40 @@ Consequence for diagnosis: a 429 storm on one model, with the weekly window near
 burst pacing. Wait it out or lower the client's request rate; do not re-login, and do not
 read the weekly total as contradicting the refusal.
 
+## A third, distinct refusal: `503 MODEL_CAPACITY_EXHAUSTED` (measured 2026-12-03)
+
+Antigravity answers a model it cannot place *at this instant* with a third shape, which is neither
+a 429 nor a spent window:
+
+```json
+{"error": {"code": 503, "status": "UNAVAILABLE",
+           "message": "No capacity available for model gemini-4-hydrogen-high on the server",
+           "details": [{"reason": "MODEL_CAPACITY_EXHAUSTED", ...}]}}
+```
+
+The word "exhausted" in the reason string is the trap. This is a cold pool for one model, and it
+refills within seconds: 20 sequential single-turn requests returned 14 answers and 6 of these,
+interleaved, with the same two accounts answering fine either side of each refusal. It is not
+`RESOURCE_EXHAUSTED`, which carries a reset instant and means the window is spent.
+
+The relay misread it. It landed as `CooldownReason::Backoff`, and `advance_step` is true for
+everything that is not `RateLimited`, so the request failed over and then surfaced in **0.7 s** —
+while the capacity it wanted was available, and while the relay's own 15 s silent-hold budget went
+unused. Fixed in `manarouter-relay`: the body is recognised as a per-model capacity throttle and
+classified `RateLimited`, so it holds and re-probes like a 429.
+
+| measurement (20 sequential, same accounts) | before | after |
+| - | - | - |
+| `200` | 14 | **19** |
+| `503` surfaced to the client | 6 | **1** |
+| slowest request | 2.1 s | 11.2 s (held, then ceiling) |
+| burst of 6 concurrent | — | **6/6 `200`** |
+
+The one remaining failure is the intended behaviour: it held for the full 15 s ceiling and then
+surfaced rather than hanging, which is the ceiling's whole purpose. The hold itself is visible in
+the journal as `upstream throttled the step; holding and re-probing silently`, followed by the
+re-probe and `served`.
+
+Consequence for diagnosis: a `503` naming `MODEL_CAPACITY_EXHAUSTED` on one model is neither a
+credential problem nor a spent window. It clears on its own; the relay now waits for it instead of
+failing the request. Do not re-login, and do not read it as the weekly total contradicting itself.
