@@ -146,6 +146,19 @@ fn resolve_target(cfg: &mr_core::config::Config, to: &str) -> Result<(), CliErro
     if reachable.iter().any(|m| m == to) {
         return Ok(());
     }
+    // A qualified `provider/model` target is exactly what the compiled index answers with, and
+    // the snapshot resolves an alias after rewriting its key, so it is a valid destination here.
+    // The old rule refused it and forced a bare model id, which only works while that id happens
+    // to be unique across every provider.
+    if let Some((provider, model)) = to.split_once('/') {
+        if cfg
+            .providers
+            .iter()
+            .any(|p| p.id.as_str() == provider && p.models.iter().any(|m| m.id == model))
+        {
+            return Ok(());
+        }
+    }
 
     let mut err = CliError::not_found(format!(
         "alias target `{to}` names neither a combo, a provider, nor a model"
