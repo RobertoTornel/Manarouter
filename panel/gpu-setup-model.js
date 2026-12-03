@@ -369,7 +369,7 @@ export function modalBaseUrl(draft) {
  * @returns {Array<[string, string]>}
  */
 export function imageEnvironment(draft, catalog) {
-  const d = normalizeDraft(draft);
+  const d = normalizeDraft(draft, catalog);
   const index = catalogIndex(catalog);
   const pairs = [['VLLM_USE_FLASHINFER_SAMPLER', '0']];
   const capability = gpuComputeCap(index, d.gpu, gpuEntry(index, d.gpu));
@@ -387,6 +387,11 @@ function pyString(value) {
 // ---------------------------------------------------------------------------
 // draft
 // ---------------------------------------------------------------------------
+
+/** The catalog's platform rows, as objects, in order. */
+export function catalogPlatforms(catalog) {
+  return asArray(catalog?.platforms).map(asObject);
+}
 
 /**
  * A blank draft for one platform.
@@ -461,8 +466,18 @@ export function emptyDraft(platformId) {
   };
 }
 
-/** Fill a partial draft with the documented defaults, without mutating the input. */
-export function normalizeDraft(draft) {
+/**
+ * Fill a partial draft with the documented defaults, without mutating the input.
+ *
+ * The catalog is optional context: given it, the plan default follows the platform (a plan table
+ * starts on "unknown", none on "free"); without it the honest fallback is "unknown", because the
+ * caller gave no basis for calling any platform quota-shaped.
+ *
+ * @param {object} draft
+ * @param {object} [catalog]
+ * @returns {object} Draft
+ */
+export function normalizeDraft(draft, catalog = null) {
   const given = asObject(draft);
   const merged = { ...emptyDraft(given.platform), ...given };
   merged.platform = text(merged.platform);
@@ -476,7 +491,13 @@ export function normalizeDraft(draft) {
   // into a payload: a value is written once, by the token action, and never round-trips.
   delete merged.hfToken;
   merged.workspace = text(merged.workspace);
-  merged.plan = text(merged.plan) || 'unknown';
+  // The plan default follows the platform: a platform with a plan table starts on "unknown"
+  // (a plan is never inferred), one without starts on "free" — its quota rules describe a free
+  // allowance, and "unknown" would claim a paid tier nobody has documented. An explicit value in
+  // the draft always wins.
+  merged.plan = text(merged.plan)
+    || (catalogPlatforms(catalog).some((row) => text(row.id) === merged.platform
+      && asArray(row.plans).length) ? 'unknown' : catalog ? 'free' : 'unknown');
   merged.repo = text(merged.repo);
   merged.revision = text(merged.revision);
   merged.gpu = text(merged.gpu);
@@ -1877,7 +1898,7 @@ function fieldValue(draft, name) {
  * @returns {Array<{id: string, title: string, hint: string, fields: object[]}>}
  */
 export function stepList(draft, catalog = null) {
-  const d = normalizeDraft(draft);
+  const d = normalizeDraft(draft, catalog);
   const probe = asObject(d.probe);
   const hasRepo = d.repo.trim().length > 0;
   const gated = requiresHfToken(probe);
@@ -1904,45 +1925,7 @@ export function stepList(draft, catalog = null) {
       id: 'account',
       title: 'Account',
       hint: 'The account this rental bills through. One account can host several rentals, and one model on one card can be recorded under several accounts, so this step either creates an account or names one that already exists.',
-      fields: [
-        selectField({
-          name: 'accountMode', label: 'Account', optionsSource: 'accountModes', required: true,
-          value: d.accountMode,
-          hint: 'Create a new account, or reuse one already recorded. Reusing does not touch its credential: the vault entry is written once, when the account is created.',
-        }),
-        textField({
-          name: 'accountId', label: 'New account id', required: true,
-          visible: d.accountMode !== 'existing',
-          value: fieldValue(d, 'accountId'), placeholder: 'mana-modal',
-          hint: 'Local identifier for the account, and the name of its vault entry. Several rentals may name the same account.',
-        }),
-        {
-          name: 'selectedAccounts', label: 'Accounts', kind: 'accounts-multi',
-          required: true, visible: d.accountMode === 'existing',
-          value: fieldValue(d, 'selectedAccounts'),
-          hint: 'Click an account to include it in this model. Use its toggle to take it out of rotation for this model without forgetting it; the deployment comes online across the included accounts sequentially, and the relay fails over between the enabled ones.',
-          options: null, optionsSource: null, placeholder: null, min: null, max: null, step: null,
-          unit: null, readOnly: false, notes: [], enabled: true,
-        },
-        textField({ name: 'workspace', label: 'Modal workspace', required: true, visible: d.accountMode !== 'existing', value: fieldValue(d, 'workspace'), placeholder: 'mana', hint: 'The workspace this account\'s apps deploy into, for example `mana`. Not a secret: it is the half of the endpoint URL Manarouter can know without deploying.' }),
-        selectField({ name: 'plan', label: 'Plan', optionsSource: 'plans', required: true, visible: d.accountMode !== 'existing', value: planLabel, hint: 'Unknown is a real answer and is never rendered as free or as paid.' }),
-        textField({ name: 'tokenId', label: 'Modal proxy token id', kind: 'password', required: true, visible: d.accountMode !== 'existing', value: fieldValue(d, 'tokenId'), placeholder: 'wk-…', hint: 'Half of the Modal proxy token pair: the `wk-…` id the relay sends as `Modal-Key`. Stored in the vault; never rendered back.' }),
-        textField({ name: 'tokenSecret', label: 'Modal proxy token secret', kind: 'password', required: true, visible: d.accountMode !== 'existing', value: fieldValue(d, 'tokenSecret'), placeholder: 'ws-…', hint: 'The other half: the `ws-…` secret sent as `Modal-Secret`. Both halves are stored as one vault entry, so an account cannot exist half-configured.' }),
-        textField({ name: 'apiTokenId', label: 'Modal API key', kind: 'password', required: false, visible: d.accountMode !== 'existing', value: fieldValue(d, 'apiTokenId'), placeholder: 'ak-…', hint: 'Optional. The `ak-…` half of the Modal API token pair (the CLI/API credential), a different pair from the proxy tokens above. Written to its own vault entry.' }),
-        textField({ name: 'apiTokenSecret', label: 'Modal API secret', kind: 'password', required: false, visible: d.accountMode !== 'existing', value: fieldValue(d, 'apiTokenSecret'), placeholder: 'as-…', hint: 'Optional. The `as-…` half. Provide both halves or neither.' }),
-        readout({
-          name: 'planMarker', label: 'Plan marker', optionsSource: 'planMarker',
-          hint: 'Shown only for a card the catalog marks `free_plan: "unavailable"`.',
-          notes: ['Resolved by the view from the catalog with `planMarker(catalog, platform, { plan, gpu })`.'],
-        }),
-        readout({
-          name: 'accountCredentialNote', label: 'Credential handling', value: 'vault',
-          notes: [
-            'A HuggingFace token is never collected here: tokens are independent of accounts and are named on the model step, only when the repository is gated.',
-            'No secret is ever echoed back by `POST /api/gpu/apply`: the response carries a vault id and a fingerprint.',
-          ],
-        }),
-      ],
+      fields: accountStepFields(d, catalog),
     },
     {
       id: 'model',
@@ -2245,7 +2228,7 @@ function slugLike(value) {
  * @returns {{ok: boolean, problems: Array<{field: string, message: string}>, errors: Array<{code: string, message: string, details: string[]}>}}
  */
 export function validateStep(draft, stepId, catalog = null, accounts = null) {
-  const d = normalizeDraft(draft);
+  const d = normalizeDraft(draft, catalog);
   const id = text(stepId);
   const problems = [];
   const errors = [];
@@ -2289,7 +2272,9 @@ export function validateStep(draft, stepId, catalog = null, accounts = null) {
           problems.push(problem('selectedAccounts', 'At least one selected account must be enabled for this model.'));
         }
       }
-    } else {
+    } else if (wizardCreatesAccounts(d.platform)) {
+      // The full create-form exists only where the wizard actually creates: Modal. Every check
+      // below is Modal's own contract, and stays Modal's.
       if (!d.accountId) {
         problems.push(problem('accountId', 'An account id is required: it names the vault entry and the deployment’s billing account.'));
       } else if (!slugLike(d.accountId)) {
@@ -2327,6 +2312,11 @@ export function validateStep(draft, stepId, catalog = null, accounts = null) {
           problems.push(problem('apiTokenSecret', 'Modal API secrets start with as-; proxy secrets start with ws- and belong in the proxy field above.'));
         }
       }
+    } else {
+      // A platform whose credential the wizard does not collect cannot "create" one: the
+      // recorded-accounts arm above is the only way through, so name the refusal rather than
+      // validating fields the form never drew.
+      problems.push(problem('accountMode', `${text(d.platform) || 'this platform'} accounts are created from the GPU rentals page with "Add account"; this step reuses one of them.`));
     }
   }
 
@@ -2516,7 +2506,7 @@ export function deploymentShapeNote(draft) {
 }
 
 export function deploymentBundle(draft, sizing, catalog) {
-  const d = normalizeDraft(draft);
+  const d = normalizeDraft(draft, catalog);
   const index = catalogIndex(catalog);
   const notes = [];
   const warnings = [];
@@ -2926,6 +2916,95 @@ function optionalInt(value) {
 }
 
 /**
+ * Whether the setup flow itself can create an account on this platform.
+ *
+ * Only Modal can: the conductor generates its app file and the wizard's payload is Modal-shaped
+ * (workspace, proxy pair, API pair). Kaggle's and Colab's credentials are recorded through the
+ * Add-account window — Kaggle's KGAT token and Colab's OAuth grant have no field here, and the
+ * step says so rather than showing disabled Modal fields. A platform the catalog names but this
+ * module has no rule for is treated the same way: the flow never guesses a credential shape.
+ */
+export function wizardCreatesAccounts(platformId) {
+  return text(platformId) === 'modal';
+}
+
+/**
+ * The account step's field list, per platform.
+ *
+ * Modal keeps the full create-or-reuse form it has always had. Every other platform reduces the
+ * step to the reuse list plus a readout that names the window that records its credential: the
+ * account *record* is what a deployment bills through and it exists for every platform, but the
+ * credential itself is not this flow's to collect.
+ */
+function accountStepFields(d, catalog) {
+  const platformId = text(d.platform);
+  if (wizardCreatesAccounts(platformId)) {
+    return [
+      selectField({
+        name: 'accountMode', label: 'Account', optionsSource: 'accountModes', required: true,
+        value: d.accountMode,
+        hint: 'Create a new account, or reuse one already recorded. Reusing does not touch its credential: the vault entry is written once, when the account is created.',
+      }),
+      textField({
+        name: 'accountId', label: 'New account id', required: true,
+        visible: d.accountMode !== 'existing',
+        value: fieldValue(d, 'accountId'), placeholder: 'mana-modal',
+        hint: 'Local identifier for the account, and the name of its vault entry. Several rentals may name the same account.',
+      }),
+      {
+        name: 'selectedAccounts', label: 'Accounts', kind: 'accounts-multi',
+        required: true, visible: d.accountMode === 'existing',
+        value: fieldValue(d, 'selectedAccounts'),
+        hint: 'Click an account to include it in this model. Use its toggle to take it out of rotation for this model without forgetting it; the deployment comes online across the included accounts sequentially, and the relay fails over between the enabled ones.',
+        options: null, optionsSource: null, placeholder: null, min: null, max: null, step: null,
+        unit: null, readOnly: false, notes: [], enabled: true,
+      },
+      textField({ name: 'workspace', label: 'Modal workspace', required: true, visible: d.accountMode !== 'existing', value: fieldValue(d, 'workspace'), placeholder: 'mana', hint: 'The workspace this account\'s apps deploy into, for example `mana`. Not a secret: it is the half of the endpoint URL Manarouter can know without deploying.' }),
+      selectField({ name: 'plan', label: 'Plan', optionsSource: 'plans', required: true, visible: d.accountMode !== 'existing', value: d.plan || 'unknown', hint: 'Unknown is a real answer and is never rendered as free or as paid.' }),
+      textField({ name: 'tokenId', label: 'Modal proxy token id', kind: 'password', required: true, visible: d.accountMode !== 'existing', value: fieldValue(d, 'tokenId'), placeholder: 'wk-…', hint: 'Half of the Modal proxy token pair: the `wk-…` id the relay sends as `Modal-Key`. Stored in the vault; never rendered back.' }),
+      textField({ name: 'tokenSecret', label: 'Modal proxy token secret', kind: 'password', required: true, visible: d.accountMode !== 'existing', value: fieldValue(d, 'tokenSecret'), placeholder: 'ws-…', hint: 'The other half: the `ws-…` secret sent as `Modal-Secret`. Both halves are stored as one vault entry, so an account cannot exist half-configured.' }),
+      textField({ name: 'apiTokenId', label: 'Modal API key', kind: 'password', required: false, visible: d.accountMode !== 'existing', value: fieldValue(d, 'apiTokenId'), placeholder: 'ak-…', hint: 'Optional. The `ak-…` half of the Modal API token pair (the CLI/API credential), a different pair from the proxy tokens above. Written to its own vault entry.' }),
+      textField({ name: 'apiTokenSecret', label: 'Modal API secret', kind: 'password', required: false, visible: d.accountMode !== 'existing', value: fieldValue(d, 'apiTokenSecret'), placeholder: 'as-…', hint: 'Optional. The `as-…` half. Provide both halves or neither.' }),
+      readout({
+        name: 'planMarker', label: 'Plan marker', optionsSource: 'planMarker',
+        hint: 'Shown only for a card the catalog marks `free_plan: "unavailable"`.',
+        notes: ['Resolved by the view from the catalog with `planMarker(catalog, platform, { plan, gpu })`.'],
+      }),
+      readout({
+        name: 'accountCredentialNote', label: 'Credential handling', value: 'vault',
+        notes: [
+          'A HuggingFace token is never collected here: tokens are independent of accounts and are named on the model step, only when the repository is gated.',
+          'No secret is ever echoed back by `POST /api/gpu/apply`: the response carries a vault id and a fingerprint.',
+        ],
+      }),
+    ];
+  }
+  // A platform whose credential the wizard does not collect: the step reuses recorded accounts
+  // and points at the window that records the credential. The catalog decides whether the
+  // platform exists at all; the lane facts decide what its credential is.
+  const platform = asArray(catalog?.platforms).map(asObject)
+    .find((row) => text(row.id) === platformId) ?? null;
+  const label = text(platform?.label) || platformId || 'this platform';
+  return [
+    {
+      name: 'selectedAccounts', label: 'Accounts', kind: 'accounts-multi',
+      required: true, visible: true,
+      value: fieldValue(d, 'selectedAccounts'),
+      hint: 'Click an account to include it in this model. Use its toggle to take it out of rotation for this model without forgetting it; the deployment comes online across the included accounts sequentially, and the relay fails over between the enabled ones.',
+      options: null, optionsSource: null, placeholder: null, min: null, max: null, step: null,
+      unit: null, readOnly: false, notes: [], enabled: true,
+    },
+    readout({
+      name: 'credentialSource', label: 'Recording a credential', value: 'add-account-window',
+      notes: [
+        `${label} accounts and their credentials are recorded from the GPU rentals page with "Add account" — this flow reuses them and never edits a credential.`,
+        'The window shows the fields this platform actually takes; none are collected here, because a deployment step is the wrong place to invent a credential shape.',
+      ],
+    }),
+  ];
+}
+
+/**
  * The `create-account` body for `POST /api/gpu/apply` (§5), or `null` when this rental reuses an
  * account that is already recorded.
  *
@@ -2941,6 +3020,10 @@ function optionalInt(value) {
 export function accountApplyPayload(draft) {
   const d = normalizeDraft(draft);
   if (d.accountMode === 'existing') return null;
+  // Only Modal's credential is collected by this flow; any other platform gets null, which the
+  // view reads as "reuse a recorded account" — the same answer the reuse arm gives, because a
+  // wizard that cannot create the credential must not post a half-shaped account either.
+  if (!wizardCreatesAccounts(d.platform)) return null;
   const payload = {
     action: 'create-account',
     account: {
@@ -3118,7 +3201,7 @@ function cardVram(gpu) {
  *     sessions_at_max_len: number|null, needed: number, mode: string}}}
  */
 export function fitReport(draft, sizing, catalog = null) {
-  const d = normalizeDraft(draft);
+  const d = normalizeDraft(draft, catalog);
   const index = catalogIndex(catalog);
   const probe = asObject(d.probe);
   const result = asObject(sizing ?? d.sizing);

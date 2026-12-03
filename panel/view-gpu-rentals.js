@@ -509,12 +509,20 @@ function unattributedNote(accounts, rentals) {
  * account; rows written before attribution existed land in the unattributed bucket, so the bar
  * can under-report rather than invent.
  */
+const PLATFORM_BILLING_TERMS = Object.freeze({
+  modal: 'dollars this month',
+  kaggle: 'dollars; Kaggle itself rations weekly GPU-hours, which the ledger does not measure',
+  colab: 'dollars; Colab itself bills compute units, which the ledger does not measure',
+});
+
 function quotaCell(account) {
   const spent = Number.isFinite(account.costUsd) ? account.costUsd : 0;
+  const terms = PLATFORM_BILLING_TERMS[asString(account.platform).trim().toLowerCase()]
+    ?? 'dollars this month';
   if (!Number.isFinite(account.quotaUsd) || account.quotaUsd <= 0) {
     return h('div', { class: 'gpu-quota-cell' },
       h('span', { class: 'mono' }, '$' + spent.toFixed(2)),
-      h('span', { class: 'hint' }, 'no ceiling set'));
+      h('span', { class: 'hint' }, 'no ceiling set \u00b7 ' + terms));
   }
   const share = Math.min(1, spent / account.quotaUsd);
   const pct = Math.round(share * 100);
@@ -526,6 +534,7 @@ function quotaCell(account) {
         style: 'width:' + Math.max(2, Math.round(share * 100)) + '%' })),
     h('span', { class: 'mono gpu-quota-figures' },
       '$' + spent.toFixed(2) + ' / $' + account.quotaUsd.toFixed(2)));
+  cell.append(h('span', { class: 'hint' }, terms));
   return cell;
 }
 
@@ -806,7 +815,7 @@ async function renderInventory(mount, ctx) {
           class: 'btn btn-sm btn-ghost', type: 'button',
           'aria-label': 'New deployment on account ' + account.id,
           title: 'Open the deploy window with this account already chosen',
-          onclick: () => { void openDeployDialog(view, ctx, account.id); },
+          onclick: () => { void openDeployDialog(view, ctx, account.id, account.platform); },
         }, 'Deploy'))));
     card.append(dataTable([
       { label: 'Account' },
@@ -1176,6 +1185,8 @@ function freshWizard() {
   return {
     mod: {},
     catalog: {},
+    // The lane facts each platform's quota panel reads: sourced rules from GET /api/gpu/lanes.
+    lanes: [],
     accounts: [],
     // Recorded HuggingFace tokens, independent of the accounts above: the model step names one.
     hfTokens: [],
@@ -1616,9 +1627,13 @@ function fieldRow(wizard, desc) {
 /// skipped when the deployment is built or run.
 function accountsMultiRow(wizard, desc) {
   const name = asString(desc.name).trim();
+  // Only this platform's accounts: a recorded account bills through the platform it was recorded
+  // for, so offering another platform's would be a click the validator has to refuse.
+  const platformId = asString(draftGet(wizard.draft, 'platform')).trim();
   const accounts = listOf(wizard.accounts)
     .map(objectOf)
     .filter(Boolean)
+    .filter((account) => !platformId || sameText(pick(account, 'platform'), platformId))
     .map((account) => asString(pick(account, 'id')).trim())
     .filter(Boolean);
   const raw = desc.value ?? draftGet(wizard.draft, name);
@@ -1929,6 +1944,14 @@ function commitField(wizard, name, value) {
 
   if (name === 'platform') {
     draftSet(wizard.draft, 'gpu', '');
+    // The account pick belongs to the old platform: a recorded account on one cannot bill a
+    // deployment on another, so it is dropped rather than silently kept.
+    draftSet(wizard.draft, 'accountId', '');
+    draftSet(wizard.draft, 'selectedAccounts', null);
+    // The plan default follows the platform: a plan table starts on "unknown" (a plan is never
+    // inferred), none starts on "free" - the platform's quota rules describe a free allowance.
+    draftSet(wizard.draft, 'plan',
+      platformPlanOptions(asString(value).trim(), wizard.catalog) ? 'unknown' : 'free');
     wizard.probe = null;
     wizard.sizing = null;
     wizard.probeError = null;
@@ -2100,6 +2123,12 @@ function platformPanel(wizard) {
   } else {
     parts.push(hint('The catalog does not describe how deployments are created for this platform. The bundle on the review step is still what Manarouter can produce.'));
   }
+  const quota = platformQuotaBlock(asString(pick(platform, 'id')), wizard.lanes);
+  if (quota) {
+    parts.push(h('div', { class: 'gpu-plans' },
+      h('h3', {}, `What ${asString(pick(platform, 'label', 'id'))} rations, in its own terms`),
+      quota));
+  }
   const explain = platformExplain(platform);
   if (explain) {
     parts.push(h('details', { class: 'gpu-advanced' },
@@ -2131,6 +2160,17 @@ function planLimitsPanel(wizard) {
       richHint('These are published limits, not enforcement by this panel. Concurrency is counted per account; the account step stores one account at a time.'));
   }
 
+  // No plan table: the platform is quota-shaped, not plan-shaped (Kaggle's weekly GPU-hours,
+  // Colab's compute units). The lane's own quota rules are the honest stand-in - the same
+  // sentences the lanes route sources from the platform's documents - and a Modal-style ceiling
+  // pair with both numbers at zero is never rendered as a plan statement.
+  const quota = platformQuotaBlock(asString(pick(platform, 'id')), wizard.lanes);
+  if (quota) {
+    return h('div', { class: 'gpu-plans' },
+      h('h3', {}, `What ${platformLabel} rations, in its own terms`),
+      quota,
+      richHint('The catalog carries no monthly plan table for this platform: its quota is not a monthly dollar plan. These rules are sourced facts; the live quota, where the lane can read one, is on the lane status route.'));
+  }
   const ceiling = objectOf(pick(platform, 'max_concurrent_containers'));
   if (ceiling) {
     const free = asNumber(pick(ceiling, 'free'));
@@ -2161,10 +2201,15 @@ function accountsReferencePanel(wizard) {
     commitField(wizard, 'selectedAccounts', [{ id, enabled: true }]);
     paintSetup(wizard, wizard.mount, wizard.ctx, wizard.current);
   };
+  // Columns follow the platform: a workspace only exists where the platform has one, and the
+  // credential column names the platform's credential kind instead of Modal's word for it.
+  const shape = platformAccountShape(platform);
+  const hasWorkspace = Boolean(shape?.workspace);
+  const credentialLabel = platformCredentialLabel(platform);
   const rows = accounts.map((a) => h('tr', {},
     h('td', {}, mono(a.id), a.label && a.label !== a.id ? h('div', { class: 'hint' }, a.label) : null),
     h('td', {}, a.plan || '—'),
-    h('td', {}, mono(a.workspace) || h('span', { class: 'hint' }, 'not recorded')),
+    ...(hasWorkspace ? [h('td', {}, mono(a.workspace) || h('span', { class: 'hint' }, 'not recorded'))] : []),
     h('td', {}, a.fingerprint ? mono(a.fingerprint) : h('span', { class: 'hint' }, a.hasCredential ? 'stored' : 'not reported')),
     h('td', {}, ghostButton('Use this account', () => useAccount(a.id)))));
   return h('div', { class: 'gpu-existing' },
@@ -2172,8 +2217,8 @@ function accountsReferencePanel(wizard) {
     dataTable([
       { label: 'Account' },
       { label: 'Plan' },
-      { label: 'Workspace' },
-      { label: 'Credential' },
+      ...(hasWorkspace ? [{ label: 'Workspace' }] : []),
+      { label: credentialLabel },
       { label: 'Reuse' },
     ], rows),
     richHint('An account can pay for several rentals: choosing one here names it and writes nothing, '
@@ -2816,12 +2861,17 @@ function dialogRoot() {
 
 /** Read the catalog and the recorded rentals into a wizard, or throw the catalog's failure. */
 async function loadWizardSources(wizard) {
-  const [catalogResult, rentalsResult] = await Promise.allSettled([
+  const [catalogResult, rentalsResult, lanesResult] = await Promise.allSettled([
     api.get('/api/gpu/catalog'),
     api.get('/api/gpu/rentals'),
+    api.get('/api/lanes'),
   ]);
   if (catalogResult.status === 'rejected') throw catalogResult.reason;
   wizard.catalog = objectOf(catalogResult.value) ?? {};
+  // Best-effort: the lane facts feed the quota panels; a failed read only removes them, it never
+  // blocks the wizard.
+  wizard.lanes = lanesResult.status === 'fulfilled'
+    ? listOf(pick(objectOf(lanesResult.value) ?? {}, 'lanes')) : [];
   const rentals = rentalsResult.status === 'fulfilled' ? objectOf(rentalsResult.value) : null;
   wizard.rentalsError = rentalsResult.status === 'rejected' ? rentalsResult.reason : null;
   wizard.accounts = listOf(pick(rentals ?? {}, 'accounts', 'rental_accounts')).map(normaliseAccount);
@@ -2977,12 +3027,18 @@ function paintDeployWindow(wizard, body, ctx, close) {
     return;
   }
   if (!wizard.accounts.length) {
+    // The empty state names the platform the window is on, and the button records *that*
+    // platform's credential shape - the account window reads the same platform id, so a Kaggle or
+    // Colab operator is never handed Modal's form here.
+    const platformId = asString(draftGet(wizard.draft, 'platform')).trim();
+    const platform = setupPlatform(wizard.catalog, platformId);
+    const label = asString(pick(platform, 'label')) || platformId || 'this platform';
     body.append(
       h('p', { class: 'hint' },
-        'No Modal account is recorded yet. A deployment bills through an account, so one has to exist before a model can be recorded.'),
-      h('div', { class: 'gpu-actions' }, button('Add a Modal account', async () => {
+        'No ' + label + ' account is recorded yet. A deployment bills through an account, so one has to exist before a model can be recorded.'),
+      h('div', { class: 'gpu-actions' }, button('Add a ' + label + ' account', async () => {
         close(false);
-        await openAccountDialog(wizard.view, ctx);
+        await openAccountDialog(wizard.view, ctx, platformId);
       }, { className: 'btn btn-primary' })));
     return;
   }
@@ -3102,7 +3158,7 @@ function paintDeployResult(wizard, body, ctx, close) {
  * deployment" shortcut uses it so the operator does not re-pick the account they just clicked
  * from. It only applies when that account is on the platform the window opens with; otherwise the
  * window falls back to the first recorded account, exactly as the toolbar entry does. */
-async function openDeployDialog(view, ctx, presetAccountId) {
+async function openDeployDialog(view, ctx, presetAccountId, presetPlatformId = 'modal') {
   const wizard = freshWizard();
   wizard.view = view;
   const root = dialogRoot();
@@ -3122,8 +3178,14 @@ async function openDeployDialog(view, ctx, presetAccountId) {
         }), formActions(ghostButton('Close', () => close(false))));
         return;
       }
-      const platformId = firstPlatformId(wizard.catalog);
+      const platformId = asString(presetPlatformId).trim() || firstPlatformId(wizard.catalog);
       wizard.draft = objectOf(callModel(wizard, 'emptyDraft', null, platformId)) ?? { platform: platformId };
+      // The plan default follows the platform: a plan table means "unknown" until the operator
+      // says otherwise (a plan is never inferred); no table means "free", which is what the
+      // platform's own quota rules describe.
+      if (!asString(draftGet(wizard.draft, 'plan')).trim()) {
+        draftSet(wizard.draft, 'plan', platformPlanOptions(platformId, wizard.catalog) ? 'unknown' : 'free');
+      }
       // The window reuses an account: creating one is the page's own action, so doing it here too
       // would be two forms for one record.
       draftSet(wizard.draft, 'accountMode', 'existing');
@@ -3141,6 +3203,163 @@ async function openDeployDialog(view, ctx, presetAccountId) {
   });
   await done;
   view?.refresh?.(true);
+}
+
+const PLATFORM_ACCOUNT_SHAPES = Object.freeze({
+  modal: {
+    credentialLabel: 'Credential',
+    workspace: {
+      label: 'Modal workspace', placeholder: 'mana', required: true,
+      hint: 'Not a secret: the first half of every endpoint URL this workspace publishes.',
+    },
+    credential: [
+      { name: 'tokenId', label: 'Modal proxy token id', placeholder: 'wk-...', secret: true,
+        required: true, wire: 'token_id', pattern: { re: '^wk-', message: 'Proxy token ids start with wk-.' },
+        hint: "The 'wk-...' half of the proxy token pair, sent as 'Modal-Key'. Stored in the vault." },
+      { name: 'tokenSecret', label: 'Modal proxy token secret', placeholder: 'ws-...', secret: true,
+        required: true, wire: 'token_secret', pattern: { re: '^ws-', message: 'Proxy token secrets start with ws-.' },
+        hint: "The 'ws-...' half, sent as 'Modal-Secret'. Both halves are written as one entry." },
+      { name: 'apiTokenId', label: 'Modal API key', placeholder: 'ak-...', secret: true,
+        required: false, wire: 'api_token_id', pattern: { re: '^ak-', message: 'Modal API keys start with ak-.' },
+        hint: "Optional. The 'ak-...' half of the Modal *API* token pair (the CLI/API credential), a different pair from the proxy tokens above. Written to its own vault entry." },
+      { name: 'apiTokenSecret', label: 'Modal API secret', placeholder: 'as-...', secret: true,
+        required: false, wire: 'api_token_secret', pattern: { re: '^as-', message: 'Modal API secrets start with as-.' },
+        hint: "Optional. The 'as-...' half. Provide both halves or neither." },
+    ],
+    planSource: 'planLimits',
+    quotaNote: "A Modal account is metered in dollars. The ceiling below is yours, not Modal's.",
+    pairRule: { a: 'tokenId', b: 'tokenSecret', message: 'Provide both the API key and the API secret, or neither.' },
+  },
+  kaggle: {
+    credentialLabel: 'KGAT token',
+    workspace: null,
+    credential: [
+      { name: 'token', label: 'Kaggle KGAT token', placeholder: '...', secret: true,
+        required: true, wire: 'token',
+        hint: 'One opaque token: kaggle.json "key" value. Stored whole in the vault.' },
+    ],
+    planSource: 'laneQuota',
+    quotaNote: "Kaggle has no dollar bill: free accounts carry a weekly GPU-hours allowance (30 h or sometimes higher), so the ceiling below is optional and off by default.",
+    pairRule: null,
+  },
+  colab: {
+    credentialLabel: 'OAuth grant',
+    workspace: null,
+    credential: [
+      { name: 'accessToken', label: 'Colab OAuth access token', placeholder: 'ya29....', secret: true,
+        required: true, hint: 'Required. The access token minted for the consumer Colab scopes (colaboratory and colaboratory.readonly). Written to the vault at colab:oauth and never echoed back.' },
+      { name: 'refreshToken', label: 'Refresh token', placeholder: '1//...', secret: true,
+        required: false, hint: 'Optional. Lets the lane renew the access token after it expires.' },
+      { name: 'clientId', label: 'Client id', placeholder: '...-apps.googleusercontent.com', secret: false,
+        required: false, hint: 'Optional. Only needed when the lane has to refresh the token itself.' },
+      { name: 'clientSecret', label: 'Client secret', placeholder: '...', secret: true,
+        required: false, hint: 'Optional. Only needed together with the client id, for a refresh.' },
+      { name: 'scopes', label: 'Scopes', placeholder: 'https://www.googleapis.com/auth/colaboratory, https://www.googleapis.com/auth/colaboratory.readonly', secret: false,
+        required: false, hint: 'Optional. Comma-separated scope URLs this grant holds. Leave blank if you do not know them: the lane pre-flights its write calls and reports a missing scope by name.' },
+      { name: 'quotaProject', label: 'Quota project', placeholder: 'my-gcp-project', secret: false,
+        required: false, hint: 'Optional. The Google Cloud project Colab API calls are billed against, sent as x-goog-user-project. Blank uses the published colab-cli project.' },
+    ],
+    planSource: 'laneQuota',
+    quotaNote: 'Colab bills compute units, not dollars; the balance is not readable through the consumer API. The ceiling below is optional and off by default.',
+    pairRule: { a: 'clientSecret', b: 'clientId', message: 'A client secret is only used to refresh, and a refresh needs the client id with it.' },
+    laneLogin: true,
+    // The grant is one document on the wire, not separate vault halves. Optional fields are sent
+    // only when the operator typed them: an absent field is the lane's "I do not know this"
+    // state, and an empty string would claim the grant holds an empty value.
+    grant: (values) => ({
+      access_token: String(values.accessToken ?? '').trim(),
+      ...(String(values.refreshToken ?? '').trim() ? { refresh_token: String(values.refreshToken ?? '').trim() } : {}),
+      ...(String(values.clientId ?? '').trim() ? { client_id: String(values.clientId ?? '').trim() } : {}),
+      ...(String(values.clientSecret ?? '').trim() ? { client_secret: String(values.clientSecret ?? '').trim() } : {}),
+      ...(String(values.scopes ?? '').trim()
+        ? { scopes: String(values.scopes ?? '').split(',').map((scope) => scope.trim()).filter(Boolean) }
+        : {}),
+      ...(String(values.quotaProject ?? '').trim() ? { quota_project: String(values.quotaProject ?? '').trim() } : {}),
+    }),
+    // The lane answers with its own verdict about the grant just written: state, scopes,
+    // can_refresh. That verdict is the difference between "recorded" and "the lane can use it".
+    laneVerdict: true,
+  },
+});
+
+/** The platform's own word for its credential, for column headers and result cards. */
+function platformCredentialLabel(platformId) {
+  return platformAccountShape(platformId)?.credentialLabel ?? 'Credential';
+}
+
+function platformAccountShape(platformId) {
+  const key = asString(platformId).trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(PLATFORM_ACCOUNT_SHAPES, key)
+    ? PLATFORM_ACCOUNT_SHAPES[key] : null;
+}
+
+function platformPlanOptions(platformId, catalog) {
+  const platform = setupPlatform(objectOf(catalog) ?? {}, platformId);
+  const plans = listOf(pick(platform, 'plans')).map(objectOf).filter(Boolean);
+  if (plans.length) {
+    return plans.map((plan) => ({
+      value: asString(pick(plan, 'id')),
+      label: asString(pick(plan, 'label')) || asString(pick(plan, 'id')),
+    }));
+  }
+  // A catalog that carries no plan table for a platform this window knows is plan-shaped (the
+  // live conductor always sends one) falls back to the model's own id list rather than turning
+  // the operator's one answer into prose. A platform with no plans and no model entry stays
+  // quota-shaped, which is the honest reading of an empty table.
+  if (platformAccountShape(platformId)?.planSource === 'planLimits') {
+    const ids = Object.keys(PLAN_LABELS);
+    return ids.map((id) => ({ value: id, label: PLAN_LABELS[id] ?? id }));
+  }
+  return null;
+}
+
+function platformPlanRow(platformId, values, { catalog = null, lanes = null } = {}) {
+  const shape = platformAccountShape(platformId);
+  const plans = shape?.planSource === 'planLimits' ? platformPlanOptions(platformId, catalog) : null;
+  if (plans) {
+    // Unknown joins the catalog's own plans: an account's plan is never inferred, so the operator
+    // must always be able to answer "I do not know which plan this is" and have it recorded as
+    // that, not rendered as free or as paid.
+    const options = plans.slice();
+    if (!options.some((option) => option.value === 'unknown')) {
+      options.push({ value: 'unknown', label: PLAN_LABELS.unknown ?? 'Unknown' });
+    }
+    if (!options.some((option) => option.value === values.plan)) values.plan = 'unknown';
+    const select = h('select', { class: 'input', onchange: (e) => { values.plan = e.target.value; } },
+      ...options.map((plan) => h('option', { value: plan.value, selected: plan.value === values.plan }, plan.label)));
+    select.dataset.field = 'plan';
+    select.setAttribute('data-field', 'plan');
+    return field('Plan', select, {
+      hint: 'The plan the account bills on. Unknown is a real answer and is never rendered as free or as paid.',
+    });
+  }
+  const quota = platformQuotaBlock(platformId, lanes);
+  return h('div', { class: 'field' },
+    h('label', {}, 'Billing'),
+    quota ?? h('p', { class: 'hint' },
+      'This platform publishes no plan table and no quota rule was recorded; the account is recorded with plan "free".'),
+  );
+}
+
+function platformQuotaBlock(platformId, lanes) {
+  const wanted = asString(platformId).trim().toLowerCase();
+  const lane = listOf(lanes).map(objectOf).filter(Boolean)
+    .find((row) => sameText(pick(row, 'id'), wanted));
+  const parts = [];
+  for (const rule of listOf(pick(lane, 'quota')).map(objectOf).filter(Boolean)) {
+    const what = asString(pick(rule, 'what'));
+    const limit = asString(pick(rule, 'limit'));
+    const reset = asString(pick(rule, 'reset'));
+    if (!limit) continue;
+    const href = safeHref(pick(rule, 'source'));
+    const label = reset ? what + ' \u00b7 resets ' + reset : what;
+    parts.push(h('li', { class: 'gpu-quota-rule' },
+      h('strong', {}, label ? label + ': ' : ''),
+      ...inlineNodes(limit),
+      href ? h('a', { class: 'mono gpu-prov-src', href, target: '_blank', rel: 'noopener noreferrer' }, 'source') : null,
+    ));
+  }
+  return parts.length ? h('ul', { class: 'gpu-quota-rules' }, ...parts) : null;
 }
 
 // -- Add an account -------------------------------------------------------------------------
@@ -3204,15 +3423,33 @@ function colabLoginSection(onSignedIn) {
   );
 }
 
-async function openAccountDialog(view, ctx) {
+async function openAccountDialog(view, ctx, presetPlatformId = 'modal') {
   const mod = await import('./gpu-setup-model.js').catch(() => null);
   const wizard = freshWizard();
   wizard.mod = mod ?? {};
   wizard.view = view;
-  // One value per field. The Colab fields are the OAuth grant: `accessToken` is required, the
-  // rest are optional, and `scopes` is a comma-separated list because a line input is a plain
-  // string. A token is never echoed back into this window after a save.
-  const values = { id: '', label: '', platform: 'modal', plan: 'unknown', workspace: '', token: '', tokenId: '', tokenSecret: '', apiTokenId: '', apiTokenSecret: '', quotaUsd: '', accessToken: '', refreshToken: '', clientId: '', clientSecret: '', scopes: '', quotaProject: '' };
+  // The per-platform facts the form is drawn from. Both reads are best-effort: a catalog or lane
+  // route that fails degrades the window to the credential table below, never to a Modal-shaped
+  // guess about some other platform's billing.
+  const [catalogResult, lanesResult] = await Promise.allSettled([
+    api.get('/api/gpu/catalog'),
+    api.get('/api/lanes'),
+  ]);
+  wizard.catalog = catalogResult.status === 'fulfilled' ? objectOf(catalogResult.value) ?? {} : {};
+  const laneRows = lanesResult.status === 'fulfilled'
+    ? listOf(pick(objectOf(lanesResult.value) ?? {}, 'lanes')) : [];
+  // One value per field. The platform starts from the preset - a per-account or per-empty-state
+  // call lands on the platform it came from - and the plan default follows it: a plan table means
+  // "unknown" until the operator says otherwise (a plan is never inferred); no table means "free".
+  // A token is never echoed back into this window after a save.
+  const startPlatform = asString(presetPlatformId).trim() || 'modal';
+  const values = {
+    id: '', label: '', platform: startPlatform,
+    plan: platformPlanOptions(startPlatform, wizard.catalog) ? 'unknown' : 'free',
+    workspace: '', token: '', tokenId: '', tokenSecret: '', apiTokenId: '', apiTokenSecret: '',
+    quotaUsd: '', accessToken: '', refreshToken: '', clientId: '', clientSecret: '', scopes: '',
+    quotaProject: '',
+  };
   const root = dialogRoot();
   const state = { busy: false, error: null, result: null };
 
@@ -3243,7 +3480,14 @@ async function openAccountDialog(view, ctx) {
       ];
       const select = h('select', {
         class: 'input', name: 'platform',
-        onchange: (e) => { values.platform = e.target.value; state.error = null; paint(); },
+        onchange: (e) => {
+          values.platform = e.target.value;
+          // The plan default follows the platform: a plan table starts on "unknown" (a plan is
+          // never inferred), none starts on "free" - its quota rules describe a free allowance.
+          values.plan = platformPlanOptions(values.platform, wizard.catalog) ? 'unknown' : 'free';
+          state.error = null;
+          paint();
+        },
       }, ...options.map((o) => h('option', { value: o.value, selected: o.value === values.platform }, o.label)));
       // Same dual slot as the other controls: applyFieldErrors reads the dataset, a selector the
       // attribute.
@@ -3266,13 +3510,17 @@ async function openAccountDialog(view, ctx) {
 
     function paint() {
       body.replaceChildren();
+      // The platform's own row drives everything below: which fields exist, which are required,
+      // what the billing block says. A platform with no row gets the shared fields only.
+      const shape = platformAccountShape(values.platform);
+      const platformRow = setupPlatform(wizard.catalog, values.platform);
       if (state.result) {
-        // A Colab grant is only "recorded" when the lane can use it: the verdict below is the
-        // lane's own answer (the same document GET /api/gpu/lanes/colab reports), so a grant the
+        // A lane-backed grant is only "recorded" when the lane can use it: the verdict below is
+        // the lane's own answer (the same document the lane status route reports), so a grant the
         // lane cannot use is never dressed up as a success.
         const laneLine = state.result.laneState
           ? [
-              ['Colab lane', laneStateText(state.result)],
+              ['Lane verdict', laneStateText(state.result)],
               ...(state.result.laneScopes.length ? [['Scopes', state.result.laneScopes.join(', ')]] : []),
               ...(state.result.laneCanRefresh == null ? [] : [['Can refresh', state.result.laneCanRefresh ? 'yes' : 'no']]),
             ]
@@ -3282,7 +3530,7 @@ async function openAccountDialog(view, ctx) {
           kv([
             ['Account', state.result.id],
             ['Plan', state.result.plan],
-            ['Workspace', state.result.workspace],
+            ...(state.result.workspace ? [['Workspace', state.result.workspace]] : []),
             ['Vault entry', state.result.vaultId || 'written'],
             ['Fingerprint', state.result.fingerprint || 'not returned'],
             ...laneLine,
@@ -3292,7 +3540,7 @@ async function openAccountDialog(view, ctx) {
             'The credential is in the vault. It is never rendered back, and no response carries it. Deployments now name this account by id.'),
           ...(state.result.laneState === 'needs_oauth' || state.result.laneState === 'credential_error'
             ? [h('p', { class: 'hint' },
-                'The lane reports it cannot use this grant yet — check the access token, then see GET /api/gpu/lanes/colab for the exact reason.'),]
+                'The lane reports it cannot use this credential yet — check the fields above, then see the lane status route for the exact reason.'),]
             : []),
           formActions(button('Done', () => close(true), { className: 'btn btn-primary' })),
         );
@@ -3302,67 +3550,39 @@ async function openAccountDialog(view, ctx) {
         field('Account id', textInput('id', { placeholder: 'mana-modal' }), {
           hint: 'A local identifier, and the name of the vault entry. Letters, digits, dashes.',
         }),
-        field('Label', textInput('label', { placeholder: values.platform === 'kaggle' ? 'Kaggle — main' : 'Modal — mana' }), { hint: 'Optional. Shown on the list so two accounts are told apart by something other than an id.' }),
+        field('Label', textInput('label', {
+          placeholder: (asString(pick(platformRow, 'label')) || values.platform) + ' — main',
+        }), { hint: 'Optional. Shown on the list so two accounts are told apart by something other than an id.' }),
         field('Platform', platformSelect(), {
-          hint: values.platform === 'kaggle'
-            ? 'A Kaggle account serves the fine-tune lane (POST /api/gpu/lanes/kaggle/run); it does not host serving deployments.'
-            : values.platform === 'colab'
-              ? 'A Colab account records one OAuth grant for the Colab lane; it does not host serving deployments.'
-              : 'A Modal account hosts serving deployments.',
+          hint: asString(pick(platformRow, 'deployment', 'explain'))
+            || 'This platform has no catalog row, so its deployment mechanism is unknown here.',
         }),
-        ...(values.platform === 'modal' ? [
-          field('Modal workspace', textInput('workspace', { placeholder: 'mana' }), {
-            hint: 'Not a secret: the first half of every endpoint URL this workspace publishes.',
+        ...(shape?.workspace ? [
+          field(shape.workspace.label, textInput('workspace', { placeholder: shape.workspace.placeholder }), {
+            hint: shape.workspace.hint,
           }),
         ] : []),
-        field('Plan', (() => {
-          const ids = Array.isArray(mod?.PLAN_IDS) ? mod.PLAN_IDS : ['unknown'];
-          const select = h('select', { class: 'input', onchange: (e) => { values.plan = e.target.value; } },
-            ...ids.map((id) => h('option', { value: id, selected: id === values.plan }, PLAN_LABELS[id] ?? id)));
-          select.dataset.field = 'plan';
-          select.setAttribute('data-field', 'plan');
-          return select;
-        })(), { hint: 'Unknown is a real answer and is never rendered as free or as paid.' }),
-        field('Monthly quota (USD)', textInput('quotaUsd', { placeholder: '30', type: 'text' }), {
-          hint: 'Optional ceiling you are willing to spend on this account per month. The Accounts table measures attributed GPU spend against it. Empty means no ceiling.',
-        }),
-        ...(values.platform === 'colab' ? [
-          field('Colab OAuth access token', textInput('accessToken', { placeholder: 'ya29.…', type: 'password' }), {
-            hint: 'Required. The access token minted for the consumer Colab scopes (colaboratory and colaboratory.readonly). Written to the vault at colab:oauth and never echoed back.',
-          }),
-          field('Refresh token', textInput('refreshToken', { placeholder: '1//…', type: 'password' }), {
-            hint: 'Optional. Lets the lane renew the access token after it expires.',
-          }),
-          field('Client id', textInput('clientId', { placeholder: '…-apps.googleusercontent.com' }), {
-            hint: 'Optional. Only needed when the lane has to refresh the token itself.',
-          }),
-          field('Client secret', textInput('clientSecret', { placeholder: '…', type: 'password' }), {
-            hint: 'Optional. Only needed together with the client id, for a refresh.',
-          }),
-          field('Scopes', textInput('scopes', { placeholder: 'https://www.googleapis.com/auth/colaboratory, https://www.googleapis.com/auth/colaboratory.readonly' }), {
-            hint: 'Optional. Comma-separated scope URLs this grant holds. Leave blank if you do not know them: the lane pre-flights its write calls and reports a missing scope by name.',
-          }),
-          field('Quota project', textInput('quotaProject', { placeholder: 'my-gcp-project' }), {
-            hint: 'Optional. The Google Cloud project Colab API calls are billed against, sent as x-goog-user-project. Blank uses Colab\'s own published project, which Google refuses for a third-party client — set your own project id and enable the Colaboratory API on it.',
-          }),
-        ] : values.platform === 'kaggle' ? [
-          field('Kaggle KGAT token', textInput('token', { placeholder: '…', type: 'password' }), {
-            hint: 'One opaque token: kaggle.json\'s "key" value. Stored whole in the vault.',
+        platformPlanRow(values.platform, values, { catalog: wizard.catalog, lanes: laneRows }),
+        // The dollar ceiling is Modal's measurement. A platform that rations in GPU-hours or
+        // compute units gets its own terms stated instead of a field that would misrepresent it.
+        ...(shape?.planSource === 'planLimits' ? [
+          field('Monthly quota (USD)', textInput('quotaUsd', { placeholder: '30', type: 'text' }), {
+            hint: shape.quotaNote
+              ?? 'Optional ceiling you are willing to spend on this account per month. The Accounts table measures attributed GPU spend against it. Empty means no ceiling.',
           }),
         ] : [
-          field('Modal proxy token id', textInput('tokenId', { placeholder: 'wk-…', type: 'password' }), {
-            hint: 'The `wk-…` half of the proxy token pair, sent as `Modal-Key`. Stored in the vault.',
-          }),
-          field('Modal proxy token secret', textInput('tokenSecret', { placeholder: 'ws-…', type: 'password' }), {
-            hint: 'The `ws-…` half, sent as `Modal-Secret`. Both halves are written as one entry.',
-          }),
-          field('Modal API key', textInput('apiTokenId', { placeholder: 'ak-…', type: 'password' }), {
-            hint: 'Optional. The `ak-…` half of the Modal *API* token pair (the CLI/API credential), a different pair from the proxy tokens above. Written to its own vault entry.',
-          }),
-          field('Modal API secret', textInput('apiTokenSecret', { placeholder: 'as-…', type: 'password' }), {
-            hint: 'Optional. The `as-…` half. Provide both halves or neither.',
+          field('Quota', h('div', { class: 'hint' }, shape?.quotaNote
+            ?? 'This platform has no dollar ceiling in the catalogue.'), {
+            hint: 'Stated by the platform, not converted into dollars here.',
           }),
         ]),
+        ...(shape?.credential ?? []).map((cred) => field(cred.label, textInput(cred.name, {
+          placeholder: cred.placeholder, type: cred.secret ? 'password' : 'text',
+        }), { hint: cred.hint })),
+        ...(!shape ? [
+          h('p', { class: 'hint' },
+            'No credential shape is recorded for platform "' + values.platform + '". The account is still recordable: fill in whatever the platform gave you under "Label", and the conductor validates it on submit.'),
+        ] : []),
       );
       body.append(
         h('p', { class: 'hint' },
@@ -3371,7 +3591,7 @@ async function openAccountDialog(view, ctx) {
           'The credential is written to the vault once. This window never reads it back and the response carries only a fingerprint.'),
         fields,
       );
-      if (values.platform === 'colab') {
+      if (shape?.laneLogin) {
         body.append(colabLoginSection(() => close(true)));
       }
       if (state.error) body.append(applyFieldErrors(body, state.error));
@@ -3385,30 +3605,38 @@ async function openAccountDialog(view, ctx) {
     }
     async function submit() {
       if (state.busy) return;
-      const isKaggle = values.platform === 'kaggle';
-      const isColab = values.platform === 'colab';
+      const shape = platformAccountShape(values.platform);
       const missing = [];
       if (!values.id.trim()) missing.push({ field: 'id', message: 'An account id is required.' });
       else if (!/^[a-z0-9][a-z0-9._-]*$/i.test(values.id.trim())) missing.push({ field: 'id', message: 'Letters, digits, dots, dashes and underscores; it becomes a vault entry name.' });
-      if (isColab) {
-        // The lane's one hard requirement: a grant with an access token. Everything else is
-        // optional — a client id without a secret, or a refresh token without a client id, is
-        // accepted and the lane says what it can do with it.
-        if (!values.accessToken.trim()) missing.push({ field: 'accessToken', message: 'The OAuth access token is required: without it the Colab lane stays needs_oauth.' });
-        if (values.clientSecret.trim() && !values.clientId.trim()) missing.push({ field: 'clientId', message: 'A client secret is only used to refresh, and a refresh needs the client id with it.' });
-      } else if (isKaggle) {
-        if (!values.token.trim()) missing.push({ field: 'token', message: 'The Kaggle KGAT token is required: the "key" value of kaggle.json.' });
+      // Required fields, prefixes and pair rules all come from the platform's own row: a platform
+      // that needs only one token never inherits Modal's two-half rule, and adding a platform
+      // means adding a row rather than a branch here.
+      if (!shape) {
+        // No row for this platform: say so rather than guess a shape for it.
+        missing.push({ field: 'platform', message: 'No credential shape is recorded for platform "' + values.platform + '". Record it through the conductor, which validates the platform directly.' });
       } else {
-        if (!values.workspace.trim()) missing.push({ field: 'workspace', message: 'The Modal workspace is required: without it no endpoint URL can be derived.' });
-        if (!values.tokenId.trim()) missing.push({ field: 'tokenId', message: 'The proxy token id is required.' });
-        if (!values.tokenSecret.trim()) missing.push({ field: 'tokenSecret', message: 'The proxy token secret is required.' });
-        if (values.apiTokenId.trim() && !/^ak-/.test(values.apiTokenId.trim())) missing.push({ field: 'apiTokenId', message: 'Modal API keys start with ak-.' });
-        if (values.apiTokenSecret.trim() && !/^as-/.test(values.apiTokenSecret.trim())) missing.push({ field: 'apiTokenSecret', message: 'Modal API secrets start with as-.' });
-        if (values.apiTokenId.trim() || values.apiTokenSecret.trim()) {
-          if (!values.apiTokenId.trim() || !values.apiTokenSecret.trim()) missing.push({ field: 'apiTokenId', message: 'Provide both the API key and the API secret, or neither.' });
+        for (const cred of shape.credential) {
+          const value = String(values[cred.name] ?? '').trim();
+          if (cred.required && !value) {
+            missing.push({ field: cred.name, message: cred.label + ' is required.' });
+          } else if (cred.pattern && value && !new RegExp(cred.pattern.re).test(value)) {
+            missing.push({ field: cred.name, message: cred.pattern.message });
+          }
+        }
+        if (shape.workspace?.required && !values.workspace.trim()) {
+          missing.push({ field: 'workspace', message: 'The Modal workspace is required: without it no endpoint URL can be derived.' });
+        }
+        if (shape.pairRule) {
+          const a = String(values[shape.pairRule.a] ?? '').trim();
+          const b = String(values[shape.pairRule.b] ?? '').trim();
+          if (a && !b) missing.push({ field: shape.pairRule.a, message: shape.pairRule.message });
         }
       }
-      const quotaRaw = values.quotaUsd.trim();
+      // The dollar ceiling is the plan-shaped platform's measurement. Nothing is sent for a
+      // platform that rations in GPU-hours or compute units, so a value typed before switching
+      // platform cannot ride along as a dollar figure the operator never meant.
+      const quotaRaw = shape?.planSource === 'planLimits' ? values.quotaUsd.trim() : '';
       let quotaValue;
       if (quotaRaw) {
         quotaValue = Number(quotaRaw);
@@ -3423,63 +3651,43 @@ async function openAccountDialog(view, ctx) {
       state.busy = true;
       paint();
       try {
-        const credential = isColab
-          ? {}
-          : isKaggle
-            ? { token: values.token }
-            : { token_id: values.tokenId.trim(), token_secret: values.tokenSecret };
         const payload = {
           accountMode: 'new',
           accountId: values.id.trim(),
           accountLabel: values.label.trim(),
           platform: values.platform,
-          plan: values.plan,
+          // A platform with no plan table records "free": that is what its quota rules describe,
+          // and "unknown" would claim the platform might have a paid tier nobody has seen.
+          plan: values.plan || (platformPlanOptions(values.platform, wizard.catalog) ? 'unknown' : 'free'),
           workspace: values.workspace.trim(),
           quotaUsd: quotaRaw ? quotaValue : undefined,
-          ...credential,
-          apiTokenId: values.apiTokenId.trim(),
-          apiTokenSecret: values.apiTokenSecret.trim(),
         };
-        // The Colab credential is the grant document itself. Optional fields are sent only when
-        // the operator typed them: an absent field is the lane's "I do not know this" state, and
-        // an empty string would claim the grant holds an empty value instead.
-        const oauthGrant = {
-          access_token: values.accessToken.trim(),
-          ...(values.refreshToken.trim() ? { refresh_token: values.refreshToken.trim() } : {}),
-          ...(values.clientId.trim() ? { client_id: values.clientId.trim() } : {}),
-          ...(values.clientSecret.trim() ? { client_secret: values.clientSecret.trim() } : {}),
-          ...(values.scopes.trim()
-            ? { scopes: values.scopes.split(',').map((scope) => scope.trim()).filter(Boolean) }
-            : {}),
-          ...(values.quotaProject.trim() ? { quota_project: values.quotaProject.trim() } : {}),
+        // The credential fields on the wire are exactly the platform's shape: each row names the
+        // wire field the conductor validates for it (or builds its own grant document), so a
+        // platform's fields are never sent beside another platform's.
+        const wireAccount = {
+          id: payload.accountId,
+          label: payload.accountLabel,
+          platform: payload.platform,
+          plan: payload.plan,
+          workspace: payload.workspace || undefined,
+          quota_usd: payload.quotaUsd,
         };
-        const wire = {
-          action: 'create-account',
-          account: {
-            id: payload.accountId,
-            label: payload.accountLabel,
-            platform: payload.platform,
-            plan: payload.plan,
-            workspace: payload.workspace || undefined,
-            quota_usd: payload.quotaUsd,
-            // Colab's credential is the grant above; the Modal/Kaggle token fields are that
-            // platform's shape and are not sent beside it.
-            ...(isColab
-              ? { oauth_grant: oauthGrant }
-              : {
-                  token_id: payload.token_id,
-                  token_secret: payload.token_secret,
-                  token: payload.token,
-                  api_token_id: payload.apiTokenId || undefined,
-                  api_token_secret: payload.apiTokenSecret || undefined,
-                }),
-          },
-        };
+        if (shape?.grant) {
+          wireAccount.oauth_grant = shape.grant(values);
+        } else if (shape) {
+          for (const cred of shape.credential) {
+            const value = String(values[cred.name] ?? '').trim();
+            if (value && cred.wire) wireAccount[cred.wire] = value;
+          }
+        }
+        const wire = { action: 'create-account', account: wireAccount };
         const response = objectOf(await api.post('/api/gpu/apply', wire)) ?? {};
         // The lane's verdict about the grant just written: state, scopes, can_refresh. For
         // Colab this is the difference between "recorded" and "the lane can use it", and the
         // recorded card says which one happened.
         const lane = objectOf(response.colab_lane) ?? {};
+        const platformLabel = asString(pick(setupPlatform(wizard.catalog, values.platform), 'label')) || values.platform;
         state.result = {
           id: asString(pick(response, 'account_id')) || payload.accountId,
           plan: payload.plan,
@@ -3490,21 +3698,13 @@ async function openAccountDialog(view, ctx) {
             || asString(pick(objectOf(response.lane_vault) ?? {}, 'fingerprint')),
           apiVaultId: asString(pick(objectOf(response.api_vault) ?? {}, 'credential_id')),
           apiFingerprint: asString(pick(objectOf(response.api_vault) ?? {}, 'fingerprint')),
-          laneState: isColab ? asString(pick(lane, 'state')) : '',
-          laneScopes: isColab ? listOf(pick(lane, 'scopes')).map(asString) : [],
-          laneCanRefresh: isColab ? pick(lane, 'can_refresh') : null,
+          laneState: shape?.laneVerdict ? asString(pick(lane, 'state')) : '',
+          laneScopes: shape?.laneVerdict ? listOf(pick(lane, 'scopes')).map(asString) : [],
+          laneCanRefresh: shape?.laneVerdict ? pick(lane, 'can_refresh') : null,
         };
-        values.token = '';
-        values.tokenId = '';
-        values.tokenSecret = '';
-        values.apiTokenId = '';
-        values.apiTokenSecret = '';
-        values.accessToken = '';
-        values.refreshToken = '';
-        values.clientId = '';
-        values.clientSecret = '';
-        values.scopes = '';
-        const platformLabel = isColab ? 'Colab' : isKaggle ? 'Kaggle' : 'Modal';
+        for (const row of Object.values(PLATFORM_ACCOUNT_SHAPES)) {
+          for (const cred of row.credential) values[cred.name] = '';
+        }
         if (ctx && typeof ctx.toast?.success === 'function') {
           ctx.toast.success(platformLabel + ' account recorded.');
         }
@@ -3535,14 +3735,13 @@ async function editAccountDialog(view, ctx, existing) {
     plan: existing?.plan ?? 'unknown',
     workspace: existing?.workspace ?? '',
     quotaUsd: Number.isFinite(existing?.quotaUsd) ? String(existing.quotaUsd) : '',
-    tokenId: '',
-    tokenSecret: '',
-    apiTokenId: '',
-    apiTokenSecret: '',
-    // Rotation inputs start blank on purpose: blank means keep the stored pair, and the
-    // stored credential is shown below as a fingerprint, never as a value.
-    kaggleToken: '',
   };
+  // Rotation inputs start blank on purpose: blank means keep the stored value, and the stored
+  // credential is shown as a fingerprint, never as a value. One slot per credential field the
+  // platform's shape names, so the form and the payload cannot drift apart.
+  for (const row of Object.values(PLATFORM_ACCOUNT_SHAPES)) {
+    for (const cred of row.credential) values[cred.name + 'Rotate'] = '';
+  }
   const root = dialogRoot();
   const state = { busy: false, error: null, result: null };
 
@@ -3574,10 +3773,11 @@ async function editAccountDialog(view, ctx, existing) {
           h('h3', {}, 'Saved'),
           kv([
             ['Account', state.result.id],
-            ['Plan', state.result.plan],
-            ['Workspace', state.result.workspace || '—'],
-            ['Proxy credential', state.result.fingerprint || 'unchanged'],
-            ['API credential', state.result.apiFingerprint || 'unchanged'],
+            ...(state.result.plan ? [['Plan', state.result.plan]] : []),
+            ...(state.result.workspace ? [['Workspace', state.result.workspace]] : []),
+            [state.result.credentialLabel, state.result.fingerprint || 'unchanged'],
+            ...(state.result.apiFingerprint !== undefined
+              ? [['API credential', state.result.apiFingerprint || 'unchanged']] : []),
           ]),
           h('p', { class: 'hint' },
             'Fields left blank keep their current vault values. The secret is never rendered back.'),
@@ -3585,49 +3785,51 @@ async function editAccountDialog(view, ctx, existing) {
         );
         return;
       }
+      // The same platform table the Add window reads: which fields exist, which rotate a stored
+      // credential, and which platform has a workspace at all. The platform itself is fixed here -
+      // changing it would silently re-point an account every existing rental bills through.
+      const shape = platformAccountShape(values.platform);
+      const rotateName = (cred) => (cred.secret ? cred.name + 'Rotate' : cred.name);
       fields.replaceChildren(
         field('Account id', textInput('id', { readonly: true })),
         field('Label', textInput('label'), { hint: 'Shown on the list.' }),
         field('Platform', h('input', { class: 'input', value: values.platform, readonly: true, disabled: true })),
-        ...(values.platform === 'modal' ? [
-          field('Modal workspace', textInput('workspace'), { hint: 'Not a secret: the first half of every endpoint URL this workspace publishes.' }),
+        ...(shape?.workspace ? [
+          field(shape.workspace.label, textInput('workspace'), { hint: shape.workspace.hint }),
         ] : []),
-        ...(values.platform === 'kaggle' ? [
-          field('Kaggle KGAT token (blank = keep)', textInput('kaggleToken', { placeholder: '…', type: 'password' }), {
-            hint: existing?.hasCredential
-              ? 'Only to rotate. A token is stored; leave blank to keep it.'
-              : 'The "key" value of kaggle.json. This account has no stored token yet.',
-          }),
-        ] : []),
+        ...(shape?.credential ?? []).map((cred) => field(cred.label + ' (blank = keep)', textInput(rotateName(cred), {
+          placeholder: cred.placeholder, type: cred.secret ? 'password' : 'text',
+        }), {
+          hint: existing?.hasCredential
+            ? 'Only to rotate. A value is stored; leave blank to keep it.'
+            : cred.hint,
+        })),
         field('Stored credential', h('div', { class: 'hint mono' },
           existing?.fingerprint
             ? 'fingerprint ' + existing.fingerprint
-            : (values.platform === 'kaggle' && !existing?.hasCredential ? 'none stored yet' : 'stored in the vault, shown only as a fingerprint'))),
-        field('Plan', (() => {
-          const ids = Array.isArray(mod?.PLAN_IDS) ? mod.PLAN_IDS : ['unknown'];
-          const select = h('select', { class: 'input', onchange: (e) => { values.plan = e.target.value; } },
-            ...ids.map((id) => h('option', { value: id, selected: id === values.plan }, PLAN_LABELS[id] ?? id)));
-          select.dataset.field = 'plan';
-          select.setAttribute('data-field', 'plan');
-          return select;
-        })(), { hint: 'Unknown is a real answer and is never rendered as free or as paid.' }),
-        field('Monthly quota (USD)', textInput('quotaUsd', { placeholder: '30' }), {
-          hint: 'Ceiling you are willing to spend on this account per month. Empty clears it; the Accounts table measures attributed GPU spend against it.',
-        }),
-        ...(values.platform === 'modal' ? [
-          field('Modal proxy token id (blank = keep)', textInput('tokenId', { placeholder: 'wk-…', type: 'password' }), {
-            hint: 'Only to rotate. Leave blank to keep the stored pair.',
+            : (!existing?.hasCredential && shape?.credential.length === 1
+              ? 'none stored yet'
+              : 'stored in the vault, shown only as a fingerprint'))),
+        // Plan and quota follow the platform exactly as they do in the Add window: only a
+        // platform with a plan table is asked for a plan, and the quota line is its own terms.
+        ...(shape?.planSource === 'planLimits' ? [
+          field('Plan', (() => {
+            const ids = Object.keys(PLAN_LABELS);
+            const select = h('select', { class: 'input', onchange: (e) => { values.plan = e.target.value; } },
+              ...ids.map((id) => h('option', { value: id, selected: id === values.plan }, PLAN_LABELS[id] ?? id)));
+            select.dataset.field = 'plan';
+            select.setAttribute('data-field', 'plan');
+            return select;
+          })(), { hint: 'Unknown is a real answer and is never rendered as free or as paid.' }),
+          field('Monthly quota (USD)', textInput('quotaUsd', { placeholder: '30' }), {
+            hint: 'Ceiling you are willing to spend on this account per month. Empty clears it; the Accounts table measures attributed GPU spend against it.',
           }),
-          field('Modal proxy token secret', textInput('tokenSecret', { placeholder: 'ws-…', type: 'password' }), {
-            hint: 'Provide both halves to rotate, or leave both blank.',
+        ] : [
+          field('Quota', h('div', { class: 'hint' }, shape?.quotaNote
+            ?? 'This platform has no monthly dollar ceiling in the catalogue.'), {
+            hint: 'The platform rations its own way; the lane facts carry the rules that are sourced.',
           }),
-          field('Modal API key (blank = keep)', textInput('apiTokenId', { placeholder: 'ak-…', type: 'password' }), {
-            hint: 'Optional, separate pair. Leave blank to keep.',
-          }),
-          field('Modal API secret', textInput('apiTokenSecret', { placeholder: 'as-…', type: 'password' }), {
-            hint: 'Provide both halves to rotate, or leave both blank.',
-          }),
-        ] : []),
+        ]),
       );
       body.append(
         h('p', { class: 'hint' },
@@ -3646,26 +3848,21 @@ async function editAccountDialog(view, ctx, existing) {
     async function submit() {
       if (state.busy) return;
       const missing = [];
-      const proxyPair = values.tokenId.trim() || values.tokenSecret.trim();
-      const apiPair = values.apiTokenId.trim() || values.apiTokenSecret.trim();
-      const kaggleRotate = values.platform === 'kaggle' && values.kaggleToken.trim() !== '';
-      if (proxyPair && (!values.tokenId.trim() || !values.tokenSecret.trim())) {
-        missing.push({ field: 'tokenId', message: 'Provide both proxy-token halves to rotate, or neither.' });
+      const shape = platformAccountShape(values.platform);
+      const rotate = (cred) => String(values[cred.name + 'Rotate'] ?? '').trim();
+      // The rows carry their own contract: prefixes on the fields, and the pair rule as all-or-
+      // nothing halves. Rotation reuses exactly the checks the Add window runs, because the
+      // conductor validates a rotated value like a new one.
+      for (const cred of shape?.credential ?? []) {
+        const value = rotate(cred);
+        if (cred.pattern && value && !new RegExp(cred.pattern.re).test(value)) {
+          missing.push({ field: cred.name + 'Rotate', message: cred.pattern.message });
+        }
       }
-      if (apiPair && (!values.apiTokenId.trim() || !values.apiTokenSecret.trim())) {
-        missing.push({ field: 'apiTokenId', message: 'Provide both API halves to rotate, or neither.' });
-      }
-      if (proxyPair && !/^wk-/.test(values.tokenId.trim())) {
-        missing.push({ field: 'tokenId', message: 'Proxy token ids start with wk-.' });
-      }
-      if (proxyPair && !/^ws-/.test(values.tokenSecret.trim())) {
-        missing.push({ field: 'tokenSecret', message: 'Proxy token secrets start with ws-.' });
-      }
-      if (apiPair && !/^ak-/.test(values.apiTokenId.trim())) {
-        missing.push({ field: 'apiTokenId', message: 'Modal API keys start with ak-.' });
-      }
-      if (apiPair && !/^as-/.test(values.apiTokenSecret.trim())) {
-        missing.push({ field: 'apiTokenSecret', message: 'Modal API secrets start with as-.' });
+      if (shape?.pairRule) {
+        const a = rotate({ name: shape.pairRule.a });
+        const b = rotate({ name: shape.pairRule.b });
+        if (a && !b) missing.push({ field: shape.pairRule.a + 'Rotate', message: shape.pairRule.message });
       }
       state.error = null;
       if (missing.length) {
@@ -3686,30 +3883,31 @@ async function editAccountDialog(view, ctx, existing) {
             quota_usd: values.quotaUsd.trim() === '' ? null : Number(values.quotaUsd),
           },
         };
-        if (proxyPair) {
-          payload.account.token_id = values.tokenId.trim();
-          payload.account.token_secret = values.tokenSecret.trim();
-        }
-        if (kaggleRotate) {
-          payload.account.token = values.kaggleToken.trim();
-        }
-        if (apiPair) {
-          payload.account.api_token_id = values.apiTokenId.trim();
-          payload.account.api_token_secret = values.apiTokenSecret.trim();
+        // Only the fields the operator filled are sent: a blank rotation box means "keep", and
+        // sending an empty string would rotate the credential to nothing. The wire name is the
+        // row's own, so a grant-style credential (Colab) is simply absent here.
+        for (const cred of shape?.credential ?? []) {
+          const value = rotate(cred);
+          if (value && cred.wire) payload.account[cred.wire] = value;
         }
         const response = objectOf(await api.post('/api/gpu/apply', payload)) ?? {};
         state.result = {
           id: asString(pick(response, 'account_id')) || payload.account.id,
-          plan: payload.account.plan,
-          workspace: payload.account.workspace,
-          fingerprint: asString(pick(objectOf(response.vault) ?? {}, 'fingerprint')),
-          apiFingerprint: asString(pick(objectOf(response.api_vault) ?? {}, 'fingerprint')),
+          // Only what the platform has: a Kaggle or Colab account has no plan select and no second
+          // credential pair, so the card must not invent a row for either.
+          plan: shape?.planSource === 'planLimits' ? payload.account.plan : '',
+          workspace: shape?.workspace ? payload.account.workspace : '',
+          credentialLabel: platformCredentialLabel(values.platform),
+          fingerprint: asString(pick(objectOf(response.vault) ?? {}, 'fingerprint'))
+            || asString(pick(objectOf(response.lane_vault) ?? {}, 'fingerprint')),
+          // The optional second pair is a Modal concept: the row names it, other platforms have
+          // no api_vault to report, so the card grows no row for one.
+          ...(shape?.credential.some((cred) => cred.wire === 'api_token_id')
+            ? { apiFingerprint: asString(pick(objectOf(response.api_vault) ?? {}, 'fingerprint')) } : {}),
         };
-        values.tokenId = '';
-        values.tokenSecret = '';
-        values.apiTokenId = '';
-        values.apiTokenSecret = '';
-        values.kaggleToken = '';
+        for (const row of Object.values(PLATFORM_ACCOUNT_SHAPES)) {
+          for (const cred of row.credential) values[cred.name + 'Rotate'] = '';
+        }
         if (ctx && typeof ctx.toast?.success === 'function') ctx.toast.success('Account updated.');
         await view?.refresh?.(true);
       } catch (err) {

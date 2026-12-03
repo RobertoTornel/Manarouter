@@ -49,6 +49,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub mod colab;
 pub mod kaggle;
 pub mod modal;
 
@@ -66,12 +67,18 @@ pub enum LaneKind {
     /// The discriminant is 2 because 1 belonged to Cerebrium, which was removed; the numbers are
     /// stable identifiers and are never renumbered.
     Kaggle = 2,
+    /// Consumer Google Colab: one OAuth grant for the lane, runtimes created and deleted only by
+    /// explicit operator action.
+    ///
+    /// The discriminant is 3 because 1 belonged to Cerebrium and 2 to Kaggle; the numbers are
+    /// stable identifiers and are never renumbered.
+    Colab = 3,
 }
 
 impl LaneKind {
     /// Every lane, in discriminant order. Used by the catalogue route and by the tests that assert
     /// no lane is missing a descriptor.
-    pub const ALL: [LaneKind; 2] = [LaneKind::Modal, LaneKind::Kaggle];
+    pub const ALL: [LaneKind; 3] = [LaneKind::Modal, LaneKind::Kaggle, LaneKind::Colab];
 
     /// The wire id. Matches `#[serde(rename_all = "kebab-case")]`, and is what a URL or a config file
     /// carries. Kept as an explicit function because it is also used in error messages and in the
@@ -80,6 +87,7 @@ impl LaneKind {
         match self {
             LaneKind::Modal => "modal",
             LaneKind::Kaggle => "kaggle",
+            LaneKind::Colab => "colab",
         }
     }
 
@@ -101,6 +109,7 @@ impl LaneKind {
         match self {
             LaneKind::Modal => &modal::FACTS,
             LaneKind::Kaggle => &kaggle::FACTS,
+            LaneKind::Colab => &colab::FACTS,
         }
     }
 }
@@ -185,6 +194,9 @@ pub enum Credential {
     ProxyTokenPair,
     /// A personal API token, bearer.
     ApiToken,
+    /// A Google OAuth grant document: an access token plus the client and refresh fields that
+    /// renew it. The consumer Colab lane's one credential.
+    OAuthGrant,
 }
 
 impl Credential {
@@ -192,6 +204,7 @@ impl Credential {
         match self {
             Credential::ProxyTokenPair => "proxy-token-pair",
             Credential::ApiToken => "api-token",
+            Credential::OAuthGrant => "oauth-grant",
         }
     }
 }
