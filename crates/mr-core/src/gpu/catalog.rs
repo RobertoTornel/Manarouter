@@ -801,11 +801,102 @@ const MODAL: PlatformSpec = PlatformSpec {
     gpus: GPUS,
 };
 
+/// Kaggle's entry. Its GPU is not priced per hour and it publishes no plan table: the quota is
+/// **weekly GPU-hours** on free accounts, which no `PlanLimit` row can express, so `plan_limits`
+/// is empty and the lane's `quota` rules (in `mr_core::lane::kaggle`) carry the numbers. The
+/// account form renders them instead of inventing a monthly ceiling.
+const KAGGLE: PlatformSpec = PlatformSpec {
+    id: "kaggle",
+    label: "Kaggle",
+    docs_url: crate::lane::kaggle::API_DOCS,
+    source_url: crate::lane::kaggle::GPU_QUOTA_DOCS,
+    checked_at: CATALOG_CHECKED_AT,
+    plans: &[PlanRef {
+        id: "free",
+        label: "Free (weekly GPU-hours)",
+    }],
+    deployment: PlatformDeployment {
+        programmatic: false,
+        explain:
+            "Kaggle has no REST deployment: a kernel is created-or-updated and run through the \
+             kaggle CLI / MCP, and results are files, never a live endpoint. The conductor drives \
+             the MCP tools; it never claims to host a serving endpoint.",
+        cli: "kaggle kernels push",
+        sdk: "kaggle-api kernel push",
+        multi_gpu_syntax: "",
+        cli_options: "",
+        strategies: &[],
+        has_detach_flag: false,
+    },
+    // One weekly GPU-hours allowance, not a free/paid split, so the ceiling pair stays at zero
+    // instead of being read as "no GPUs on either plan". Nothing reads the pair for Kaggle: the
+    // lane's quota rules and the live quota route are the authority.
+    max_concurrent_containers: PlanCeiling {
+        free: 0,
+        paid: 0,
+        source: FactSource::Unverified,
+        source_url: crate::lane::kaggle::GPU_QUOTA_DOCS,
+    },
+    plan_limits: &[],
+    payment_method_required: false,
+    max_containers_starter: 0,
+    scaledown_window: ScaledownWindow {
+        min_seconds: 0,
+        default_seconds: 0,
+        max_seconds: 0,
+    },
+    gpus: &[],
+};
+
+/// Colab's entry. Consumer Colab bills **compute units**, not a monthly dollar plan and not
+/// GPU-hours, so it too publishes no `PlanLimit` rows; the lane's `quota` rules carry what the
+/// platform states and the panel shows them. No card has a price here: a Colab runtime is picked
+/// by its runtime spec, discovered at `GET /v1beta/runtimespecs`, never hardcoded.
+const COLAB: PlatformSpec = PlatformSpec {
+    id: "colab",
+    label: "Colab",
+    docs_url: crate::lane::colab::API_DOCS,
+    source_url: crate::lane::colab::PRICING,
+    checked_at: CATALOG_CHECKED_AT,
+    plans: &[PlanRef {
+        id: "free",
+        label: "Free tier (compute units)",
+    }],
+    deployment: PlatformDeployment {
+        programmatic: false,
+        explain: "Consumer Colab has no deployment API and no public ingress for an API-created \
+             runtime: runtimes are created and deleted only by explicit operator action, and jobs \
+             run through the documented Jupyter REST surface on a runtime the operator connected. \
+             The lane refuses serving by name rather than pretending an endpoint exists.",
+        cli: "",
+        sdk: "colaboratory.googleapis.com v1beta runtimes",
+        multi_gpu_syntax: "",
+        cli_options: "",
+        strategies: &[],
+        has_detach_flag: false,
+    },
+    max_concurrent_containers: PlanCeiling {
+        free: 0,
+        paid: 0,
+        source: FactSource::Unverified,
+        source_url: crate::lane::colab::API_DOCS,
+    },
+    plan_limits: &[],
+    payment_method_required: false,
+    max_containers_starter: 0,
+    scaledown_window: ScaledownWindow {
+        min_seconds: 0,
+        default_seconds: 0,
+        max_seconds: 0,
+    },
+    gpus: &[],
+};
+
 /// Every platform in the catalog. Ordered as the API returns them.
 ///
 /// Sliced from a `const` copy rather than from the `static` above, because a `static` slice
 /// initialiser may not read another `static`.
-static PLATFORMS: [PlatformSpec; 1] = [MODAL];
+static PLATFORMS: [PlatformSpec; 3] = [MODAL, KAGGLE, COLAB];
 
 /// All platforms.
 pub fn platforms() -> &'static [PlatformSpec] {
@@ -2016,7 +2107,18 @@ mod tests {
         assert_eq!(modal.id, "modal");
         assert!(platform_by_id("modal").is_some());
         assert!(platform_by_id("runpod").is_none());
-        assert_eq!(platforms().len(), 1);
+        // Kaggle and Colab are catalogue platforms too: the account form renders each platform's
+        // own plan/quota shape, so every rental platform id must resolve here.
+        assert_eq!(platform_by_id("kaggle").map(|p| p.id), Some("kaggle"));
+        assert_eq!(platform_by_id("colab").map(|p| p.id), Some("colab"));
+        assert_eq!(platforms().len(), 3);
+        // Neither publishes a plan table: Kaggle's quota is weekly GPU-hours and Colab's is
+        // compute units, and neither fits the monthly-credits row. An empty table is the honest
+        // shape; the lane's quota rules carry the numbers the form shows instead.
+        assert!(platform_by_id("kaggle").is_some_and(|p| p.plan_limits.is_empty()));
+        assert!(platform_by_id("colab").is_some_and(|p| p.plan_limits.is_empty()));
+        assert!(platform_by_id("kaggle").is_some_and(|p| p.gpus.is_empty()));
+        assert!(platform_by_id("colab").is_some_and(|p| p.gpus.is_empty()));
     }
 
     #[test]

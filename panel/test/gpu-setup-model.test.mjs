@@ -55,6 +55,7 @@ const {
   stepList,
   toNumber,
   validateStep,
+  wizardCreatesAccounts,
 } = model;
 
 // ---------------------------------------------------------------------------
@@ -88,7 +89,13 @@ const PARAMS_TOTAL = 27_781_427_952;
 /** The catalog shape the panel loads; `price_usd_per_second` is the key §2 documents. */
 function makeCatalog(gpus) {
   return {
-    platforms: [{ id: 'modal', label: 'Modal', free_plan: 'unknown', gpus }],
+    // The live conductor sends every platform it has: Kaggle and Colab carry plans but no cards
+    // and no plan_limits, because neither bills a monthly dollar plan.
+    platforms: [
+      { id: 'modal', label: 'Modal', free_plan: 'unknown', gpus },
+      { id: 'kaggle', label: 'Kaggle', plans: [{ id: 'free', label: 'Free (weekly GPU-hours)' }], plan_limits: [], gpus: [] },
+      { id: 'colab', label: 'Colab', plans: [{ id: 'free', label: 'Free tier (compute units)' }], plan_limits: [], gpus: [] },
+    ],
     quant_methods: [
       { id: 'fp8', label: 'FP8', bytes_per_param: 1, min_compute_cap: 8.9 },
       { id: 'awq', label: 'AWQ', bytes_per_param: 0.5, min_compute_cap: 8.9, produced_quant_method: 'compressed-tensors' },
@@ -431,6 +438,66 @@ test('stepList field inventory is stable per step', () => {
     review: [
       'deploymentShape','endpointUrl', 'baseUrl', 'bundleFilename', 'bundleCommand', 'bundleNotes', 'bundleWarnings', 'sizingDelta'],
   });
+});
+
+test('the account step is drawn per platform: only Modal can create an account in this flow', () => {
+  const fieldsFor = (platformId) => {
+    const d = { ...draft(), platform: platformId };
+    return stepList(d, CATALOG).find((s) => s.id === 'account').fields;
+  };
+
+  // Modal is the one platform whose credential this flow collects, so it keeps the whole form.
+  const modal = fieldsFor('modal').map((f) => f.name);
+  for (const name of ['accountMode', 'accountId', 'workspace', 'plan', 'tokenId', 'tokenSecret']) {
+    assert.ok(modal.includes(name), `Modal keeps its ${name} field`);
+  }
+
+  // Kaggle and Colab record their credential in the Add-account window: no workspace, no plan
+  // select, no proxy pair, and a readout that says where the credential is recorded instead.
+  for (const platformId of ['kaggle', 'colab']) {
+    const fields = fieldsFor(platformId);
+    const names = fields.map((f) => f.name);
+    assert.ok(names.includes('selectedAccounts'), `${platformId} reuses a recorded account`);
+    assert.ok(!names.includes('workspace'), `${platformId} has no workspace concept`);
+    assert.ok(!names.includes('plan'), `${platformId} has no monthly plan to pick`);
+    assert.ok(!names.includes('tokenId'), `${platformId} does not inherit Modal's proxy pair`);
+    assert.ok(names.includes('credentialSource'), `${platformId} names where its credential is recorded`);
+    // The readout points at the window that owns the credential, not at this flow.
+    const note = fields.find((f) => f.name === 'credentialSource');
+    assert.match(note.notes.join(' '), /Add account/, 'it names the Add-account window');
+  }
+
+  assert.equal(wizardCreatesAccounts('modal'), true, 'Modal is the one platform this flow creates');
+  for (const platformId of ['kaggle', 'colab', 'runpod', '']) {
+    assert.equal(wizardCreatesAccounts(platformId), false,
+      `${platformId || '(none)'} cannot be created by this flow`);
+  }
+});
+
+test('a non-Modal deployment step refuses to post a Modal-shaped account', () => {
+  // The wizard's payload is Modal's: posting it for another platform would hand the conductor a
+  // credential shape the platform does not have. Null is the reuse answer, which is correct.
+  const colab = accountApplyPayload({ ...draft(), platform: 'colab', accountMode: 'new', accountId: 'colab-main' });
+  assert.equal(colab, null, 'a Colab account is recorded by the Add-account window, not here');
+  const kaggle = accountApplyPayload({ ...draft(), platform: 'kaggle', accountMode: 'new', accountId: 'kaggle-main' });
+  assert.equal(kaggle, null, 'nor is a Kaggle account');
+  // Modal still posts exactly the shape it always has.
+  const modal = accountApplyPayload({ ...draft(), platform: 'modal', accountMode: 'new' });
+  assert.equal(modal.account.platform, 'modal');
+  assert.ok(modal.account.token_id, 'the proxy pair rides the Modal payload');
+});
+
+test('the account step validates against the platform, and names the refusal for the others', () => {
+  const validate = (d) => validateStep(d, 'account', CATALOG, []).problems;
+  // A non-Modal platform in "new" mode is refused by name rather than validated field by field:
+  // the form it would be validating does not exist.
+  const colab = validate({ ...draft(), platform: 'colab', accountMode: 'new', accountId: 'colab-main' });
+  assert.ok(colab.some((p) => p.field === 'accountMode' && /Add account/.test(p.message)),
+    'the refusal names the window that records the credential');
+  // Modal's own checks still run.
+  const modal = validate({ ...draft(), platform: 'modal', accountMode: 'new', accountId: 'm', workspace: '', tokenId: '', tokenSecret: '' });
+  assert.ok(modal.some((p) => p.field === 'workspace'), 'Modal still requires a workspace');
+  assert.ok(modal.some((p) => p.field === 'tokenId'), 'and the proxy pair');
 });
 
 test('the model step names a recorded HF token, and only for a gated repo', () => {
