@@ -9,6 +9,9 @@ SPEC = os.environ.get("MR_SPEC", "draft-mtp")
 NDRAFT = os.environ.get("MR_NDRAFT", "3")
 LLAMA_TAG = os.environ.get("MR_LLAMA_TAG", "b12948")
 PORT = int(os.environ.get("MR_PORT", "8000"))
+# How long the session may sit with no request before it shuts itself down. Kaggle bills the
+# session, not the request, so a server nobody is calling is pure waste; 0 disables the rule.
+IDLE_SECS = int(os.environ.get("MR_IDLE_SECS", "300"))
 ASSETS = [
     f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz",
     f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz",
@@ -67,7 +70,7 @@ if GPUS:
 
 argv = [server_bin, "-m", str(model_path), "--host", "127.0.0.1", "--port", str(PORT),
         "--n-gpu-layers", "99", "--fit", "off", "--ctx-size", str(CTX),
-        "--flash-attn", "on", "--jinja"]
+        "--flash-attn", "on", "--jinja", "--metrics"]
 if draft_path is not None:
     argv += ["--model-draft", str(draft_path)]
 if SPEC and SPEC != "none":
@@ -165,13 +168,74 @@ if not url:
     sys.exit(1)
 
 endpoint = {"base_url": url + "/v1", "endpoint": url, "health": url + "/health",
-            "model": model_path.name, "spec": SPEC, "ctx": CTX}
+            "model": model_path.name, "spec": SPEC, "ctx": CTX, "idle_secs": IDLE_SECS}
 (pathlib.Path("/kaggle/working") / "endpoint.json").write_text(json.dumps(endpoint, indent=1))
 say("ENDPOINT " + json.dumps(endpoint))
 
+
+def work_done():
+    """Tokens generated so far, or None when the counter cannot be read.
+
+    The counter is the only honest activity signal llama.cpp offers. /health answers "the model is
+    loaded" whether or not anyone has ever called it, and the server's own docs are explicit that
+    scraping /health, /props, /models or /metrics does not count as activity - so polling for
+    liveness cannot by itself keep the session alive, which is exactly what we want here.
+    """
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:" + str(PORT) + "/metrics", timeout=5) as r:
+            text = r.read().decode(errors="replace")
+    except Exception:
+        return None
+    total = 0
+    seen = False
+    for line in text.splitlines():
+        if line.startswith("llamacpp:tokens_predicted_total "):
+            try:
+                total += int(float(line.split(" ", 1)[1]))
+                seen = True
+            except ValueError:
+                pass
+    return total if seen else None
+
+
+last_work = work_done()
+last_seen = time.time()
+if IDLE_SECS > 0:
+    say("idle shutdown after " + str(IDLE_SECS) + "s with no request"
+        + ("" if last_work is not None else " (metrics unreadable; falling back to wall clock)"))
+
 while True:
-    time.sleep(60)
+    time.sleep(30)
     for proc, name in ((srv, "llama-server"), (tun, "cloudflared")):
         if proc.poll() is not None:
-            print("[serve] FATAL " + name + " died while holding the session", flush=True)
+            tail = ""
+            if name == "llama-server":
+                tail = "\n" + log_path.read_text(errors="replace")[-4000:]
+            print("[serve] FATAL " + name + " died while holding the session (rc="
+                  + str(proc.returncode) + ")" + tail, flush=True)
             sys.exit(1)
+    if IDLE_SECS <= 0:
+        continue
+    now = work_done()
+    if now is None:
+        # The endpoint is enabled by us, so this means the server is wedged rather than merely
+        # quiet. Hold the session: shutting down on a failed read would kill a busy server.
+        continue
+    if last_work is None or now != last_work:
+        last_work = now
+        last_seen = time.time()
+        continue
+    idle = time.time() - last_seen
+    if idle >= IDLE_SECS:
+        say("no request for " + str(int(idle)) + "s (predicted tokens still " + str(now)
+            + "); shutting the session down so it stops billing")
+        try:
+            tun.terminate()
+        except Exception:
+            pass
+        srv.terminate()
+        try:
+            srv.wait(timeout=30)
+        except Exception:
+            srv.kill()
+        sys.exit(0)

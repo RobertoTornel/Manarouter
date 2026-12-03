@@ -179,12 +179,144 @@ pub struct KaggleState {
     /// checkpoint files. Kept beside the fine-tune registry because they share the credential,
     /// the MCP transport and the slug rules, and differ only in what the kernel is asked to do.
     serves: ServeRegistry,
+    /// Where a live serve is written down, so restarting the conductor does not orphan a kernel
+    /// that is still running and still billing. See `mr_core::rental_journal`.
+    journal: Arc<Mutex<Option<mr_core::rental_journal::RentalJournal>>>,
 }
 
 impl KaggleState {
     /// Create a new lane state with an empty run registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create lane state backed by the on-disk rental journal.
+    ///
+    /// Failures are reported rather than fatal: a conductor that cannot write its journal is worse
+    /// than one that forgets a session, but it is still better than one that will not start, so the
+    /// journal is left absent and every write becomes a no-op that logs.
+    pub fn with_journal() -> Self {
+        // Built into the struct directly rather than assigned through the lock: this runs from an
+        // async context, where `blocking_lock` panics, and nothing else can hold the lock yet.
+        let journal = match mr_core::rental_journal::RentalJournal::open_default() {
+            Ok(journal) => {
+                let recovered = journal.live().len();
+                if recovered > 0 {
+                    tracing::info!(
+                        sessions = recovered,
+                        path = %journal.path().display(),
+                        "found live serve sessions in the rental journal"
+                    );
+                }
+                Some(journal)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the rental journal could not be opened; sessions will not                     survive a restart of this conductor");
+                None
+            }
+        };
+        Self {
+            journal: Arc::new(Mutex::new(journal)),
+            ..Self::default()
+        }
+    }
+
+    /// Rebuild the live serve registry from the journal.
+    ///
+    /// Called once at startup. A serve whose record says it published an endpoint is reinstated as
+    /// a *running* run with that endpoint, so the router can route to a kernel it did not itself
+    /// start in this process and can still stop it. A record without an endpoint was still
+    /// downloading when the process died; it is reinstated as submitted so the next status poll
+    /// picks the log back up, and the deadline is restarted from the record's own age rather than
+    /// from now, so a session that has already outlived its cap is not granted a fresh one.
+    pub async fn recover_serves(&self) {
+        let recovered = {
+            let guard = self.journal.lock().await;
+            let Some(journal) = guard.as_ref() else {
+                return;
+            };
+            journal.live()
+        };
+        let mut reinstated = 0usize;
+        for record in recovered {
+            // A record with no slug came from an older or partial write and cannot be polled.
+            let Some(slug) = record.external_id.clone() else {
+                continue;
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let age = now.saturating_sub(record.created_at);
+            let endpoint =
+                record
+                    .base_url
+                    .clone()
+                    .map(|base_url| mr_core::lane::serve::ServeEndpoint {
+                        endpoint: base_url.trim_end_matches("/v1").to_owned(),
+                        health: String::new(),
+                        model: record.model.clone(),
+                        spec: String::new(),
+                        ctx: 0,
+                        base_url,
+                    });
+            let state = if endpoint.is_some() {
+                RunStateEnum::Running
+            } else {
+                RunStateEnum::Submitted
+            };
+            self.serves
+                .insert(ServeRunState {
+                    run_id: record.session_id.clone(),
+                    account: record.account.clone(),
+                    slug,
+                    model: record.model.clone(),
+                    submitted_at: record.created_at,
+                    // Backdate the monotonic clock by the record's real age so the deadline check
+                    // measures the session, not this process.
+                    submitted_instant: Instant::now()
+                        .checked_sub(Duration::from_secs(age))
+                        .unwrap_or_else(Instant::now),
+                    deadline_secs: MAX_DEADLINE_SECS,
+                    endpoint,
+                    state,
+                    detail: Some("recovered from the rental journal after a restart".to_owned()),
+                })
+                .await;
+            reinstated += 1;
+        }
+        if reinstated > 0 {
+            tracing::info!(
+                sessions = reinstated,
+                "reinstated serve sessions recovered from disk"
+            );
+        }
+    }
+
+    /// Record a serve, so a restart can find it again.
+    async fn remember_serve(&self, session: mr_core::rental_journal::RentalSession) {
+        let mut guard = self.journal.lock().await;
+        let Some(journal) = guard.as_mut() else {
+            return;
+        };
+        if let Err(error) = journal.upsert(session) {
+            tracing::warn!(%error, "a serve session could not be written to the rental journal");
+        }
+    }
+
+    /// Record that a serve has ended, dropping its endpoint.
+    async fn forget_serve(&self, run_id: &str, state: &str) {
+        let mut guard = self.journal.lock().await;
+        let Some(journal) = guard.as_mut() else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Err(error) = journal.mark_ended(run_id, state, now) {
+            tracing::warn!(%error, "a serve session could not be marked ended in the rental journal");
+        }
     }
 }
 
@@ -1720,6 +1852,28 @@ async fn serve_kaggle(
         })
         .await;
 
+    // Write it down before answering. The kernel is already running at Kaggle and billing from
+    // this moment; if the conductor dies before the record lands, nothing knows to stop it.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    app_state
+        .kaggle
+        .remember_serve(mr_core::rental_journal::RentalSession {
+            session_id: run_id.clone(),
+            platform: mr_core::rental::RentalPlatform::Kaggle.as_str().to_owned(),
+            account: spec.account.clone(),
+            label: slug.clone(),
+            model: spec.job.model_file.clone(),
+            base_url: None,
+            external_id: Some(slug.clone()),
+            created_at: now,
+            state: mr_core::rental_journal::STATE_QUEUED.to_owned(),
+            updated_at: now,
+        })
+        .await;
+
     Ok(Json(json!({
         "run_id": run_id,
         "state": "submitted",
@@ -1840,7 +1994,42 @@ async fn get_serve_status(
         detail: detail.clone(),
         ..run.clone()
     };
+    let endpoint_for_journal = endpoint.clone();
     app_state.kaggle.serves.update(&run.run_id, updated).await;
+
+    // Keep the journal in step with what the log just told us: publish the endpoint the moment the
+    // tunnel exists, and mark the session ended the moment it is gone, so a later restart neither
+    // invents a route to a dead tunnel nor believes a finished session is still billing.
+    match state {
+        RunStateEnum::Running => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            app_state
+                .kaggle
+                .remember_serve(mr_core::rental_journal::RentalSession {
+                    session_id: run.run_id.clone(),
+                    platform: mr_core::rental::RentalPlatform::Kaggle.as_str().to_owned(),
+                    account: run.account.clone(),
+                    label: run.slug.clone(),
+                    model: run.model.clone(),
+                    base_url: endpoint_for_journal.map(|e| e.base_url),
+                    external_id: Some(run.slug.clone()),
+                    created_at: run.submitted_at,
+                    state: mr_core::rental_journal::STATE_RUNNING.to_owned(),
+                    updated_at: now,
+                })
+                .await;
+        }
+        RunStateEnum::Failed | RunStateEnum::Expired => {
+            app_state
+                .kaggle
+                .forget_serve(&run.run_id, mr_core::rental_journal::STATE_FAILED)
+                .await;
+        }
+        _ => {}
+    }
 
     Ok(Json(json!({
         "run_id": run.run_id,
