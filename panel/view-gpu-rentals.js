@@ -3149,6 +3149,61 @@ async function openDeployDialog(view, ctx, presetAccountId) {
 // secret that is written once and only ever shown back as a fingerprint, and problems pinned to the
 // field that caused them. The platform decides which fields exist: Modal needs a workspace and the
 // two-half proxy pair; Kaggle needs one opaque KGAT token and no workspace.
+/**
+ * The Colab browser-login block inside the Add account window.
+ *
+ * One button. Clicking it starts the conductor's loopback OAuth flow, opens Google's consent
+ * page in a new tab, and waits for the completion call to resolve — the same single-click
+ * shape the provider page's OAuth sign-ins use. When it resolves, the grant is already in the
+ * vault and the window closes; the account fields the operator was filling in stay untouched,
+ * because the login stores the grant under the lane's own vault id and the operator still
+ * names the account record themselves.
+ */
+function colabLoginSection(onSignedIn) {
+  const progress = h('div', { class: 'hint', style: 'margin-top:4px;' });
+  const signIn = h('button', { class: 'btn btn-ghost', type: 'button' }, 'Sign in with Google');
+  signIn.addEventListener('click', async () => {
+    if (signIn.disabled) return;
+    signIn.disabled = true;
+    progress.replaceChildren(spinner(), ' Starting the sign-in…');
+    try {
+      const start = await api.post('/api/gpu/lanes/colab/login', {});
+      const url = start.authorization_url;
+      if (!url) throw new Error('The conductor returned no authorization URL.');
+      window.open(url, '_blank', 'noopener,noreferrer');
+      progress.replaceChildren(
+        spinner(),
+        ' Waiting for you to finish in the Google tab… ',
+        h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, 'Reopen the page'),
+      );
+      // Name the attempt: the conductor answers exactly this session, so a stray or retried
+      // completion from another window can never consume this sign-in.
+      const done = await api.post('/api/gpu/lanes/colab/login/complete', {
+        session_id: start.session_id,
+      });
+      const lane = done.lane ?? {};
+      progress.replaceChildren(
+        h('span', {}, 'Signed in as '),
+        h('strong', {}, done.account?.label || done.account?.email || done.account?.id || 'your Google account'),
+        h('span', {}, ' — lane state: ' + (lane.state ?? 'unknown') + '. Close this window and add the account record to name it.'),
+      );
+      signIn.textContent = 'Signed in';
+      onSignedIn?.();
+    } catch (error) {
+      const message = error?.message ?? String(error);
+      progress.replaceChildren(errorBlock(message));
+      signIn.disabled = false;
+      signIn.textContent = 'Sign in with Google';
+    }
+  });
+  return h('div', { style: 'margin-top:10px;' },
+    h('p', { class: 'hint' },
+      'Or sign in directly: Google\'s consent page opens in a new tab, the grant is stored at colab:oauth, and the fields above can stay empty.'),
+    h('div', { class: 'toolbar' }, signIn),
+    progress,
+  );
+}
+
 async function openAccountDialog(view, ctx) {
   const mod = await import('./gpu-setup-model.js').catch(() => null);
   const wizard = freshWizard();
@@ -3157,7 +3212,7 @@ async function openAccountDialog(view, ctx) {
   // One value per field. The Colab fields are the OAuth grant: `accessToken` is required, the
   // rest are optional, and `scopes` is a comma-separated list because a line input is a plain
   // string. A token is never echoed back into this window after a save.
-  const values = { id: '', label: '', platform: 'modal', plan: 'unknown', workspace: '', token: '', tokenId: '', tokenSecret: '', apiTokenId: '', apiTokenSecret: '', quotaUsd: '', accessToken: '', refreshToken: '', clientId: '', clientSecret: '', scopes: '' };
+  const values = { id: '', label: '', platform: 'modal', plan: 'unknown', workspace: '', token: '', tokenId: '', tokenSecret: '', apiTokenId: '', apiTokenSecret: '', quotaUsd: '', accessToken: '', refreshToken: '', clientId: '', clientSecret: '', scopes: '', quotaProject: '' };
   const root = dialogRoot();
   const state = { busy: false, error: null, result: null };
 
@@ -3287,6 +3342,9 @@ async function openAccountDialog(view, ctx) {
           field('Scopes', textInput('scopes', { placeholder: 'https://www.googleapis.com/auth/colaboratory, https://www.googleapis.com/auth/colaboratory.readonly' }), {
             hint: 'Optional. Comma-separated scope URLs this grant holds. Leave blank if you do not know them: the lane pre-flights its write calls and reports a missing scope by name.',
           }),
+          field('Quota project', textInput('quotaProject', { placeholder: 'my-gcp-project' }), {
+            hint: 'Optional. The Google Cloud project Colab API calls are billed against, sent as x-goog-user-project. Blank uses Colab\'s own published project, which Google refuses for a third-party client — set your own project id and enable the Colaboratory API on it.',
+          }),
         ] : values.platform === 'kaggle' ? [
           field('Kaggle KGAT token', textInput('token', { placeholder: '…', type: 'password' }), {
             hint: 'One opaque token: kaggle.json\'s "key" value. Stored whole in the vault.',
@@ -3313,6 +3371,9 @@ async function openAccountDialog(view, ctx) {
           'The credential is written to the vault once. This window never reads it back and the response carries only a fingerprint.'),
         fields,
       );
+      if (values.platform === 'colab') {
+        body.append(colabLoginSection(() => close(true)));
+      }
       if (state.error) body.append(applyFieldErrors(body, state.error));
       body.append(formActions(
         ghostButton('Cancel', () => close(false)),
@@ -3390,6 +3451,7 @@ async function openAccountDialog(view, ctx) {
           ...(values.scopes.trim()
             ? { scopes: values.scopes.split(',').map((scope) => scope.trim()).filter(Boolean) }
             : {}),
+          ...(values.quotaProject.trim() ? { quota_project: values.quotaProject.trim() } : {}),
         };
         const wire = {
           action: 'create-account',

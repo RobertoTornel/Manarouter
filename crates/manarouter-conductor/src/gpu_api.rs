@@ -1480,7 +1480,7 @@ pub async fn rentals_body(state: &AppState) -> Value {
                 // The ledger records which rental account served each request (v9); rows older
                 // than that, or without an account, land in the unattributed bucket.
                 "usage": per_account_usage.get(&account.id).cloned().unwrap_or(Value::Null),
-                "usage_unavailable": per_account_usage.get(&account.id).is_none().then_some(
+                "usage_unavailable": (!per_account_usage.contains_key(&account.id)).then_some(
                     "no GPU spend has been attributed to this account in the window",
                 ),
                 "problems": problems,
@@ -1808,11 +1808,12 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
                     | "access_token"
                     | "expires_at"
                     | "scopes"
+                    | "quota_project"
             ) {
                 return Err(ApiError::bad(
                     "invalid_body",
                     format!(
-                        "`{field}` is not a field of the Colab grant document; the lane reads `client_id`, `client_secret`, `refresh_token`, `access_token`, `expires_at` and `scopes`",
+                        "`{field}` is not a field of the Colab grant document; the lane reads `client_id`, `client_secret`, `refresh_token`, `access_token`, `expires_at`, `scopes` and `quota_project`",
                     ),
                 ));
             }
@@ -5222,8 +5223,10 @@ mod tests {
         keeps_going.steps.push(step("stays"));
         let untouched = Combo::new("untouched", step("stays"));
 
-        let mut config = Config::default();
-        config.combos = vec![only_this, keeps_going, untouched];
+        let mut config = Config {
+            combos: vec![only_this, keeps_going, untouched],
+            ..Config::default()
+        };
 
         let emptied = detach_provider(&mut config, "gone");
 
@@ -5262,8 +5265,10 @@ mod tests {
         use mr_core::model::{Combo, ComboStep};
 
         let step = ComboStep::new("elsewhere", "elsewhere/m");
-        let mut config = Config::default();
-        config.combos = vec![Combo::new("c", step)];
+        let mut config = Config {
+            combos: vec![Combo::new("c", step)],
+            ..Config::default()
+        };
 
         let emptied = detach_provider(&mut config, "nothing-uses-this");
         assert!(emptied.is_empty(), "nothing was emptied");

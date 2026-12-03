@@ -47,8 +47,22 @@
 //! * **No credential ever leaves the vault's scope.** The OAuth grant is stored as one vault
 //!   document; responses carry only its id and scope list. Error strings are built from status
 //!   codes and the *upstream* error body, never from the Authorization header.
-//! * **No default OAuth client.** The grant document must carry `client_id`/`client_secret` (or a
-//!   pre-minted access token); this module embeds none, so no Google OAuth integration is guessed.
+//! * **No invented OAuth client for the *operator*.** The browser sign-in
+//!   (`POST /api/gpu/lanes/colab/login`) uses Google's *published* colab-cli installed-app
+//!   client — a documented, Apache-2.0 fact, not a guess — because that is the only client a
+//!   third-party Colab client has. A grant written by hand may name its own client instead, and
+//!   the lane never overwrites one. The grant document still carries `client_id`/`client_secret`
+//!   when a refresh must be minted; the lane embeds no *other* client.
+//!
+//! ## The quota project
+//!
+//! Consumer Colab refuses a user credential that names no quota project, and Google's own
+//! colab-cli satisfies that by pinning **its** project (`1014160490159`) because it calls
+//! `colab.pa.googleapis.com`, where Google pays. A third-party client cannot borrow that
+//! project: Google answers `403 Caller does not have required permission to use project
+//! 1014160490159`. So the grant carries an optional `quota_project`, and the lane sends it as
+//! `x-goog-user-project`. Absent, the published value is sent and the 403 names the project to
+//! fix — a failure that reads as an instruction instead of a mystery.
 //!
 //! ## The job layer
 //!
@@ -83,7 +97,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -106,6 +120,27 @@ pub const COLAB_SCOPE_FULL: &str = "https://www.googleapis.com/auth/colaboratory
 
 /// Read-only OAuth scope: listing and fetching, never mutating.
 pub const COLAB_SCOPE_READONLY: &str = "https://www.googleapis.com/auth/colaboratory.readonly";
+
+/// Whether a grant's recorded scopes cover what the call needs.
+///
+/// The full `colaboratory` scope is a superset of the read-only one: a credential Google lets
+/// write runtimes may certainly list them, so a read is satisfied by either scope. A write is
+/// never satisfied by the read-only scope. Google's own consent screen returns `colaboratory`
+/// when the full scope is granted, so insisting on the literal read-only string for a read
+/// would report `scope_insufficient` about a grant that can do everything.
+fn scope_satisfies(present: &[String], required: &str, write: bool) -> bool {
+    if present.iter().any(|s| s == required) {
+        return true;
+    }
+    !write && present.iter().any(|s| s == COLAB_SCOPE_FULL)
+}
+
+/// The quota project Google's own colab-cli pins on every Colab API call.
+///
+/// Consumer Colab refuses a user credential that carries no quota project. The value is Colab's
+/// project id, published in Google's colab-cli (see the module docs) — not the operator's, and
+/// not a secret: it is the project the request is billed against.
+const COLAB_QUOTA_PROJECT: &str = "1014160490159";
 
 /// The vault id holding the Colab OAuth grant, when no per-deployment override is configured.
 ///
@@ -286,6 +321,8 @@ pub struct OAuthGrant {
     pub scopes: Vec<String>,
     /// Whether a refresher exists that could mint a new access token.
     pub can_refresh: bool,
+    /// The project the upstream call declares, sent as `x-goog-user-project`.
+    pub quota_project: String,
 }
 
 impl std::fmt::Debug for OAuthGrant {
@@ -351,6 +388,31 @@ pub struct ColabGrantDocument {
     pub expires_at: Option<i64>,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// The project a Colab API call is billed against, sent as `x-goog-user-project`.
+    ///
+    /// Consumer Colab refuses a user credential that names no quota project. Google's own
+    /// colab-cli pins **its** project id (`1014160490159`) because it lives in
+    /// `colab.pa.googleapis.com`, where Google pays; a third-party client using the published
+    /// installed-app client cannot borrow that project — Google answers 403 "Caller does not
+    /// have required permission to use project 1014160490159". So this is the field an operator
+    /// points at their own project. Absent, the header is sent with Google's published value,
+    /// and the 403 names exactly what to fix.
+    #[serde(default)]
+    pub quota_project: Option<String>,
+}
+
+impl ColabGrantDocument {
+    /// The quota project to send, falling back to Google's published colab-cli project.
+    ///
+    /// The fallback keeps the failure mode informative rather than mysterious: Google answers
+    /// that specific 403 and names the project, which is the instruction to set this field.
+    pub fn quota_project(&self) -> &str {
+        self.quota_project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(COLAB_QUOTA_PROJECT)
+    }
 }
 
 /// Validate one field of an incoming grant document before it is stored.
@@ -558,7 +620,7 @@ impl CredentialResolver for VaultCredentialResolver {
                 "the Colab credential is not a valid grant document: {e}"
             ))
         })?;
-        let access_token = document.access_token.ok_or_else(|| {
+        let access_token = document.access_token.clone().ok_or_else(|| {
             ColabError::CredentialRead(
                 "the grant document carries no access_token; mint one with the documented flow first"
                     .to_owned(),
@@ -581,16 +643,19 @@ impl CredentialResolver for VaultCredentialResolver {
         } else {
             COLAB_SCOPE_READONLY
         };
-        if !document.scopes.is_empty() && !document.scopes.iter().any(|s| s == required) {
+        if !document.scopes.is_empty() && !scope_satisfies(&document.scopes, required, write) {
             return Err(ColabError::ScopeInsufficient {
                 required,
                 present: document.scopes.clone(),
             });
         }
+        let quota_project = document.quota_project().to_owned();
+        let can_refresh = document.refresh_token.is_some();
         Ok(OAuthGrant {
             access_token,
             scopes: document.scopes,
-            can_refresh: document.refresh_token.is_some(),
+            can_refresh,
+            quota_project,
         })
     }
 }
@@ -610,6 +675,16 @@ pub struct ColabState {
     jobs: Arc<tokio::sync::RwLock<BTreeMap<String, JobRecord>>>,
     /// The executor: the only place this module touches Jupyter, so tests can stub it.
     executor: Arc<dyn RuntimeExecutor>,
+    /// The conductor's OAuth session store, when the lane was wired with one. `Some` is what
+    /// makes the browser login routes work; without it they refuse with a named error, and the
+    /// paste-a-token path keeps working exactly as before.
+    oauth_sessions: Option<Arc<mr_core::oauth::session::OAuthSessions>>,
+    /// The vault handle, for writing the grant the login mints. `None` keeps the login routes
+    /// disabled; the resolver already carries its own handle for reads.
+    vault: Option<Arc<tokio::sync::Mutex<mr_core::secret::Vault>>>,
+    /// The session id a started login is waiting under. One at a time: starting a new login
+    /// supersedes the previous one (its attempt expires on its own).
+    pending_login: Arc<tokio::sync::Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for ColabState {
@@ -636,6 +711,9 @@ impl ColabState {
             credential_id: COLAB_CREDENTIAL_ID.to_owned(),
             jobs: Arc::new(tokio::sync::RwLock::new(BTreeMap::new())),
             executor: Arc::new(NullRuntimeExecutor),
+            oauth_sessions: None,
+            vault: None,
+            pending_login: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -660,6 +738,48 @@ impl ColabState {
     pub fn with_executor(mut self, executor: Arc<dyn RuntimeExecutor>) -> Self {
         self.executor = executor;
         self
+    }
+
+    /// Wire the OAuth session store and the vault handle in, enabling the browser login routes.
+    ///
+    /// The login needs both: the sessions own the loopback listener and the PKCE attempt, and
+    /// the vault is where the minted grant lands. Either missing leaves the routes refusing
+    /// with a named error instead of half-working.
+    pub fn with_login(
+        mut self,
+        oauth_sessions: Arc<mr_core::oauth::session::OAuthSessions>,
+        vault: Arc<tokio::sync::Mutex<mr_core::secret::Vault>>,
+    ) -> Self {
+        self.oauth_sessions = Some(oauth_sessions);
+        self.vault = Some(vault);
+        self
+    }
+
+    /// Overwrite the vault document with a fresh grant, replacing whatever was there. The id
+    /// is the lane's fixed credential id, so the value it holds can only be a previous grant —
+    /// this is the rotation path.
+    pub(crate) async fn store_grant(
+        &self,
+        document: &ColabGrantDocument,
+    ) -> Result<(), ColabError> {
+        let Some(vault) = self.vault.as_ref() else {
+            return Err(ColabError::NoCredential(
+                "the Colab lane was not wired with a vault; the login cannot store its grant"
+                    .to_owned(),
+            ));
+        };
+        let serialized = serde_json::to_string(document).map_err(|e| {
+            ColabError::CredentialRead(format!("the grant document could not be serialised: {e}"))
+        })?;
+        let mut vault = vault.lock().await;
+        vault
+            .put_and_flush(&self.credential_id, &serialized)
+            .map_err(|e| {
+                ColabError::CredentialRead(format!(
+                    "the OAuth grant could not be written to the vault: {e}"
+                ))
+            })?;
+        Ok(())
     }
 }
 // ---------------------------------------------------------------------------
@@ -1216,6 +1336,11 @@ impl ColabRequest {
             .method(self.method)
             .uri(&url)
             .header("authorization", format!("Bearer {}", grant.access_token))
+            // Google's consumer Colab API refuses a user credential with no quota project
+            // ("requires a quota project, which is not set by default"). Google's own colab-cli
+            // pins Colab's project id on every call for exactly this reason
+            // (googlecolab/google-colab-cli AGENTS.md item 18), so the lane does the same.
+            .header("x-goog-user-project", grant.quota_project.clone())
             .header("accept", "application/json")
             .header("content-type", "application/json")
             .body(http_body_util::Full::new(bytes::Bytes::from(
@@ -1342,12 +1467,169 @@ pub fn routes(state: ColabState) -> Router<AppState> {
             "/api/gpu/lanes/colab/serving",
             get(serving_facts).post(serving_refusal),
         )
+        .route(
+            "/api/gpu/lanes/colab/login",
+            post(login_start).delete(login_cancel),
+        )
+        .route("/api/gpu/lanes/colab/login/complete", post(login_complete))
         .with_state(state)
 }
 
 // ---------------------------------------------------------------------------
 // Handlers — Google surface
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Handlers — browser login
+// ---------------------------------------------------------------------------
+
+/// The provider id every Colab login session is bound to.
+///
+/// The session store keys attempts by provider id; the Colab lane has no provider record, so
+/// the lane's own stable name stands in. Binding is still enforced: a completion naming a
+/// different id finds no session, exactly as it would for a real provider.
+const COLAB_LOGIN_PROVIDER: &str = "colab-lane";
+
+/// `POST /api/gpu/lanes/colab/login` — start a browser sign-in.
+///
+/// Binds a loopback listener, returns the Google authorization URL, and keeps the attempt in
+/// the session store under a session id. The browser lands back on the listener; the completion
+/// call below then exchanges the code and stores the grant. Nothing here is a secret: the URL
+/// carries only the public client id and the PKCE challenge.
+async fn login_start(State(state): State<ColabState>) -> Result<Json<Value>, ColabErrorResponse> {
+    let Some(sessions) = state.oauth_sessions.as_ref() else {
+        return Err(ColabError::NoCredential(
+            "the Colab lane was not wired for browser login on this deployment; paste a grant with the Add account window instead"
+                .to_owned(),
+        )
+        .into());
+    };
+    let colab_platform =
+        mr_core::oauth::platform("colab").expect("the colab platform is registered");
+    let (session_id, authorization_url) = sessions
+        .start_browser(colab_platform, COLAB_LOGIN_PROVIDER.to_owned())
+        .await
+        .map_err(|message| ColabErrorResponse(ColabError::CredentialRead(message)))?;
+    *state.pending_login.lock().await = Some(session_id.clone());
+    Ok(Json(json!({
+        "session_id": session_id,
+        "authorization_url": authorization_url,
+    })))
+}
+
+/// `DELETE /api/gpu/lanes/colab/login` — abandon a pending sign-in.
+///
+/// The session store retires the attempt and frees its loopback port; nothing is stored.
+async fn login_cancel(State(state): State<ColabState>) -> Result<Json<Value>, ColabErrorResponse> {
+    let Some(sessions) = state.oauth_sessions.as_ref() else {
+        return Ok(Json(json!({"cancelled": false})));
+    };
+    let session_id = state.pending_login.lock().await.take();
+    if let Some(session_id) = session_id {
+        // Acknowledging retires the attempt and frees its listener; a session that already
+        // finished or expired answers with an error, which is fine — the goal is only that
+        // nothing is left waiting.
+        let _ = sessions
+            .acknowledge(&session_id, COLAB_LOGIN_PROVIDER)
+            .await;
+    }
+    Ok(Json(json!({"cancelled": true})))
+}
+
+/// `POST /api/gpu/lanes/colab/login/complete` — finish the sign-in and store the grant.
+///
+/// Blocks until the browser comes back (or the attempt expires), exchanges the code through the
+/// platform, resolves the account identity, and writes the grant document to the lane's vault
+/// id. The answer carries the lane's own verdict — the same shape `GET /api/gpu/lanes/colab`
+/// reports — and never a token.
+async fn login_complete(
+    State(state): State<ColabState>,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, ColabErrorResponse> {
+    let Some(sessions) = state.oauth_sessions.as_ref() else {
+        return Err(ColabError::NoCredential(
+            "the Colab lane was not wired for browser login on this deployment; paste a grant with the Add account window instead"
+                .to_owned(),
+        )
+        .into());
+    };
+    // The body names the attempt when the caller knows it. Naming it is what keeps a completion
+    // from being answered by a different attempt: two windows, or a retried request, would
+    // otherwise race for whichever session happens to be pending, and the loser's browser
+    // callback would land on a port nobody is waiting on any more.
+    let named = body
+        .as_ref()
+        .and_then(|Json(value)| value.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let session_id = match named {
+        Some(id) => id,
+        None => state.pending_login.lock().await.clone().ok_or_else(|| {
+            ColabErrorResponse(ColabError::NoCredential(
+                "no Colab sign-in is waiting; start one with POST /api/gpu/lanes/colab/login first"
+                    .to_owned(),
+            ))
+        })?,
+    };
+    let (tokens, identity) = sessions
+        .finish_browser(&session_id, COLAB_LOGIN_PROVIDER)
+        .await
+        .map_err(|message| ColabErrorResponse(ColabError::CredentialRead(message)))?;
+    // Clear the slot only when it still names this attempt; a newer sign-in that started while
+    // this one was in flight must keep its own id.
+    {
+        let mut pending = state.pending_login.lock().await;
+        if pending.as_deref() == Some(session_id.as_str()) {
+            *pending = None;
+        }
+    }
+    // The published client identity the exchange used; the refresh path needs both fields.
+    let document = ColabGrantDocument {
+        client_id: Some(mr_core::published::COLAB_CLI_CLIENT_ID.to_owned()),
+        client_secret: Some(mr_core::published::COLAB_CLI_CLIENT_SECRET.to_owned()),
+        refresh_token: tokens.refresh_token.clone(),
+        access_token: Some(tokens.access_token.clone()),
+        expires_at: Some(tokens.expires_at.0),
+        scopes: tokens.scopes.clone(),
+        // The login cannot know the operator's Cloud project; it records Google's published
+        // colab-cli project, which is what the header falls back to anyway. Setting the field
+        // explicitly makes it discoverable in the stored grant and editable in place.
+        quota_project: Some(COLAB_QUOTA_PROJECT.to_owned()),
+    };
+    state.store_grant(&document).await?;
+    sessions
+        .acknowledge(COLAB_LOGIN_PROVIDER, COLAB_LOGIN_PROVIDER)
+        .await
+        .map_err(|message| ColabErrorResponse(ColabError::CredentialRead(message)))?;
+    let lane = lane_oauth_state(&state).await;
+    Ok(Json(json!({
+        "account": {
+            "id": identity.id,
+            "label": identity.label,
+            "email": identity.email,
+        },
+        "lane": lane,
+    })))
+}
+
+/// The error shape the login handlers answer with: the lane's own error codes, mapped onto the
+/// HTTP statuses every other route here uses.
+struct ColabErrorResponse(ColabError);
+
+impl From<ColabError> for ColabErrorResponse {
+    fn from(value: ColabError) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for ColabErrorResponse {
+    fn into_response(self) -> Response {
+        let status = self.0.status();
+        let code = self.0.code();
+        let body = error_body(code, self.0.to_string(), Vec::new());
+        (status, Json(body)).into_response()
+    }
+}
 
 /// `GET /api/gpu/lanes/colab` — what this lane can do right now, and what it needs.
 ///
@@ -1739,6 +2021,7 @@ mod tests {
                 access_token: "test-access-token".to_owned(),
                 scopes: self.scopes.clone(),
                 can_refresh: false,
+                quota_project: COLAB_QUOTA_PROJECT.to_owned(),
             })
         }
     }
@@ -2101,6 +2384,7 @@ mod tests {
             access_token: Some("fake-access-token".to_owned()),
             expires_at: Some(4_102_444_800_000),
             scopes: vec![COLAB_SCOPE_FULL.to_owned()],
+            quota_project: Some("fake-project".to_owned()),
         };
         assert!(validate_grant_document(&document).is_ok());
         assert!(grant_document_field_problems(&document).is_none());
@@ -2275,6 +2559,45 @@ mod tests {
             operation_path("operations/xyz"),
             "https://colaboratory.googleapis.com/v1/operations/operations/xyz"
         );
+    }
+
+    // --- scopes, quota project, and the stored grant -----------------------------
+
+    #[test]
+    fn the_full_scope_satisfies_a_read_but_the_read_only_scope_never_satisfies_a_write() {
+        let both = vec![COLAB_SCOPE_FULL.to_owned()];
+        assert!(scope_satisfies(&both, COLAB_SCOPE_READONLY, false));
+        assert!(scope_satisfies(&both, COLAB_SCOPE_FULL, true));
+
+        let read_only = vec![COLAB_SCOPE_READONLY.to_owned()];
+        assert!(scope_satisfies(&read_only, COLAB_SCOPE_READONLY, false));
+        assert!(!scope_satisfies(&read_only, COLAB_SCOPE_FULL, true));
+    }
+
+    #[test]
+    fn a_grant_without_a_quota_project_falls_back_to_googles_published_one() {
+        let document: ColabGrantDocument =
+            serde_json::from_str(r#"{"access_token":"ya29.x"}"#).expect("the document parses");
+        assert_eq!(document.quota_project(), COLAB_QUOTA_PROJECT);
+        assert_eq!(COLAB_QUOTA_PROJECT, "1014160490159");
+    }
+
+    #[test]
+    fn a_grant_names_its_own_quota_project_when_it_has_one() {
+        let document: ColabGrantDocument =
+            serde_json::from_str(r#"{"access_token":"ya29.x","quota_project":"my-project"}"#)
+                .expect("the document parses");
+        assert_eq!(document.quota_project(), "my-project");
+    }
+
+    #[test]
+    fn a_blank_quota_project_is_treated_as_absent() {
+        // A field the operator cleared must not be sent: an empty header value is a different
+        // request from an absent one, and Google answers it with a different error.
+        let document: ColabGrantDocument =
+            serde_json::from_str(r#"{"access_token":"ya29.x","quota_project":"   "}"#)
+                .expect("the document parses");
+        assert_eq!(document.quota_project(), COLAB_QUOTA_PROJECT);
     }
 
     #[test]

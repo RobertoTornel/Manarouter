@@ -823,13 +823,16 @@ pub trait OAuthPlatform: Send + Sync {
 use antigravity::Antigravity;
 use claude::Claude;
 use codex::Codex;
+use colab::Colab;
 use copilot::Copilot;
 use cursor::Cursor;
 use mistral_api::MistralApi;
+mod colab;
 mod mistral_oidc;
 use zcode::Zcode;
 
 static CLAUDE: Claude = Claude;
+static COLAB: Colab = Colab::new();
 static CODEX: Codex = Codex;
 static COPILOT: Copilot = Copilot;
 static ANTIGRAVITY: Antigravity = Antigravity::ide();
@@ -838,7 +841,7 @@ static MISTRAL_API: MistralApi = MistralApi;
 static ZCODE: Zcode = Zcode;
 
 /// Registration order for implemented platforms, matching `catalog/providers.toml`.
-static PLATFORMS: [&'static dyn OAuthPlatform; 7] = [
+static PLATFORMS: [&'static dyn OAuthPlatform; 8] = [
     &CODEX,
     &COPILOT,
     &ANTIGRAVITY,
@@ -846,7 +849,16 @@ static PLATFORMS: [&'static dyn OAuthPlatform; 7] = [
     &MISTRAL_API,
     &ZCODE,
     &CLAUDE,
+    &COLAB,
 ];
+
+/// Registered platforms that serve a **lane** rather than a chat provider.
+///
+/// The catalogue lists *providers*; a lane such as Colab is deliberately absent from it, because
+/// adding a provider entry would claim a chat surface this build does not serve. The registry
+/// tests skip these ids in the catalogue directions rather than inventing a provider to satisfy
+/// them, and the quota-fetcher test skips them because a lane has no quota fetcher by design.
+pub const LANE_PLATFORMS: &[&str] = &[colab::COLAB_PLATFORM_ID];
 
 /// Every registered platform. Required to resolve every `AuthKind::OAuth` catalogue id — see
 /// the tests at the bottom of this file, which check both directions.
@@ -938,6 +950,9 @@ mod tests {
     fn every_registered_platform_is_in_the_catalogue() {
         let ids = oauth_platform_ids();
         for registered in platforms() {
+            if super::LANE_PLATFORMS.contains(&registered.id()) {
+                continue;
+            }
             assert!(
                 ids.iter().any(|id| id == registered.id()),
                 "platform {} is registered but no catalogue provider declares it",
@@ -996,8 +1011,11 @@ mod tests {
             // `User-Agent`, an optional `X-Goog-Request-Reason`, and a POST content type, and the
             // catalogue owns the first. Every other platform must still declare its fingerprint,
             // because for them the header is the identity.
-            if p.id() != "antigravity" {
+            if p.id() != "antigravity" && !super::LANE_PLATFORMS.contains(&p.id()) {
                 assert!(!pairs.is_empty(), "{}: no fingerprint headers", p.id());
+            }
+            if super::LANE_PLATFORMS.contains(&p.id()) {
+                continue;
             }
             let template = catalog()
                 .all()
