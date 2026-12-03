@@ -1651,6 +1651,122 @@ struct LogRead {
     finished: bool,
     /// True when Kaggle said the session has no log yet (HTTP 500): queued, no worker allocated.
     not_ready: bool,
+    /// True when Kaggle said the notebook is gone (HTTP 403/404): deleted, or never ours.
+    ///
+    /// This is an answer, not a failure. A deleted kernel is a session that has definitely
+    /// stopped billing, and the journal has to hear that: reported as an error instead, the poll
+    /// fails, nothing retires the record, and the router goes on believing a dead session is live.
+    gone: bool,
+}
+
+/// What one log read means for the session: the endpoint to route to, and the run's state.
+///
+/// Three answers, in order of authority:
+///
+/// * **Gone** (the notebook was deleted) - no endpoint, whatever was recorded before. The last
+///   tunnel is dead, and keeping it would leave the run reading "running" forever: the stale URL
+///   still parses, so nothing would ever retire the record.
+/// * **An endpoint in the log** - running, and the journal learns the URL to route to.
+/// * **A finished log with no endpoint** - the session ran and never published; it failed.
+///
+/// Anything else is still queued.
+fn serve_step(
+    read: &LogRead,
+    previous: Option<mr_core::lane::serve::ServeEndpoint>,
+) -> (Option<mr_core::lane::serve::ServeEndpoint>, RunStateEnum) {
+    if read.gone {
+        return (None, RunStateEnum::Failed);
+    }
+    let endpoint = mr_core::lane::serve::harvest_endpoint(&read.text).or(previous);
+    let state = if endpoint.is_some() {
+        RunStateEnum::Running
+    } else if read.finished {
+        RunStateEnum::Failed
+    } else {
+        RunStateEnum::Submitted
+    };
+    (endpoint, state)
+}
+
+#[cfg(test)]
+mod serve_step_tests {
+    use super::*;
+
+    fn endpoint(base: &str) -> mr_core::lane::serve::ServeEndpoint {
+        mr_core::lane::serve::ServeEndpoint {
+            base_url: format!("{base}/v1"),
+            endpoint: base.to_owned(),
+            health: String::new(),
+            model: "m.gguf".to_owned(),
+            spec: String::new(),
+            ctx: 4096,
+        }
+    }
+
+    fn log(text: &str, finished: bool) -> LogRead {
+        LogRead {
+            text: text.to_owned(),
+            finished,
+            not_ready: false,
+            gone: false,
+        }
+    }
+
+    #[test]
+    fn a_gone_notebook_drops_the_endpoint_it_had_and_ends_the_run() {
+        // The bug this pins: the poll used to fall back to the *recorded* endpoint when the log
+        // had none, so a deleted kernel kept reading "running" against a tunnel that no longer
+        // existed - and never retired. A gone notebook outranks whatever we remember.
+        let read = LogRead {
+            gone: true,
+            ..log("", true)
+        };
+        let (endpoint, state) = serve_step(&read, Some(endpoint("https://dead.trycloudflare.com")));
+        assert!(endpoint.is_none(), "a deleted kernel has no tunnel");
+        assert!(matches!(state, RunStateEnum::Failed));
+    }
+
+    #[test]
+    fn a_published_endpoint_wins_over_the_recorded_one() {
+        let text = format!(
+            "noise\n{} {}",
+            mr_core::lane::serve::ENDPOINT_SENTINEL,
+            serde_json::to_string(&endpoint("https://new.trycloudflare.com")).unwrap()
+        );
+        let (endpoint, state) =
+            serve_step(&log(&text, false), Some(endpoint("https://old.example")));
+        assert_eq!(
+            endpoint.unwrap().base_url,
+            "https://new.trycloudflare.com/v1"
+        );
+        assert!(matches!(state, RunStateEnum::Running));
+    }
+
+    #[test]
+    fn a_log_that_has_not_published_yet_keeps_the_recorded_endpoint() {
+        // The mirror of the gone case: nothing said the tunnel died, so a queued read must not
+        // throw away a working URL just because this poll happened to carry no ENDPOINT line.
+        let (endpoint, state) = serve_step(
+            &log("still downloading", false),
+            Some(endpoint("https://live.example")),
+        );
+        assert_eq!(endpoint.unwrap().base_url, "https://live.example/v1");
+        assert!(matches!(state, RunStateEnum::Running));
+    }
+
+    #[test]
+    fn a_finished_log_with_no_endpoint_is_a_failure() {
+        let (endpoint, state) = serve_step(&log("boom", true), None);
+        assert!(endpoint.is_none());
+        assert!(matches!(state, RunStateEnum::Failed));
+    }
+
+    #[test]
+    fn a_quiet_queued_session_is_still_submitted() {
+        let (endpoint, state) = serve_step(&log("", false), None);
+        assert!(endpoint.is_none());
+        assert!(matches!(state, RunStateEnum::Submitted));
+    }
 }
 
 /// Read a kernel's log stream in one REST call.
@@ -1703,9 +1819,19 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
     .to_bytes();
 
     if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
-        return Err(KaggleError::KaggleApi(format!(
-            "Kaggle answered {status} for the log of {owner}/{kernel}: the notebook is gone or not visible to this account"
-        )));
+        // Gone, not broken. Kaggle answers 403 for a deleted kernel (and for one this account
+        // cannot see), which is exactly the state a poll needs to be able to reach: it means the
+        // session is over. Returning an error here meant a deleted kernel could never retire its
+        // journal record, so the router kept reporting a live session that no longer existed.
+        let _ = (&owner, &kernel);
+        return Ok(LogRead {
+            text: format!(
+                "Kaggle answered {status} for {owner}/{kernel}: the notebook is gone or not visible to this account"
+            ),
+            finished: true,
+            not_ready: false,
+            gone: true,
+        });
     }
     if status == StatusCode::INTERNAL_SERVER_ERROR {
         // No worker allocated yet. Not an error: a queued kernel has no log.
@@ -1713,6 +1839,7 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
             text: String::new(),
             finished: false,
             not_ready: true,
+            gone: false,
         });
     }
     if !status.is_success() {
@@ -1728,6 +1855,7 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
             text: sse_data_lines(&body),
             finished: false,
             not_ready: false,
+            gone: false,
         })
     } else {
         // A finished session replays its log as a JSON array of stream events.
@@ -1735,6 +1863,7 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
             text: persisted_log_text(&body),
             finished: true,
             not_ready: false,
+            gone: false,
         })
     }
 }
@@ -1980,14 +2109,7 @@ async fn get_serve_status(
     let (owner, kernel) = split_slug(&run.slug);
     let read = read_kernel_log(&token, &owner, &kernel).await?;
 
-    let endpoint = mr_core::lane::serve::harvest_endpoint(&read.text).or(run.endpoint.clone());
-    let state = if endpoint.is_some() {
-        RunStateEnum::Running
-    } else if read.finished {
-        RunStateEnum::Failed
-    } else {
-        RunStateEnum::Submitted
-    };
+    let (endpoint, state) = serve_step(&read, run.endpoint.clone());
     let detail = if read.finished && endpoint.is_none() {
         Some(last_log_lines(&read.text, 20))
     } else {
