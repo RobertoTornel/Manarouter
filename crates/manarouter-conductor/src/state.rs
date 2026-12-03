@@ -325,7 +325,7 @@ impl AppState {
             dirs,
             started_at: Instant::now(),
             config_seen: Arc::new(StdMutex::new(None)),
-            kaggle: crate::lane_kaggle::KaggleState::new(),
+            kaggle: crate::lane_kaggle::KaggleState::with_journal(),
             startup_error: Arc::new(StdMutex::new(None)),
         };
         // Seed the fingerprint with what we just loaded, so the first read after startup does not
@@ -394,7 +394,7 @@ impl AppState {
             dirs,
             started_at: Instant::now(),
             config_seen: Arc::new(StdMutex::new(None)),
-            kaggle: crate::lane_kaggle::KaggleState::new(),
+            kaggle: crate::lane_kaggle::KaggleState::with_journal(),
             startup_error: Arc::new(StdMutex::new(Some(message.into()))),
         }
     }

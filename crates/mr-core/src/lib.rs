@@ -44,6 +44,7 @@ pub mod placeholders;
 pub mod published;
 pub mod quota;
 pub mod rental;
+pub mod rental_journal;
 pub mod secret;
 pub mod snapshot;
 pub mod store;
