@@ -3448,6 +3448,26 @@ async fn dispatch_routed(
                         }
                         absorbing = true;
                     }
+                    // A refusal the attempt itself marked as non-advancing is, by that flag's own
+                    // contract, a throttle: `advance_step` is false only for RateLimited. Holding
+                    // is the right answer for every one of them, whatever status carried it. A
+                    // 429 reaches the arm above for its `retry-after`; a Google
+                    // `503 MODEL_CAPACITY_EXHAUSTED` reaches this one, and without it the generic
+                    // `_ => break 'patience` ended the hold on the first refusal — the request
+                    // failed in 0.7 s while the pool it wanted refilled in about a second.
+                    Attempt::Failed {
+                        advance_step: false,
+                        ..
+                    } => {
+                        if !absorbing {
+                            tracing::info!(
+                                provider = %step.provider_id,
+                                model = %step.model,
+                                "upstream throttled the step; holding and re-probing silently"
+                            );
+                        }
+                        absorbing = true;
+                    }
                     // Every account of this step is cooling down — the same condition as above, just
                     // learned from the health map instead of from a fresh refusal. The log is not
                     // cosmetic: a skip produced no upstream trace at all, so an operator watching
@@ -5717,6 +5737,22 @@ async fn attempt_step(
                 reason = select::CooldownReason::QuotaExhausted;
                 named_wait = Some(MODAL_WORKSPACE_DISABLED_PARK_MS);
             }
+            // Google's `503 MODEL_CAPACITY_EXHAUSTED` is a throttle on ONE model, not a
+            // refusal of the step and not a spent window. The pool that serves the model is empty
+            // at this instant and refills within seconds — measured interleaved with successes on
+            // the same accounts. Classifying it as Backoff made `advance_step` true, so the
+            // request failed over and then surfaced instead of using the hold budget that exists
+            // for exactly this. RateLimited makes it hold and re-probe, and `resource_exhausted`
+            // stays false so the hold is not cut short as a failover signal.
+            let capacity_exhausted = response.status == StatusCode::SERVICE_UNAVAILABLE
+                && response
+                    .body
+                    .first_frame_bytes()
+                    .is_some_and(|b| names_model_capacity_exhausted(b));
+            if capacity_exhausted {
+                reason = select::CooldownReason::RateLimited;
+                named_wait = Some(UNSTATED_RATE_LIMIT_COOLDOWN_MS);
+            }
             // Google/Vertex-style RESOURCE_EXHAUSTED: fail over to the next account, and when
             // every account of the provider is exhausted, advance to the next combo step. It is
             // not a throttle that a request should sit on — each account's window resets on its
@@ -6733,6 +6769,26 @@ fn capacity_refusal(body: &[u8]) -> Option<u64> {
         .and_then(|seconds| seconds.parse::<u64>().ok())
         .map(|seconds| seconds.min(86_400).saturating_mul(1000));
     Some(hinted.unwrap_or(FALLBACK_MS))
+}
+
+/// Whether a 503 refusal says the provider has *no serving capacity for this model right now*.
+///
+/// Google answers a model it simply cannot place at the moment with
+/// `503 UNAVAILABLE`, `reason: MODEL_CAPACITY_EXHAUSTED` and
+/// `"No capacity available for model <name> on the server"`. The word "exhausted" in the reason
+/// string is the trap: it is not a spent window (that is `RESOURCE_EXHAUSTED` with a reset
+/// instant) and not a statement about the credential. It is a cold pool for one model, and it
+/// clears on its own within seconds.
+///
+/// Measured on antigravity, 2026-12-03: 20 sequential single-turn requests to
+/// `gemini-4-hydrogen-high` returned 14 answers and 6 of these 503s, interleaved — the same two
+/// accounts answered fine a second before and a second after. Before this predicate the 503 landed
+/// as `CooldownReason::Backoff`, which `advance_step` treats as a hard refusal, so a single-model
+/// request failed in 0.7 s while the capacity it wanted was available and the relay's own 15 s hold
+/// budget went unused.
+fn names_model_capacity_exhausted(body: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    lower.contains("model_capacity_exhausted") || lower.contains("no capacity available for model")
 }
 
 /// Whether a refusal body says the *plan* does not include the requested model.
@@ -9537,6 +9593,64 @@ mod tests {
             Some(1_000),
             "a 0.54s recovery must not park the account for the 10s default"
         );
+    }
+
+    /// Google's `503 MODEL_CAPACITY_EXHAUSTED` is a throttle on one model's pool, not a
+    /// spent window and not a refusal of the step.
+    ///
+    /// Captured live from antigravity on 2026-12-03 for `gemini-4-hydrogen-high`: 20 sequential
+    /// single-turn requests returned 14 answers and 6 of these, interleaved, with the same two
+    /// accounts answering either side of each one. The word "exhausted" in the reason is what made
+    /// the classifier treat it as a balance: it landed as `Backoff`, which sets `advance_step`,
+    /// so a single-model request failed in 0.7 s having never entered the 15 s hold budget.
+    #[test]
+    fn googles_model_capacity_503_is_a_throttle_on_that_model() {
+        let body = br#"{
+          "error": {
+            "code": 503,
+            "message": "No capacity available for model gemini-4-hydrogen-high on the server",
+            "status": "UNAVAILABLE",
+            "details": [
+              {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "MODEL_CAPACITY_EXHAUSTED",
+                "domain": "cloudcode-pa.googleapis.com",
+                "metadata": {"model": "gemini-4-hydrogen-high"}
+              }
+            ]
+          }
+        }"#;
+        assert!(
+            names_model_capacity_exhausted(body),
+            "the captured refusal must be recognised as capacity, not as a spent window"
+        );
+        // The distinction that matters: this is NOT the reset-aware failover signal. If it were,
+        // the hold budget would be cut short as a failover and the request would surface again.
+        assert!(
+            !refusal_is_resource_exhausted(body),
+            "a capacity 503 must not be read as RESOURCE_EXHAUSTED"
+        );
+    }
+
+    /// The predicate must stay narrow: an ordinary 503, and a genuine RESOURCE_EXHAUSTED window,
+    /// are both different answers and must keep their existing handling.
+    #[test]
+    fn the_capacity_predicate_does_not_swallow_other_refusals() {
+        // A plain upstream 503 (a broken gateway) names no model and no capacity reason.
+        assert!(!names_model_capacity_exhausted(
+            br#"{"error":{"message":"upstream connect error","code":503}}"#
+        ));
+        // A spent window is RESOURCE_EXHAUSTED. It must still read as the failover signal, or a
+        // request would sit on an account whose window cannot come back inside the budget.
+        let spent = br#"{
+          "error": {
+            "code": 429,
+            "message": "You have exhausted your capacity on this model. Resets in 0s.",
+            "status": "RESOURCE_EXHAUSTED"
+          }
+        }"#;
+        assert!(!names_model_capacity_exhausted(spent));
+        assert!(refusal_is_resource_exhausted(spent));
     }
 
     /// An elapsed reset instant must not out-vote the delay stated beside it.
