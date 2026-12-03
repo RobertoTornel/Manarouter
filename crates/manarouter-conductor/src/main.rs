@@ -142,6 +142,11 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // A served kernel outlives this process: it is a container somebody else runs and bills for.
+    // Reinstate what the journal remembers before serving, so a restart does not orphan a live
+    // session that is still reachable and still costing money.
+    state.kaggle.recover_serves().await;
+
     serve::serve(state.clone())
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;

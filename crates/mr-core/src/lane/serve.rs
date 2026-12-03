@@ -89,6 +89,13 @@ pub struct ServeJob {
     /// being scheduled on the shape Kaggle actually offers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_index: Option<u8>,
+    /// Shut the session down after this many seconds with no request; 0 keeps it up.
+    ///
+    /// Kaggle bills wall-clock time, so a server nobody is calling costs the same as a busy one.
+    /// The default is five minutes because that is long enough to survive a pause between clients
+    /// and short enough that a forgotten session stops charging by lunchtime.
+    #[serde(default = "default_idle_secs")]
+    pub idle_secs: u32,
     /// Extra llama-server arguments, appended verbatim after the generated ones.
     #[serde(default)]
     pub extra_args: Vec<String>,
@@ -102,6 +109,9 @@ fn default_ndraft() -> u8 {
 }
 fn default_ctx() -> u32 {
     8192
+}
+fn default_idle_secs() -> u32 {
+    300
 }
 
 impl ServeJob {
@@ -187,6 +197,7 @@ impl ServeJob {
         let mut env = vec![
             ("MR_MODEL_URL".to_owned(), self.model_url()),
             ("MR_CTX".to_owned(), self.ctx.to_string()),
+            ("MR_IDLE_SECS".to_owned(), self.idle_secs.to_string()),
             ("MR_SPEC".to_owned(), self.spec_type.clone()),
             ("MR_NDRAFT".to_owned(), self.spec_draft_n_max.to_string()),
             ("MR_LLAMA_TAG".to_owned(), LLAMA_TAG.to_owned()),
@@ -274,6 +285,7 @@ mod tests {
             spec_draft_n_max: 3,
             ctx: 8192,
             gpu_index: Some(0),
+            idle_secs: 300,
             extra_args: vec![],
         }
     }
@@ -285,6 +297,40 @@ mod tests {
         assert!(script.contains("Ornith-1.5-9B-OBLITERATED-Q8_0.gguf"));
         assert!(script.contains("MR_GPUS"));
         assert!(script.contains(SERVE_KERNEL.trim_start()));
+    }
+
+    #[test]
+    fn the_idle_limit_is_passed_to_the_kernel() {
+        let script = render_serve_script(&job()).unwrap();
+        assert!(
+            script.contains("os.environ[\"MR_IDLE_SECS\"] = \"300\""),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn an_idle_limit_of_zero_is_renderable_and_means_never() {
+        // 0 is the documented way to ask for a session that stays up until Kaggle's own 12 h cap,
+        // so it must survive rendering rather than being treated as unset and replaced by 300.
+        let mut j = job();
+        j.idle_secs = 0;
+        let script = render_serve_script(&j).unwrap();
+        assert!(
+            script.contains("os.environ[\"MR_IDLE_SECS\"] = \"0\""),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn a_job_without_an_idle_field_defaults_to_five_minutes() {
+        // The conductor and the panel both send jobs, and neither is obliged to mention the
+        // limit; an omitted field must mean "the sane default", never "never shut down".
+        let raw = serde_json::json!({
+            "model_repo": "OBLITERATUS/Ornith-1.5-9B-OBLITERATED",
+            "model_file": "Ornith-1.5-9B-OBLITERATED-Q8_0.gguf",
+        });
+        let j: ServeJob = serde_json::from_value(raw).unwrap();
+        assert_eq!(j.idle_secs, 300);
     }
 
     #[test]
