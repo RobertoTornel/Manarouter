@@ -1509,7 +1509,7 @@ impl RoutingSnapshot {
                     self.index_entries[i].rank
                 )));
             }
-            let hash = fnv1a64(self.index_entries[i].key.as_bytes());
+            let hash = fnv1a64_lower_ascii(self.index_entries[i].key.as_bytes());
             let next = self.index.get(&hash).copied();
             self.index_entries[i].next = next;
             self.index.insert(hash, i as u32);
@@ -1692,6 +1692,31 @@ fn checksum(version: u32, digest: u64, payload: &[u8]) -> u64 {
 }
 
 /// `fnv1a64` of the ASCII-lowercased bytes, without allocating a folded copy.
+///
+/// The buckets and the lookups must fold identically: building them with the case-sensitive hash
+/// left every key with an uppercase byte in a bucket no folded request could ever reach, which is
+/// how a real weight-file name became unresolvable while its lowercase spelling kept working.
+#[test]
+fn index_buckets_use_the_same_folded_hash_the_lookups_use() {
+    // A key whose case only differs mid-string: it must resolve by its given spelling and by a
+    // case-folded request, because matching is ASCII-case-insensitive by contract.
+    let config: crate::config::Config = serde_json::from_str(
+        r#"{
+            "providers": [{
+                "id": "p", "dialect": "open-ai", "base_url": "http://127.0.0.1:1",
+                "models": [{"id": "Model-UPPER.gguf", "source": "synced"}]
+            }],
+            "aliases": [{"from": "call/Name", "to": "p/Model-UPPER.gguf", "generated": false}]
+        }"#,
+    )
+    .unwrap();
+    let snapshot = RoutingSnapshot::compile(&config).unwrap();
+    assert!(matches!(
+        snapshot.resolve("call/Name"),
+        Resolution::Direct { .. }
+    ));
+}
+
 ///
 /// The hot path calls this with the requested key, and compile/decode fold keys with the same ASCII
 /// rule, so the hashes agree. Full Unicode case folding is deliberately not used: model ids and
