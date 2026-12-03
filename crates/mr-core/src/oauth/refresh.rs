@@ -332,6 +332,17 @@ struct Cooldown {
     until: Millis,
     class: FailureClass,
     message: String,
+    /// The access-token head the failure was observed with. A sign-in stores a different
+    /// token set under the same credential; a cooldown that names the old token must not
+    /// condemn the new one, or a re-login would stay dead until the wait elapsed.
+    token_head: Option<String>,
+}
+
+/// The first characters of an access token, enough to tell two token sets apart without
+/// keeping secret material in the cooldown map beyond what the token itself already is.
+fn token_head(tokens: &TokenSet) -> Option<String> {
+    let head = tokens.access_token.get(..12)?;
+    Some(head.to_owned())
 }
 
 /// Refreshes credentials on behalf of the relay: proactive (before expiry), forced (after a
@@ -419,7 +430,13 @@ impl Refresher {
         }
     }
 
-    fn remember_failure(&self, credential: &str, failure: &RefreshFailure, now: Millis) {
+    fn remember_failure(
+        &self,
+        credential: &str,
+        failure: &RefreshFailure,
+        now: Millis,
+        tokens: Option<&TokenSet>,
+    ) {
         let wait = match failure.class {
             FailureClass::Transient => TRANSIENT_COOLDOWN,
             FailureClass::Permanent => PERMANENT_COOLDOWN,
@@ -430,6 +447,7 @@ impl Refresher {
                 until: now.plus_millis(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX)),
                 class: failure.class,
                 message: failure.message.clone(),
+                token_head: tokens.and_then(token_head),
             },
         );
     }
@@ -491,8 +509,18 @@ impl Refresher {
         // it on every 401 would burn attempts until a human logs in again. (Tokens that
         // suddenly look *fresh* next to a stale cooldown mean a re-login landed; the fall-
         // through below lets a forced rotation proceed instead of serving a cached verdict.)
-        if let Some(cooldown) = self.cooldown(credential) {
-            if now.is_before(cooldown.until) {
+        // A sign-in writes a new token set under the same credential. The cooldown was taken
+        // against the *old* tokens; when the stored token no longer matches the one the failure
+        // was observed with, the verdict is about a credential that no longer exists.
+        let tokens = if let Some(cooldown) = self.cooldown(credential) {
+            let healed = cooldown
+                .token_head
+                .as_deref()
+                .is_some_and(|observed| token_head(&tokens).is_none_or(|head| head != observed));
+            if healed {
+                lock_std(&self.cooldowns).remove(credential);
+                tokens
+            } else if now.is_before(cooldown.until) {
                 match cooldown.class {
                     FailureClass::Permanent if due => {
                         return Err(RefreshFailure {
@@ -506,10 +534,14 @@ impl Refresher {
                         // what we have and let the cooldown run its course.
                         return Ok(tokens);
                     }
-                    _ => {}
+                    _ => tokens,
                 }
+            } else {
+                tokens
             }
-        }
+        } else {
+            tokens
+        };
 
         let Some(refresh_token) = tokens.refresh_token.clone() else {
             // Nothing to refresh with: this credential can only ever be replaced by a login.
@@ -518,7 +550,7 @@ impl Refresher {
                 platform: self.platform.id(),
                 message: format!("credential {credential} has no refresh token; log in again"),
             };
-            self.remember_failure(credential, &refresh_failure, now);
+            self.remember_failure(credential, &refresh_failure, now, Some(&tokens));
             return Err(refresh_failure);
         };
 
@@ -535,7 +567,7 @@ impl Refresher {
                     platform: self.platform.id(),
                     message: error.to_string(),
                 };
-                self.remember_failure(credential, &refresh_failure, (self.now)());
+                self.remember_failure(credential, &refresh_failure, (self.now)(), Some(&tokens));
                 return Err(refresh_failure);
             }
         };
@@ -556,7 +588,7 @@ impl Refresher {
                      the stored token set may now be stale — log in again if this repeats"
                 ),
             };
-            self.remember_failure(credential, &refresh_failure, (self.now)());
+            self.remember_failure(credential, &refresh_failure, (self.now)(), Some(&tokens));
             return Err(refresh_failure);
         }
 

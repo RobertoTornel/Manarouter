@@ -406,10 +406,26 @@ impl OAuthPlatform for MistralApi {
     }
 
     fn refresh_lead(&self) -> Duration {
-        Duration::from_secs(3600)
+        // The OIDC access token lives 3600 s and its refresh token rotates on every use, so a
+        // lead equal to the whole lifetime would rotate on the first call after every sign-in —
+        // one network hiccup away from an invalid_grant loop. Refresh five minutes out instead:
+        // a proactive rotation then still lands well before expiry.
+        Duration::from_secs(300)
     }
 
     async fn account_identity(&self, tokens: &TokenSet) -> Result<AccountIdentity> {
+        // An OIDC credential's identity is already inside the ID token, whose signature the
+        // exchange verified. The console endpoints below only accept API keys: sending a user
+        // token there answers 401 "Unauthorized" and used to fail every OIDC sign-in.
+        if super::mistral_oidc::is_oidc_credential(tokens) {
+            let tenant = super::mistral_oidc::tenant_of(tokens).ok_or_else(|| {
+                oauth_error("OIDC credential is missing its workspace; sign in again")
+            })?;
+            let id_token = tokens
+                .extra_str(super::mistral_oidc::KEY_ID_TOKEN)
+                .ok_or_else(|| oauth_error("OIDC credential is missing its ID token"))?;
+            return super::mistral_oidc::identity_from_id_token(id_token, &tenant);
+        }
         let http = ImpersonatingHttp::new()?;
         let reply = http
             .get(
