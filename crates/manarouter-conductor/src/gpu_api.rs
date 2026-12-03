@@ -89,6 +89,7 @@ use mr_core::rental::{
     HuggingFaceToken, RentalAccount, RentalDeployment, RentalMode, RentalPlan, RentalPlatform,
     RentalSchedule, RequantizePlan,
 };
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -1686,6 +1687,7 @@ async fn post_apply(
         Some("update-account") => update_account(&state, &map).await.map(Json),
         Some("delete-account") => delete_account(&state, &map).await.map(Json),
         Some("create-hf-token") => create_hf_token(&state, &map).await.map(Json),
+        Some("create-serve-deployment") => create_serve_deployment(&state, &map).await.map(Json),
         Some("create-deployment") => create_deployment(&state, &map).await.map(Json),
         Some("update-deployment") => update_deployment(&state, &map).await.map(Json),
         Some("delete-deployment") => delete_deployment(&state, &map).await.map(Json),
@@ -1700,15 +1702,15 @@ async fn post_apply(
             "invalid_body",
             format!(
                 "`{other}` is not a known action; use `create-account`, `create-hf-token`, \
-                 `create-deployment`, `deploy-deployment`, `stop-deployment` or \
-                 `restart-deployment`"
+                 `create-deployment`, `create-serve-deployment`, `deploy-deployment`, \
+                 `stop-deployment` or `restart-deployment`"
             ),
         )),
         None => Err(ApiError::bad(
             "invalid_body",
             "the apply body needs an `action` of `create-account`, `create-hf-token`, \
-             `create-deployment`, `deploy-deployment`, `stop-deployment` or \
-             `restart-deployment`",
+             `create-deployment`, `create-serve-deployment`, `deploy-deployment`, \
+             `stop-deployment` or `restart-deployment`",
         )),
     }
 }
@@ -8463,5 +8465,299 @@ mod tests {
         };
         let text = error_text(error).await;
         assert!(text.contains("never-recorded"), "{text}");
+    }
+}
+
+// -- Serve deployments ---------------------------------------------------------------
+//
+// A Kaggle serve run publishes an OpenAI-compatible llama.cpp endpoint at an ephemeral tunnel
+// URL. This action turns one into an ordinary provider plus the alias it publishes itself under,
+// so an operator who has just started a model can call it by name without hand-editing config:
+//
+//   create-serve-deployment { account, username, job, base_url }
+//     -> provider kaggle-<slug>, alias kaggle/<model> -> kaggle-<slug>/<model>, model entry.
+//
+// The provider serves with NO credential at all, which is the correct shape here rather than a
+// shortcut: the tunnel is open, llama-server asks for no key, and the relay already knows how to
+// send no Authorization header (AuthKind::Bearer with an account that names no vault slot of its
+// own). Recording a fake secret would be worse - it would be sent upstream and ignored.
+//
+// It is deliberately separate from create-deployment: that action generates and deploys a Modal
+// app through the Modal CLI, which has no Kaggle equivalent. A Kaggle serve IS a running kernel;
+// this action records it once its URL is known.
+
+/// The request body for binding a serve run to a provider.
+#[derive(Debug, Deserialize)]
+pub struct ServeDeploymentSpec {
+    /// The Kaggle rental account that owns the kernel.
+    pub account: String,
+    /// The Kaggle username that owns the notebook.
+    pub username: String,
+    /// The model to serve.
+    pub job: mr_core::lane::serve::ServeJob,
+    /// The published OpenAI-compatible base URL, once the kernel has printed it.
+    ///
+    /// Required rather than derived: the tunnel hostname is minted per session and cannot be
+    /// guessed. The panel passes what harvest_endpoint read out of the kernel log.
+    pub base_url: String,
+    /// Optional provider-id override; defaults to kaggle-<model slug>.
+    #[serde(default)]
+    pub provider_id: Option<String>,
+}
+
+/// The provider id a serve deployment publishes under.
+///
+/// Derived from the platform and the model, so the same model on the same platform always lands
+/// on the same provider id - a second call updates rather than duplicating.
+fn serve_provider_id(platform: &str, model_file: &str) -> String {
+    let model = model_file
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_file)
+        .trim_end_matches(".gguf");
+    let mut slug: String = model
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    let slug = slug.trim_matches('-');
+    format!(
+        "{}-{}",
+        platform.trim().to_ascii_lowercase(),
+        if slug.is_empty() { "model" } else { slug }
+    )
+}
+
+/// Why a base URL is not usable for a serve deployment.
+fn serve_base_url_problem(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Some("the serve deployment needs the published `base_url`".to_owned());
+    }
+    if !trimmed.starts_with("https://") {
+        return Some(format!(
+            "`base_url` must be an https URL; got `{trimmed}`. The tunnel is https-only"
+        ));
+    }
+    if trimmed.contains(char::is_whitespace) {
+        return Some("`base_url` contains whitespace".to_owned());
+    }
+    None
+}
+
+/// Bind a published Kaggle serve endpoint to a provider and the alias it publishes under.
+async fn create_serve_deployment(state: &AppState, map: &Map<String, Value>) -> ApiResult<Value> {
+    let spec: ServeDeploymentSpec =
+        serde_json::from_value(Value::Object(map.clone())).map_err(|e| {
+            ApiError::bad(
+                "invalid_body",
+                format!("the serve deployment could not be read as a request: {e}"),
+            )
+        })?;
+    spec.job
+        .validate()
+        .map_err(|e| ApiError::bad("invalid_job", e))?;
+    if let Some(problem) = serve_base_url_problem(&spec.base_url) {
+        return Err(ApiError::bad("invalid_body", problem));
+    }
+    let base_url = spec.base_url.trim().trim_end_matches('/').to_owned();
+    if !base_url.ends_with("/v1") {
+        return Err(ApiError::bad(
+            "invalid_body",
+            format!(
+                "`base_url` must end in /v1 (the OpenAI-compatible root of the llama.cpp server); got `{base_url}`"
+            ),
+        ));
+    }
+
+    // The account must exist and be a Kaggle one: the kernel it names is a Kaggle kernel.
+    let current = state.current_config().await;
+    let account = current
+        .rental_accounts
+        .iter()
+        .find(|a| a.id == spec.account)
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "there is no rental account with id `{}`",
+                spec.account
+            ))
+        })?;
+    if account.platform != RentalPlatform::Kaggle {
+        return Err(ApiError::bad(
+            "unsupported_platform",
+            format!(
+                "account `{}` is on platform `{}`; a serve deployment is a Kaggle notebook",
+                spec.account,
+                account.platform.as_str()
+            ),
+        ));
+    }
+
+    let platform = account.platform.as_str().to_owned();
+    let provider_id = spec
+        .provider_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| serve_provider_id(&platform, &spec.job.model_file));
+    if let Some(problem) = slug_problem(&provider_id) {
+        return Err(ApiError::bad("invalid_body", problem));
+    }
+    let model_id = spec.job.model_file.trim().to_owned();
+    let alias_from = mr_core::rental::serve_alias_name(&platform, &model_id).ok_or_else(|| {
+        ApiError::bad(
+            "invalid_body",
+            format!(
+                "`{}` does not yield a usable alias name",
+                spec.job.model_file
+            ),
+        )
+    })?;
+    let alias_to = format!("{provider_id}/{model_id}");
+
+    let _mutation = state.mutation_lock.lock().await;
+    let current = state.current_config().await;
+    let mut next = current.clone();
+
+    // One provider per (platform, model): update in place so a re-published tunnel replaces the
+    // stale URL instead of accumulating a second provider for the same model.
+    let existing = next
+        .providers
+        .iter()
+        .position(|p| p.id.as_ref() == provider_id);
+    let mut provider = mr_core::Provider::new(provider_id.clone(), Dialect::OpenAi, &base_url);
+    provider.label = Some(format!("{model_id} ({platform} tunnel)"));
+    // Bearer with no stored secret: the relay sends no Authorization header at all, which is what
+    // an open llama-server wants. See AuthKind and apply_auth.
+    provider.auth = AuthKind::Bearer;
+    // A quick tunnel can hold a response open while the model thinks; the defaults are tuned for
+    // hosted APIs that answer promptly.
+    provider.idle_timeout_ms = 0;
+    provider.total_timeout_ms = 0;
+    provider.note = Some(
+        "a Kaggle notebook serving llama.cpp through an ephemeral quick tunnel; the URL dies with the session"
+            .to_owned(),
+    );
+    provider.models = vec![serde_json::from_value::<ModelEntry>(
+        json!({"id": model_id, "context_length": spec.job.ctx}),
+    )
+    .map_err(|e| ApiError::internal(format!("the model entry could not be built: {e}")))?];
+    // No credential of its own: an account with no secret_ref is the serves-without-a-credential
+    // shape the relay already understands, and it is what keeps a fake secret from being sent
+    // upstream.
+    let mut account_row = mr_core::Account::new(format!("{model_id} tunnel"));
+    account_row.secret_ref = None;
+    account_row.max_concurrent = 1;
+    provider.accounts = vec![account_row];
+
+    let serve_record = json!({
+        "platform": platform,
+        "account": spec.account,
+        "username": spec.username,
+        "model": model_id,
+        "base_url": base_url,
+        "spec_type": spec.job.spec_type,
+        "gpu_index": spec.job.gpu_index,
+        "ephemeral": true,
+    });
+    provider
+        .extra
+        .insert("serve".to_owned(), serve_record.clone());
+
+    match existing {
+        Some(position) => next.providers[position] = provider,
+        None => next.providers.push(provider),
+    }
+
+    // The alias the deployment publishes itself under. Replaced rather than duplicated, and
+    // marked generated so the loader's scrub rule keeps it (serve_alias_name always emits a live
+    // prefix).
+    let alias = mr_core::Alias {
+        from: alias_from.clone(),
+        to: alias_to.clone(),
+        generated: true,
+    };
+    if let Some(position) = next.aliases.iter().position(|a| a.from == alias_from) {
+        next.aliases[position] = alias;
+    } else {
+        next.aliases.push(alias);
+    }
+
+    let restart_reason = change_needs_restart(&current, &next);
+    if let Err(error) = state.commit_locked(next).await {
+        return Err(error.into());
+    }
+
+    Ok(json!({
+        "action": "create-serve-deployment",
+        "provider_id": provider_id,
+        "base_url": base_url,
+        "model": alias_to,
+        "alias": { "from": alias_from, "to": alias_to, "generated": true },
+        "call_name": alias_from,
+        "serve": serve_record,
+        "account": spec.account,
+        "applies_on": if restart_reason.is_some() { "restart" } else { "immediately" },
+        "note": "the tunnel hostname is minted per session: when the kernel restarts, re-bind with the new base_url or call this action again",
+    }))
+}
+
+#[cfg(test)]
+mod serve_deployment_tests {
+    // --- serve deployments ---
+
+    #[test]
+    fn a_serve_provider_id_derives_from_the_platform_and_the_weight_file() {
+        assert_eq!(
+            super::serve_provider_id("kaggle", "Ornith-1.5-9B-OBLITERATED-Q8_0.gguf"),
+            "kaggle-ornith-1-5-9b-obliterated-q8-0"
+        );
+        // The same model on the same platform always lands on the same id, so a re-publish
+        // updates rather than duplicating.
+        assert_eq!(
+            super::serve_provider_id("KAGGLE", "Ornith-1.5-9B-OBLITERATED-Q8_0.gguf"),
+            super::serve_provider_id("kaggle", "Ornith-1.5-9B-OBLITERATED-Q8_0.gguf")
+        );
+        // A path component is reduced to the file stem.
+        assert_eq!(
+            super::serve_provider_id("kaggle", "mtp-head/mtp-head-Q8_0.gguf"),
+            "kaggle-mtp-head-q8-0"
+        );
+        // Punctuation only still yields a usable id rather than a dangling dash.
+        assert_eq!(
+            super::serve_provider_id("kaggle", "---.gguf"),
+            "kaggle-model"
+        );
+    }
+
+    #[test]
+    fn a_serve_base_url_must_be_https_and_carry_no_whitespace() {
+        assert!(super::serve_base_url_problem("https://a-b.trycloudflare.com/v1").is_none());
+        let http = super::serve_base_url_problem("http://a-b.trycloudflare.com/v1")
+            .expect("http is refused");
+        assert!(http.contains("https"), "{http}");
+        assert!(super::serve_base_url_problem("").is_some());
+        assert!(super::serve_base_url_problem("https://a b.example/v1").is_some());
+    }
+
+    #[test]
+    fn a_serve_deployment_lands_on_the_kaggle_call_name_the_operator_asked_for() {
+        // The published name is the platform plus the model, which is exactly the
+        // `kaggle/<model-name>` shape, derived rather than typed.
+        let name =
+            mr_core::rental::serve_alias_name("kaggle", "Ornith-1.5-9B-OBLITERATED-Q8_0.gguf")
+                .expect("a model name yields an alias");
+        assert!(name.starts_with("kaggle/"), "{name}");
+        assert_eq!(name, name.to_ascii_lowercase());
+        assert_eq!(name, "kaggle/ornith-1-5-9b-obliterated-q8-0-gguf");
+        // And the loader's scrub rule keeps it, which is what makes it survive a reload.
+        assert!(mr_core::rental::generated_alias_is_live(&name));
     }
 }

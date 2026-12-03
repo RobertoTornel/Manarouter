@@ -51,6 +51,7 @@ const {
   quantOptions,
   quantsForGpu,
   requiresHfToken,
+  serveApplyPayload,
   stepById,
   stepList,
   toNumber,
@@ -336,6 +337,15 @@ test('emptyDraft fills every documented key and starts on Modal with no plan cla
     maxModelLen: null,
     maxNumSeqs: null,
     shutdownCooldownSecs: 60,
+    // Kaggle serve fields: a serve deployment is a running notebook, not a vLLM app, so its
+    // draft carries the GGUF file, the card index and the speculative-decoding choice.
+    modelFile: '',
+    gpuIndex: null,
+    specType: 'draft-mtp',
+    specDraftNMax: 3,
+    draftRepo: '',
+    draftFile: '',
+    kaggleUsername: '',
     mode: 'streaming',
     sessions: 1,
     batchSize: 8,
@@ -1943,4 +1953,64 @@ test('the generated bundle carries the environment the card needs, not a hardcod
     CATALOG,
   );
   assert.doesNotMatch(hopper.text, /VLLM_USE_DEEP_GEMM/);
+});
+
+// ---------------------------------------------------------------------------
+// kaggle serve payload
+// ---------------------------------------------------------------------------
+
+test('serveApplyPayload records one card by index, not by changing the machine shape', () => {
+  // Kaggle's T4 shape is always two cards, so "one GPU" is CUDA_VISIBLE_DEVICES=0 inside the
+  // kernel. 0 is a real card index and must survive the payload rather than be treated as absent.
+  const payload = serveApplyPayload({
+    ...draft({ accountId: 'gmail-colab', repo: 'OBLITERATUS/Ornith-1.5-9B-OBLITERATED' }),
+    modelFile: 'Ornith-1.5-9B-OBLITERATED-Q8_0.gguf',
+    kaggleUsername: 'maitwo',
+    gpuIndex: 0,
+    specType: 'draft-mtp',
+  });
+  assert.equal(payload.action, 'create-serve-deployment');
+  assert.equal(payload.username, 'maitwo');
+  assert.equal(payload.job.gpu_index, 0);
+  assert.equal(payload.job.spec_type, 'draft-mtp');
+  assert.equal(payload.job.model_file, 'Ornith-1.5-9B-OBLITERATED-Q8_0.gguf');
+
+  // Asking for every card is the absence of the field, never index 0.
+  const allCards = serveApplyPayload({
+    ...draft({ accountId: 'gmail-colab', repo: 'x/y' }),
+    modelFile: 'm.gguf',
+    kaggleUsername: 'maitwo',
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(allCards.job, 'gpu_index'), false);
+});
+
+test('serveApplyPayload sends a draft head only as a complete pair', () => {
+  const base = {
+    ...draft({ accountId: 'gmail-colab', repo: 'OBLITERATUS/Ornith-1.5-9B-OBLITERATED' }),
+    modelFile: 'Ornith-1.5-9B-OBLITERATED-Q8_0.gguf',
+    kaggleUsername: 'maitwo',
+  };
+  const paired = serveApplyPayload({
+    ...base,
+    draftRepo: 'protoLabsAI/Ornith-1.5-9B-MTP-GGUF',
+    draftFile: 'mtp-head/mtp-Ornith-1.5-9B-head-Q8_0.gguf',
+  });
+  assert.equal(paired.job.draft_repo, 'protoLabsAI/Ornith-1.5-9B-MTP-GGUF');
+  assert.equal(paired.job.draft_file, 'mtp-head/mtp-Ornith-1.5-9B-head-Q8_0.gguf');
+
+  // Half a pair would be refused by the conductor; it is not sent at all.
+  const half = serveApplyPayload({ ...base, draftRepo: 'protoLabsAI/Ornith-1.5-9B-MTP-GGUF' });
+  assert.equal(Object.prototype.hasOwnProperty.call(half.job, 'draft_repo'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(half.job, 'draft_file'), false);
+});
+
+test('serveApplyPayload carries a published base_url but never invents one', () => {
+  const base = {
+    ...draft({ accountId: 'gmail-colab', repo: 'x/y' }),
+    modelFile: 'm.gguf',
+    kaggleUsername: 'maitwo',
+  };
+  assert.equal(Object.prototype.hasOwnProperty.call(serveApplyPayload(base), 'base_url'), false);
+  const bound = serveApplyPayload({ ...base, baseUrl: 'https://a-b.trycloudflare.com/v1' });
+  assert.equal(bound.base_url, 'https://a-b.trycloudflare.com/v1');
 });
