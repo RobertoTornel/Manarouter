@@ -1656,6 +1656,12 @@ struct LogRead {
     /// This is an answer, not a failure. A deleted kernel is a session that has definitely
     /// stopped billing, and the journal has to hear that: reported as an error instead, the poll
     /// fails, nothing retires the record, and the router goes on believing a dead session is live.
+    ///
+    /// 403 does mean *gone* on this endpoint, not *forbidden*: measured on 2026-12-03, one
+    /// notebook answered `200` with 931 bytes of log while it existed and `403` immediately after
+    /// `DeleteKernel` returned `{}`. `get_notebook_info` refuses this token outright, so that tool
+    /// cannot be used to distinguish the two - this endpoint can, because the log stream is the
+    /// one read that is permitted.
     gone: bool,
 }
 
