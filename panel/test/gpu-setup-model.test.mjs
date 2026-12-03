@@ -2014,3 +2014,17 @@ test('serveApplyPayload carries a published base_url but never invents one', () 
   const bound = serveApplyPayload({ ...base, baseUrl: 'https://a-b.trycloudflare.com/v1' });
   assert.equal(bound.base_url, 'https://a-b.trycloudflare.com/v1');
 });
+
+test('serveApplyPayload passes an idle limit through, and omits one rather than guessing', () => {
+  // Kaggle bills the whole session whether or not a request arrives, so the idle limit is the
+  // knob that decides what an unattended model costs. The conductor has its own default, so
+  // the panel must not send a number the operator did not choose.
+  const base = {
+    ...draft({ accountId: 'gmail-colab', repo: 'x/y' }),
+    modelFile: 'm.gguf',
+    kaggleUsername: 'maitwo',
+  };
+  assert.equal(Object.prototype.hasOwnProperty.call(serveApplyPayload(base).job, 'idle_secs'), false);
+  const set = serveApplyPayload({ ...base, idleSecs: 900 });
+  assert.equal(set.job.idle_secs, 900);
+});

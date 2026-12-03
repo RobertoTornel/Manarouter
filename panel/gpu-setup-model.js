@@ -3436,6 +3436,11 @@ export function serveApplyPayload(draft) {
   // Absent means every card; 0 is a real card index and must survive, so the check is on null.
   const gpuIndex = optionalInt(d.gpuIndex);
   if (gpuIndex != null) job.gpu_index = gpuIndex;
+  // How long a Kaggle session may sit idle before it shuts itself down. Kaggle bills the
+  // whole session, not the requests, so this is the difference between a small bill and a
+  // large one. Omitted means the conductor's own default, which is 5 minutes.
+  const idleSecs = optionalInt(d.idleSecs);
+  if (idleSecs != null) job.idle_secs = idleSecs;
 
   const wire = {
     action: 'create-serve-deployment',
