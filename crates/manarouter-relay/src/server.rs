@@ -5435,14 +5435,27 @@ async fn attempt_step(
                 break Ok(resp);
             }
             other => {
-                // The auto-start hold: a down `modal-vllm` endpoint (a refused connection or a
-                // 502/503 while the app is cold) is asked to wake — the waker deploys the staged
-                // bundle and answers whether the request should hold. Everything else falls to
-                // the `break` below, which is the whole of the flag-off behaviour: with the flag
-                // off the `if` never runs and the loop breaks on the first down signal, byte
-                // for byte what it did before this feature existed.
+                // The auto-start hold: a down *rental* endpoint (a refused connection or a
+                // 502/503 while the machine boots) is held while something wakes it. Two
+                // separate questions, deliberately kept separate: whether to hold, and whether
+                // this process can start the thing it is holding for.
+                //
+                // Holding is the general case and applies to every rental, because a boot is a
+                // boot whether the container is a Modal app or a Kaggle kernel; the wake is the
+                // narrow case, because only Modal has a CLI here to deploy with. A rental we
+                // cannot start still holds: the kernel may be starting on its own, and answering
+                // 502 for the two minutes it takes is exactly the behaviour this feature exists
+                // to remove.
+                //
+                // The gate is `is_rental_endpoint`, not "any provider": a hosted API answering
+                // 503 must keep failing fast, or every upstream outage becomes a client request
+                // parked for the whole cold-start budget.
+                //
+                // Everything else falls to the `break` below, which is the whole of the
+                // flag-off behaviour: with the flag off the `if` never runs and the loop breaks
+                // on the first down signal, byte for byte what it did before this feature.
                 if app.auto_start_rentals
-                    && step.dialect == Dialect::ModalVllm
+                    && is_rental_endpoint(provider, step.dialect)
                     && dial_is_down(&other)
                 {
                     // Conductor stages bundles under `gpu-deploys/{provider}/{rental_slug}`, and
@@ -5470,17 +5483,30 @@ async fn attempt_step(
                                 Err(_) => None,
                             }
                         });
-                    let outcome = app
-                        .waker
-                        .wake(
-                            step.provider_id.as_str(),
-                            wake_account,
-                            api_credential.as_deref().or(credential.as_deref()),
-                        )
-                        .await;
-                    // Only a Waking or RecentDeploy hold: NoBundle and NoCredential fall back to
-                    // today's park and failover, which the waker already logged once.
-                    if outcome.holds() {
+                    // Only a provider this process can actually start may spend a deploy. For
+                    // anything else the hold continues on its own terms: the request keeps
+                    // re-dialling while the rental boots, and nothing is deployed. Reporting
+                    // this as `NoBundle` rather than a new outcome keeps the waker's contract
+                    // intact - the deploy is impossible, which is exactly what that means.
+                    let outcome = if step.dialect == Dialect::ModalVllm {
+                        app.waker
+                            .wake(
+                                step.provider_id.as_str(),
+                                wake_account,
+                                api_credential.as_deref().or(credential.as_deref()),
+                            )
+                            .await
+                    } else {
+                        crate::modal_wake::WakeOutcome::NoBundle
+                    };
+                    // A hold starts for Waking and RecentDeploy (the waker started or joined a
+                    // boot), and for a rental nobody here can start, because re-dialling is the
+                    // only thing that turns a booting kernel into a served request. NoCredential
+                    // and NoBundle on a *Modal* provider stay today's park-and-failover: there
+                    // the boot depends on a deploy that provably will not happen.
+                    let holds = outcome.holds()
+                        || (step.dialect != Dialect::ModalVllm && credential.is_some());
+                    if holds {
                         let now = std::time::Instant::now();
                         let hold = auto_start_hold.get_or_insert_with(|| {
                             // The budget is the provider's cold-start ceiling: the dial that just
@@ -7450,6 +7476,27 @@ fn dial_is_down(sent: &Result<crate::upstream::UpstreamResponse, UpstreamError>)
         }
         _ => false,
     }
+}
+
+/// Whether this provider is a GPU *rental* - a machine we started, which can be booting -
+/// rather than a hosted API.
+///
+/// The distinction is the whole safety of the auto-start hold. A rental that answers 502 is
+/// usually a container still pulling weights, so holding the request is the honest answer; a
+/// hosted API that answers 503 is having an outage, and holding for the cold-start budget would
+/// park every client for minutes and then fail anyway.
+///
+/// Two things mark a rental, because rentals reach configuration by two different roads:
+///
+/// * `serve` in [`Provider::extra`], which `create-serve-deployment` writes when a Kaggle or
+///   Colab tunnel is bound to a provider. That record only exists for a session we started.
+/// * [`Dialect::ModalVllm`], which is by construction a Modal app we deploy ourselves.
+///
+/// An account whose `secret_ref` names a `rental:` slot is deliberately *not* sufficient on its
+/// own: the operator can attach one to any provider, and a marker that can be set by accident is
+/// not a gate.
+fn is_rental_endpoint(provider: &mr_core::snapshot::ProviderPlan, dialect: Dialect) -> bool {
+    dialect == Dialect::ModalVllm || provider.rental
 }
 
 /// Which cooldown a status code deserves.
@@ -9432,6 +9479,25 @@ pub(crate) fn authorize_batch_request(app: &AppState, headers: &HeaderMap) -> Op
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_rental_is_held_behind_a_booting_endpoint() {
+        // The hold is the difference between "the container is pulling weights" and "the API is
+        // having an outage". Holding a hosted API would park every client for the whole
+        // cold-start budget and then fail anyway, so the gate must exclude it.
+        let mut plan = provider_plan();
+        plan.rental = false;
+        assert!(!is_rental_endpoint(&plan, Dialect::OpenAi));
+
+        // A serve record marks a tunnel this instance opened: that is a rental even though it
+        // speaks plain OpenAI.
+        plan.rental = true;
+        assert!(is_rental_endpoint(&plan, Dialect::OpenAi));
+
+        // Modal is a rental by construction, whatever the extra map says.
+        plan.rental = false;
+        assert!(is_rental_endpoint(&plan, Dialect::ModalVllm));
+    }
+
     /// Two answers in flight on one worker thread must not read each other's bookkeeping,
     /// regardless of how the relay dispatches a frame.
     ///
@@ -10144,6 +10210,7 @@ mod tests {
             max_concurrent: None,
             price_per_second: None,
             cold_start_ttfb_timeout_ms: None,
+            rental: false,
             steps: Vec::new(),
             hidden_models: Vec::new(),
         }

@@ -34,9 +34,16 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The llama.cpp release the kernel downloads. Pinned: a floating tag would let an upstream change
-/// alter what an operator's deployment runs without any local edit.
-pub const LLAMA_TAG: &str = "b12948";
+/// The llama.cpp release the kernel downloads: the newest build at the time of writing.
+///
+/// Pinned deliberately, not floating. "Latest" is the policy, but the pin is the mechanism: a tag
+/// that tracked `latest` at download time would let an upstream release change what an operator's
+/// deployment runs between two identical jobs, and make a failing session unreproducible. Moving
+/// the pin is a commit, so the version a run used is always the version in the tree.
+///
+/// b12969 is where `--kv-unified-per-slot` exists, which is what makes "128k per session" a hard
+/// per-slot cap rather than a pool average.
+pub const LLAMA_TAG: &str = "b12969";
 /// Where the downloaded toolchain is unpacked inside the kernel.
 pub const SERVE_DIR: &str = "/kaggle/working/serve";
 /// The port llama-server binds on loopback. The tunnel forwards to it.
@@ -96,6 +103,33 @@ pub struct ServeJob {
     /// and short enough that a forgotten session stops charging by lunchtime.
     #[serde(default = "default_idle_secs")]
     pub idle_secs: u32,
+    /// How many request slots the server exposes, or None to let llama.cpp decide.
+    ///
+    /// None is the right default and the safe one: llama.cpp's `--fit` measures the actual device
+    /// and picks a slot count that fits, which no arithmetic here can beat, because the real
+    /// budget depends on the quantisation's non-KV overhead and on what the driver has already
+    /// reserved. Set this only when a specific number is wanted.
+    ///
+    /// # The arithmetic, when it is set
+    ///
+    /// `ctx` is the context for **one slot**, not for the server. That is what
+    /// `--kv-unified-per-slot` means, and it is the honest reading: "128k" describes what a single
+    /// conversation may use. The server's own `-c` is then `parallel * ctx`, so slots do not
+    /// silently share one 128k pool and quietly answer with less.
+    ///
+    /// At 128k per slot this model costs about 2.1 GiB of KV per slot in f16 and 1.04 GiB in q8_0
+    /// (24 layers x 8 KV heads x 128 dims, of which 20 layers are sliding-window and cost almost
+    /// nothing at that size). On two 16 GB T4s the quantised weight file decides the rest: the
+    /// IQ2_S build leaves room for several parallel slots, the IQ3_S build far fewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<u16>,
+    /// The KV cache type for the slots, or None for llama.cpp's default (f16).
+    ///
+    /// This is the difference between four 128k slots and eight on the same cards, and it is
+    /// nearly free in quality at q8_0, which is why it is a first-class field rather than an
+    /// `extra_args` trick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_type: Option<String>,
     /// Extra llama-server arguments, appended verbatim after the generated ones.
     #[serde(default)]
     pub extra_args: Vec<String>,
@@ -152,6 +186,26 @@ impl ServeJob {
         if self.spec_draft_n_max == 0 || self.spec_draft_n_max > 16 {
             return Err("spec_draft_n_max must be between 1 and 16".into());
         }
+        if self.parallel == Some(0) {
+            return Err("parallel must be at least 1 when it is given".into());
+        }
+        if let Some(kv) = self.kv_type.as_deref() {
+            // K and V may be given separately as K:V; every element must be a type llama.cpp
+            // knows, because an unknown one is a server that refuses to start after the whole
+            // weights download has already been paid for.
+            const KV_TYPES: [&str; 9] = [
+                "f32", "f16", "bf16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl",
+            ];
+            let bad = kv
+                .split(':')
+                .map(str::trim)
+                .find(|part| !KV_TYPES.contains(part));
+            if let Some(bad) = bad {
+                return Err(format!(
+                    "kv_type `{bad}` is not a KV cache type; expected one of {KV_TYPES:?}"
+                ));
+            }
+        }
         for arg in &self.extra_args {
             if arg.contains('\n') || arg.contains('\0') {
                 return Err("an extra argument may not contain a newline or NUL".into());
@@ -204,6 +258,20 @@ impl ServeJob {
             ("MR_SERVE_DIR".to_owned(), SERVE_DIR.to_owned()),
             ("MR_PORT".to_owned(), SERVE_PORT.to_string()),
         ];
+        if let Some(parallel) = self.parallel {
+            env.push(("MR_PARALLEL".to_owned(), parallel.to_string()));
+            // The server-wide pool is the slots times the per-slot limit. Sending it explicitly
+            // is what makes ctx a per-session ceiling rather than a pool the slots average out:
+            // --kv-unified-per-slot enforces the per-slot number, and -c sizes the pool so no
+            // slot is quietly short-changed.
+            env.push((
+                "MR_CTX_TOTAL".to_owned(),
+                (u64::from(parallel) * u64::from(self.ctx)).to_string(),
+            ));
+        }
+        if let Some(kv) = self.kv_type.as_deref() {
+            env.push(("MR_KV_TYPE".to_owned(), kv.to_owned()));
+        }
         if let Some(url) = self.draft_url() {
             env.push(("MR_DRAFT_URL".to_owned(), url));
         }
@@ -286,6 +354,8 @@ mod tests {
             ctx: 8192,
             gpu_index: Some(0),
             idle_secs: 300,
+            parallel: None,
+            kv_type: None,
             extra_args: vec![],
         }
     }
@@ -376,6 +446,99 @@ mod tests {
             ..job()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn parallel_sends_a_pool_that_is_slots_times_the_per_slot_context() {
+        // "128k per session" is the contract: the pool must be parallel * ctx, and the per-slot
+        // flag must carry ctx itself. Sending only -c 128k would let four slots average 32k each.
+        let mut j = job();
+        j.ctx = 131_072;
+        j.parallel = Some(4);
+        let env = j.kernel_env();
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("MR_CTX").as_deref(), Some("131072"));
+        assert_eq!(get("MR_PARALLEL").as_deref(), Some("4"));
+        assert_eq!(get("MR_CTX_TOTAL").as_deref(), Some("524288"));
+    }
+
+    #[test]
+    fn an_unset_parallel_leaves_the_slot_count_to_llama_cpp() {
+        // None is the default because --fit measures the device; a value here would override
+        // that measurement with arithmetic that cannot see the actual card.
+        let j = job();
+        assert_eq!(j.parallel, None);
+        let env = j.kernel_env();
+        assert!(!env.iter().any(|(n, _)| n == "MR_PARALLEL"));
+        assert!(!env.iter().any(|(n, _)| n == "MR_CTX_TOTAL"));
+    }
+
+    #[test]
+    fn an_omitted_parallel_parses_as_none_rather_than_zero_slots() {
+        let raw = serde_json::json!({
+            "model_repo": "a/b",
+            "model_file": "m.gguf",
+        });
+        let j: ServeJob = serde_json::from_value(raw).unwrap();
+        assert_eq!(j.parallel, None);
+        assert_eq!(j.kv_type, None);
+    }
+
+    #[test]
+    fn zero_parallel_is_refused_because_it_is_not_a_server() {
+        let bad = ServeJob {
+            parallel: Some(0),
+            ..job()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn an_unknown_kv_type_is_refused_before_the_weights_are_downloaded() {
+        // The cost of finding this out from llama.cpp is a whole weights download and a dead
+        // session, so the shape is checked here.
+        let bad = ServeJob {
+            kv_type: Some("q3_k".into()),
+            ..job()
+        };
+        assert!(bad.validate().is_err());
+        let pair = ServeJob {
+            kv_type: Some("q8_0:q4_0".into()),
+            ..job()
+        };
+        assert!(pair.validate().is_ok());
+    }
+
+    #[test]
+    fn the_kernel_sizes_the_pool_before_it_shares_it_out() {
+        // The rendered program must actually carry the flags, not just the env: a pool that is
+        // never passed is the bug where 128k per session silently becomes 128k in total.
+        let script = render_serve_script(&job()).unwrap();
+        assert!(
+            script.contains("--kv-unified-per-slot"),
+            "per-slot cap is missing"
+        );
+        assert!(script.contains("--parallel"), "the slot count is missing");
+    }
+
+    #[test]
+    fn the_idle_watchdog_counts_prompt_work_not_only_generated_tokens() {
+        // A 128k prefill moves no predicted tokens for minutes. A watchdog that only watched
+        // generation would shut the session down in the middle of the one request it was rented
+        // for, so the prompt counter and the in-flight count must both be read.
+        let kernel = SERVE_KERNEL;
+        assert!(
+            kernel.contains("llamacpp:prompt_tokens_total"),
+            "prompt work is not counted"
+        );
+        assert!(
+            kernel.contains("llamacpp:requests_processing"),
+            "in-flight work is not counted"
+        );
+        assert!(
+            !kernel.contains("work_done"),
+            "the generation-only watchdog is still there"
+        );
     }
 
     #[test]
