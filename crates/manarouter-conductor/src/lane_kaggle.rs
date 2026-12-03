@@ -713,6 +713,25 @@ fn split_slug(slug: &str) -> (String, String) {
 ///
 /// The status tool sometimes wraps its payload as a JSON text content item and sometimes returns
 /// it as the result object itself; read both spellings rather than guessing one.
+/// The reason Kaggle refused a submission, when it refused in the one place we must not miss.
+///
+/// `save_notebook` answers a refused submission with a perfectly ordinary JSON body carrying an
+/// `error` member — no `isError` flag, no HTTP failure. That passes every "did the call succeed"
+/// check while no kernel exists, so a caller that only looks at the envelope records a session
+/// Kaggle never started: the journal then holds a billing record for a kernel that cannot be
+/// stopped, and the run sits in `submitted` forever because there is nothing to poll.
+///
+/// The quota refusal ("Maximum batch GPU session count of 2 reached.") is the one we hit; a
+/// stale-title collision and a bad slug arrive the same way, so all of them are handled here.
+fn save_notebook_refusal(result: &Value) -> Option<String> {
+    let payload = session_payload(result);
+    let message = payload.get("error").and_then(Value::as_str)?.trim();
+    if message.is_empty() {
+        return None;
+    }
+    Some(message.to_owned())
+}
+
 fn session_payload(result: &Value) -> Value {
     if let Some(text) = first_text_content(result) {
         if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
@@ -833,6 +852,12 @@ async fn run_kaggle(
     let request = fine_tune_request(&job_spec, &slug, deadline_secs)?;
 
     let result = mcp_call(&token, TOOL_SAVE_NOTEBOOK, request).await?;
+    if let Some(refusal) = save_notebook_refusal(&result) {
+        return Err(KaggleError::Api(ApiError::bad(
+            "kaggle_refused_submission",
+            format!("Kaggle did not start the kernel: {refusal}"),
+        )));
+    }
     // Kaggle may echo the created notebook identity; trust it when present, else the slug we
     // asked for is what was created.
     let saved_payload = session_payload(&result);
@@ -1770,6 +1795,35 @@ mod serve_step_tests {
         assert!(endpoint.is_none());
         assert!(matches!(state, RunStateEnum::Submitted));
     }
+
+    /// Kaggle declines a submission in the body of an otherwise successful call.
+    ///
+    /// This is the quota refusal we hit live: HTTP 200, no `isError`, a JSON object with a single
+    /// `error` member. Reading only the envelope records a session that does not exist, so the
+    /// journal ends up holding a billing record for a kernel nobody can cancel, and the run waits
+    /// forever for a log stream that will never appear.
+    #[test]
+    fn a_refused_submission_is_not_a_started_kernel() {
+        let refusal = json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"error\":\"Maximum batch GPU session count of 2 reached.\"}"
+            }]
+        });
+        assert_eq!(
+            save_notebook_refusal(&refusal).as_deref(),
+            Some("Maximum batch GPU session count of 2 reached.")
+        );
+
+        // What a real acceptance looks like: identity, and no error member.
+        let accepted = json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"ref\":\"/code/maitwo/x\",\"kernel_id\":149443637}"
+            }]
+        });
+        assert_eq!(save_notebook_refusal(&accepted), None);
+    }
 }
 
 /// Read a kernel's log stream in one REST call.
@@ -1957,6 +2011,15 @@ async fn serve_kaggle(
     let request = serve_notebook_request(&spec.job, &slug, &script, deadline_secs)?;
     let token = kaggle_credential(&app_state, &spec.account).await?;
     let result = mcp_call(&token, TOOL_SAVE_NOTEBOOK, request).await?;
+    // Refuse before anything is recorded. A serve record is a claim that a kernel exists and is
+    // billing; writing one for a submission Kaggle declined is worse than answering with the
+    // refusal, because nothing can ever cancel a session that was never created.
+    if let Some(refusal) = save_notebook_refusal(&result) {
+        return Err(KaggleError::Api(ApiError::bad(
+            "kaggle_refused_submission",
+            format!("Kaggle did not start the kernel: {refusal}"),
+        )));
+    }
 
     let saved = session_payload(&result);
     let slug = saved
