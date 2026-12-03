@@ -1655,38 +1655,23 @@ struct LogRead {
     finished: bool,
     /// True when Kaggle said the session has no log yet (HTTP 500): queued, no worker allocated.
     not_ready: bool,
-    /// True when Kaggle said the notebook is gone (HTTP 403/404): deleted, or never ours.
-    ///
-    /// This is an answer, not a failure. A deleted kernel is a session that has definitely
-    /// stopped billing, and the journal has to hear that: reported as an error instead, the poll
-    /// fails, nothing retires the record, and the router goes on believing a dead session is live.
-    ///
-    /// 403 does mean *gone* on this endpoint, not *forbidden*: measured on 2026-12-03, one
-    /// notebook answered `200` with 931 bytes of log while it existed and `403` immediately after
-    /// `DeleteKernel` returned `{}`. `get_notebook_info` refuses this token outright, so that tool
-    /// cannot be used to distinguish the two - this endpoint can, because the log stream is the
-    /// one read that is permitted.
-    gone: bool,
 }
 
 /// What one log read means for the session: the endpoint to route to, and the run's state.
 ///
-/// Three answers, in order of authority:
-///
-/// * **Gone** (the notebook was deleted) - no endpoint, whatever was recorded before. The last
-///   tunnel is dead, and keeping it would leave the run reading "running" forever: the stale URL
-///   still parses, so nothing would ever retire the record.
 /// * **An endpoint in the log** - running, and the journal learns the URL to route to.
-/// * **A finished log with no endpoint** - the session ran and never published; it failed.
+/// * **A finished log with no endpoint** - the session ran and never published; it failed. This
+///   is the only reading that ends a run, because it is the only one Kaggle states plainly: a
+///   persisted log is a session that is over.
+/// * **Anything else** - still queued or still starting, so the recorded endpoint is kept.
 ///
-/// Anything else is still queued.
+/// An HTTP 403 deliberately changes nothing. Kaggle returns it both for a deleted kernel and
+/// for a live one that has not published a log yet, so acting on it would retire a session that
+/// is still running and still billing.
 fn serve_step(
     read: &LogRead,
     previous: Option<mr_core::lane::serve::ServeEndpoint>,
 ) -> (Option<mr_core::lane::serve::ServeEndpoint>, RunStateEnum) {
-    if read.gone {
-        return (None, RunStateEnum::Failed);
-    }
     let endpoint = mr_core::lane::serve::harvest_endpoint(&read.text).or(previous);
     let state = if endpoint.is_some() {
         RunStateEnum::Running
@@ -1718,22 +1703,30 @@ mod serve_step_tests {
             text: text.to_owned(),
             finished,
             not_ready: false,
-            gone: false,
         }
     }
 
     #[test]
-    fn a_gone_notebook_drops_the_endpoint_it_had_and_ends_the_run() {
-        // The bug this pins: the poll used to fall back to the *recorded* endpoint when the log
-        // had none, so a deleted kernel kept reading "running" against a tunnel that no longer
-        // existed - and never retired. A gone notebook outranks whatever we remember.
-        let read = LogRead {
-            gone: true,
-            ..log("", true)
-        };
-        let (endpoint, state) = serve_step(&read, Some(endpoint("https://dead.trycloudflare.com")));
-        assert!(endpoint.is_none(), "a deleted kernel has no tunnel");
-        assert!(matches!(state, RunStateEnum::Failed));
+    fn a_403_never_ends_a_run_because_it_also_means_still_starting() {
+        // Measured: a deleted kernel and a live-but-not-yet-started GPU kernel both answer 403.
+        // Ending the run on that would drop a session that is still billing - the exact mistake
+        // the journal exists to prevent - so the run keeps its endpoint and its state.
+        let read = LogRead { ..log("", false) };
+        let (endpoint, state) = serve_step(&read, Some(endpoint("https://live.example")));
+        assert_eq!(
+            endpoint.unwrap().base_url,
+            "https://live.example/v1",
+            "an ambiguous 403 must not forget a tunnel that may still be serving"
+        );
+        assert!(matches!(state, RunStateEnum::Running));
+    }
+
+    #[test]
+    fn a_403_on_a_run_with_no_endpoint_leaves_it_queued_rather_than_failing_it() {
+        let read = LogRead { ..log("", false) };
+        let (endpoint, state) = serve_step(&read, None);
+        assert!(endpoint.is_none());
+        assert!(matches!(state, RunStateEnum::Submitted));
     }
 
     #[test]
@@ -1783,7 +1776,8 @@ mod serve_step_tests {
 ///
 /// Three answers are meaningful and all three are Ok: a live SSE stream (the session is running),
 /// a persisted JSON blob (the session is done), and HTTP 500 (no worker yet - the normal state
-/// while queued). A 403 or 404 means the slug is gone or not ours and is an error.
+/// while queued). A 403 or 404 is ambiguous - deleted, not ours, or simply not started - so it is
+/// also Ok and likewise changes nothing.
 async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRead, KaggleError> {
     let url =
         format!("{KAGGLE_LOG_STREAM_BASE}/{owner}/{kernel}?waitForLogsUrlSeconds={LOG_WAIT_SECS}");
@@ -1829,18 +1823,17 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
     .to_bytes();
 
     if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
-        // Gone, not broken. Kaggle answers 403 for a deleted kernel (and for one this account
-        // cannot see), which is exactly the state a poll needs to be able to reach: it means the
-        // session is over. Returning an error here meant a deleted kernel could never retire its
-        // journal record, so the router kept reporting a live session that no longer existed.
-        let _ = (&owner, &kernel);
+        // Ambiguous, and deliberately not an ending. Kaggle answers the same 403 for a deleted
+        // kernel and for a live one whose worker has not published a log yet - both measured.
+        // Calling this "finished" would retire a session that is still billing and still wanted,
+        // which is the one mistake the journal exists to prevent. So the run stays as it was, and
+        // the 403 is carried as detail for an operator to read.
         return Ok(LogRead {
             text: format!(
-                "Kaggle answered {status} for {owner}/{kernel}: the notebook is gone or not visible to this account"
+                "Kaggle answered {status} for {owner}/{kernel}: deleted, or not visible to this account, or not started yet"
             ),
-            finished: true,
-            not_ready: false,
-            gone: true,
+            finished: false,
+            not_ready: true,
         });
     }
     if status == StatusCode::INTERNAL_SERVER_ERROR {
@@ -1849,7 +1842,6 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
             text: String::new(),
             finished: false,
             not_ready: true,
-            gone: false,
         });
     }
     if !status.is_success() {
@@ -1865,7 +1857,6 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
             text: sse_data_lines(&body),
             finished: false,
             not_ready: false,
-            gone: false,
         })
     } else {
         // A finished session replays its log as a JSON array of stream events.
@@ -1873,7 +1864,6 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
             text: persisted_log_text(&body),
             finished: true,
             not_ready: false,
-            gone: false,
         })
     }
 }
