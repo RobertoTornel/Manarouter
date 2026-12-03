@@ -97,6 +97,14 @@ fn select_token(minted: &mr_core::oauth::TokenSet, platform: &str, usage: TokenU
             return github.to_owned();
         }
     }
+    if usage == TokenUse::Quota && platform == "mistral-vibe-api" {
+        // The Mistral platform's own billing surface accepts the OIDC ID token (with the tenant
+        // headers the account's extra carries) and refuses the short-lived access token, which
+        // the relay mints for chat. Quota is the one read that must speak as the sign-in.
+        if let Some(id_token) = minted.extra_str(mr_core::oauth::mistral_oidc_key_id_token()) {
+            return id_token.to_owned();
+        }
+    }
     minted.access_token.clone()
 }
 
