@@ -12,6 +12,13 @@ PORT = int(os.environ.get("MR_PORT", "8000"))
 # How long the session may sit with no request before it shuts itself down. Kaggle bills the
 # session, not the request, so a server nobody is calling is pure waste; 0 disables the rule.
 IDLE_SECS = int(os.environ.get("MR_IDLE_SECS", "300"))
+# Request slots, or 0 for "let llama.cpp decide". 0 is the default because --fit measures the
+# device and beats any arithmetic done here; a set value means the caller wants that exact number.
+PARALLEL = int(os.environ.get("MR_PARALLEL", "0"))
+# The server-wide KV pool, i.e. slots * per-slot context. Only set when PARALLEL is.
+CTX_TOTAL = int(os.environ.get("MR_CTX_TOTAL", "0"))
+# KV cache type for the slots; empty leaves llama.cpp's f16 default alone.
+KV_TYPE = os.environ.get("MR_KV_TYPE", "")
 ASSETS = [
     f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz",
     f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz",
@@ -68,8 +75,19 @@ env["LD_LIBRARY_PATH"] = ":".join(sorted(libs)) + ":" + env.get("LD_LIBRARY_PATH
 if GPUS:
     env["CUDA_VISIBLE_DEVICES"] = GPUS
 
+# The pool is sized before it is shared out. When PARALLEL is unset, llama.cpp sizes everything
+# itself: --fit off means "do not shrink what I was told", and what we told it was one context.
+ctx_flags = ["--ctx-size", str(CTX_TOTAL or CTX)]
+if PARALLEL > 0:
+    # -np N slots over a pool of N * ctx, with --kv-unified-per-slot making ctx a per-session
+    # ceiling rather than an average the slots contend for. Without that flag the slots share
+    # the one pool, so "128k" would mean 128k divided by however many are busy.
+    ctx_flags += ["--parallel", str(PARALLEL), "--kv-unified-per-slot", str(CTX)]
+if KV_TYPE:
+    ctx_flags += ["--cache-type-k", KV_TYPE, "--cache-type-v", KV_TYPE]
+
 argv = [server_bin, "-m", str(model_path), "--host", "127.0.0.1", "--port", str(PORT),
-        "--n-gpu-layers", "99", "--fit", "off", "--ctx-size", str(CTX),
+        "--n-gpu-layers", "99", "--fit", "off"] + ctx_flags + [
         "--flash-attn", "on", "--jinja", "--metrics"]
 if draft_path is not None:
     argv += ["--model-draft", str(draft_path)]
@@ -173,32 +191,46 @@ endpoint = {"base_url": url + "/v1", "endpoint": url, "health": url + "/health",
 say("ENDPOINT " + json.dumps(endpoint))
 
 
-def work_done():
-    """Tokens generated so far, or None when the counter cannot be read.
+def activity():
+    """(tokens moved, requests in flight) - or None when the metrics cannot be read.
 
-    The counter is the only honest activity signal llama.cpp offers. /health answers "the model is
-    loaded" whether or not anyone has ever called it, and the server's own docs are explicit that
-    scraping /health, /props, /models or /metrics does not count as activity - so polling for
-    liveness cannot by itself keep the session alive, which is exactly what we want here.
+    Both halves matter, and reading only one of them is a bug with a long fuse. Generated tokens
+    alone go flat for the entire prefill of a long prompt, so a 128k request looks exactly like an
+    idle server for minutes and the watchdog below shuts the session down mid-request. Prompt
+    tokens count that work; requests_processing covers the gap before the first prompt token is
+    even counted. Either moving means the session is doing what it was rented for.
+
+    /health is useless here by design: it answers "the model is loaded" whether or not anyone has
+    ever called, and llama.cpp documents that scraping an endpoint does not count as activity - so
+    our own polling cannot keep the session alive, which is exactly what we want.
     """
     try:
         with urllib.request.urlopen("http://127.0.0.1:" + str(PORT) + "/metrics", timeout=5) as r:
             text = r.read().decode(errors="replace")
     except Exception:
         return None
-    total = 0
+    tokens = 0
+    in_flight = 0
     seen = False
     for line in text.splitlines():
-        if line.startswith("llamacpp:tokens_predicted_total "):
+        for name, target in (("llamacpp:tokens_predicted_total ", "predicted"),
+                             ("llamacpp:prompt_tokens_total ", "prompt")):
+            if line.startswith(name):
+                try:
+                    tokens += int(float(line.split(" ", 1)[1]))
+                    seen = True
+                except ValueError:
+                    pass
+        if line.startswith("llamacpp:requests_processing "):
             try:
-                total += int(float(line.split(" ", 1)[1]))
+                in_flight = max(in_flight, int(float(line.split(" ", 1)[1])))
                 seen = True
             except ValueError:
                 pass
-    return total if seen else None
+    return (tokens, in_flight) if seen else None
 
 
-last_work = work_done()
+last_work = activity()
 last_seen = time.time()
 if IDLE_SECS > 0:
     say("idle shutdown after " + str(IDLE_SECS) + "s with no request"
@@ -216,18 +248,19 @@ while True:
             sys.exit(1)
     if IDLE_SECS <= 0:
         continue
-    now = work_done()
+    now = activity()
     if now is None:
         # The endpoint is enabled by us, so this means the server is wedged rather than merely
         # quiet. Hold the session: shutting down on a failed read would kill a busy server.
         continue
-    if last_work is None or now != last_work:
+    busy = now[1] > 0
+    if busy or last_work is None or now != last_work:
         last_work = now
         last_seen = time.time()
         continue
     idle = time.time() - last_seen
     if idle >= IDLE_SECS:
-        say("no request for " + str(int(idle)) + "s (predicted tokens still " + str(now)
+        say("no request for " + str(int(idle)) + "s (counters still " + str(now)
             + "); shutting the session down so it stops billing")
         try:
             tun.terminate()
