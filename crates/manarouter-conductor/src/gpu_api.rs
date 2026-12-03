@@ -1682,6 +1682,13 @@ async fn post_apply(
     JsonBody(body): JsonBody,
 ) -> ApiResult<Json<Value>> {
     let map = object_body(body, "apply")?;
+    // Adopt anything another process wrote before this edit reads the configuration. Every
+    // handler below clones the in-memory copy, mutates it, and saves the whole document, so a
+    // stale copy does not merely miss the other writer's change - it silently reverts it. That
+    // is not hypothetical: `mr alias add` writes the same file, and applying a deployment right
+    // after it used to drop the alias that had just been added. reload_from_disk takes the
+    // mutation lock itself, so it has to happen here rather than inside the handlers.
+    state.reload_from_disk().await;
     match string_field(&map, "action").as_deref() {
         Some("create-account") => create_account(&state, &map).await.map(Json),
         Some("update-account") => update_account(&state, &map).await.map(Json),
