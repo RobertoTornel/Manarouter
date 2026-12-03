@@ -85,6 +85,12 @@ pub(crate) const KEY_SUBJECT: &str = "oidc_subject";
 pub(crate) const KEY_NONCE: &str = "oidc_nonce";
 /// The **wire credential**: the signed ID token exactly as the issuer minted it.
 pub(crate) const KEY_ID_TOKEN: &str = "oidc_id_token";
+
+/// The public name of [`KEY_ID_TOKEN`], for surfaces outside the oauth tree (the quota reader)
+/// that must name the same `extra` field without the module being reachable from there.
+pub fn mistral_oidc_key_id_token() -> &'static str {
+    KEY_ID_TOKEN
+}
 /// The ID token's own expiry (Millis), independent of the access token's.
 pub(crate) const KEY_ID_TOKEN_EXPIRES_AT: &str = "oidc_id_token_expires_at";
 /// The tenant learned once at sign-in: `{"organization_id": .., "workspace_id": ..}`.
@@ -367,17 +373,25 @@ fn trim_leading_zeros(bytes: &[u8]) -> &[u8] {
     &bytes[first..]
 }
 
-/// Wrap RSA key components in the SPKI structure webpki's algorithm table parses.
+/// Encode a DER length: short form under 0x80, long form otherwise.
 ///
-/// All lengths are small DER DER-lengths (< 0x80 for the RSA fields here are two-byte
-/// for the whole key); a helper keeps the encoding explicit so it can be checked by eye.
+/// A 2048-bit RSA modulus is 256 bytes, so the wrapping `RSAPublicKey` SEQUENCE is 265 —
+/// past the short form. Encoding that as `0x81 0x09` (the low byte only) produced a
+/// structurally valid-looking key that could never verify: the live login failed with
+/// "ID token signature does not verify against the issuer's key" until this carried the
+/// real length. The long form takes as many bytes as the length needs, big-endian.
 fn der_len(len: usize) -> Vec<u8> {
     if len < 0x80 {
-        vec![len as u8]
-    } else {
-        // 0x81 + one byte, up to 0xFFFF
-        vec![0x81, len as u8]
+        return vec![len as u8];
     }
+    let big_endian: Vec<u8> = len
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|byte| *byte == 0)
+        .collect();
+    let mut out = vec![0x80 | big_endian.len() as u8];
+    out.extend_from_slice(&big_endian);
+    out
 }
 
 fn rsa_spki(n: &[u8], e: &[u8]) -> Vec<u8> {
@@ -392,10 +406,19 @@ fn rsa_spki(n: &[u8], e: &[u8]) -> Vec<u8> {
     rsa_key
 }
 
+/// Encode a DER INTEGER from unsigned big-endian magnitude bytes.
+///
+/// DER INTEGERs are signed, so a magnitude whose top bit is set would read as negative and
+/// needs a leading 0x00. A 2048-bit modulus almost always has its top bit set, which is why
+/// omitting this pad makes the key parse into a *negative* modulus and every signature fail.
 fn der_int(bytes: &[u8]) -> Vec<u8> {
+    let needs_pad = bytes.first().is_some_and(|first| first & 0x80 != 0);
     let mut out = Vec::new();
     out.push(0x02);
-    out.extend(der_len(bytes.len()));
+    out.extend(der_len(bytes.len() + usize::from(needs_pad)));
+    if needs_pad {
+        out.push(0x00);
+    }
     out.extend(bytes);
     out
 }
@@ -736,6 +759,58 @@ fn refresh_gate_accepts(claims: &Value, previous: &TokenSet) -> bool {
     }
 }
 
+/// The account identity an OIDC sign-in already carries in its ID token.
+///
+/// The reference CLI finishes a sign-in with discovery, exchange, ID-token validation and a
+/// save — it never asks the console who the user is. The console's `/api/vibe/whoami` and
+/// `/api/vibe/account-context` both answer 401 to a `user token` (they only accept API
+/// keys), so calling them here turned every successful sign-in into a permanent failure.
+///
+/// The claims are as authoritative as the identity endpoint would be: the token was
+/// signature-checked against the issuer's JWKS immediately before this runs, so `sub` is the
+/// subject the issuer vouches for, and `email`/`name` are the same profile the consent
+/// screen listed. `plan` stays absent: it is billing data, not a claim.
+pub(crate) fn identity_from_id_token(
+    id_token: &str,
+    tenant: &Tenant,
+) -> Result<super::AccountIdentity> {
+    let parts: Vec<&str> = id_token.split('.').collect();
+    if parts.len() != 3 {
+        return Err(oauth_error("ID token is not a three-part JWT"));
+    }
+    let payload = URL_SAFE_NO_PAD
+        .decode(parts[1].trim_end_matches('='))
+        .map_err(|_| oauth_error("ID token payload is not base64url"))?;
+    let claims: Value = serde_json::from_slice(&payload)
+        .map_err(|_| oauth_error("ID token payload is not JSON"))?;
+    let read = |key: &str| {
+        claims
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let id = read("sub").ok_or_else(|| oauth_error("OIDC identity has no subject"))?;
+    let email = read("email");
+    // The label is what the panel lists: the person's name when the issuer released one,
+    // else their email, else the workspace they signed in to.
+    let label = read("name")
+        .or_else(|| email.clone())
+        .or_else(|| read("preferred_username"))
+        .unwrap_or_else(|| {
+            tenant
+                .workspace_id
+                .clone()
+                .unwrap_or_else(|| tenant.organization_id.clone())
+        });
+    Ok(super::AccountIdentity {
+        id,
+        label,
+        email,
+        plan: None,
+    })
+}
+
 /// Read the stored tenant out of a token set.
 pub(crate) fn tenant_of(tokens: &TokenSet) -> Option<Tenant> {
     Tenant::from_value(tokens.extra.get(KEY_TENANT)?)
@@ -1042,7 +1117,10 @@ impl OidcFlow {
             issuer: published::CLI_ISSUER.to_owned(),
             authorization: format!("{}{}", published::CLI_ISSUER, "/oauth2/auth"),
             token: format!("{}{}", published::CLI_ISSUER, "/oauth2/token"),
-            jwks: format!("{}{}", published::CLI_ISSUER, "/oauth2/jwks"),
+            // Probed 2026-12-03: /oauth2/jwks answers 404; the issuer publishes the key set
+            // at the well-known path below. Discovery is what normally supplies this, so the
+            // fallback only matters when the document cannot be read.
+            jwks: format!("{}{}", published::CLI_ISSUER, "/.well-known/jwks.json"),
             jwks_keys_cached: None,
             id_token_signing_alg_values_supported: None,
         };
@@ -1155,7 +1233,7 @@ mod tests {
             issuer: published::CLI_ISSUER.to_owned(),
             authorization: "https://auth.mistral.ai/oauth2/auth".to_owned(),
             token: "https://auth.mistral.ai/oauth2/token".to_owned(),
-            jwks: "https://auth.mistral.ai/oauth2/jwks".to_owned(),
+            jwks: "https://auth.mistral.ai/.well-known/jwks.json".to_owned(),
             jwks_keys_cached: None,
             id_token_signing_alg_values_supported: None,
         }
@@ -1257,6 +1335,50 @@ mod tests {
         bytes[last] = if bytes[last] == b'A' { b'B' } else { b'A' };
         let tampered = String::from_utf8(bytes).unwrap();
         assert!(verify_jws(&tampered, &keys, &["ES256"]).is_err());
+    }
+
+    #[test]
+    fn the_rsa_public_key_for_a_2048_bit_modulus_is_well_formed_der() {
+        // The live login failed here. A 2048-bit modulus is 256 bytes with its top bit set, so:
+        // the modulus INTEGER needs a 0x00 sign pad (257 bytes), the wrapping SEQUENCE is 266
+        // bytes, and every one of those lengths is past DER's short form. The old encoder wrote
+        // only the low byte of each (265 -> 0x09), building a key that could never verify, so
+        // every real Mistral ID token looked forged.
+        let mut modulus = vec![0u8; 256];
+        modulus[0] = 0xC7; // a 2048-bit modulus always has the high bit set
+        let spki = rsa_spki(&modulus, &[0x01, 0x00, 0x01]);
+
+        assert_eq!(spki[0], 0x30, "SEQUENCE");
+        assert_eq!(&spki[1..4], &[0x82, 0x01, 0x0A], "266 bytes, long form");
+        assert_eq!(spki.len(), 270, "4 header + 266 content");
+        assert_eq!(&spki[4..5], &[0x02], "modulus INTEGER");
+        assert_eq!(
+            &spki[5..8],
+            &[0x82, 0x01, 0x01],
+            "257 bytes after the sign pad"
+        );
+        assert_eq!(spki[8], 0x00, "the sign pad itself");
+        assert_eq!(&spki[9..12], &[0xC7, 0x00, 0x00], "modulus bytes follow");
+        // exponent 65537 starts right after the 256 modulus bytes: 9 offset + 256 = 265,
+        // then INTEGER tag + length (2) + three magnitude bytes.
+        assert_eq!(&spki[265..270], &[0x02, 0x03, 0x01, 0x00, 0x01]);
+    }
+
+    #[test]
+    fn a_der_length_past_the_short_form_keeps_every_byte() {
+        // 265 is the length of the RSAPublicKey SEQUENCE for a 2048-bit modulus. Encoding it as
+        // 0x81 0x09 (low byte only) built a key that could never verify.
+        assert_eq!(der_len(0x7f), vec![0x7f]);
+        assert_eq!(der_len(0x80), vec![0x81, 0x80]);
+        assert_eq!(der_len(265), vec![0x82, 0x01, 0x09]);
+        assert_eq!(der_len(0x1_00_00), vec![0x83, 0x01, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn a_der_integer_pads_a_negative_looking_magnitude() {
+        // DER INTEGERs are signed: a high-bit-set modulus needs a 0x00 pad or it reads negative.
+        assert_eq!(der_int(&[0x01, 0x02]), vec![0x02, 0x02, 0x01, 0x02]);
+        assert_eq!(der_int(&[0x80, 0x01]), vec![0x02, 0x03, 0x00, 0x80, 0x01]);
     }
 
     #[test]

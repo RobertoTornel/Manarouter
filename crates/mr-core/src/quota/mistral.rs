@@ -334,6 +334,13 @@ fn quota_from(reading: &Reading) -> Option<UsageQuota> {
 }
 
 /// The credential to present, from the account's resolved API key.
+/// The `extra` key under which the OIDC sign-in stored the workspace tenant — the same value
+/// `oauth::mistral_oidc` writes. Duplicated as a literal because the OIDC module is private to
+/// the oauth surface and the quota reader only sees the account's extra map.
+fn mistral_oidc_tenant_key() -> &'static str {
+    "oidc_tenant"
+}
+
 fn credential(ctx: &QuotaFetchContext) -> Result<&str> {
     ctx.credential
         .as_ref()
@@ -492,11 +499,24 @@ impl Mistral {
         credential: &str,
         url: &str,
     ) -> Result<Option<Value>> {
-        let request = QuotaRequest::get(url)
+        let mut request = QuotaRequest::get(url)
             .bearer(credential)
             .header("Accept", "application/json")
             .header("User-Agent", mistral::USER_AGENT)
             .timeout(REQUEST_TIMEOUT);
+        // An OIDC credential speaks with the ID token plus the tenant headers minted at
+        // sign-in: the same identity the Vibe CLI sends. The stored tenant rides in the
+        // account's extra; its presence is what distinguishes this shape from a bare API key.
+        if let Some(tenant) = ctx.account.extra.get(mistral_oidc_tenant_key()) {
+            let org = tenant.get("organization_id").and_then(Value::as_str);
+            let ws = tenant.get("workspace_id").and_then(Value::as_str);
+            if let Some(org) = org {
+                request = request.header("x-external-organization-id", org);
+            }
+            if let Some(ws) = ws {
+                request = request.header("x-external-workspace-id", ws);
+            }
+        }
         let response = ctx.http.request(request).await?;
         match response.status {
             401 => Err(Error::Config(

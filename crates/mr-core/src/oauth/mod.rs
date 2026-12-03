@@ -50,6 +50,7 @@ pub mod cursor;
 pub mod flow;
 pub mod migrate;
 pub mod mistral_api;
+pub use mistral_oidc::mistral_oidc_key_id_token;
 pub mod reference;
 pub mod refresh;
 pub mod session;
