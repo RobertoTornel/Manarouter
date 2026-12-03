@@ -157,7 +157,8 @@ impl RentalJournal {
     /// Every session the journal knows about, newest first.
     pub fn all(&self) -> Vec<RentalSession> {
         let mut out: Vec<_> = self.sessions.values().cloned().collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        // Newest first. Reverse of the key, because sort_by_key is ascending only.
+        out.sort_by_key(|s| std::cmp::Reverse(s.created_at));
         out
     }
 
