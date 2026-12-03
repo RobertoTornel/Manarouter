@@ -819,12 +819,10 @@ async fn run_kaggle(
             ),
         )));
     }
-    if job_spec.dataset_sources.is_empty() {
-        return Err(KaggleError::Api(ApiError::bad(
-            "invalid_job",
-            "a fine-tune job needs at least one dataset_sources entry: a training run without              data is not a fine-tune",
-        )));
-    }
+    // No dataset check here: this route submits a *job*, and most jobs mount nothing - an
+    // abliteration or benchmark run downloads what it works on. The training-specific refusal
+    // lives in FineTuneJob::validate_as_training, where it is a fact about fine-tuning rather
+    // than a rule about every Kaggle job.
 
     let token = kaggle_credential(&app_state, &job_spec.account).await?;
     let slug = full_slug(&job_spec)?;

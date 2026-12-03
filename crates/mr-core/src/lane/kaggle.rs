@@ -157,17 +157,25 @@ pub static FACTS: LaneFacts = LaneFacts {
 
 // ── Fine-tune job contract ───────────────────────────────────────────────────────────────
 
-/// A fine-tune job on Kaggle: train, don't serve.
+/// A job on Kaggle: run this script, don't serve.
 ///
-/// Every field becomes part of a rendered training script or a `save_notebook` argument; nothing
-/// here is a serving configuration. `dataset_sources` are Kaggle dataset slugs (`owner/dataset`)
-/// the training script mounts; a job with no data is refused rather than guessed at, because a
-/// fine-tune without data is not a fine-tune.
-#[derive(Debug, Clone, PartialEq)]
+/// Every field becomes part of a rendered script or a `save_notebook` argument; nothing here is a
+/// serving configuration. `dataset_sources` are Kaggle dataset slugs (`owner/dataset`) the script
+/// mounts, and are optional because most jobs mount nothing: an abliteration or benchmark run
+/// downloads the weights it works on. A *training* run still requires them - see
+/// [`FineTuneJob::validate_as_training`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FineTuneJob {
-    /// The model to fine-tune, as the training script loads it (for example a Hugging Face id).
+    /// What the job runs, as the script names it (for example a Hugging Face id). Also the title
+    /// Kaggle shows for the notebook.
     pub model: String,
-    /// Kaggle dataset slugs the kernel mounts as inputs. At least one is required.
+    /// Kaggle dataset slugs the kernel mounts as inputs.
+    ///
+    /// Required for a *training* run, which is what this type was originally for: a fine-tune with
+    /// no data is not a fine-tune. A general job has nothing to mount and passes none - an
+    /// abliteration run downloads the model it works on - so the requirement moved to
+    /// [`FineTuneJob::validate_as_training`] rather than being dropped.
+    #[serde(default)]
     pub dataset_sources: Vec<String>,
     /// The training script, verbatim. It must write checkpoints to `/kaggle/working`.
     pub script: String,
@@ -180,20 +188,13 @@ pub struct FineTuneJob {
 }
 
 impl FineTuneJob {
-    /// The fields that make this a *training* job. `Err` names the first problem.
+    /// The fields any job needs, whatever it does. `Err` names the first problem.
     pub fn validate(&self) -> Result<(), String> {
         if self.model.trim().is_empty() {
-            return Err("a fine-tune job needs a `model` to train".into());
-        }
-        if self.dataset_sources.is_empty() {
-            return Err(
-                "a fine-tune job needs at least one `dataset_sources` entry: a training \
-                        run without data is not a fine-tune"
-                    .into(),
-            );
+            return Err("a Kaggle job needs a `model` naming what it runs".into());
         }
         if self.script.trim().is_empty() {
-            return Err("a fine-tune job needs a training `script`".into());
+            return Err("a Kaggle job needs a `script` to run".into());
         }
         for source in &self.dataset_sources {
             if !looks_like_a_dataset_slug(source) {
@@ -201,6 +202,25 @@ impl FineTuneJob {
                     "`{source}` is not a Kaggle dataset slug of the form `owner/dataset`"
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// The extra fields a *training* run needs on top of the common ones.
+    ///
+    /// This used to be folded into [`validate`](Self::validate), which made "needs training data"
+    /// a property of every Kaggle job and left no way to submit one that mounts nothing - an
+    /// abliteration or benchmark run downloads its own weights. Splitting it keeps the original
+    /// refusal where it was true - a fine-tune without data is not a fine-tune - without making it
+    /// a rule about jobs in general.
+    pub fn validate_as_training(&self) -> Result<(), String> {
+        self.validate()?;
+        if self.dataset_sources.is_empty() {
+            return Err(
+                "a fine-tune job needs at least one `dataset_sources` entry: a training run \
+                 without data is not a fine-tune"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -624,12 +644,26 @@ mod tests {
     }
 
     #[test]
-    fn a_job_without_data_is_refused() {
+    fn a_training_job_without_data_is_refused() {
         let mut job = sample_job();
         job.dataset_sources.clear();
-        let error = save_notebook_request(&job, "mana/ft-test")
+        let error = job
+            .validate_as_training()
             .expect_err("a fine-tune with no dataset is not a fine-tune");
         assert!(error.contains("dataset"), "{error}");
+    }
+
+    #[test]
+    fn a_job_that_mounts_nothing_is_still_submittable() {
+        // An abliteration or benchmark run downloads its own weights and has nothing to mount.
+        // This used to be impossible: the training requirement lived in the only validator there
+        // was, so every Kaggle job was forced to name a dataset it did not use.
+        let mut job = sample_job();
+        job.dataset_sources.clear();
+        assert_eq!(job.validate(), Ok(()));
+        let request = save_notebook_request(&job, "mana/heretic")
+            .expect("a job with no dataset must still render");
+        assert_eq!(request["datasetDataSourcesSetter"], json!([]));
     }
 
     #[test]
@@ -656,8 +690,11 @@ mod tests {
     #[test]
     fn render_training_script_passes_validation_through() {
         let mut job = sample_job();
-        job.dataset_sources.clear();
-        assert!(render_training_script(&job).is_err());
+        job.script = "  ".into();
+        assert!(
+            render_training_script(&job).is_err(),
+            "a job with no script has nothing to render"
+        );
         assert_eq!(
             render_training_script(&sample_job()).unwrap(),
             sample_job().script,
