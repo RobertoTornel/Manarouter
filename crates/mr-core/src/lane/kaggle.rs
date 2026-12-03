@@ -274,6 +274,25 @@ pub fn mcp_tool_call(tool: &str, request: Value) -> Value {
 /// invented here. `sessionTimeoutSeconds` is sent at the 12 h cap; Kaggle refuses sessions above
 /// that, and so do we before anything is sent.
 pub fn save_notebook_request(job: &FineTuneJob, slug: &str) -> Result<Value, String> {
+    save_notebook_request_with_timeout(job, slug, MAX_SESSION_TIMEOUT_SECONDS)
+}
+
+/// Build the `save_notebook` `request` payload with an explicit session lifetime.
+///
+/// `sessionTimeoutSeconds` is how long *Kaggle* keeps the kernel alive, and it is what bounds a
+/// session that nobody is watching: a deleted or abandoned notebook keeps its GPU slot until this
+/// runs out, and Kaggle then refuses new GPU submissions with "Maximum batch GPU session count of
+/// 2 reached". Sending the cap unconditionally meant a ten-minute probe could occupy a slot for
+/// twelve hours. The caller's own deadline is the honest number - it is the point past which this
+/// router stops caring - so it is passed in rather than assumed.
+///
+/// Values above [`MAX_SESSION_TIMEOUT_SECONDS`] are clamped by the caller, never here: a request
+/// this function builds is always one Kaggle accepts.
+pub fn save_notebook_request_with_timeout(
+    job: &FineTuneJob,
+    slug: &str,
+    session_timeout_secs: u64,
+) -> Result<Value, String> {
     job.validate()?;
     if !slug.contains('/') || slug.split('/').any(str::is_empty) {
         return Err(format!(
@@ -305,7 +324,7 @@ pub fn save_notebook_request(job: &FineTuneJob, slug: &str) -> Result<Value, Str
         "hasEnableTpu": true,
         "enableInternetNullable": job.enable_internet,
         "hasEnableInternet": true,
-        "sessionTimeoutSecondsNullable": MAX_SESSION_TIMEOUT_SECONDS,
+        "sessionTimeoutSecondsNullable": session_timeout_secs.min(MAX_SESSION_TIMEOUT_SECONDS),
         "hasSessionTimeoutSeconds": true,
         // `SaveAndRunAll` is the enum's save-and-run value; `batch` is not a member.
         "kernelExecutionTypeNullable": "SaveAndRunAll",
@@ -723,6 +742,24 @@ mod tests {
     }
 
     #[test]
+    fn a_short_deadline_shortens_the_kaggle_session_instead_of_pinning_it_to_twelve_hours() {
+        // A deleted or abandoned notebook holds its GPU slot until sessionTimeoutSeconds runs
+        // out, and Kaggle then refuses new GPU work with "Maximum batch GPU session count of 2
+        // reached". A ten-minute probe that asks for ten minutes must not reserve twelve hours.
+        let request = save_notebook_request_with_timeout(&sample_job(), "mana/probe", 600).unwrap();
+        assert_eq!(request["sessionTimeoutSecondsNullable"], 600);
+    }
+
+    #[test]
+    fn a_deadline_above_the_kaggle_cap_is_clamped_to_it() {
+        // Kaggle refuses sessions longer than 12 h outright, so the request never carries one
+        // even if a caller asks: a refused submission is worse than a clamped one.
+        let request =
+            save_notebook_request_with_timeout(&sample_job(), "mana/probe", 999_999).unwrap();
+        assert_eq!(request["sessionTimeoutSecondsNullable"], 43_200);
+    }
+
+    #[test]
     fn save_notebook_carries_the_live_schema_fields() {
         // Field names and the enum member are read from the live `tools/list` schema
         // (probed 2026-12-02): every value field is `<name>Nullable` and is paired with a
@@ -738,7 +775,10 @@ mod tests {
         assert_eq!(request["enableGpuNullable"], true);
         assert_eq!(request["enableTpuNullable"], false);
         assert_eq!(request["enableInternetNullable"], true);
-        assert_eq!(request["sessionTimeoutSecondsNullable"], 43_200);
+        assert_eq!(
+            request["sessionTimeoutSecondsNullable"], 43_200,
+            "without an explicit deadline the Kaggle cap is the honest answer"
+        );
         assert_eq!(request["kernelExecutionTypeNullable"], "SaveAndRunAll");
         assert_eq!(request["machineShapeNullable"], "NVIDIA_TESLA_T4");
         assert_eq!(

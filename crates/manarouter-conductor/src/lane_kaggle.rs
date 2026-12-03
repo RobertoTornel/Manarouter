@@ -70,7 +70,7 @@ use crate::api::{error_body, sync_client, ApiError, TypedJson};
 use crate::state::AppState;
 use mr_core::lane::kaggle::{
     accelerator_quota_request, cancel_session_request, classify_tool_result, first_text_content,
-    map_session_status, mcp_tool_call, parse_mcp_response, save_notebook_request,
+    map_session_status, mcp_tool_call, parse_mcp_response, save_notebook_request_with_timeout,
     session_status_request, FineTuneJob, McpReply, NotebookState, ToolOutcome, MCP_ENDPOINT,
     TOOL_ACCELERATOR_QUOTA, TOOL_CANCEL_SESSION, TOOL_DOWNLOAD_OUTPUT, TOOL_LIST_OUTPUT,
     TOOL_SAVE_NOTEBOOK, TOOL_SESSION_STATUS, TOOL_USER_PROFILE, UNAUTHENTICATED_TEXT,
@@ -680,7 +680,11 @@ fn full_slug(job: &KaggleJobSpec) -> Result<String, KaggleError> {
 }
 
 /// The job fine-tune payload, validated. Err is a 400 naming the missing contract field.
-fn fine_tune_request(job: &KaggleJobSpec, slug: &str) -> Result<Value, KaggleError> {
+fn fine_tune_request(
+    job: &KaggleJobSpec,
+    slug: &str,
+    deadline_secs: u64,
+) -> Result<Value, KaggleError> {
     let fine_tune = FineTuneJob {
         model: job.model.clone(),
         dataset_sources: job.dataset_sources.clone(),
@@ -693,7 +697,7 @@ fn fine_tune_request(job: &KaggleJobSpec, slug: &str) -> Result<Value, KaggleErr
             Some(job.accelerator.clone())
         },
     };
-    save_notebook_request(&fine_tune, slug)
+    save_notebook_request_with_timeout(&fine_tune, slug, deadline_secs)
         .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))
 }
 
@@ -826,7 +830,7 @@ async fn run_kaggle(
 
     let token = kaggle_credential(&app_state, &job_spec.account).await?;
     let slug = full_slug(&job_spec)?;
-    let request = fine_tune_request(&job_spec, &slug)?;
+    let request = fine_tune_request(&job_spec, &slug, deadline_secs)?;
 
     let result = mcp_call(&token, TOOL_SAVE_NOTEBOOK, request).await?;
     // Kaggle may echo the created notebook identity; trust it when present, else the slug we
@@ -1368,7 +1372,7 @@ mod tests {
         // is `SaveAndRunAll`. The flat `{"slug": …}` form is what Kaggle answered with
         // `An error occurred invoking 'save_notebook'.`.
         let job = job_spec("kaggle-main", None);
-        let request = fine_tune_request(&job, "mana/ft-test").unwrap();
+        let request = fine_tune_request(&job, "mana/ft-test", MAX_DEADLINE_SECS).unwrap();
         assert_eq!(request["slugNullable"], "mana/ft-test");
         assert_eq!(request["hasSlug"], true);
         assert_eq!(request["kernelTypeNullable"], "script");
@@ -1960,7 +1964,7 @@ async fn serve_kaggle(
 
     let script = mr_core::lane::serve::render_serve_script(&spec.job)
         .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))?;
-    let request = serve_notebook_request(&spec.job, &slug, &script)?;
+    let request = serve_notebook_request(&spec.job, &slug, &script, deadline_secs)?;
     let token = kaggle_credential(&app_state, &spec.account).await?;
     let result = mcp_call(&token, TOOL_SAVE_NOTEBOOK, request).await?;
 
@@ -2060,6 +2064,7 @@ fn serve_notebook_request(
     job: &mr_core::lane::serve::ServeJob,
     slug: &str,
     script: &str,
+    deadline_secs: u64,
 ) -> Result<Value, KaggleError> {
     if !slug.contains('/') || slug.split('/').any(str::is_empty) {
         return Err(KaggleError::Api(ApiError::bad(
@@ -2069,20 +2074,19 @@ fn serve_notebook_request(
     }
     let gym = FineTuneJob {
         model: job.model_file.clone(),
-        // A serve kernel mounts no dataset: the weights arrive over the network. The fine-tune
-        // validator refuses an empty list, so a placeholder is passed and then cleared below.
-        dataset_sources: vec!["placeholder/serve".to_owned()],
+        // A serve kernel mounts no dataset: the weights arrive over the network. This is honest
+        // now that the training-only rule lives in validate_as_training - the placeholder that
+        // used to be passed and then overwritten is gone.
+        dataset_sources: Vec::new(),
         script: script.to_owned(),
         language: "python".to_owned(),
         enable_internet: true,
         accelerator: Some("NvidiaTeslaT4".to_owned()),
     };
-    let mut request = save_notebook_request(&gym, slug)
-        .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))?;
-    if let Some(object) = request.as_object_mut() {
-        object.insert("datasetDataSourcesSetter".to_owned(), json!([]));
-    }
-    Ok(request)
+    // The session dies with the run's own deadline, so an abandoned serve does not hold a GPU
+    // slot for Kaggle's 12 h maximum.
+    save_notebook_request_with_timeout(&gym, slug, deadline_secs)
+        .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))
 }
 
 /// GET /api/gpu/lanes/kaggle/serve/{run_id}
