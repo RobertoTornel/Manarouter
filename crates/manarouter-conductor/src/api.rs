@@ -193,7 +193,10 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         // the running state's vault. Built with ColabState::new() it has no credential source and
         // reports "needs_oauth" forever, no matter what the operator stores.
         .merge(crate::colab_api::routes(
-            crate::colab_api::ColabState::with_vault_resolver(state.vault.clone()),
+            crate::colab_api::ColabState::with_vault_resolver(state.vault.clone()).with_login(
+                std::sync::Arc::new(state.oauth_sessions.clone()),
+                state.vault.clone(),
+            ),
         ))
         // --- a client pointed at the wrong port gets told which one to use ---
         //
