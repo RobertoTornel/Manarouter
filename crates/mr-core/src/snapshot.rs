@@ -492,6 +492,18 @@ pub struct ProviderPlan {
     pub price_per_second: Option<f64>,
     /// Request timeout used to accommodate cold starts.
     pub cold_start_ttfb_timeout_ms: Option<u64>,
+    /// Whether this provider is a GPU rental we started, rather than a hosted API.
+    ///
+    /// Carried into the snapshot so the relay can decide, per request, whether a 502/503 means
+    /// "the container is still booting" (hold and re-dial) or "the upstream is having an outage"
+    /// (fail fast). It is a plain bool rather than the raw `extra` map because the relay needs one
+    /// question answered, and copying every provider's arbitrary JSON into the snapshot to answer
+    /// it would widen the wire format for no gain.
+    ///
+    /// True when the provider carries a `serve` record - which only `create-serve-deployment`
+    /// writes, and only for a tunnel this instance opened - or when the dialect is
+    /// [`crate::dialect::Dialect::ModalVllm`], which is a Modal app by construction.
+    pub rental: bool,
     /// One step per visible model, so a `provider/model` or bare-model request can be served
     /// without a combo. Hidden models are absent.
     pub steps: Vec<StepPlan>,
@@ -835,6 +847,8 @@ impl RoutingSnapshot {
                 max_concurrent: provider.max_concurrent,
                 price_per_second: provider.price_per_second,
                 cold_start_ttfb_timeout_ms: provider.cold_start_ttfb_timeout_ms,
+                rental: provider.dialect == crate::dialect::Dialect::ModalVllm
+                    || provider.extra.contains_key("serve"),
                 steps: Vec::new(),
                 hidden_models: provider
                     .models
@@ -2657,6 +2671,9 @@ fn encode_provider(encoder: &mut Encoder, provider: &ProviderPlan) {
     encoder.put_u32(provider.max_concurrent.unwrap_or(0));
     encoder.put_u64(provider.price_per_second.map(f64::to_bits).unwrap_or(0));
     encoder.put_u64(provider.cold_start_ttfb_timeout_ms.unwrap_or(0));
+    // One byte, after the last field of the previous layout, so a relay reading an older
+    // snapshot fails the version check rather than misreading this as something else.
+    encoder.put_u8(u8::from(provider.rental));
     encoder.put_u32(provider.steps.len() as u32);
     for step in &provider.steps {
         encode_step(encoder, step);
@@ -3202,6 +3219,7 @@ fn decode_providers(reader: &mut Reader, strings: &[String]) -> Result<Vec<Provi
             0 => None,
             n => Some(n),
         };
+        let rental = reader.bool()?;
 
         let mut provider = ProviderPlan {
             id,
@@ -3227,6 +3245,7 @@ fn decode_providers(reader: &mut Reader, strings: &[String]) -> Result<Vec<Provi
             max_concurrent,
             price_per_second,
             cold_start_ttfb_timeout_ms,
+            rental,
             steps: Vec::new(),
             hidden_models: Vec::new(),
         };
@@ -4391,6 +4410,38 @@ mod tests {
         let decoded = RoutingSnapshot::decode(&bytes).unwrap();
         assert_eq!(decoded, original);
         assert_eq!(decoded.digest(), config.routing_digest());
+    }
+
+    #[test]
+    fn a_serve_deployment_is_compiled_as_a_rental_and_survives_the_round_trip() {
+        // The relay holds a request behind a booting rental instead of failing it fast, and that
+        // decision must survive the wire: a flag that decodes as false would silently turn every
+        // Kaggle boot back into a 502 for the client.
+        let mut config = rich_config();
+        config.providers[0].extra.insert(
+            "serve".to_owned(),
+            serde_json::json!({"platform": "kaggle"}),
+        );
+        let snapshot = RoutingSnapshot::compile(&config).unwrap();
+        assert!(snapshot.providers()[0].rental, "a serve record is a rental");
+        assert!(
+            !snapshot.providers()[1].rental,
+            "an ordinary provider is not"
+        );
+
+        let bytes = snapshot.encode().unwrap();
+        let decoded = RoutingSnapshot::decode(&bytes).unwrap();
+        assert!(decoded.providers()[0].rental);
+        assert!(!decoded.providers()[1].rental);
+    }
+
+    #[test]
+    fn a_modal_provider_is_a_rental_even_without_a_serve_record() {
+        // Modal is deployed by this instance through its CLI, so the dialect alone is proof.
+        let mut config = rich_config();
+        config.providers[1].dialect = crate::dialect::Dialect::ModalVllm;
+        let snapshot = RoutingSnapshot::compile(&config).unwrap();
+        assert!(snapshot.providers()[1].rental);
     }
 
     #[test]

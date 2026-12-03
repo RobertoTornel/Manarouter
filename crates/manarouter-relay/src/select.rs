@@ -1183,6 +1183,7 @@ mod tests {
             max_concurrent: None,
             price_per_second: None,
             cold_start_ttfb_timeout_ms: None,
+            rental: false,
             steps: Vec::new(),
             hidden_models: Vec::new(),
         }

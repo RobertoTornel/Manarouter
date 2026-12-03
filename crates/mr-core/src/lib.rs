@@ -155,7 +155,9 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"MROUTES1";
 /// attach. The format itself is unchanged — the version bump exists to force
 /// a rebuild after an upgrade, otherwise the digest-stable cache would keep
 /// serving a frame the new logic would compile differently.
-pub const SNAPSHOT_VERSION: u32 = 30;
+/// Version 31 added the per-provider `rental` flag after `cold_start_ttfb_timeout_ms`:
+/// the layout changed, so a v30 frame would misread the next byte of the following field.
+pub const SNAPSHOT_VERSION: u32 = 31;
 
 /// Current on-disk database schema version.
 ///
