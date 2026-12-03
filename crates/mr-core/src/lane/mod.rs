@@ -52,6 +52,7 @@ use serde::{Deserialize, Serialize};
 pub mod colab;
 pub mod kaggle;
 pub mod modal;
+pub mod serve;
 
 /// A GPU host Manarouter knows how to talk about.
 ///

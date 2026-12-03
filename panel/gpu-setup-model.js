@@ -443,6 +443,26 @@ export function emptyDraft(platformId) {
     maxModelLen: null,
     maxNumSeqs: null,
     shutdownCooldownSecs: SCALEDOWN_WINDOW_LIMITS.default,
+    // --- Kaggle serve -------------------------------------------------------
+    // A Kaggle serve deployment is not a vLLM app Manarouter builds: it is a notebook that is
+    // already running llama.cpp behind a quick tunnel. These fields describe that job, and are
+    // absent from a Modal draft because Modal has no equivalent.
+    //
+    // The GGUF file inside the repository. One repository can hold several quants, so the file
+    // is named rather than derived from the repository alone.
+    modelFile: '',
+    // Which of the notebook's cards to expose. Kaggle's T4 shape is always two cards, so one
+    // GPU is index 0 here, never a different machine shape. Null means every card.
+    gpuIndex: null,
+    // Speculative decoding. 'draft-mtp' is Multi Token Prediction; 'none' turns it off.
+    specType: 'draft-mtp',
+    specDraftNMax: 3,
+    // A standalone MTP head: repository plus the file inside it. The stock OBLITERATUS GGUFs
+    // carry the MTP config but none of the mtp tensors, so the head is what makes it real.
+    draftRepo: '',
+    draftFile: '',
+    // The Kaggle username that owns the notebook. Required, and never invented.
+    kaggleUsername: '',
     mode: 'streaming',
     // How many sessions this deployment is asked to hold at once. Streaming is not "one request
     // at a time": one vLLM process serves several, so both modes carry a concurrency figure and
@@ -3378,4 +3398,52 @@ export function fitReport(draft, sizing, catalog = null) {
   }
 
   return { ok: false, known: true, blockers, suggestions, fit };
+}
+
+// ---------------------------------------------------------------------------
+// kaggle serve
+// ---------------------------------------------------------------------------
+
+/**
+ * The request body for `create-serve-deployment`, the one-step Kaggle serve path.
+ *
+ * This is the Kaggle counterpart of `applyPayload`. Where that one describes a vLLM app for Modal
+ * to build, a serve deployment is a notebook that is already running: the weights are a GGUF, the
+ * GPU is a Kaggle shape, and the only thing Manarouter has to learn is the tunnel URL llama.cpp
+ * published. Passing `baseUrl` therefore records a live endpoint rather than planning a build.
+ *
+ * `gpuIndex` is how "one GPU" is said on Kaggle: the T4 shape is always two cards, so a single-card
+ * run is `CUDA_VISIBLE_DEVICES=0` inside the kernel, not a different machine shape.
+ */
+export function serveApplyPayload(draft) {
+  const d = normalizeDraft(draft);
+  const modelFile = text(d.modelFile ?? d.repo).trim();
+  const job = {
+    model_repo: text(d.repo).trim(),
+    model_file: modelFile,
+    spec_type: d.specType || 'draft-mtp',
+    spec_draft_n_max: Math.max(1, Math.trunc(toNumber(d.specDraftNMax) ?? 3)),
+    ctx: Math.max(512, Math.trunc(toNumber(d.maxModelLen) ?? 8192)),
+  };
+  // A draft head is a pair: the repo and the file inside it. Half a pair is refused by the
+  // conductor, so it is not sent at all rather than sent empty.
+  const draftRepo = text(d.draftRepo).trim();
+  const draftFile = text(d.draftFile).trim();
+  if (draftRepo && draftFile) {
+    job.draft_repo = draftRepo;
+    job.draft_file = draftFile;
+  }
+  // Absent means every card; 0 is a real card index and must survive, so the check is on null.
+  const gpuIndex = optionalInt(d.gpuIndex);
+  if (gpuIndex != null) job.gpu_index = gpuIndex;
+
+  const wire = {
+    action: 'create-serve-deployment',
+    account: text(d.accountId).trim(),
+    username: text(d.kaggleUsername).trim(),
+    job,
+  };
+  const baseUrl = text(d.baseUrl).trim();
+  if (baseUrl) wire.base_url = baseUrl;
+  return wire;
 }

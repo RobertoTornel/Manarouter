@@ -2551,7 +2551,7 @@ fn compile_aliases(config: &Config) -> Result<Vec<AliasPlan>> {
             // bare-model route. The *rental* kind — `modal-gpu/…`, the call name a deployment
             // mints beside its provider — is live routing state and is kept, exactly like a
             // manual alias.
-            if !alias.from.starts_with(crate::rental::RENTAL_ALIAS_PREFIX) {
+            if !crate::rental::generated_alias_is_live(&alias.from) {
                 continue;
             }
         }

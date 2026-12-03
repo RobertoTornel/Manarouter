@@ -931,7 +931,7 @@ pub fn migrate_generated_aliases(document: &mut Value) -> usize {
             return true;
         }
         let from = alias.get("from").and_then(Value::as_str).unwrap_or("");
-        from.starts_with(crate::rental::RENTAL_ALIAS_PREFIX)
+        crate::rental::generated_alias_is_live(from)
     });
     before - aliases.len()
 }
@@ -4176,6 +4176,37 @@ mod tests {
 
         // Idempotent: nothing left to remove on a second pass.
         assert_eq!(migrate_generated_aliases(&mut document), 0);
+    }
+
+    #[test]
+    fn migrate_generated_aliases_keeps_a_kaggle_call_name() {
+        // A serve deployment publishes itself under kaggle/<model>. The loader scrubs retired
+        // generated aliases on every load, so a prefix it does not recognise would delete the
+        // deployment's own call name the first time the config was re-read - the route would work
+        // until the next restart and then vanish, with nothing in the file to explain it.
+        let mut document: Value = serde_json::from_str(
+            r#"{"aliases": [
+                {"from": "kaggle/ornith-1-5-9b", "to": "kaggle-ornith/ornith.gguf", "generated": true},
+                {"from": "modal-gpu/rtx/m/org/model/fp8", "to": "modal-app/org/model", "generated": true},
+                {"from": "some-bare-model", "to": "acme/m", "generated": true}
+            ]}"#,
+        )
+        .unwrap();
+
+        // Only the retired bare-model convention is removed.
+        assert_eq!(migrate_generated_aliases(&mut document), 1);
+        let froms: Vec<&str> = document
+            .get("aliases")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.get("from").unwrap().as_str().unwrap())
+            .collect();
+        assert_eq!(
+            froms,
+            vec!["kaggle/ornith-1-5-9b", "modal-gpu/rtx/m/org/model/fp8"]
+        );
     }
 
     #[test]

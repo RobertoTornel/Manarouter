@@ -270,6 +270,45 @@ pub fn rental_account_placeholders(
 /// generated alias whose name does not start here is legacy and never enters routing.
 pub const RENTAL_ALIAS_PREFIX: &str = "modal-gpu/";
 
+/// The prefixes a *live* generated alias may carry.
+///
+/// A generated alias is one the router minted itself, and the config loader scrubs the ones that
+/// belong to a retired convention so they cannot resurrect a dead route. The retired convention was
+/// a bare model name; everything under one of these prefixes is current routing state and is kept.
+/// The modal spelling came first ([`RENTAL_ALIAS_PREFIX`]); a serving lane adds its own, so
+/// `kaggle/<model>` is preserved by exactly the rule that preserves `modal-gpu/...`.
+pub const LIVE_GENERATED_ALIAS_PREFIXES: [&str; 3] = [RENTAL_ALIAS_PREFIX, "kaggle/", "modal/"];
+
+/// Whether a generated alias carrying this name is live routing state rather than a retired
+/// convention. The one predicate both the config loader and the snapshot compiler ask, so the two
+/// cannot disagree about what survives a reload.
+pub fn generated_alias_is_live(from: &str) -> bool {
+    let lowered = from.trim().to_ascii_lowercase();
+    LIVE_GENERATED_ALIAS_PREFIXES
+        .iter()
+        .any(|prefix| lowered.starts_with(prefix))
+}
+
+/// The name a serving deployment publishes itself under: `<platform>/<model>`.
+///
+/// This is the name a client calls - `kaggle/ornith-1-5-9b-obliterated-q8-0` - and it is derived
+/// from the deployment's own record rather than typed in, so the same model on the same platform
+/// always publishes the same name. The platform half is the rental platform's own identifier, which
+/// is what makes a Kaggle model fall into `kaggle/...` and a Modal one into `modal/...`.
+///
+/// The model half is lowercased and slugified: an alias is matched case-insensitively anyway, and a
+/// stable spelling that survives a copy-paste is worth more than preserving the case of a filename.
+/// A model whose name slugifies to nothing (punctuation only) returns `None` rather than publishing
+/// a bare `kaggle/`.
+pub fn serve_alias_name(platform: &str, model: &str) -> Option<String> {
+    let platform = platform.trim().to_ascii_lowercase();
+    let model = slugify(model);
+    if platform.is_empty() || model.is_empty() {
+        return None;
+    }
+    Some(format!("{platform}/{model}"))
+}
+
 /// The generated call name a rental deployment mints as a `generated` alias for itself:
 /// `modal-gpu/{gpu}/{mode}/{org}/{model}/{quant}`.
 ///

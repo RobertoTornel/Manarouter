@@ -175,6 +175,10 @@ impl RunRegistry {
 #[derive(Debug, Clone, Default)]
 pub struct KaggleState {
     registry: RunRegistry,
+    /// Serve runs: kernels that publish a tunnel URL on their log stream instead of leaving
+    /// checkpoint files. Kept beside the fine-tune registry because they share the credential,
+    /// the MCP transport and the slug rules, and differ only in what the kernel is asked to do.
+    serves: ServeRegistry,
 }
 
 impl KaggleState {
@@ -606,6 +610,12 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/gpu/lanes/kaggle/runs", get(list_runs))
         .route("/api/gpu/lanes/kaggle/quota", get(get_quota))
+        .route("/api/gpu/lanes/kaggle/serve", post(serve_kaggle))
+        .route(
+            "/api/gpu/lanes/kaggle/serve/{run_id}",
+            get(get_serve_status),
+        )
+        .route("/api/gpu/lanes/kaggle/serves", get(list_serves))
 }
 
 /// GET /api/gpu/lanes/kaggle/status
@@ -1405,4 +1415,473 @@ mod tests {
             "no token material in messages: {message}"
         );
     }
+}
+
+// ── Serve runs ──────────────────────────────────────────────────────────────────────────
+//
+// A "serve run" is a Kaggle kernel that starts llama-server and publishes a tunnel URL on its
+// live log stream. It is the same push-and-poll machinery as a fine-tune, plus one extra read:
+// the kernel log, from which the endpoint is harvested. See mr_core::lane::serve for the job
+// contract and the kernel program.
+
+/// Where a kernel's live log stream lives. The owner/kernel pair is appended.
+///
+/// Deliberately NOT the MCP server: the hosted MCP tool list has no log tool, and the REST log
+/// endpoint is the same data over a documented route. It answers text/event-stream while the
+/// session runs and a persisted JSON blob once it is done.
+const KAGGLE_LOG_STREAM_BASE: &str = "https://www.kaggle.com/api/v1/kernels/logs/stream";
+
+/// Per-request budget for one log read. The server holds the request open until a log URL is
+/// published; 60 s is its default wait, so the client budget sits just above it.
+const LOG_STREAM_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// How long to ask Kaggle to wait for a worker to publish a log URL. The server caps this at
+/// 300 s; a queued kernel has no log to serve, and an immediate 500 is the normal answer.
+const LOG_WAIT_SECS: u64 = 45;
+
+/// Cap on a log body. A serve kernel prints a few hundred lines; a runaway loop must not exhaust
+/// the control plane memory.
+const MAX_LOG_BYTES: usize = 4 << 20;
+
+/// The request body for submitting a serve job.
+#[derive(Debug, Deserialize)]
+pub struct ServeSpec {
+    /// The Kaggle rental account this job bills (a config rental_accounts id).
+    pub account: String,
+    /// The Kaggle username that owns the notebook. Required: identity is never invented.
+    pub username: String,
+    /// The model to serve. Its repo and file name also derive the kernel slug.
+    pub job: mr_core::lane::serve::ServeJob,
+    /// Optional full username/kernel-slug override.
+    #[serde(default)]
+    pub slug: Option<String>,
+    /// Optional session deadline; capped at the 12 h ceiling.
+    #[serde(default)]
+    pub deadline_secs: Option<u64>,
+}
+
+/// Per-serve-run metadata that persists across polls.
+#[derive(Debug, Clone)]
+struct ServeRunState {
+    run_id: String,
+    account: String,
+    slug: String,
+    model: String,
+    submitted_at: u64,
+    submitted_instant: Instant,
+    deadline_secs: u64,
+    /// The endpoint the kernel published, once its log has been read and it is up.
+    endpoint: Option<mr_core::lane::serve::ServeEndpoint>,
+    state: RunStateEnum,
+    detail: Option<String>,
+}
+
+/// Shared registry of serve runs.
+#[derive(Debug, Default, Clone)]
+struct ServeRegistry {
+    runs: Arc<Mutex<Vec<ServeRunState>>>,
+}
+
+impl ServeRegistry {
+    async fn insert(&self, run: ServeRunState) {
+        self.runs.lock().await.push(run);
+    }
+    async fn get(&self, run_id: &str) -> Option<ServeRunState> {
+        self.runs
+            .lock()
+            .await
+            .iter()
+            .find(|r| r.run_id == run_id)
+            .cloned()
+    }
+    async fn update(&self, run_id: &str, updated: ServeRunState) {
+        let mut runs = self.runs.lock().await;
+        if let Some(pos) = runs.iter().position(|r| r.run_id == run_id) {
+            runs[pos] = updated;
+        }
+    }
+    async fn all(&self) -> Vec<ServeRunState> {
+        self.runs.lock().await.clone()
+    }
+}
+
+/// The text of a kernel log, and whether the session is still live.
+struct LogRead {
+    text: String,
+    /// True when the answer was the persisted blob of a finished session rather than a live SSE
+    /// stream. A finished session can never publish again.
+    finished: bool,
+    /// True when Kaggle said the session has no log yet (HTTP 500): queued, no worker allocated.
+    not_ready: bool,
+}
+
+/// Read a kernel's log stream in one REST call.
+///
+/// Three answers are meaningful and all three are Ok: a live SSE stream (the session is running),
+/// a persisted JSON blob (the session is done), and HTTP 500 (no worker yet - the normal state
+/// while queued). A 403 or 404 means the slug is gone or not ours and is an error.
+async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRead, KaggleError> {
+    let url =
+        format!("{KAGGLE_LOG_STREAM_BASE}/{owner}/{kernel}?waitForLogsUrlSeconds={LOG_WAIT_SECS}");
+    let client = sync_client()
+        .map_err(|e| KaggleError::Internal(format!("could not build the HTTPS client: {e}")))?;
+    let request = Request::builder()
+        .method(hyper::Method::GET)
+        .uri(&url)
+        .header(header::USER_AGENT, BROWSER_USER_AGENT)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::ACCEPT, "text/event-stream, */*")
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| KaggleError::Internal(format!("could not build the log request: {e}")))?;
+
+    let response = match tokio::time::timeout(LOG_STREAM_TIMEOUT, client.request(request)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
+            return Err(KaggleError::KaggleApi(format!(
+                "could not read the kernel log stream: {e}"
+            )))
+        }
+        Err(_) => {
+            return Err(KaggleError::KaggleApi(format!(
+                "the kernel log stream did not answer within {}s",
+                LOG_STREAM_TIMEOUT.as_secs()
+            )))
+        }
+    };
+
+    let status = response.status();
+    let is_event_stream = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream"));
+    let collected = tokio::time::timeout(
+        LOG_STREAM_TIMEOUT,
+        Limited::new(response.into_body(), MAX_LOG_BYTES).collect(),
+    )
+    .await
+    .map_err(|_| KaggleError::KaggleApi("the kernel log body did not finish".into()))?
+    .map_err(|e| KaggleError::KaggleApi(format!("the kernel log body could not be read: {e}")))?
+    .to_bytes();
+
+    if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
+        return Err(KaggleError::KaggleApi(format!(
+            "Kaggle answered {status} for the log of {owner}/{kernel}: the notebook is gone or not visible to this account"
+        )));
+    }
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        // No worker allocated yet. Not an error: a queued kernel has no log.
+        return Ok(LogRead {
+            text: String::new(),
+            finished: false,
+            not_ready: true,
+        });
+    }
+    if !status.is_success() {
+        return Err(KaggleError::KaggleApi(format!(
+            "Kaggle answered {status} for the log of {owner}/{kernel}: {}",
+            body_snippet(&collected)
+        )));
+    }
+
+    let body = String::from_utf8_lossy(&collected).into_owned();
+    if is_event_stream {
+        Ok(LogRead {
+            text: sse_data_lines(&body),
+            finished: false,
+            not_ready: false,
+        })
+    } else {
+        // A finished session replays its log as a JSON array of stream events.
+        Ok(LogRead {
+            text: persisted_log_text(&body),
+            finished: true,
+            not_ready: false,
+        })
+    }
+}
+
+/// The concatenated data payloads of an SSE log stream.
+///
+/// Each event is one JSON object with a data string; the final sentinel event is named END_OF_LOG.
+/// Lines that are not data (comments, blank separators, event names) are dropped, and a payload
+/// that is not a JSON object is passed through as-is rather than discarded - the harvest only
+/// looks for its own sentinel, so an unexpected line is harmless.
+fn sse_data_lines(body: &str) -> String {
+    let mut out = String::new();
+    for line in body.lines() {
+        let Some(rest) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(rest) {
+            Ok(value) => {
+                if let Some(text) = value.get("data").and_then(Value::as_str) {
+                    out.push_str(text);
+                    if !text.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
+            Err(_) => {
+                out.push_str(rest);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// The text of a persisted log blob: a JSON array of stream events, each with a data string.
+fn persisted_log_text(body: &str) -> String {
+    let Ok(events) = serde_json::from_str::<Value>(body) else {
+        return body.to_owned();
+    };
+    let Some(items) = events.as_array() else {
+        return body.to_owned();
+    };
+    let mut out = String::new();
+    for item in items {
+        if let Some(text) = item.get("data").and_then(Value::as_str) {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+/// POST /api/gpu/lanes/kaggle/serve
+///
+/// Submit a serve job: render the kernel, push it, and record the run so its log can be polled for
+/// the endpoint. The kernel slug derives from the model, so a caller gets a stable name without
+/// inventing one.
+async fn serve_kaggle(
+    State(app_state): State<AppState>,
+    TypedJson(spec): TypedJson<ServeSpec>,
+) -> Result<Json<Value>, KaggleError> {
+    let deadline_secs = spec.deadline_secs.unwrap_or(MAX_DEADLINE_SECS);
+    if deadline_secs > MAX_DEADLINE_SECS {
+        return Err(KaggleError::Api(ApiError::bad(
+            "deadline_exceeds_cap",
+            format!(
+                "deadline_secs ({deadline_secs}) exceeds Kaggle's 12 h session cap (43200 s); we refuse to submit rather than silently clamp"
+            ),
+        )));
+    }
+    let slug = match &spec.slug {
+        Some(slug) if slug.contains('/') && !slug.split('/').any(str::is_empty) => slug.clone(),
+        Some(slug) => {
+            return Err(KaggleError::Api(ApiError::bad(
+                "slug_without_owner",
+                format!("{slug} is not a full Kaggle notebook slug; it needs username/kernel-slug"),
+            )))
+        }
+        None => format!(
+            "{}/{}",
+            spec.username,
+            serve_kernel_slug(&spec.job.model_file)
+        ),
+    };
+
+    let script = mr_core::lane::serve::render_serve_script(&spec.job)
+        .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))?;
+    let request = serve_notebook_request(&spec.job, &slug, &script)?;
+    let token = kaggle_credential(&app_state, &spec.account).await?;
+    let result = mcp_call(&token, TOOL_SAVE_NOTEBOOK, request).await?;
+
+    let saved = session_payload(&result);
+    let slug = saved
+        .get("slug")
+        .and_then(Value::as_str)
+        .filter(|s| s.contains('/'))
+        .map(str::to_owned)
+        .unwrap_or(slug);
+
+    let run_id = Uuid::new_v4().to_string();
+    app_state
+        .kaggle
+        .serves
+        .insert(ServeRunState {
+            run_id: run_id.clone(),
+            account: spec.account.clone(),
+            slug: slug.clone(),
+            model: spec.job.model_file.clone(),
+            submitted_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            submitted_instant: Instant::now(),
+            deadline_secs,
+            endpoint: None,
+            state: RunStateEnum::Submitted,
+            detail: None,
+        })
+        .await;
+
+    Ok(Json(json!({
+        "run_id": run_id,
+        "state": "submitted",
+        "slug": slug,
+        "spec": spec.job.spec_type,
+        "gpu_index": spec.job.gpu_index,
+    })))
+}
+
+/// The kernel slug for a serve job: the GGUF stem, lower-cased, serve- prefixed.
+fn serve_kernel_slug(model_file: &str) -> String {
+    let stem = model_file
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_file)
+        .trim_end_matches(".gguf");
+    let mut slug: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    let slug = slug.trim_matches('-');
+    let prefixed = format!("serve-{}", if slug.is_empty() { "model" } else { slug });
+    prefixed
+        .chars()
+        .take(63)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_owned()
+}
+
+/// The save_notebook payload for a serve job: the fine-tune shape, with the rendered serve kernel
+/// as the text and no datasets.
+fn serve_notebook_request(
+    job: &mr_core::lane::serve::ServeJob,
+    slug: &str,
+    script: &str,
+) -> Result<Value, KaggleError> {
+    if !slug.contains('/') || slug.split('/').any(str::is_empty) {
+        return Err(KaggleError::Api(ApiError::bad(
+            "slug_without_owner",
+            format!("{slug} is not a full Kaggle notebook slug"),
+        )));
+    }
+    let gym = FineTuneJob {
+        model: job.model_file.clone(),
+        // A serve kernel mounts no dataset: the weights arrive over the network. The fine-tune
+        // validator refuses an empty list, so a placeholder is passed and then cleared below.
+        dataset_sources: vec!["placeholder/serve".to_owned()],
+        script: script.to_owned(),
+        language: "python".to_owned(),
+        enable_internet: true,
+        accelerator: Some("NvidiaTeslaT4".to_owned()),
+    };
+    let mut request = save_notebook_request(&gym, slug)
+        .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))?;
+    if let Some(object) = request.as_object_mut() {
+        object.insert("datasetDataSourcesSetter".to_owned(), json!([]));
+    }
+    Ok(request)
+}
+
+/// GET /api/gpu/lanes/kaggle/serve/{run_id}
+///
+/// Report a serve run, reading its kernel log for the published endpoint. A run whose kernel has
+/// not published yet is submitted, not an error: a fresh GPU kernel queues, pulls an image and
+/// downloads ~12 GB before it can print anything.
+async fn get_serve_status(
+    State(app_state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> Result<Json<Value>, KaggleError> {
+    let run = app_state
+        .kaggle
+        .serves
+        .get(&run_id)
+        .await
+        .ok_or_else(|| KaggleError::NotFound(format!("serve run {run_id} not found")))?;
+
+    if Instant::now().duration_since(run.submitted_instant) > Duration::from_secs(run.deadline_secs)
+    {
+        let expired = ServeRunState {
+            state: RunStateEnum::Expired,
+            ..run.clone()
+        };
+        app_state.kaggle.serves.update(&run.run_id, expired).await;
+        return Err(KaggleError::DeadlineExceeded);
+    }
+
+    let token = kaggle_credential(&app_state, &run.account).await?;
+    let (owner, kernel) = split_slug(&run.slug);
+    let read = read_kernel_log(&token, &owner, &kernel).await?;
+
+    let endpoint = mr_core::lane::serve::harvest_endpoint(&read.text).or(run.endpoint.clone());
+    let state = if endpoint.is_some() {
+        RunStateEnum::Running
+    } else if read.finished {
+        RunStateEnum::Failed
+    } else {
+        RunStateEnum::Submitted
+    };
+    let detail = if read.finished && endpoint.is_none() {
+        Some(last_log_lines(&read.text, 20))
+    } else {
+        run.detail.clone()
+    };
+
+    let updated = ServeRunState {
+        endpoint: endpoint.clone(),
+        state: state.clone(),
+        detail: detail.clone(),
+        ..run.clone()
+    };
+    app_state.kaggle.serves.update(&run.run_id, updated).await;
+
+    Ok(Json(json!({
+        "run_id": run.run_id,
+        "state": state.as_str(),
+        "account": run.account,
+        "slug": run.slug,
+        "model": run.model,
+        "submitted_at": run.submitted_at,
+        "deadline_secs": run.deadline_secs,
+        "endpoint": endpoint,
+        "log_ready": !read.not_ready,
+        "finished": read.finished,
+        "detail": detail,
+    })))
+}
+
+/// The last n non-empty lines of a log, for an error detail.
+fn last_log_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].join("\n")
+}
+
+/// GET /api/gpu/lanes/kaggle/serves
+///
+/// List the serve runs this process knows about. In-process state only: a restart forgets them,
+/// and the endpoint can always be re-read from the kernel's own log.
+async fn list_serves(State(app_state): State<AppState>) -> Json<Value> {
+    let runs = app_state.kaggle.serves.all().await;
+    let items: Vec<Value> = runs
+        .iter()
+        .map(|r| {
+            json!({
+                "run_id": r.run_id,
+                "state": r.state.as_str(),
+                "slug": r.slug,
+                "model": r.model,
+                "submitted_at": r.submitted_at,
+                "base_url": r.endpoint.as_ref().map(|e| e.base_url.clone()),
+            })
+        })
+        .collect();
+    Json(json!({ "serves": items, "count": items.len() }))
 }
