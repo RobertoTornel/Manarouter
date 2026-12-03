@@ -687,6 +687,42 @@ test('each account row offers Deploy, and it opens the window with that account 
   assert.ok(dialogRoot.children.length > before, 'the account shortcut opens the deploy window');
 });
 
+test('the deploy window is platform-first: the accounts it shows are the platform step’s own', async () => {
+  // Two accounts on two platforms. The window opens on the catalog's first platform (Modal), shows
+  // that platform's account, and switching the platform step to Kaggle replaces the list with the
+  // Kaggle account: the accounts follow the platform, which is the whole point of the step order.
+  const body = rentals();
+  body.accounts = [
+    { ...body.accounts[0], id: 'modal-main', platform: 'modal' },
+    { ...body.accounts[0], id: 'kaggle-main', platform: 'kaggle', workspace: '', quota_usd: 0 },
+  ];
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
+  let dlg;
+  await withGet({
+    '/api/gpu/rentals': body,
+    '/api/gpu/catalog': catalog(),
+    '/api/lanes': lanes(),
+  }, async () => {
+    fire(findButton(mount, 'Deploy model'), 'click');
+    await settle(3);
+    dlg = newestDialog();
+    assert.ok(dlg, 'the deploy window opens');
+    assert.match(textOf(dlg), /modal-main/, 'the Modal account is listed on Modal');
+    assert.ok(!/kaggle-main/.test(textOf(dlg)), 'and the Kaggle account is not, on Modal');
+
+    // Pick Kaggle on the platform step: the account list must follow it.
+    const platformStep = descendants(dlg).find((el) => el.matches?.('[data-field="platform"]'))
+      ?? dlg.querySelector('[data-field="platform"]');
+    assert.ok(platformStep, 'the platform step offers a select');
+    platformStep.value = 'kaggle';
+    fire(platformStep, 'change');
+    await settle(3);
+  });
+  const after = textOf(newestDialog());
+  assert.match(after, /kaggle-main/, 'the Kaggle account is listed once Kaggle is chosen');
+  assert.ok(!/modal-main/.test(after), 'the Modal account is not offered on Kaggle');
+});
+
 // ---------------------------------------------------------------------------
 // The GPU picker: a card is picked with its price
 // ---------------------------------------------------------------------------
@@ -850,18 +886,84 @@ test('the edit-account window opens on the stored values and shows the credentia
   const text = textOf(dlg);
   assert.match(text, /f8a1c2d3/, 'the credential is named by its fingerprint');
   assert.ok(!text.includes(TOKEN_SECRET), 'the credential value never reaches the window');
-  const rotate = dlg.querySelector('[data-field="tokenId"]');
+  // The rotation slot is named after the platform shape's own field, so the form and the
+  // update-account payload cannot drift apart.
+  const rotate = dlg.querySelector('[data-field="tokenIdRotate"]');
   assert.equal(String(rotate.value ?? ''), '', 'rotation inputs start blank: blank means keep');
 });
+test('the edit window is drawn per platform too: Kaggle rotates its token, not Modal pairs', async () => {
+  const body = rentals();
+  body.accounts = [{ ...body.accounts[0], id: 'kaggle-main', platform: 'kaggle', workspace: '', quota_usd: 0 }];
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
+  const btn = editButton(mount, 'Edit account', accountRow);
+  await withGet({ '/api/gpu/rentals': body }, async () => {
+    fire(btn, 'click');
+    await settle(3);
+  });
+  const dlg = newestDialog();
+  // Modal's fields are absent; the one credential the platform has is the rotation slot, and no
+  // plan select or dollar ceiling is invented for a platform that has neither.
+  assert.equal(dlg.querySelector('[data-field="workspace"]'), null, 'no workspace on Kaggle');
+  assert.equal(dlg.querySelector('[data-field="plan"]'), null, 'no plan select on Kaggle');
+  assert.equal(dlg.querySelector('[data-field="tokenIdRotate"]'), null, 'no Modal proxy rotation');
+  const rotate = dlg.querySelector('[data-field="tokenRotate"]');
+  assert.ok(rotate, 'the KGAT token is the rotation slot');
+  assert.equal(String(rotate.value ?? ''), '', 'it starts blank: blank means keep');
+  const text = textOf(dlg);
+  assert.match(text, /weekly GPU-hours|compute units|no monthly dollar ceiling|no dollar ceiling/,
+    'the quota line is the platform\'s own terms');
+});
+
+test('a Modal edit window keeps the plan select and the proxy rotation slots', async () => {
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
+  const btn = editButton(mount, 'Edit account', accountRow);
+  await withGet({ '/api/gpu/rentals': rentals() }, async () => {
+    fire(btn, 'click');
+    await settle(3);
+  });
+  const dlg = newestDialog();
+  assert.ok(dlg.querySelector('[data-field="plan"]'), 'Modal keeps its plan select');
+  assert.ok(dlg.querySelector('[data-field="tokenIdRotate"]'), 'the proxy pair rotates');
+  assert.ok(dlg.querySelector('[data-field="apiTokenIdRotate"]'), 'the optional API pair rotates');
+  assert.equal(dlg.querySelector('[data-field="tokenRotate"]'), null, 'no Kaggle slot on Modal');
+});
+
 // ---------------------------------------------------------------------------
 // The add-account window: Colab is a platform, and its credential is the OAuth grant.
 // ---------------------------------------------------------------------------
 
 /** Open the Add account window and hand back the dialog. */
+/** The per-platform facts the account windows draw from: plans, quota rules, credential shapes. */
+function lanes() {
+  return {
+    lanes: [
+      {
+        id: 'modal', display: 'Modal', shape: 'serving',
+        quota: [
+          { what: 'gpu-concurrency', limit: '10 GPUs on Starter, 50 on Team', reset: null, source: 'https://modal.com/pricing' },
+        ],
+      },
+      {
+        id: 'kaggle', display: 'Kaggle', shape: 'batch',
+        quota: [
+          { what: 'gpu-hours', limit: '30 hours or sometimes higher', reset: 'weekly', source: 'https://www.kaggle.com/docs/efficient-gpu-usage' },
+        ],
+      },
+      {
+        id: 'colab', display: 'Google Colab', shape: 'batch',
+        quota: [
+          { what: 'compute-units', limit: 'Consumer runtimes bill Colab compute units, not Cloud', reset: null, source: 'https://colab.research.google.com/' },
+        ],
+      },
+    ],
+  };
+}
+
 async function openAddAccount() {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
+  const handlers = { '/api/gpu/rentals': rentals(), '/api/gpu/catalog': catalog(), '/api/lanes': lanes() };
+  const { mount } = await mountView({ handlers });
   let dlg;
-  await withGet({ '/api/gpu/rentals': rentals() }, async () => {
+  await withGet(handlers, async () => {
     fire(findButton(mount, 'Add account'), 'click');
     await settle(3);
     dlg = newestDialog();
@@ -929,6 +1031,50 @@ test('a Colab account posts the grant through create-account and shows the lane 
   const text = textOf(newestDialog());
   assert.match(text, /ready/, 'the lane verdict is on the recorded card');
   assert.ok(!text.includes('fake-access-token'), 'the token is never echoed back');
+});
+
+test('the Add account window is drawn per platform: no workspace on Kaggle, weekly hours not dollars', async () => {
+  const dlg = await openAddAccount();
+  choosePlatform(dlg, 'kaggle');
+  // Kaggle has no workspace concept and no monthly plan table: Modal's fields are absent, and the
+  // billing block is the lane's own weekly GPU-hours rule rather than a Free/Paid/Unknown select.
+  assert.equal(dlg.querySelector('[data-field="workspace"]'), null, 'no workspace field on Kaggle');
+  assert.equal(dlg.querySelector('[data-field="plan"]'), null, 'no plan select on Kaggle');
+  assert.equal(dlg.querySelector('[data-field="tokenId"]'), null, 'no Modal proxy pair on Kaggle');
+  assert.ok(dlg.querySelector('[data-field="token"]'), 'the KGAT token is the one credential');
+  const text = textOf(dlg);
+  assert.match(text, /30 hours or sometimes higher/, 'the weekly GPU-hours rule is shown');
+  assert.match(text, /resets weekly/, 'the reset period is shown');
+  assert.match(text, /weekly GPU-hours/, 'the quota note names what Kaggle rations');
+});
+
+test('the Add account window on Modal keeps its own fields and its own plan table', async () => {
+  const dlg = await openAddAccount();
+  // The window opens on Modal, which is the only platform with a plan table and a workspace.
+  assert.ok(dlg.querySelector('[data-field="workspace"]'), 'Modal asks for a workspace');
+  const plan = dlg.querySelector('[data-field="plan"]');
+  assert.ok(plan, 'Modal asks for a plan');
+  const values = descendants(plan).filter((el) => el.tagName === 'OPTION').map((el) => el.value);
+  assert.deepEqual(values, ['free', 'paid', 'unknown'],
+    'the catalog plan table plus the honest unknown, and nothing invented');
+  assert.ok(dlg.querySelector('[data-field="tokenId"]'), 'the proxy token pair is on Modal');
+  assert.equal(dlg.querySelector('[data-field="accessToken"]'), null, 'no Colab grant field on Modal');
+  const text = textOf(dlg);
+  assert.ok(!text.includes('compute units'), 'Modal is not described as billing compute units');
+});
+
+test('the account quota cell says what each platform bills in, not dollars for all of them', async () => {
+  const body = rentals();
+  body.accounts = [
+    { ...body.accounts[0], id: 'modal-a', platform: 'modal', quota_usd: 30 },
+    { ...body.accounts[0], id: 'kaggle-a', platform: 'kaggle', quota_usd: 0, workspace: '' },
+    { ...body.accounts[0], id: 'colab-a', platform: 'colab', quota_usd: 0, workspace: '' },
+  ];
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
+  const text = textOf(mount);
+  assert.match(text, /weekly GPU-hours/, 'the Kaggle row names its own ration, not a dollar ceiling');
+  assert.match(text, /compute units/, 'the Colab row names its own ration');
+  assert.match(text, /dollars this month/, 'the Modal row stays in dollars');
 });
 
 test('an incomplete Colab grant is refused locally with the field named', async () => {

@@ -393,10 +393,18 @@ nothing in the router can clear them without an account.
 Saturn Cloud, molab and Cerebrium were wired as lanes, each with its own conductor module, routes,
 vault entry (`lane:<platform>:<account>`), panel card and attach form. They have been deleted, along
 with the shared lane-vault helper and the Cerebrium GPU artefact module; `GET /api/lanes` and the GPU
-catalogue now describe only Modal and Kaggle. `LaneKind` keeps `Kaggle = 2` rather than renumbering,
-because the discriminants are documented as stable and `1` was Cerebrium's. This page no longer
-documents those platforms; the research notes under `docs/research/` keep the record of why they were
-tried, marked as history.
+catalogue describe Modal, Kaggle and Colab. `LaneKind` keeps `Kaggle = 2` rather than renumbering,
+because the discriminants are documented as stable and `1` was Cerebrium's; `Colab = 3` is the next
+free number. This page no longer documents those removed platforms; the research notes under
+`docs/research/` keep the record of why they were tried, marked as history.
+
+`mr_core::lane::colab::FACTS` is Colab's descriptor, alongside the Modal and Kaggle ones. Colab has
+no live quota fetcher — the consumer API exposes no read of the compute-unit balance — so its
+`quota` rules are the two things the platform does state (compute units, and that only an explicit
+operator action creates a runtime) and the lane reports `compute_units_remaining: "unknown"` rather
+than a number. `LaneKind::Colab` is also in the GPU catalogue as a platform row with no cards and no
+`plan_limits`: Colab is picked by runtime spec, discovered at `GET /v1beta/runtimespecs`, and bills
+CUs, not a monthly dollar plan.
 
 ---
 

@@ -323,12 +323,24 @@ in the conductor, presentation in the panel, and the request path in the relay.
   cards, the launch-plan preview and the GPU catalogue table were removed; their routes remain.
   `grep -c -i cerebrium panel/view-gpu-rentals.js`
   still counts the comment recording that the lane was removed.
-* The one panel form that writes a lane credential is the **Add account** window on
-  `#/gpu-rentals`: choosing platform `Colab` turns it into the OAuth grant form, and submitting it
-  posts `create-account` with `account.oauth_grant`. The conductor validates the grant and writes
-  it to `colab:oauth` in the same vault transaction as the account, answering with the lane's own
-  verdict (`colab_lane.state`) so the window can show `ready`, `scope_insufficient` or
+* The Add account window on `#/gpu-rentals` is **platform-first**: it reads the platform's
+  catalogue row and its lane facts (`GET /api/gpu/catalog`, `GET /api/lanes`) and derives every
+  field, hint and billing line from them (`PLATFORM_ACCOUNT_SHAPES` in `view-gpu-rentals.js`).
+  Modal: workspace, Free/Paid/Unknown plan, proxy pair, optional API pair. Kaggle: one KGAT token,
+  no workspace, and the lane's weekly GPU-hours rules instead of a plan select. Colab: the OAuth
+  grant fields and the browser sign-in, billing in compute units. `mr_core::lane::colab::FACTS`
+  and the `Colab = 3` lane variant back the Colab arm; the GPU catalogue carries a `kaggle` and a
+  `colab` `PlatformSpec` (plans, no cards, no `plan_limits`) so the plan labels come from the
+  catalogue rather than the `['unknown']` fallback. Choosing platform `Colab` and submitting posts
+  `create-account` with `account.oauth_grant`; the conductor validates the grant and writes it to
+  `colab:oauth` in the same vault transaction as the account, answering with the lane's own verdict
+  (`colab_lane.state`) so the window can show `ready`, `scope_insufficient` or
   `credential_error` rather than a silent success.
+* The **Deploy a model** wizard is platform-first too: the platform step picks the platform, the
+  account step then shows only that platform's accounts (`accountsMultiRow` filters by platform,
+  `syncAccountToDraft` drops a cross-platform pick), and only Modal's credential is collected by
+  the flow — `wizardCreatesAccounts(platform)` gates the create-account form, and Kaggle/Colab get a
+  readout naming the Add account window instead of disabled Modal fields.
 * `crates/manarouter-relay/src/batch.rs` — the durable batch lane that mode B dispatches through.
 * `crates/manarouter-relay/src/jobs.rs` — the **custom-job lane** (`/v1/jobs`): submit an arbitrary
   container image + command to a rental backend (`vast`, unverified against the live API) or the
