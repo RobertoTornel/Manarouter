@@ -79,9 +79,10 @@ if GPUS:
 # itself: --fit off means "do not shrink what I was told", and what we told it was one context.
 ctx_flags = ["--ctx-size", str(CTX_TOTAL or CTX)]
 if PARALLEL > 0:
-    # -np N slots over a pool of N * ctx, with --kv-unified-per-slot making ctx a per-session
-    # ceiling rather than an average the slots contend for. Without that flag the slots share
-    # the one pool, so "128k" would mean 128k divided by however many are busy.
+    # -np N slots over a pool of N * ctx, with --kv-unified-per-slot stating the per-slot
+    # ceiling explicitly. Measured on b12969: -c 32768 -np 4 without the flag reports
+    # n_ctx_slot = 8192, so the pool is divided rather than allocated per slot. Passing both
+    # sizes the pool for the slots and states each slot's limit instead of inferring it.
     ctx_flags += ["--parallel", str(PARALLEL), "--kv-unified-per-slot", str(CTX)]
 if KV_TYPE:
     ctx_flags += ["--cache-type-k", KV_TYPE, "--cache-type-v", KV_TYPE]

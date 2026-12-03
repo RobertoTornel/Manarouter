@@ -112,10 +112,16 @@ pub struct ServeJob {
     ///
     /// # The arithmetic, when it is set
     ///
-    /// `ctx` is the context for **one slot**, not for the server. That is what
-    /// `--kv-unified-per-slot` means, and it is the honest reading: "128k" describes what a single
-    /// conversation may use. The server's own `-c` is then `parallel * ctx`, so slots do not
-    /// silently share one 128k pool and quietly answer with less.
+    /// `ctx` is the context for **one slot**, not for the server. That is the honest reading:
+    /// "128k" describes what a single conversation may use, and the server's own `-c` is then
+    /// `parallel * ctx` so every slot really gets that much.
+    ///
+    /// The `--kv-unified-per-slot` flag is what makes this a guarantee rather than an average.
+    /// Without it, `-c` is **divided** across the slots: measured on b12969, `-c 32768 -np 4`
+    /// with no per-slot flag reports `n_ctx_slot = 8192`, and the same command with
+    /// `--kv-unified-per-slot 8192` reports `n_ctx_slot = 8192` against a 32768 pool. Passing
+    /// both means the pool is sized for the slots and each slot's ceiling is stated, instead of
+    /// being inferred from a division.
     ///
     /// At 128k per slot this model costs about 2.1 GiB of KV per slot in f16 and 1.04 GiB in q8_0
     /// (24 layers x 8 KV heads x 128 dims, of which 20 layers are sliding-window and cost almost
