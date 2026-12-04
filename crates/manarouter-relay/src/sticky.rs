@@ -52,6 +52,28 @@ fn steps_key(steps: &[StepPlan]) -> u64 {
     hasher.finish()
 }
 
+/// The map key for a conversation's pin.
+///
+/// Keyed on the conversation, not on the combo alone. A combo-wide pin let one
+/// conversation's failover redirect every other conversation sharing that combo: the
+/// first chat to fall through to a fallback pinned the fallback for the whole combo, so a
+/// second chat that started later was served by the fallback before its own primary was
+/// ever dialled, which is the opposite of what `affinity` promises. Without a session
+/// marker there is no conversation to key on, so the combo keeps the old combo-wide
+/// behaviour rather than inventing an identity.
+fn pin_key(combo_id: &ComboId, conversation: Option<&str>) -> String {
+    match conversation {
+        Some(id) if !id.is_empty() => format!("{}{}{id}", combo_id.as_str(), CONVERSATION_SEP),
+        _ => combo_id.as_str().to_owned(),
+    }
+}
+
+/// Separates the combo id from the conversation id in a pin key.
+///
+/// A unit separator cannot appear in either half: both are ids, and no real id contains
+/// one.
+const CONVERSATION_SEP: char = '\u{1f}';
+
 /// Process-local sticky-success memory. It never performs provider requests or keepalives.
 #[derive(Default)]
 pub struct StickySuccess {
@@ -72,6 +94,7 @@ impl StickySuccess {
     pub fn preferred_index(
         &self,
         combo_id: &ComboId,
+        conversation: Option<&str>,
         steps: &[StepPlan],
         eligible: impl Fn(&StepPlan) -> bool,
         now: Instant,
@@ -81,16 +104,16 @@ impl StickySuccess {
                 .pins
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let pin = pins.get(combo_id.as_str())?;
+            let pin = pins.get(&pin_key(combo_id, conversation))?;
             if pin.expires_at <= now || now.duration_since(pin.pinned_at) >= MAX_PIN_AGE {
-                pins.remove(combo_id.as_str());
+                pins.remove(&pin_key(combo_id, conversation));
                 return None;
             }
             if pin.steps_key != steps_key(steps) {
                 // The combo was edited since the pin was made: the preference describes a step
                 // list that no longer exists, so it is dropped for one request and rebuilt from
                 // the new order.
-                pins.remove(combo_id.as_str());
+                pins.remove(&pin_key(combo_id, conversation));
                 return None;
             }
             (
@@ -111,7 +134,7 @@ impl StickySuccess {
             .pins
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(pin) = pins.get_mut(combo_id.as_str()) {
+        if let Some(pin) = pins.get_mut(&pin_key(combo_id, conversation)) {
             if pin.provider_id != identity.0
                 || pin.model != identity.1
                 || pin.level != identity.2
@@ -122,7 +145,7 @@ impl StickySuccess {
             if let Some(index) = index {
                 return Some(index);
             }
-            pins.remove(combo_id.as_str());
+            pins.remove(&pin_key(combo_id, conversation));
         }
         None
     }
@@ -134,20 +157,22 @@ impl StickySuccess {
     pub fn record_success(
         &self,
         combo_id: &ComboId,
+        conversation: Option<&str>,
         steps: &[StepPlan],
         step: &StepPlan,
         window: Duration,
         now: Instant,
     ) {
         if window.is_zero() {
-            self.clear(combo_id);
+            self.clear(combo_id, conversation);
             return;
         }
         let mut pins = self
             .pins
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if !pins.contains_key(combo_id.as_str()) && pins.len() >= MAX_ENTRIES {
+        let key = pin_key(combo_id, conversation);
+        if !pins.contains_key(&key) && pins.len() >= MAX_ENTRIES {
             // Full-map cleanup is paid only on successful insert at capacity, never on request hits.
             pins.retain(|_, pin| pin.expires_at > now);
             if pins.len() >= MAX_ENTRIES {
@@ -163,7 +188,7 @@ impl StickySuccess {
         // A repeat success on the step already pinned extends the sliding window but must not
         // restart the age cap, or the cap would never be reached under steady traffic.
         let pinned_at = pins
-            .get(combo_id.as_str())
+            .get(&key)
             .filter(|pin| {
                 pin.provider_id == step.provider_id.as_str()
                     && pin.model == step.model
@@ -172,7 +197,7 @@ impl StickySuccess {
             .map(|pin| pin.pinned_at)
             .unwrap_or(now);
         pins.insert(
-            combo_id.as_str().to_owned(),
+            key,
             Pin {
                 provider_id: step.provider_id.as_str().to_owned(),
                 model: step.model.clone(),
@@ -186,11 +211,11 @@ impl StickySuccess {
     }
 
     /// Forget a pin after its step fails.
-    pub fn clear(&self, combo_id: &ComboId) {
+    pub fn clear(&self, combo_id: &ComboId, conversation: Option<&str>) {
         self.pins
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .remove(combo_id.as_str());
+            .remove(&pin_key(combo_id, conversation));
     }
 
     #[cfg(test)]
@@ -201,6 +226,37 @@ impl StickySuccess {
 
 #[cfg(test)]
 mod tests {
+    /// A pin belongs to the conversation that caused the failover, not to the combo.
+    ///
+    /// Live on sailresearch (2026-12-04): the first chat to fail over pinned its fallback for the
+    /// whole combo, so a second chat was served by the fallback before its own primary was dialled.
+    #[test]
+    fn a_pin_belongs_to_its_conversation() {
+        let start = Instant::now();
+        let combo = ComboId::from_raw("c");
+        let steps = vec![step("a", "m"), step("b", "m"), step("c", "m")];
+        let cache = StickySuccess::default();
+
+        cache.record_success(
+            &combo,
+            Some("first-chat"),
+            &steps,
+            &steps[2],
+            Duration::from_secs(1800),
+            start,
+        );
+        assert_eq!(
+            cache.preferred_index(&combo, Some("first-chat"), &steps, |_| true, start),
+            Some(2),
+            "the conversation that failed over keeps its fallback"
+        );
+        assert_eq!(
+            cache.preferred_index(&combo, Some("second-chat"), &steps, |_| true, start),
+            None,
+            "another conversation starts from the configured order"
+        );
+    }
+
     use super::*;
     use mr_core::ids::{ComboId, ProviderId};
     use mr_core::snapshot::StepPlan;
@@ -236,29 +292,49 @@ mod tests {
         let combo = ComboId::from_raw("combo");
         let steps = vec![step("a", "m"), step("b", "m")];
         let start = Instant::now();
-        cache.record_success(&combo, &steps, &steps[1], Duration::from_secs(30), start);
+        cache.record_success(
+            &combo,
+            None,
+            &steps,
+            &steps[1],
+            Duration::from_secs(30),
+            start,
+        );
         assert_eq!(
-            cache.preferred_index(&combo, &steps, |_| true, start),
+            cache.preferred_index(&combo, None, &steps, |_| true, start),
             Some(1)
         );
         let second_success = start + Duration::from_secs(20);
         cache.record_success(
             &combo,
+            None,
             &steps,
             &steps[1],
             Duration::from_secs(30),
             second_success,
         );
         assert_eq!(
-            cache.preferred_index(&combo, &steps, |_| true, second_success),
+            cache.preferred_index(&combo, None, &steps, |_| true, second_success),
             Some(1)
         );
         assert_eq!(
-            cache.preferred_index(&combo, &steps, |_| true, start + Duration::from_secs(49)),
+            cache.preferred_index(
+                &combo,
+                None,
+                &steps,
+                |_| true,
+                start + Duration::from_secs(49)
+            ),
             Some(1)
         );
         assert_eq!(
-            cache.preferred_index(&combo, &steps, |_| true, start + Duration::from_secs(51)),
+            cache.preferred_index(
+                &combo,
+                None,
+                &steps,
+                |_| true,
+                start + Duration::from_secs(51)
+            ),
             None
         );
     }
@@ -269,19 +345,36 @@ mod tests {
         let combo = ComboId::from_raw("combo");
         let steps = vec![step("a", "m"), step("b", "m")];
         let now = Instant::now();
-        cache.record_success(&combo, &steps, &steps[0], Duration::from_secs(30), now);
+        cache.record_success(
+            &combo,
+            None,
+            &steps,
+            &steps[0],
+            Duration::from_secs(30),
+            now,
+        );
         assert_eq!(
-            cache.preferred_index(&combo, &steps, |s| s.provider_id.as_str() == "b", now),
+            cache.preferred_index(&combo, None, &steps, |s| s.provider_id.as_str() == "b", now),
             None
         );
         // The fallback becomes the pin, and it is honoured while the step ahead of it is down.
-        cache.record_success(&combo, &steps, &steps[1], Duration::from_secs(30), now);
+        cache.record_success(
+            &combo,
+            None,
+            &steps,
+            &steps[1],
+            Duration::from_secs(30),
+            now,
+        );
         assert_eq!(
-            cache.preferred_index(&combo, &steps, |s| s.provider_id.as_str() == "b", now),
+            cache.preferred_index(&combo, None, &steps, |s| s.provider_id.as_str() == "b", now),
             Some(1)
         );
-        cache.clear(&combo);
-        assert_eq!(cache.preferred_index(&combo, &steps, |_| true, now), None);
+        cache.clear(&combo, None);
+        assert_eq!(
+            cache.preferred_index(&combo, None, &steps, |_| true, now),
+            None
+        );
     }
 
     #[test]
@@ -291,24 +384,54 @@ mod tests {
         let steps = vec![step("a", "m"), step("b", "m"), step("c", "m")];
         let start = Instant::now();
         // The combo failed over to its last step while the first two were unusable.
-        cache.record_success(&combo, &steps, &steps[2], Duration::from_secs(1800), start);
+        cache.record_success(
+            &combo,
+            None,
+            &steps,
+            &steps[2],
+            Duration::from_secs(1800),
+            start,
+        );
         // Steady traffic keeps the sliding window alive, but not the age cap.
         let mut now = start;
         while now.duration_since(start) < MAX_PIN_AGE - Duration::from_secs(10) {
             now += Duration::from_secs(10);
-            cache.record_success(&combo, &steps, &steps[2], Duration::from_secs(1800), now);
+            cache.record_success(
+                &combo,
+                None,
+                &steps,
+                &steps[2],
+                Duration::from_secs(1800),
+                now,
+            );
             assert_eq!(
-                cache.preferred_index(&combo, &steps, |_| true, now),
+                cache.preferred_index(&combo, None, &steps, |_| true, now),
                 Some(2)
             );
         }
         // Once the cap is reached the configured order is tried again.
         let after = start + MAX_PIN_AGE;
-        assert_eq!(cache.preferred_index(&combo, &steps, |_| true, after), None);
-        // A fresh failover starts a fresh cap.
-        cache.record_success(&combo, &steps, &steps[2], Duration::from_secs(1800), after);
         assert_eq!(
-            cache.preferred_index(&combo, &steps, |_| true, after + Duration::from_secs(1)),
+            cache.preferred_index(&combo, None, &steps, |_| true, after),
+            None
+        );
+        // A fresh failover starts a fresh cap.
+        cache.record_success(
+            &combo,
+            None,
+            &steps,
+            &steps[2],
+            Duration::from_secs(1800),
+            after,
+        );
+        assert_eq!(
+            cache.preferred_index(
+                &combo,
+                None,
+                &steps,
+                |_| true,
+                after + Duration::from_secs(1)
+            ),
             Some(2)
         );
     }
@@ -319,9 +442,16 @@ mod tests {
         let steps = [step("a", "m"), step("b", "m")];
         let now = Instant::now();
         let combo = ComboId::from_raw("combo");
-        cache.record_success(&combo, &steps, &steps[1], Duration::from_secs(30), now);
+        cache.record_success(
+            &combo,
+            None,
+            &steps,
+            &steps[1],
+            Duration::from_secs(30),
+            now,
+        );
         assert_eq!(
-            cache.preferred_index(&combo, &steps, |_| true, now),
+            cache.preferred_index(&combo, None, &steps, |_| true, now),
             Some(1),
             "the pin prefers the provider/model that answered"
         );
@@ -329,13 +459,14 @@ mod tests {
         // list that no longer exists, so it is dropped and the configured order decides.
         let reordered = [steps[1].clone(), steps[0].clone()];
         assert_eq!(
-            cache.preferred_index(&combo, &reordered, |_| true, now),
+            cache.preferred_index(&combo, None, &reordered, |_| true, now),
             None,
             "a changed combo must not inherit a stale pin"
         );
         for i in 0..(MAX_ENTRIES + 5) {
             cache.record_success(
                 &ComboId::from_raw(format!("c{i}")),
+                None,
                 &steps,
                 &steps[0],
                 Duration::from_secs(30),

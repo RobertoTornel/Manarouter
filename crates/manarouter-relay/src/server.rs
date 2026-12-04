@@ -2940,6 +2940,7 @@ async fn dispatch_routed(
             if sticky_enabled {
                 sticky_index = app.sticky_success.preferred_index(
                     &combo.id,
+                    client_session_hint(&headers),
                     &combo.steps,
                     |step| step_can_serve(&app, &table, step, now_ms),
                     std::time::Instant::now(),
@@ -3317,24 +3318,39 @@ async fn dispatch_routed(
                                 "{provider_sep}{}{scope_sep}{}",
                                 step.provider_id, step.model
                             );
-                            app.health.view().iter().any(|(key, c)| {
-                                if c.reason != select::CooldownReason::QuotaExhausted
-                                    || c.until_ms <= now_ms
-                                {
-                                    return false;
-                                }
-                                if key == &provider_model {
-                                    return true;
-                                }
-                                let account = key.split(scope_sep).next().unwrap_or(key);
-                                table
-                                    .snapshot
-                                    .providers()
-                                    .get(step.provider_index as usize)
-                                    .is_some_and(|p| {
-                                        p.accounts.iter().any(|a| a.id.as_str() == account)
-                                    })
-                            })
+                            // "All parked" means every account of this step is parked, not that
+                            // *one* of them is. The difference is a whole provider going dark: a
+                            // step with three accounts where one is genuinely spent (402) and two
+                            // are throttled (429, quota intact) was read as exhausted here, so the
+                            // request failed over instead of holding the eleven seconds those
+                            // throttled siblings needed. Live on sailresearch (2026-12-04): one
+                            // credits_exhausted key silenced two per-minute-limited accounts that
+                            // were answering again seconds later.
+                            let accounts = table
+                                .snapshot
+                                .providers()
+                                .get(step.provider_index as usize)
+                                .map(|p| p.accounts.as_slice())
+                                .unwrap_or(&[]);
+                            let health = app.health.view();
+                            // The provider-wide key for this model parks every account at once.
+                            let provider_parked = health.iter().any(|(key, c)| {
+                                key == &provider_model
+                                    && c.reason == select::CooldownReason::QuotaExhausted
+                                    && c.until_ms > now_ms
+                            });
+                            let parked = |account: &str| {
+                                health.iter().any(|(key, c)| {
+                                    c.until_ms > now_ms
+                                        && c.reason == select::CooldownReason::QuotaExhausted
+                                        && key.split(scope_sep).next().unwrap_or(key) == account
+                                })
+                            };
+                            // A step is exhausted only when it has no unparked account left.
+                            // An empty account list can serve nothing, so it counts as parked.
+                            provider_parked
+                                || (!accounts.is_empty()
+                                    && accounts.iter().all(|a| parked(a.id.as_str())))
                         }
                         _ => false,
                     };
@@ -4544,7 +4560,8 @@ async fn attempt_step(
     let Some(provider) = table.snapshot.providers().get(step.provider_index as usize) else {
         if is_sticky_step {
             if let Some(combo) = combo {
-                app.sticky_success.clear(&combo.id);
+                app.sticky_success
+                    .clear(&combo.id, client_session_hint(actx.headers));
             }
             sticky_cleared = true;
         }
@@ -4677,7 +4694,8 @@ async fn attempt_step(
     if candidates.is_empty() {
         if is_sticky_step {
             if let Some(combo) = combo {
-                app.sticky_success.clear(&combo.id);
+                app.sticky_success
+                    .clear(&combo.id, client_session_hint(actx.headers));
             }
             sticky_cleared = true;
         }
@@ -5593,7 +5611,8 @@ async fn attempt_step(
                 Err(err) => {
                     if is_sticky_step {
                         if let Some(combo) = combo {
-                            app.sticky_success.clear(&combo.id);
+                            app.sticky_success
+                                .clear(&combo.id, client_session_hint(actx.headers));
                         }
                         sticky_cleared = true;
                     }
@@ -5623,10 +5642,12 @@ async fn attempt_step(
                 if position == Some(0) {
                     // The configured first step served: there is nothing to be sticky about, and a
                     // leftover fallback pin would make a healthy primary ping-pong with the fallback.
-                    app.sticky_success.clear(&combo.id);
+                    app.sticky_success
+                        .clear(&combo.id, client_session_hint(actx.headers));
                 } else {
                     app.sticky_success.record_success(
                         &combo.id,
+                        client_session_hint(actx.headers),
                         &combo.steps,
                         step,
                         Duration::from_secs(combo.sticky_success_window_secs as u64),
@@ -5669,7 +5690,8 @@ async fn attempt_step(
         Ok(response) => {
             if is_sticky_step {
                 if let Some(combo) = combo {
-                    app.sticky_success.clear(&combo.id);
+                    app.sticky_success
+                        .clear(&combo.id, client_session_hint(actx.headers));
                 }
                 sticky_cleared = true;
             }
@@ -5698,6 +5720,15 @@ async fn attempt_step(
             } else {
                 None
             };
+            // A 429 is a throttle by status, and no body may overrule that. sailresearch
+            // answers 429 with "Your organization has only promotional sign-up credits, which
+            // allow a limited number of requests per minute" — the phrase "sign-up credits"
+            // matched the spent-balance vocabulary and parked the account as QuotaExhausted,
+            // which is terminal for the step, when the provider had said the opposite: a
+            // per-minute window. Only 402 and 400 bodies are read as balance statements; a 403
+            // keeps its own reading because plans state themselves under it.
+            let refusal_wait =
+                refusal_wait.filter(|_| response.status != StatusCode::TOO_MANY_REQUESTS);
             if let Some(refusal) = refusal_wait {
                 reason = refusal.reason;
                 named_wait = refusal.wait_ms.or(named_wait);
@@ -5940,7 +5971,8 @@ async fn attempt_step(
         Err(e) => {
             if is_sticky_step {
                 if let Some(combo) = combo {
-                    app.sticky_success.clear(&combo.id);
+                    app.sticky_success
+                        .clear(&combo.id, client_session_hint(actx.headers));
                 }
                 sticky_cleared = true;
             }
@@ -11125,6 +11157,28 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             probe_route(&state, "p/missing"),
             "/v1/chat/completions",
             "an unknown model keeps the chat default so it reports model_not_found, not a route surprise"
+        );
+    }
+
+    /// A 429 that mentions credits is still a throttle.
+    ///
+    /// sailresearch words its per-minute limit as "only promotional sign-up credits, which allow a
+    /// limited number of requests per minute". The words "sign-up credits" matched the
+    /// spent-balance vocabulary and parked the account as QuotaExhausted — terminal for the step —
+    /// while the provider was saying the opposite.
+    #[test]
+    fn a_rate_limit_that_mentions_credits_is_still_a_rate_limit() {
+        let body = br#"{"error":{"message":"Your organization has only promotional sign-up credits, which allow a limited number of requests per minute. Purchase credits at https://app.sailresearch.com/billing to remove this limit permanently.","type":"rate_limit_error","param":null,"code":"rate_limited"}}"#;
+        // The body is no longer read at all for a 429: the status is the statement, and
+        // classify_status maps it to RateLimited. The body scan is what misread the wording, so
+        // nothing may come back from it here.
+        assert!(
+            exhausted_by_body(body).is_none(),
+            "a per-minute window must not be parked as a spent balance"
+        );
+        assert_ne!(
+            classify_status(StatusCode::TOO_MANY_REQUESTS, false),
+            select::CooldownReason::QuotaExhausted
         );
     }
 
