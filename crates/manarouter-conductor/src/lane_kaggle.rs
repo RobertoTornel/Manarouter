@@ -69,10 +69,11 @@ use uuid::Uuid;
 use crate::api::{error_body, sync_client, ApiError, TypedJson};
 use crate::state::AppState;
 use mr_core::lane::kaggle::{
-    accelerator_quota_request, cancel_session_request, classify_tool_result, first_text_content,
-    map_session_status, mcp_tool_call, parse_mcp_response, save_notebook_request_with_timeout,
-    session_status_request, FineTuneJob, McpReply, NotebookState, ToolOutcome, MCP_ENDPOINT,
-    TOOL_ACCELERATOR_QUOTA, TOOL_CANCEL_SESSION, TOOL_DOWNLOAD_OUTPUT, TOOL_LIST_OUTPUT,
+    accelerator_quota_request, cancel_session_request, classify_tool_result,
+    create_session_request, first_text_content, map_session_status, mcp_tool_call,
+    parse_mcp_response, save_notebook_request_with_timeout, session_status_request, FineTuneJob,
+    McpReply, NotebookState, ToolOutcome, MCP_ENDPOINT, TOOL_ACCELERATOR_QUOTA,
+    TOOL_CANCEL_SESSION, TOOL_CREATE_SESSION, TOOL_DOWNLOAD_OUTPUT, TOOL_LIST_OUTPUT,
     TOOL_SAVE_NOTEBOOK, TOOL_SESSION_STATUS, TOOL_USER_PROFILE, UNAUTHENTICATED_TEXT,
 };
 use mr_core::rental::RentalPlatform;
@@ -538,6 +539,56 @@ async fn kaggle_credential(state: &AppState, account_name: &str) -> Result<Strin
 /// Returns the raw tool result object on success. Auth failures (HTTP 200 + Unauthenticated),
 /// tool failures, JSON-RPC errors, transport faults and oversized bodies all become structured
 /// errors. The token is only ever a header value and is never logged.
+/// Save a notebook and then actually start it.
+///
+/// `save_notebook` is not a submit: it writes the notebook and its version, answers success, and
+/// leaves it sitting there. A caller that stops at that call gets a notebook that exists and never
+/// runs - which is exactly the state every serve run was stuck in, with `hasLog: true`, an empty
+/// log, and `get_notebook_session_status` answering `{}` because no session had ever been created.
+/// `create_notebook_session` is the call that starts one, so a submit is the pair.
+///
+/// The session id is returned because it is what `cancel_notebook_session` needs, and it is the
+/// only handle that survives the notebook being edited underneath a running session.
+async fn save_and_start_session(
+    token: &str,
+    save_request: Value,
+    slug: &str,
+    enable_internet: bool,
+) -> Result<(Value, Option<i64>), KaggleError> {
+    let saved = mcp_call(token, TOOL_SAVE_NOTEBOOK, save_request).await?;
+    if save_notebook_refusal(&saved).is_some() {
+        return Ok((saved, None));
+    }
+    // The machine shape is what decides whether Kaggle will schedule the kernel at all; the
+    // SCREAMING_SNAKE spelling is the API's, not the picker's display form.
+    let request = create_session_request(
+        slug,
+        "python",
+        "script",
+        Some("NVIDIA_TESLA_T4"),
+        enable_internet,
+    );
+    match mcp_call(token, TOOL_CREATE_SESSION, request).await {
+        Ok(started) => Ok((saved, session_id_of(&started))),
+        // A save that succeeded and a start that failed is still a notebook that exists, so the
+        // caller keeps the save result rather than losing the identity it just created.
+        Err(error) => {
+            tracing::warn!(?error, %slug, "the notebook was saved but its session could not be started");
+            Ok((saved, None))
+        }
+    }
+}
+
+/// Read `kernelSessionId` out of a `create_notebook_session` answer.
+fn session_id_of(started: &Value) -> Option<i64> {
+    let payload = session_payload(started);
+    payload
+        .get("metadata")
+        .and_then(|m| m.get("kernelSessionId"))
+        .and_then(Value::as_i64)
+        .or_else(|| payload.get("kernelSessionId").and_then(Value::as_i64))
+}
+
 async fn mcp_call(token: &str, tool: &str, request: Value) -> Result<Value, KaggleError> {
     let payload = serde_json::to_vec(&mcp_tool_call(tool, request))
         .map_err(|e| KaggleError::Internal(format!("could not encode the MCP request: {e}")))?;
@@ -851,7 +902,8 @@ async fn run_kaggle(
     let slug = full_slug(&job_spec)?;
     let request = fine_tune_request(&job_spec, &slug, deadline_secs)?;
 
-    let result = mcp_call(&token, TOOL_SAVE_NOTEBOOK, request).await?;
+    let (result, _session_id) =
+        save_and_start_session(&token, request, &slug, job_spec.enable_internet).await?;
     if let Some(refusal) = save_notebook_refusal(&result) {
         return Err(KaggleError::Api(ApiError::bad(
             "kaggle_refused_submission",
@@ -2010,7 +2062,7 @@ async fn serve_kaggle(
         .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))?;
     let request = serve_notebook_request(&spec.job, &slug, &script, deadline_secs)?;
     let token = kaggle_credential(&app_state, &spec.account).await?;
-    let result = mcp_call(&token, TOOL_SAVE_NOTEBOOK, request).await?;
+    let (result, session_id) = save_and_start_session(&token, request, &slug, true).await?;
     // Refuse before anything is recorded. A serve record is a claim that a kernel exists and is
     // billing; writing one for a submission Kaggle declined is worse than answering with the
     // refusal, because nothing can ever cancel a session that was never created.
@@ -2145,7 +2197,14 @@ fn serve_notebook_request(
         script: script.to_owned(),
         language: "python".to_owned(),
         enable_internet: true,
-        accelerator: Some("NvidiaTeslaT4".to_owned()),
+        // Kaggle spells the machine shape in SCREAMING_SNAKE. "NvidiaTeslaT4" is the *display*
+        // spelling the accelerator picker shows, and the API accepts it into the notebook
+        // record without complaint -- then never schedules the kernel, which is the silent
+        // "saved but hasLog=True, log empty, enableGpu=false" state the serve runs sat in.
+        // The training path has always sent NVIDIA_TESLA_T4 (see the machine-shape test in
+        // mr-core lane/kaggle.rs), so a serve kernel is the only submit that ever used the
+        // display form. Send the machine shape.
+        accelerator: Some("NVIDIA_TESLA_T4".to_owned()),
     };
     // The session dies with the run's own deadline, so an abandoned serve does not hold a GPU
     // slot for Kaggle's 12 h maximum.
