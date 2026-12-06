@@ -60,6 +60,14 @@ use super::{
 pub const MCP_ENDPOINT: &str = "https://www.kaggle.com/mcp";
 /// The tool name that creates-or-updates a notebook and (re)starts its session: the push.
 pub const TOOL_SAVE_NOTEBOOK: &str = "save_notebook";
+/// The tool that actually *starts* a saved notebook.
+///
+/// `save_notebook` writes the notebook and its version but does **not** create a session: it
+/// returns success, the notebook exists, and nothing ever runs. Every serve and training submit
+/// that stopped after `save_notebook` sat at `hasLog: true` with an empty log forever, and
+/// `get_notebook_session_status` answered `{}` because no session had ever been made. This call is
+/// what turns a saved notebook into a running one.
+pub const TOOL_CREATE_SESSION: &str = "create_notebook_session";
 /// The tool that answers "is the kernel still running?".
 pub const TOOL_SESSION_STATUS: &str = "get_notebook_session_status";
 /// The tool that cancels a running session, by its integer `kernelSessionId`.
@@ -350,6 +358,34 @@ pub fn save_notebook_request_with_timeout(
 
 /// The 12 h session ceiling, in seconds. A `save_notebook` above this is refused, never clamped.
 pub const MAX_SESSION_TIMEOUT_SECONDS: u64 = 43_200;
+
+/// Build the `create_notebook_session` `request` payload.
+///
+/// The shape mirrors the live `tools/list` schema (probed 2026-12-06): every value field is
+/// spelled `<name>Nullable` and paired with `has<Name>`. `slug` is the one field that is not
+/// nullable-paired - it carries the full `owner/kernel-slug` identity directly.
+pub fn create_session_request(
+    slug: &str,
+    language: &str,
+    kernel_type: &str,
+    machine_shape: Option<&str>,
+    enable_internet: bool,
+) -> Value {
+    let mut request = json!({
+        "slug": slug,
+        "languageNullable": language,
+        "hasLanguage": true,
+        "kernelTypeNullable": kernel_type,
+        "hasKernelType": true,
+        "enableInternetNullable": enable_internet,
+        "hasEnableInternet": true,
+    });
+    if let Some(shape) = machine_shape.filter(|s| !s.is_empty()) {
+        request["machineShapeNullable"] = Value::String(shape.to_owned());
+        request["hasMachineShape"] = Value::Bool(true);
+    }
+    request
+}
 
 /// Build the `get_notebook_session_status` `request` payload.
 pub fn session_status_request(
