@@ -58,7 +58,9 @@ use super::{
 /// `data:` line. Because the server is stateless, no `notifications/initialized` is sent and no
 /// session id is kept between calls.
 pub const MCP_ENDPOINT: &str = "https://www.kaggle.com/mcp";
-/// The tool name that creates-or-updates a notebook and (re)starts its session: the push.
+/// The tool name that creates-or-updates a notebook and its version: the push.
+///
+/// It does not start anything. See [`TOOL_CREATE_SESSION`] for the call that does.
 pub const TOOL_SAVE_NOTEBOOK: &str = "save_notebook";
 /// The tool that actually *starts* a saved notebook.
 ///
