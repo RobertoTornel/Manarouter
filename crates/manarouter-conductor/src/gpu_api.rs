@@ -8516,7 +8516,7 @@ pub struct ServeDeploymentSpec {
 ///
 /// Derived from the platform and the model, so the same model on the same platform always lands
 /// on the same provider id - a second call updates rather than duplicating.
-fn serve_provider_id(platform: &str, model_file: &str) -> String {
+pub(crate) fn serve_provider_id(platform: &str, model_file: &str) -> String {
     let model = model_file
         .rsplit('/')
         .next()
