@@ -2125,8 +2125,19 @@ fn serve_notebook_request(
             format!("{slug} is not a full Kaggle notebook slug"),
         )));
     }
+    // The notebook *title* has to follow the slug, not the weight file. Kaggle rejects a save
+    // whose title is already used by another notebook, and the weight file name is the same for
+    // every run of the same model - so titling by it made the second serve of any model fail with
+    // "title ... is already in use", even when the slug was fresh. Deriving it from the slug
+    // keeps title and slug in step: a re-run of the same slug updates that notebook in place,
+    // which is what a restart should do, and a differently-named run gets its own title.
+    let title = slug
+        .rsplit('/')
+        .next()
+        .unwrap_or(&job.model_file)
+        .to_owned();
     let gym = FineTuneJob {
-        model: job.model_file.clone(),
+        model: title,
         // A serve kernel mounts no dataset: the weights arrive over the network. This is honest
         // now that the training-only rule lives in validate_as_training - the placeholder that
         // used to be passed and then overwritten is gone.
@@ -2147,6 +2158,109 @@ fn serve_notebook_request(
 /// Report a serve run, reading its kernel log for the published endpoint. A run whose kernel has
 /// not published yet is submitted, not an error: a fresh GPU kernel queues, pulls an image and
 /// downloads ~12 GB before it can print anything.
+/// Point a provider at the tunnel a live serve just published.
+///
+/// The quick tunnel a Kaggle kernel opens is minted per session, so the URL a provider was
+/// configured with dies the moment that kernel restarts. Until now the only thing that re-bound
+/// it was an operator calling `create-serve-deployment` by hand, which meant every fresh run left
+/// the provider pointing at a dead host and every request through it failing with a bare
+/// connect error.
+///
+/// This is the same provider shape `create-serve-deployment` writes - one provider per
+/// (platform, model), updated in place so a re-publish replaces the stale URL instead of
+/// accumulating a second provider for the same weights - reached from the serve poll instead of
+/// from a panel click. It is idempotent: a poll that finds the URL already correct writes
+/// nothing, which matters because the poll runs on every status read.
+async fn repoint_serve_provider(
+    state: &AppState,
+    run: &ServeRunState,
+    endpoint: &mr_core::lane::serve::ServeEndpoint,
+) -> Result<bool, ApiError> {
+    let platform = mr_core::rental::RentalPlatform::Kaggle.as_str().to_owned();
+    let provider_id = crate::gpu_api::serve_provider_id(&platform, &run.model);
+    let base_url = endpoint.base_url.trim().trim_end_matches('/').to_owned();
+    if base_url.is_empty() {
+        return Ok(false);
+    }
+    let model_id = run.model.clone();
+
+    let _mutation = state.mutation_lock.lock().await;
+    let current = state.current_config().await;
+
+    // Already right: the poll is frequent and a no-op write would churn the snapshot, which the
+    // relay hot-reloads on a timer.
+    if let Some(existing) = current
+        .providers
+        .iter()
+        .find(|p| p.id.as_ref() == provider_id)
+    {
+        if existing.base_url.trim().trim_end_matches('/') == base_url {
+            return Ok(false);
+        }
+    }
+
+    let mut next = current.clone();
+    let existing = next
+        .providers
+        .iter()
+        .position(|p| p.id.as_ref() == provider_id);
+    let mut provider =
+        mr_core::Provider::new(provider_id.clone(), mr_core::Dialect::OpenAi, &base_url);
+    provider.label = Some(format!("{model_id} ({platform} tunnel)"));
+    // Bearer with no stored secret: the relay sends no Authorization header at all, which is what
+    // an open llama-server wants.
+    provider.auth = mr_core::AuthKind::Bearer;
+    // A quick tunnel holds a response open while the model thinks; the defaults are tuned for
+    // hosted APIs that answer promptly.
+    provider.idle_timeout_ms = 0;
+    provider.total_timeout_ms = 0;
+    provider.note = Some(
+        "a Kaggle notebook serving llama.cpp through an ephemeral quick tunnel; the URL dies with the session"
+            .to_owned(),
+    );
+    provider.models = vec![serde_json::from_value::<mr_core::ModelEntry>(json!({
+        "id": model_id,
+        "context_length": endpoint.ctx,
+    }))
+    .map_err(|e| ApiError::internal(format!("the model entry could not be built: {e}")))?];
+    let mut account_row = mr_core::Account::new(format!("{model_id} tunnel"));
+    account_row.secret_ref = None;
+    account_row.max_concurrent = 1;
+    provider.accounts = vec![account_row];
+    provider.extra.insert(
+        "serve".to_owned(),
+        json!({
+            "platform": platform,
+            "account": run.account,
+            "username": run.slug.split('/').next().unwrap_or_default(),
+            "model": model_id,
+            "base_url": base_url,
+            "ephemeral": true,
+            "run_id": run.run_id,
+        }),
+    );
+
+    let alias_from = provider_id.clone();
+    let alias_to = format!("{provider_id}/{model_id}");
+    match existing {
+        Some(position) => next.providers[position] = provider,
+        None => next.providers.push(provider),
+    }
+    let alias = mr_core::Alias {
+        from: alias_from,
+        to: alias_to,
+        generated: true,
+    };
+    if let Some(position) = next.aliases.iter().position(|a| a.from == alias.from) {
+        next.aliases[position] = alias;
+    } else {
+        next.aliases.push(alias);
+    }
+
+    state.commit_locked(next).await?;
+    Ok(true)
+}
+
 async fn get_serve_status(
     State(app_state): State<AppState>,
     Path(run_id): Path<String>,
@@ -2193,6 +2307,21 @@ async fn get_serve_status(
     // invents a route to a dead tunnel nor believes a finished session is still billing.
     match state {
         RunStateEnum::Running => {
+            // Re-bind the provider to the tunnel this run just published. The quick tunnel is
+            // minted per session, so the URL the provider was configured with died with the
+            // previous kernel; without this every later request through that provider fails on
+            // a bare connect error that names nothing an operator can act on. Idempotent: a
+            // poll that finds the URL already correct writes nothing.
+            if let Some(live) = endpoint_for_journal.as_ref() {
+                if let Err(error) = repoint_serve_provider(&app_state, &run, live).await {
+                    tracing::warn!(
+                        run_id = %run.run_id,
+                        model = %run.model,
+                        %error,
+                        "could not point the serve provider at its published tunnel"
+                    );
+                }
+            }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
