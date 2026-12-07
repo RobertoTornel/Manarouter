@@ -1531,7 +1531,12 @@ pub async fn rentals_body(state: &AppState) -> Value {
     let errors = deployment_errors;
 
     json!({
-        "checked_at": CATALOG_CHECKED_AT,
+        // The GPU price catalogue reconciliation date, named for what it is. It used to be a
+        // bare checked_at on a response about accounts and deployments, which read as though the
+        // rentals themselves had been checked that day; nothing consumes it, so the only thing the
+        // old spelling could do was mislead. The rows carrying real provenance are the catalogue
+        // rows (gpu_catalog), where each one names its own source and date.
+        "catalog_checked_at": CATALOG_CHECKED_AT,
         "accounts": account_rows,
         "hf_tokens": hf_token_rows,
         "deployments": deployments,

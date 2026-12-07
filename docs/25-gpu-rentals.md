@@ -251,6 +251,11 @@ rank and return the account to the unranked group.
 Priority is honoured in behaviour, not only in the table: bringing a deployment online, stopping it,
 restarting it, and reading its logs all walk the deployment's enabled accounts in this order, so the
 free account is the one that answers first.
+One more name was doing damage by being vague: the rentals response carried a bare
+`checked_at`, which is the GPU **price catalogue** reconciliation date, on a payload about
+accounts and deployments that had not been checked at all. Nothing read it. It is now
+`catalog_checked_at`, so the only thing it can say is what it actually means.
+
 Two honesty rules govern what those cells say. **Absent is not zero**: when the conductor reports
 `usage: null` with a reason, the cell reads *no spend recorded* rather than `$0.00`, and an
 account with a ceiling but no measured spend shows `— / $30.00` with an empty bar — a bar at zero
