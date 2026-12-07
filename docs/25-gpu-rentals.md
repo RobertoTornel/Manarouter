@@ -159,21 +159,62 @@ serving deployments, because Kaggle notebooks have no public inference ingress. 
 the platform, not a gap: the deployment wizard only offers platforms whose GPUs the catalog lists, and
 the catalog lists Modal's.
 
-* **Colab** is a rental platform (`RentalPlatform::Colab`, `as_str` = `colab`) whose credential is
-  the **OAuth grant** the `colab` lane reads, filled in as `access_token` (required),
-  `refresh_token`, `client_id`, `client_secret` and `scopes` (comma-separated in the form, a list
-  on the wire). It needs **no workspace** and hosts no serving deployments
-  (`GET /api/gpu/lanes/colab/serving` refuses with `no_documented_ingress`).
 
-  The grant is validated before anything is written and then stored at the lane's fixed vault id
-  `colab:oauth` in the **same transaction** as the account record — the account's `secret_ref` names
-  that id — so a refused request never leaves an orphaned secret behind, and re-creating the account
-  with the same id rotates the grant in place. The write goes through the ordinary
-  `POST /api/gpu/apply` action `create-account` with an `account.oauth_grant` object, which keeps
-  **one write path** for every platform's account form. The response carries the lane's own verdict
-  (`colab_lane.state`, `scopes`, `can_refresh`) and never the token, and the panel's Add-account
-  window shows it, so a stored grant that the lane cannot use is reported as
-  `scope_insufficient`/`credential_error` instead of a silent success.
+A queued accelerator session holds one of the account's **two batch GPU slots** for as long as
+Kaggle keeps it queued, so a stuck kernel is not a cosmetic problem: with both slots held, every
+later push is refused and the lane cannot recover on its own. Kaggle's own API cannot free one —
+the MCP `cancel_notebook_session` tool answers `Permission 'kernelSessions.cancel' was denied`, and
+`api.kaggle.com` refuses `DeleteKernel` from a token that did not create the kernel. The one client
+that can is the `kaggle` CLI.
+
+`POST /api/gpu/lanes/kaggle/kernels/delete` takes `{"account": …, "ref": "owner/kernel-slug"}` and
+runs `kaggle kernels delete <ref> -y`, answering with the same per-account row the rest of the lane
+uses: `ref`, `ok`, `exit`, `duration_ms`, `output_tail`, `error_tail`. The child runs with a cleared
+environment holding only the account's `KAGGLE_API_TOKEN`, a scratch `HOME`, and the `KAGGLE_CONFIG_DIR`
+it was given — no ambient token or proxy can steer the identity — and its output is scrubbed of the
+token before the row is returned, because a credential that reaches a response reaches a log.
+
+Two refusals are worth naming. A `ref` that is not `owner/slug` (or that contains `.`/`..`) is a
+**400 naming the character**, rather than a doomed call that would come back a confusing 403. And a
+missing `kaggle` binary is a **400 `kaggle_cli_unavailable`** naming both locations searched, because
+the conductor unit's `PATH` need not include `$HOME/.local/bin` — the lookup resolves an absolute path
+at search time and the child is spawned with that path, since clearing the environment also clears the
+`PATH` a bare name would need.
+* **Colab** is a rental platform (`RentalPlatform::Colab`, `as_str` = `colab`) whose credential is
+  the **OAuth grant** the `colab` lane reads. It needs **no workspace** and hosts no serving
+  deployments (`GET /api/gpu/lanes/colab/serving` refuses with `no_documented_ingress`).
+
+  **Sign in with Google is the way to get one.** The Add-account window's Colab form offers it
+  first: `POST /api/gpu/lanes/colab/login` starts a loopback PKCE attempt and returns Google's
+  consent URL, and `POST /api/gpu/lanes/colab/login/complete` exchanges the code and stores the
+  whole grant — access token, refresh token, and the client it was minted for — at the lane's fixed
+  vault id `colab:oauth`. The account record that follows carries **no** `oauth_grant`: it names
+  the grant already in the vault, and the lane's stored document is left byte-identical. This is
+  the only path that produces a grant the lane can renew by itself, because only a sign-in asks
+  Google for offline access.
+
+  Pasting a grant by hand stays possible, as the advanced path: `access_token` (required),
+  `refresh_token`, `client_id`, `client_secret`, `scopes` (comma-separated in the form, a list on
+  the wire) and `quota_project`. A pasted access token expires within the hour and cannot renew
+  itself without a refresh token, so a grant like that works until it does not — the lane will say
+  so, and name the sign-in, rather than repeating Google's `Request had invalid authentication
+  credentials`.
+
+  A pasted grant is validated before anything is written and then stored at `colab:oauth` in the
+  **same transaction** as the account record — the account's `secret_ref` names that id — so a
+  refused request never leaves an orphaned secret behind, and re-creating the account with the same
+  id rotates the grant in place. Both paths go through the ordinary `POST /api/gpu/apply` action
+  `create-account`, which keeps **one write path** for every platform's account form. The response
+  carries the lane's own verdict (`colab_lane.state`, `scopes`, `can_refresh`) and never the token,
+  and the panel's Add-account window shows it, so a stored grant that the lane cannot use is
+  reported as `scope_insufficient`/`credential_error` instead of a silent success.
+
+  **Renewal.** The lane refreshes an expired access token *before* the call, using the grant's
+  `refresh_token` and the client that minted it, and writes the renewed token back over the stored
+  document. If Google refuses the token anyway (a 401 — the recorded expiry was wrong, or the token
+  was revoked early), the lane refreshes once and replays the request. When the grant cannot be
+  renewed at all — no refresh token, a revoked one, or a second 401 — the answer names the sign-in
+  and the two routes behind it instead of forwarding Google's authentication error.
 
 ### 3.2 A per-account spend ceiling, and what it is measured against
 
@@ -188,6 +229,36 @@ rows that actually served through it. Rows the ledger cannot tie to an account �
 attribution existed, or by a lane that dials none — are reported as a single **unattributed** figure
 under the table instead of being divided across accounts. The bars can therefore under-report what an
 account spent; they never invent a share.
+
+### 3.3 Account priority: which account a deployment is tried on first
+
+Rental accounts are interchangeable in a way providers are not: any enabled account on a deployment
+can host it. *Which* one is an operator decision — a free-tier account with a small monthly allowance
+should be spent before a card is touched.
+
+An account may declare `priority`, a whole number. **Lower is tried first.** `null` (or absent) means
+the account is unranked and sorts **after** every ranked account, so a configuration written before
+this field existed is never silently reordered: unranked accounts keep their stored order relative to
+each other, and ranked ones move ahead of them. Equal ranks keep stored order too, which is what
+makes the table's drag order meaningful.
+
+The Accounts table leads with a **Priority** column. Dragging a row rewrites the ranks of the whole
+list to consecutive integers starting at 0 — a rank is only meaningful next to its neighbours, so
+moving one account has to renumber the rest, or two accounts end up sharing a rank and the next
+render shows an order nobody chose. Each change is a `update-account` write; send `null` to clear a
+rank and return the account to the unranked group.
+
+Priority is honoured in behaviour, not only in the table: bringing a deployment online, stopping it,
+restarting it, and reading its logs all walk the deployment's enabled accounts in this order, so the
+free account is the one that answers first.
+Two honesty rules govern what those cells say. **Absent is not zero**: when the conductor reports
+`usage: null` with a reason, the cell reads *no spend recorded* rather than `$0.00`, and an
+account with a ceiling but no measured spend shows `— / $30.00` with an empty bar — a bar at zero
+is still a claim about spend nobody measured. And **a derived URL is not a live one**: a deployment
+that has never been started carries an endpoint built from a placeholder
+(`https://{modal_workspace}--…`) which resolves only once an account supplies the workspace, so the
+Endpoint column labels it *resolved from the account at request time* instead of offering a copy
+button that would hand over a host that does not exist. A real URL gets the copy button.
 
 Deleting a deployment that a combo still routes through used to be refused with nothing the operator
 could act on from that page: the button is on the deployment row and the blocking combo is on another
@@ -211,7 +282,7 @@ conductor reports — with three actions above it:
 | Action | What it opens |
 |---|---|
 | **Deploy model** | the deployment window: account, model, mode, batch size and fill policy (batch only), sessions (streaming only), card, card count, model quantisation, KV cache dtype, then the fit report and the bundle. |
-| **Add account** | **platform-first**, and the whole form changes with it. The window reads the platform's catalogue row and its lane facts (`GET /api/gpu/catalog`, `GET /api/lanes`) and draws only what that platform has: Modal gets its workspace, a Free/Paid/Unknown plan select (Unknown is a real answer and is never inferred), the proxy pair and the optional API pair; Kaggle gets one KGAT token and no workspace; Colab gets its OAuth grant fields and the browser sign-in. The billing block is the platform's own terms — Modal's plan table, Kaggle's weekly GPU-hours, Colab's compute units — never a dollar ceiling invented for a platform that has none. A platform with no recorded shape is not silently given Modal's form: it gets the shared fields and a sentence saying so. Each field carries a hint and is validated in place. |
+| **Add account** | **platform-first**, and the whole form changes with it. The window reads the platform's catalogue row and its lane facts (`GET /api/gpu/catalog`, `GET /api/lanes`) and draws only what that platform has: Modal gets its workspace, a Free/Paid/Unknown plan select (Unknown is a real answer and is never inferred), the proxy pair and the optional API pair; Kaggle gets one KGAT token and no workspace; Colab gets **Sign in with Google** first and its OAuth grant fields below it, optional, for a hand-pasted grant. The billing block is the platform's own terms — Modal's plan table, Kaggle's weekly GPU-hours, Colab's compute units — never a dollar ceiling invented for a platform that has none. A platform with no recorded shape is not silently given Modal's form: it gets the shared fields and a sentence saying so. Each field carries a hint and is validated in place. |
 | **Deploy a model** | also platform-first: the platform step chooses the platform, and the account step then shows only that platform's accounts. Only Modal's credential is collected by this wizard — Kaggle's and Colab's credentials are recorded by **Add account**, and the step says where rather than showing disabled Modal fields. |
 | **Add HuggingFace token** | the same shape again, for a token: id, label, value. The value is written once and only a fingerprint is ever shown back. |
 

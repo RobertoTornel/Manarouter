@@ -1438,7 +1438,11 @@ pub async fn rentals_body(state: &AppState) -> Value {
         })
         .unwrap_or(Value::Null);
 
-    let account_rows: Vec<Value> = accounts
+    // Sorted by the operator's preference so the table's order *is* the failover order; an
+    // operator who drags an account to the top is describing what should be tried first, and a
+    // view that re-sorted alphabetically would contradict the ranking it displays.
+    let ordered_accounts = mr_core::rental::accounts_in_priority_order(accounts);
+    let account_rows: Vec<Value> = ordered_accounts
         .iter()
         .map(|account| {
             let credential_fingerprint = account
@@ -1475,6 +1479,13 @@ pub async fn rentals_body(state: &AppState) -> Value {
                 "has_hf_token": account.hf_secret_ref.is_some(),
                 "hf_token_fingerprint": hf_fingerprint,
                 "max_concurrent_containers": account.max_concurrent_containers,
+                // The workspace is how an operator tells two accounts of the same platform apart:
+                // several Modal accounts routinely point at different workspaces under the same
+                // login, and a table that shows only the id leaves them guessing which is which.
+                "workspace": account.workspace,
+                // A rank is only meaningful next to its neighbours, so the panel gets the whole
+                // preference order rather than having to re-derive it from this list's order.
+                "priority": account.priority,
                 "quota_usd": account.quota_usd,
                 "note": account.note,
                 "plan_limits": account.extra.get("plan_limits").cloned().unwrap_or(Value::Null),
@@ -1570,6 +1581,37 @@ fn fit_of(deployment: &RentalDeployment) -> Value {
 /// this build understood.
 fn rental_accounts(config: &Config) -> &[RentalAccount] {
     &config.rental_accounts
+}
+
+/// A deployment's enabled accounts, in the operator's preference order.
+///
+/// The deployment stores the accounts it may use; each account's *rank* is stored once on the
+/// account itself, because an account is a platform credential that several deployments can
+/// share. Rank therefore has to be joined in here rather than read off the deployment.
+///
+/// Order matters beyond display: these ids are walked in sequence when a deployment is brought
+/// online or acted on, so an operator who ranks the free-tier account first gets the free-tier
+/// account tried first. Accounts the config no longer carries keep their stored position at the
+/// end instead of vanishing — a missing account record is a configuration problem the caller
+/// reports, not a reason to silently skip the account.
+fn accounts_in_preference_order(config: &Config, deployment: &RentalDeployment) -> Vec<String> {
+    let enabled = deployment.enabled_accounts();
+    let known = rental_accounts(config);
+    let mut ranked: Vec<(u32, usize, String)> = enabled
+        .into_iter()
+        .enumerate()
+        .map(|(stored_index, id)| {
+            let rank = known
+                .iter()
+                .find(|account| account.id == id)
+                .and_then(|account| account.priority)
+                .unwrap_or(u32::MAX);
+            (rank, stored_index, id)
+        })
+        .collect();
+    // Stored index breaks ties, so equal ranks keep the order the deployment was written in.
+    ranked.sort_by_key(|(rank, stored_index, _)| (*rank, *stored_index));
+    ranked.into_iter().map(|(_, _, id)| id).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1739,6 +1781,118 @@ async fn post_apply(
     }
 }
 
+/// Validate one pasted `oauth_grant` object into the document the lane reads.
+///
+/// The document is validated field by field before anything is serialised, so a wrong type is
+/// refused with the field's name rather than stored and discovered later as a lane that reports
+/// `credential_error`.
+fn checked_grant(
+    grant_map: &Map<String, Value>,
+) -> ApiResult<crate::colab_api::ColabGrantDocument> {
+    validate_grant_fields(grant_map)?;
+    let document: crate::colab_api::ColabGrantDocument =
+        serde_json::from_value(Value::Object(grant_map.clone())).map_err(|e| {
+            ApiError::bad(
+                "invalid_body",
+                format!("the grant document is not the shape the lane reads: {e}"),
+            )
+        })?;
+    // serde's type error names the type it wanted but not always the field; the operator sees one
+    // line, so the field is restated explicitly.
+    if let Some(problem) = crate::colab_api::grant_document_field_problems(&document) {
+        return Err(ApiError::bad("invalid_body", problem));
+    }
+    if let Err(error) = crate::colab_api::validate_grant_document(&document) {
+        return Err(ApiError::bad("invalid_credential", error.to_string()));
+    }
+    Ok(document)
+}
+
+/// The per-field half of [`checked_grant`]: names, types, and the scopes list.
+fn validate_grant_fields(grant_map: &Map<String, Value>) -> ApiResult<()> {
+    for (field, value) in grant_map {
+        if !matches!(
+            field.as_str(),
+            "client_id"
+                | "client_secret"
+                | "refresh_token"
+                | "access_token"
+                | "expires_at"
+                | "scopes"
+                | "quota_project"
+        ) {
+            return Err(ApiError::bad(
+                "invalid_body",
+                format!(
+                    "`{field}` is not a field of the Colab grant document; the lane reads `client_id`, `client_secret`, `refresh_token`, `access_token`, `expires_at`, `scopes` and `quota_project`",
+                ),
+            ));
+        }
+        if field == "scopes" {
+            let Some(scopes) = value.as_array() else {
+                return Err(ApiError::bad(
+                    "invalid_body",
+                    "the grant field `scopes` must be a list of scope URLs",
+                ));
+            };
+            if scopes.iter().any(|scope| !scope.is_string()) {
+                return Err(ApiError::bad(
+                    "invalid_body",
+                    "the grant field `scopes` must be a list of scope URLs, and every entry must be a string",
+                ));
+            }
+            continue;
+        }
+        if let Some(problem) = crate::colab_api::grant_field_problem(field, value) {
+            return Err(ApiError::bad("invalid_body", problem));
+        }
+    }
+    Ok(())
+}
+
+/// The grant the browser sign-in already stored for the lane, when it is there and usable.
+///
+/// `None` covers both "nothing was stored" and "what was stored is not a document this lane can
+/// read"; the caller's message is the same either way, because the recovery is the same.
+async fn stored_grant_document(state: &AppState) -> Option<crate::colab_api::ColabGrantDocument> {
+    let stored = {
+        let vault = state.vault.lock().await;
+        vault
+            .get(crate::colab_api::COLAB_CREDENTIAL_ID)
+            .ok()
+            .flatten()
+    }?;
+    let value: Value = serde_json::from_str(&stored).ok()?;
+    let grant_map = value.as_object()?;
+    checked_grant(grant_map).ok()
+}
+
+/// Overlay the fields an account record sent onto the grant the sign-in stored.
+///
+/// The stored document is the base because it is the thing that already works: it holds the
+/// access token, the refresh token and the client that minted them, none of which the operator
+/// can re-supply by hand. The record's fields win, so `quota_project` can be re-pointed — and
+/// nothing else about the credential changes unless it was named.
+fn amended_grant(
+    stored: &crate::colab_api::ColabGrantDocument,
+    overlay: &Map<String, Value>,
+) -> ApiResult<Map<String, Value>> {
+    let mut base = serde_json::to_value(stored)
+        .map_err(|e| ApiError::internal(format!("the stored grant could not be read back: {e}")))?;
+    let Some(fields) = base.as_object_mut() else {
+        return Err(ApiError::internal(
+            "the stored grant is not a grant document; store a complete grant to replace it"
+                .to_owned(),
+        ));
+    };
+    for (key, value) in overlay {
+        fields.insert(key.clone(), value.clone());
+    }
+    // The merged map goes back through `checked_grant`, so an amended field is validated by
+    // exactly the rules a pasted one is: there is one door into the vault, not two.
+    Ok(base.as_object().cloned().unwrap_or_default())
+}
+
 async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult<Value> {
     let account_value = map.get("account").cloned().unwrap_or(Value::Null);
     let account_map = object_body(account_value, "account")?;
@@ -1812,72 +1966,42 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     // account record's `secret_ref` names the same id so the panel and the ledger agree. The
     // remaining grant fields ride the account map's `extra` — the same flatten map that keeps
     // unknown account keys, so nothing new has to be invented in `mr-core` to hold them.
+    // An account can also be recorded *after* a browser sign-in: the login routes already wrote
+    // the grant to the lane's vault id, so the request carries no `oauth_grant` and the record
+    // only needs to point at what is there. Requiring a pasted grant in that case would make the
+    // panel's own Sign in with Google button dead-end on a 400.
+    // An empty object is not a pasted grant: the panel sends one only when the operator filled a
+    // field, so `{}` here means "the sign-in already wrote it" and must fall through to the
+    // stored document rather than being validated as a tokenless grant.
+    let pasted_grant = account_map
+        .get("oauth_grant")
+        .and_then(Value::as_object)
+        .filter(|map| !map.is_empty());
     let colab_grant = if platform == RentalPlatform::Colab {
-        let grant_map = account_map
-            .get("oauth_grant")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                ApiError::bad(
-                    "invalid_body",
-                    "a Colab account needs an `oauth_grant` object with at least an `access_token`; it is written to the vault and never echoed back",
-                )
-            })?;
-        // The document is validated field by field before anything is serialised, so a wrong
-        // type is refused with the field's name rather than stored and discovered later as a
-        // lane that reports `credential_error`.
-        for (field, value) in grant_map {
-            if !matches!(
-                field.as_str(),
-                "client_id"
-                    | "client_secret"
-                    | "refresh_token"
-                    | "access_token"
-                    | "expires_at"
-                    | "scopes"
-                    | "quota_project"
-            ) {
-                return Err(ApiError::bad(
-                    "invalid_body",
-                    format!(
-                        "`{field}` is not a field of the Colab grant document; the lane reads `client_id`, `client_secret`, `refresh_token`, `access_token`, `expires_at`, `scopes` and `quota_project`",
-                    ),
-                ));
-            }
-            if field == "scopes" {
-                let Some(scopes) = value.as_array() else {
-                    return Err(ApiError::bad(
-                        "invalid_body",
-                        "the grant field `scopes` must be a list of scope URLs",
-                    ));
-                };
-                if scopes.iter().any(|scope| !scope.is_string()) {
-                    return Err(ApiError::bad(
-                        "invalid_body",
-                        "the grant field `scopes` must be a list of scope URLs, and every entry must be a string",
-                    ));
+        match pasted_grant {
+            // A grant object with no token is an *amendment* of what the sign-in stored, not a
+            // grant: the operator is re-pointing a live grant at their own Cloud project, and
+            // demanding they re-paste an hour-long access token to change one setting would make
+            // the lane's own advice ("set `quota_project` and store the grant again") impossible
+            // to follow from the panel. Only the fields sent are overlaid onto the stored
+            // document, so the token half survives untouched.
+            Some(grant_map) if !grant_map.contains_key("access_token") => {
+                match stored_grant_document(state).await {
+                    Some(stored) => Some(checked_grant(&amended_grant(&stored, grant_map)?)?),
+                    None => Some(checked_grant(grant_map)?),
                 }
-                continue;
             }
-            if let Some(problem) = crate::colab_api::grant_field_problem(field, value) {
-                return Err(ApiError::bad("invalid_body", problem));
-            }
-        }
-        let document: crate::colab_api::ColabGrantDocument =
-            serde_json::from_value(Value::Object(grant_map.clone())).map_err(|e| {
+            Some(grant_map) => Some(checked_grant(grant_map)?),
+            // No pasted grant: the sign-in stored the document already. It is read back and
+            // re-validated here so the account record's `secret_ref` still names a document the
+            // lane can actually use, rather than trusting that some earlier call wrote one.
+            None => Some(stored_grant_document(state).await.ok_or_else(|| {
                 ApiError::bad(
                     "invalid_body",
-                    format!("the grant document is not the shape the lane reads: {e}"),
+                    "a Colab account needs either an `oauth_grant` object with at least an `access_token`, or a grant already stored by the browser sign-in (Add account -> Google Colab -> Sign in with Google, or POST /api/gpu/lanes/colab/login then /login/complete); the grant is written to the vault and never echoed back",
                 )
-            })?;
-        // serde's type error names the type it wanted but not always the field; the operator sees
-        // one line, so the field is restated explicitly.
-        if let Some(problem) = crate::colab_api::grant_document_field_problems(&document) {
-            return Err(ApiError::bad("invalid_body", problem));
+            })?),
         }
-        if let Err(error) = crate::colab_api::validate_grant_document(&document) {
-            return Err(ApiError::bad("invalid_credential", error.to_string()));
-        }
-        Some(document)
     } else {
         None
     };
@@ -1901,6 +2025,10 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     let quota_usd = match account_map.get("quota_usd") {
         Some(Value::Null) | None => None,
         Some(value) => Some(validate_quota_usd(value)?),
+    };
+    let priority = match account_map.get("priority") {
+        Some(Value::Null) | None => None,
+        Some(value) => Some(validate_priority(value)?),
     };
     // `plan_limits` may arrive beside the account or inside it; both are stored verbatim under the
     // account's flatten map, which is how an unknown-key field survives `mr-core` untouched.
@@ -1997,6 +2125,7 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     account.workspace = workspace;
     account.max_concurrent_containers = max_concurrent_containers;
     account.quota_usd = quota_usd;
+    account.priority = priority;
     account.note = string_field(&account_map, "note");
     if let Some(limits) = plan_limits {
         account.extra.insert("plan_limits".to_owned(), limits);
@@ -2052,15 +2181,21 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     // only be a previous Colab grant — this is how the grant is rotated.
     let mut lane_vault = None;
     if let Some(document) = &colab_grant {
-        let serialized = serde_json::to_string(document).map_err(|e| {
-            ApiError::internal(format!("the grant document could not be serialised: {e}"))
-        })?;
         let lane_id = crate::colab_api::COLAB_CREDENTIAL_ID.to_owned();
-        if let Err(e) = state.tx_put(&mut tx, &lane_id, &serialized).await {
-            state.tx_rollback(tx).await;
-            return Err(ApiError::internal(format!(
-                "the OAuth grant could not be written to the vault: {e}"
-            )));
+        // Only a pasted grant is written here. A grant the browser sign-in stored is already at
+        // this id, and re-serialising it from the record would rewrite a live credential —
+        // normalising an absent `client_secret` into an explicit null, for instance — on an
+        // operation that only meant to name it.
+        if pasted_grant.is_some() {
+            let serialized = serde_json::to_string(document).map_err(|e| {
+                ApiError::internal(format!("the grant document could not be serialised: {e}"))
+            })?;
+            if let Err(e) = state.tx_put(&mut tx, &lane_id, &serialized).await {
+                state.tx_rollback(tx).await;
+                return Err(ApiError::internal(format!(
+                    "the OAuth grant could not be written to the vault: {e}"
+                )));
+            }
         }
         // The account's own credential ref names the lane id, so the account and the lane read
         // the same document and the panel's fingerprint answer describes the right secret.
@@ -2205,6 +2340,14 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
             account.quota_usd = Some(validate_quota_usd(value)?);
         }
     }
+    // Same spelling as the ceiling above: absent keeps the stored rank, explicit null clears it.
+    if let Some(value) = account_map.get("priority") {
+        if value.is_null() {
+            account.priority = None;
+        } else {
+            account.priority = Some(validate_priority(value)?);
+        }
+    }
     if let Some(note) = string_field(&account_map, "note") {
         account.note = Some(note);
     }
@@ -2298,6 +2441,43 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
             )));
         }
         account.api_secret_ref = Some(api_credential_id);
+    }
+
+    // A Colab account's credential is the lane grant, so the same shape `create-account`
+    // accepts has to work here. Without this, an operator whose grant is refused for naming a
+    // project they may not use could not apply the lane's own remedy to an account that already
+    // exists: the Save window has no grant fields, and re-creating the account is refused as a
+    // duplicate id.
+    let redesigned_grant = if account.platform == RentalPlatform::Colab {
+        match account_map
+            .get("oauth_grant")
+            .and_then(Value::as_object)
+            .filter(|map| !map.is_empty())
+        {
+            Some(grant_map) if !grant_map.contains_key("access_token") => {
+                match stored_grant_document(state).await {
+                    Some(stored) => Some(checked_grant(&amended_grant(&stored, grant_map)?)?),
+                    None => Some(checked_grant(grant_map)?),
+                }
+            }
+            Some(grant_map) => Some(checked_grant(grant_map)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    if let Some(document) = &redesigned_grant {
+        let lane_id = crate::colab_api::COLAB_CREDENTIAL_ID.to_owned();
+        let serialized = serde_json::to_string(document).map_err(|e| {
+            ApiError::internal(format!("the grant document could not be serialised: {e}"))
+        })?;
+        if let Err(e) = state.tx_put(&mut tx, &lane_id, &serialized).await {
+            state.tx_rollback(tx).await;
+            return Err(ApiError::internal(format!(
+                "the OAuth grant could not be written to the vault: {e}"
+            )));
+        }
+        account.secret_ref = Some(lane_id);
     }
 
     let next = with_account(&current, &account);
@@ -2911,7 +3091,7 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             )
         })?;
 
-    let account_ids = deployment.enabled_accounts();
+    let account_ids = accounts_in_preference_order(&config, &deployment);
     if account_ids.is_empty() {
         return Err(ApiError::bad(
             "invalid_body",
@@ -3315,7 +3495,7 @@ async fn control_deployment(
             )
         })?;
 
-    let account_ids = deployment.enabled_accounts();
+    let account_ids = accounts_in_preference_order(&config, &deployment);
     if account_ids.is_empty() {
         return Err(ApiError::bad(
             "invalid_body",
@@ -3896,6 +4076,27 @@ fn validate_plan_limits(value: &Value) -> ApiResult<()> {
 /// The ceiling must be a finite, non-negative number: a negative quota would read as "already
 /// spent past the limit" and park the account, and a NaN would poison every comparison it
 /// entered. `0` is legitimate — it means "do not spend on this account".
+/// A priority rank: a non-negative whole number, or `null` to clear it.
+///
+/// Bounded to a `u32` because it is only ever a sort key; a value past that is a mistake worth
+/// naming rather than silently clamping, since clamping would tie it with a real rank.
+fn validate_priority(value: &Value) -> ApiResult<u32> {
+    let Some(number) = value.as_u64() else {
+        return Err(ApiError::bad(
+            "invalid_body",
+            "`priority` must be a non-negative whole number, or null to clear it",
+        ));
+    };
+    u32::try_from(number).map_err(|_| {
+        ApiError::bad(
+            "invalid_body",
+            format!(
+                "`priority` must be at most {}, the largest rank that can be stored",
+                u32::MAX
+            ),
+        )
+    })
+}
 fn validate_quota_usd(value: &Value) -> ApiResult<f64> {
     let Some(amount) = value.as_f64() else {
         return Err(ApiError::bad(
@@ -8617,6 +8818,9 @@ mod tests {
         .expect_err("a Colab account without a grant");
         assert!(refused.contains("HTTP 400"), "{refused}");
         assert!(refused.contains("oauth_grant"), "{refused}");
+        // The refusal has to name the path that does work, not only the field that is missing:
+        // the sign-in is what mints a grant the lane can renew.
+        assert!(refused.contains("Sign in with Google"), "{refused}");
 
         let config = state.current_config().await;
         assert!(config.rental_accounts.is_empty(), "nothing was recorded");
@@ -8630,6 +8834,207 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_account_after_a_browser_sign_in_names_the_grant_the_login_stored() {
+        // The login routes write the grant at the lane's id before any account exists. The
+        // record that follows carries no `oauth_grant`, and that has to be enough: the panel's
+        // Sign in with Google button ends on exactly this request.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        {
+            let mut vault = state.vault.lock().await;
+            vault
+                .put(
+                    crate::colab_api::COLAB_CREDENTIAL_ID,
+                    &fake_colab_grant().to_string(),
+                )
+                .expect("store the grant the login wrote");
+        }
+        let created = apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": { "id": "colab-main", "platform": "colab" },
+            }),
+        )
+        .await
+        .expect("the stored grant is enough");
+        assert_eq!(created["account"]["platform"], "colab");
+        assert_eq!(created["account"]["has_credential"], true);
+        assert_eq!(
+            created["lane_vault"]["credential_id"],
+            crate::colab_api::COLAB_CREDENTIAL_ID
+        );
+        // The lane's own verdict, taken after the write, is part of the answer.
+        assert_eq!(created["colab_lane"]["state"], "ready");
+        let config = state.current_config().await;
+        assert_eq!(config.rental_accounts.len(), 1);
+        assert_eq!(
+            config.rental_accounts[0].secret_ref.as_deref(),
+            Some(crate::colab_api::COLAB_CREDENTIAL_ID)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_quota_project_can_be_pinned_after_the_sign_in_without_re_pasting_the_token() {
+        // This is the one remedy the lane's own 403 names: point the grant at a project you own.
+        // Before this path existed, the panel's form sent `{quota_project}` alone, `checked_grant`
+        // demanded an `access_token`, and the advice the 403 printed could not be followed from
+        // the window that produced it.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        let stored = fake_colab_grant().to_string();
+        {
+            let mut vault = state.vault.lock().await;
+            vault
+                .put(crate::colab_api::COLAB_CREDENTIAL_ID, &stored)
+                .expect("store the grant the login wrote");
+        }
+        let created = apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": {
+                    "id": "colab-main",
+                    "platform": "colab",
+                    "oauth_grant": { "quota_project": "operator-project" },
+                },
+            }),
+        )
+        .await
+        .expect("the amendment is accepted");
+        assert_eq!(created["colab_lane"]["state"], "ready");
+        let written: Value = {
+            let vault = state.vault.lock().await;
+            let raw = vault
+                .get(crate::colab_api::COLAB_CREDENTIAL_ID)
+                .expect("read the vault")
+                .expect("the grant is still there");
+            serde_json::from_str(&raw).expect("the grant parses")
+        };
+        assert_eq!(written["quota_project"], "operator-project");
+        // Everything that makes the grant renewable has to survive the overlay: a project change
+        // must not cost the operator a second sign-in.
+        assert_eq!(written["access_token"], "fake-access-token");
+        assert_eq!(written["refresh_token"], "fake-refresh-token");
+        assert_eq!(written["client_id"], "fake-client-id");
+        assert_eq!(written["expires_at"], 4_102_444_800_000i64);
+        // The answer never echoes the credential.
+        let answer = created.to_string();
+        assert!(!answer.contains("fake-access-token"), "{answer}");
+        assert!(!answer.contains("fake-refresh-token"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn an_existing_account_can_be_re_pointed_at_another_quota_project() {
+        // The account already exists, so `create-account` answers with a duplicate-id conflict.
+        // Without this path the lane's 403 remedy would only be reachable by deleting the
+        // account first, which also drops its ledger rows and combo-step selections.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        {
+            let mut vault = state.vault.lock().await;
+            vault
+                .put(
+                    crate::colab_api::COLAB_CREDENTIAL_ID,
+                    &fake_colab_grant().to_string(),
+                )
+                .expect("store the grant the login wrote");
+        }
+        apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": { "id": "colab-main", "platform": "colab" },
+            }),
+        )
+        .await
+        .expect("the account is recorded");
+        let updated = apply_body(
+            &state,
+            json!({
+                "action": "update-account",
+                "account": {
+                    "id": "colab-main",
+                    "oauth_grant": { "quota_project": "operator-project" },
+                },
+            }),
+        )
+        .await
+        .expect("the amendment is accepted");
+        assert_eq!(updated["account"]["has_credential"], true);
+        let written: Value = {
+            let vault = state.vault.lock().await;
+            let raw = vault
+                .get(crate::colab_api::COLAB_CREDENTIAL_ID)
+                .expect("read the vault")
+                .expect("the grant is still there");
+            serde_json::from_str(&raw).expect("the grant parses")
+        };
+        assert_eq!(written["quota_project"], "operator-project");
+        // The renewable half is untouched: a project change must not force a second sign-in.
+        assert_eq!(written["refresh_token"], "fake-refresh-token");
+        assert_eq!(written["access_token"], "fake-access-token");
+    }
+    #[tokio::test]
+    async fn an_amendment_with_no_stored_grant_is_refused_rather_than_stored_half_written() {
+        // With nothing in the vault there is no token to keep, so the record has to carry a whole
+        // grant. Accepting `{quota_project}` here would store a document the lane can never use.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        let error = apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": {
+                    "id": "colab-main",
+                    "platform": "colab",
+                    "oauth_grant": { "quota_project": "operator-project" },
+                },
+            }),
+        )
+        .await
+        .expect_err("a tokenless amendment of nothing is refused");
+        let message = error.to_string();
+        assert!(message.contains("access_token"), "{message}");
+        assert!(message.contains("Sign in with Google"), "{message}");
+    }
+    #[tokio::test]
+    async fn an_account_after_a_sign_in_does_not_re_write_or_echo_the_stored_grant() {
+        // Re-writing the document from the record would be a second write of a credential the
+        // login already stored; the vault entry must be byte-identical afterwards.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        let stored = fake_colab_grant().to_string();
+        {
+            let mut vault = state.vault.lock().await;
+            vault
+                .put(crate::colab_api::COLAB_CREDENTIAL_ID, &stored)
+                .expect("store the grant");
+        }
+        let created = apply_body(
+            &state,
+            json!({
+                "action": "create-account",
+                "account": { "id": "colab-main", "platform": "colab" },
+            }),
+        )
+        .await
+        .expect("the stored grant is enough");
+        let text = created.to_string();
+        assert!(
+            !text.contains("fake-access-token") && !text.contains("fake-refresh-token"),
+            "the answer never echoes a token: {text}"
+        );
+        let vault = state.vault.lock().await;
+        let after = vault
+            .get(crate::colab_api::COLAB_CREDENTIAL_ID)
+            .expect("read the vault")
+            .expect("the grant is still there");
+        let before: Value = serde_json::from_str(&stored).expect("parse");
+        let after: Value = serde_json::from_str(&after).expect("parse");
+        assert_eq!(after, before, "the stored document is unchanged");
+    }
     #[tokio::test]
     async fn a_colab_grant_without_an_access_token_is_refused_with_the_field_named() {
         let dir = tempfile::tempdir().expect("temp dir");

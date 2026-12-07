@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use http::{HeaderName, HeaderValue};
 use std::time::Duration;
 
-use super::flow::{url_encode, Http};
+use super::flow::{url_encode, Http, OAuthHttp};
 use super::refresh::{endpoint_failure, oauth_failure};
 use super::{
     expires_at_from_secs, oauth_error, AccountIdentity, OAuthPlatform, Pkce, RedirectPorts,
@@ -58,8 +58,96 @@ const COLAB_SCOPES: &[&str] = &[
 /// requirement). It names the family the client belongs to, not a template.
 const TOKEN_USER_AGENT: &str = "colab-cli/manarouter";
 
+/// The client identity one token call presents: Google's published colab-cli client, or the
+/// client named by the grant itself.
+///
+/// A refresh has to present the same client that minted the refresh token. The published
+/// colab-cli client is the one this router's login uses, so it is the default; an operator who
+/// minted a grant in their own Cloud project stores that project's client with the grant instead,
+/// and refreshing with the published one would be answered `invalid_client` — a permanent
+/// failure that reads like a dead refresh token when it is only a mismatched client.
+pub struct ColabClient {
+    client_id: String,
+    client_secret: String,
+}
+
+impl std::fmt::Debug for ColabClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The secret half is never printed: this type is built from a stored grant, and a
+        // derived Debug would put it in whatever log a `{:?}` reaches.
+        f.debug_struct("ColabClient")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ColabClient {
+    /// Google's published colab-cli installed-app client.
+    pub fn published() -> Self {
+        Self {
+            client_id: crate::published::COLAB_CLI_CLIENT_ID.to_owned(),
+            client_secret: crate::published::COLAB_CLI_CLIENT_SECRET.to_owned(),
+        }
+    }
+
+    /// A client identity carried by the grant.
+    ///
+    /// A half-filled pair is refused rather than completed from the published client: the two
+    /// halves have to belong to one client, and mixing them produces the `invalid_client`
+    /// failure this constructor exists to avoid.
+    pub fn new(client_id: &str, client_secret: &str) -> Result<Self> {
+        let (client_id, client_secret) = (client_id.trim(), client_secret.trim());
+        if client_id.is_empty() || client_secret.is_empty() {
+            return Err(oauth_error(
+                "a grant that names its own OAuth client needs both the client id and the client secret; a refresh cannot borrow one half from Google's published colab-cli client",
+            ));
+        }
+        Ok(Self {
+            client_id: client_id.to_owned(),
+            client_secret: client_secret.to_owned(),
+        })
+    }
+
+    /// The client id, for the operator-facing messages that have to name which client refused.
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    fn client_secret(&self) -> &str {
+        &self.client_secret
+    }
+}
+
+/// A token set as a grant document describes it, or as a token call just produced it.
+///
+/// Two callers need the same conversion in opposite directions: the conductor reads a stored
+/// grant (which records a Google expiry as an absolute instant) into a [`TokenSet`] before
+/// handing it to the refresh, and writes the refreshed [`TokenSet`] back as a document. Keeping
+/// the field names in one place is what stops "the document spells it expires_at" from being
+/// knowledge only one module holds.
+pub fn token_set_from_grant(
+    access_token: &str,
+    refresh_token: Option<&str>,
+    expires_at_ms: Option<i64>,
+    scopes: Vec<String>,
+) -> TokenSet {
+    let mut tokens = TokenSet::new(access_token);
+    tokens.refresh_token = refresh_token.map(str::to_owned);
+    // A document with no recorded expiry is treated as already expired: refreshing a live token
+    // costs one call, and trusting an unknown one sends a dead bearer upstream.
+    tokens.expires_at = crate::ids::Millis(expires_at_ms.unwrap_or(0));
+    tokens.scopes = scopes;
+    tokens
+}
+
 /// The consumer Colab OAuth platform.
 pub struct Colab;
+
+impl Default for Colab {
+    fn default() -> Self {
+        Self
+    }
+}
 
 impl Colab {
     pub const ID: &'static str = COLAB_PLATFORM_ID;
@@ -73,9 +161,69 @@ impl Colab {
         crate::published::COLAB_CLI_CLIENT_ID
     }
 
-    /// The installed-app secret (public by design — see the module docs).
-    fn client_secret(&self) -> &'static str {
-        crate::published::COLAB_CLI_CLIENT_SECRET
+    /// Redeem a refresh token against the Google token endpoint.
+    ///
+    /// The transport and the client identity are parameters because the conductor owns the
+    /// stored grant: it knows which client minted it, and it needs a seam a test can drive
+    /// without a network. Every caller inside this crate that has no stored context — the
+    /// generic refresh path — goes through `refresh` and therefore the published client.
+    pub async fn refresh_with(
+        &self,
+        http: &dyn OAuthHttp,
+        client: &ColabClient,
+        refresh_token: &str,
+    ) -> Result<TokenSet> {
+        let pairs = [
+            ("client_id", client.client_id()),
+            ("client_secret", client.client_secret()),
+            ("refresh_token", refresh_token),
+            ("grant_type", "refresh_token"),
+        ];
+        let reply = http
+            .post_form(
+                GOOGLE_TOKEN_ENDPOINT,
+                &[("user-agent", TOKEN_USER_AGENT)],
+                &pairs,
+            )
+            .await?;
+        if let Some((class, detail)) = endpoint_failure(reply.status, &reply.body) {
+            return Err(oauth_failure(class, Self::ID, detail));
+        }
+        token_set_from(&reply.body, Some(refresh_token))
+    }
+
+    /// Redeem an authorization code, with the transport injected for tests.
+    pub async fn exchange_code_with(
+        &self,
+        http: &dyn OAuthHttp,
+        code: &str,
+        pkce: Option<&Pkce>,
+        port: u16,
+    ) -> Result<TokenSet> {
+        let Some(pkce) = pkce else {
+            return Err(oauth_error("Colab authorization requires PKCE"));
+        };
+        let redirect = Self::loopback_redirect(port);
+        let client = ColabClient::published();
+        let pairs = [
+            ("client_id", client.client_id()),
+            ("client_secret", client.client_secret()),
+            ("code", code),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", redirect.as_str()),
+            ("code_verifier", pkce.verifier()),
+        ];
+        let reply = http
+            .post_form(
+                GOOGLE_TOKEN_ENDPOINT,
+                &[("user-agent", TOKEN_USER_AGENT)],
+                &pairs,
+            )
+            .await?;
+        if let Some((class, detail)) = endpoint_failure(reply.status, &reply.body) {
+            return Err(oauth_failure(class, Self::ID, detail));
+        }
+        token_set_from(&reply.body, None)
     }
 
     /// The redirect for a bound ephemeral port: `http://localhost:<port>/callback`.
@@ -196,29 +344,8 @@ impl OAuthPlatform for Colab {
     }
 
     async fn exchange_code(&self, code: &str, pkce: Option<&Pkce>, port: u16) -> Result<TokenSet> {
-        let Some(pkce) = pkce else {
-            return Err(oauth_error("Colab authorization requires PKCE"));
-        };
-        let redirect = Self::loopback_redirect(port);
-        let pairs = [
-            ("client_id", self.client_id()),
-            ("client_secret", self.client_secret()),
-            ("code", code),
-            ("grant_type", "authorization_code"),
-            ("redirect_uri", redirect.as_str()),
-            ("code_verifier", pkce.verifier()),
-        ];
-        let reply = Http::shared()?
-            .post_form(
-                GOOGLE_TOKEN_ENDPOINT,
-                &[("user-agent", TOKEN_USER_AGENT)],
-                &pairs,
-            )
-            .await?;
-        if let Some((class, detail)) = endpoint_failure(reply.status, &reply.body) {
-            return Err(oauth_failure(class, Self::ID, detail));
-        }
-        token_set_from(&reply.body, None)
+        self.exchange_code_with(Http::shared()?, code, pkce, port)
+            .await
     }
 
     async fn refresh(&self, refresh_token: &str) -> Result<TokenSet> {
@@ -234,23 +361,10 @@ impl OAuthPlatform for Colab {
         // old one through when it does not, so nothing here reads `previous`.
         _previous: &TokenSet,
     ) -> Result<TokenSet> {
-        let pairs = [
-            ("client_id", self.client_id()),
-            ("client_secret", self.client_secret()),
-            ("refresh_token", refresh_token),
-            ("grant_type", "refresh_token"),
-        ];
-        let reply = Http::shared()?
-            .post_form(
-                GOOGLE_TOKEN_ENDPOINT,
-                &[("user-agent", TOKEN_USER_AGENT)],
-                &pairs,
-            )
-            .await?;
-        if let Some((class, detail)) = endpoint_failure(reply.status, &reply.body) {
-            return Err(oauth_failure(class, Self::ID, detail));
-        }
-        token_set_from(&reply.body, Some(refresh_token))
+        // The generic path has no stored grant to read a client identity from, so it presents
+        // the published one — which is the client every login through this router uses.
+        self.refresh_with(Http::shared()?, &ColabClient::published(), refresh_token)
+            .await
     }
 
     async fn account_identity(&self, tokens: &TokenSet) -> Result<AccountIdentity> {
@@ -314,7 +428,91 @@ impl OAuthPlatform for Colab {
 
 #[cfg(test)]
 mod tests {
+    use super::super::flow::form_body;
+    use super::super::flow::HttpReply;
     use super::*;
+    use std::sync::Mutex;
+
+    /// A transport that replays a script and records the form bodies it was given.
+    ///
+    /// The script is the only place a token-endpoint answer comes from, so these tests exercise
+    /// the real request the refresh builds without a network and without a credential.
+    struct ScriptedHttp {
+        replies: Mutex<Vec<std::result::Result<HttpReply, String>>>,
+        urls: Mutex<Vec<String>>,
+        bodies: Mutex<Vec<String>>,
+    }
+
+    impl ScriptedHttp {
+        fn new(replies: Vec<std::result::Result<HttpReply, String>>) -> Self {
+            Self {
+                replies: Mutex::new(replies),
+                urls: Mutex::new(Vec::new()),
+                bodies: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn bodies(&self) -> Vec<String> {
+            self.bodies.lock().map(|b| b.clone()).unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl OAuthHttp for ScriptedHttp {
+        async fn post_form(
+            &self,
+            url: &str,
+            _headers: &[(&str, &str)],
+            pairs: &[(&str, &str)],
+        ) -> Result<HttpReply> {
+            if let Ok(mut urls) = self.urls.lock() {
+                urls.push(url.to_string());
+            }
+            if let Ok(mut bodies) = self.bodies.lock() {
+                bodies.push(form_body(pairs));
+            }
+            next(&self.replies)
+        }
+
+        async fn post_json(
+            &self,
+            _url: &str,
+            _headers: &[(&str, &str)],
+            _body: String,
+        ) -> Result<HttpReply> {
+            Err(oauth_error("the Colab flow never posts JSON"))
+        }
+
+        async fn get(&self, _url: &str, _headers: &[(&str, &str)]) -> Result<HttpReply> {
+            Err(oauth_error("the Colab flow never gets"))
+        }
+    }
+
+    fn next(queue: &Mutex<Vec<std::result::Result<HttpReply, String>>>) -> Result<HttpReply> {
+        match queue.lock().ok().and_then(|mut q| {
+            if q.is_empty() {
+                None
+            } else {
+                Some(q.remove(0))
+            }
+        }) {
+            Some(Ok(reply)) => Ok(reply),
+            Some(Err(message)) => Err(oauth_error(message)),
+            None => Err(oauth_error("script exhausted")),
+        }
+    }
+
+    fn reply(status: u16, body: &str) -> std::result::Result<HttpReply, String> {
+        Ok(HttpReply {
+            status,
+            body: body.to_string(),
+            content_type: Some("application/json".to_string()),
+        })
+    }
+
+    fn blip() -> std::result::Result<HttpReply, String> {
+        Err("connection reset".to_string())
+    }
 
     #[test]
     fn the_authorization_url_carries_the_published_client_and_lane_scopes() {
@@ -352,6 +550,121 @@ mod tests {
         assert_eq!(
             fresh.scopes,
             vec!["https://www.googleapis.com/auth/colaboratory"]
+        );
+    }
+
+    // --- the refresh path ---------------------------------------------------
+
+    #[tokio::test]
+    async fn a_refresh_presents_the_published_client_and_keeps_the_refresh_token() {
+        // Google answers a refresh with a new access token and no new refresh token; dropping
+        // the old one would leave a grant that can be refreshed exactly once.
+        let http = ScriptedHttp::new(vec![reply(
+            200,
+            r#"{"access_token":"fresh-access","expires_in":3599,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/colaboratory"}"#,
+        )]);
+        let tokens = Colab
+            .refresh_with(&http, &ColabClient::published(), "stored-refresh-token")
+            .await
+            .expect("a 200 refresh succeeds");
+        assert_eq!(tokens.access_token, "fresh-access");
+        assert_eq!(
+            tokens.refresh_token.as_deref(),
+            Some("stored-refresh-token")
+        );
+        assert_eq!(
+            tokens.scopes,
+            vec!["https://www.googleapis.com/auth/colaboratory".to_string()]
+        );
+        assert!(tokens.expires_at.as_millis() > crate::ids::now_millis());
+        let body = http.bodies().join("\n");
+        assert!(body.contains("grant_type=refresh_token"), "{body}");
+        assert!(
+            body.contains(&format!(
+                "client_id={}",
+                crate::published::COLAB_CLI_CLIENT_ID
+            )),
+            "the refresh has to present the client the grant was minted for: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_names_the_grant_client_when_the_grant_carries_one() {
+        // An operator who minted their grant in their own Cloud project stores that project's
+        // client with it. Refreshing with Google's published client would be answered
+        // invalid_client, which the operator would read as a dead refresh token.
+        let http = ScriptedHttp::new(vec![reply(
+            200,
+            r#"{"access_token":"fresh-access","expires_in":3600}"#,
+        )]);
+        let client = ColabClient::new("own-client-id", "own-client-secret").expect("a full pair");
+        Colab
+            .refresh_with(&http, &client, "stored-refresh-token")
+            .await
+            .expect("a 200 refresh succeeds");
+        let body = http.bodies().join("\n");
+        assert!(body.contains("client_id=own-client-id"), "{body}");
+        assert!(
+            !body.contains(crate::published::COLAB_CLI_CLIENT_ID),
+            "the published client must not be mixed into another client's refresh: {body}"
+        );
+    }
+
+    #[test]
+    fn a_half_named_client_is_refused_rather_than_completed_from_the_published_one() {
+        let error = ColabClient::new("own-client-id", "  ").expect_err("a secret is required");
+        assert!(format!("{error}").contains("client secret"), "{error}");
+        let error = ColabClient::new("", "own-client-secret").expect_err("an id is required");
+        assert!(format!("{error}").contains("client id"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_dead_refresh_token_is_classified_permanent_and_says_to_log_in_again() {
+        // Google's answer for a revoked or expired refresh token. It is permanent: no amount of
+        // retrying mints an access token, so the message has to name the human action.
+        let http = ScriptedHttp::new(vec![reply(
+            400,
+            r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#,
+        )]);
+        let error = Colab
+            .refresh_with(&http, &ColabClient::published(), "stored-refresh-token")
+            .await
+            .expect_err("a revoked grant cannot be refreshed");
+        let text = format!("{error}");
+        assert!(text.contains("oauth[permanent]"), "{text}");
+        assert!(text.contains("log in again"), "{text}");
+        assert!(crate::oauth::refresh::is_permanent(&error));
+    }
+
+    #[tokio::test]
+    async fn a_transport_blip_stays_transient() {
+        // The credential is probably fine; only the attempt failed, so the caller must not send
+        // the operator to a login page over a dropped connection.
+        let http = ScriptedHttp::new(vec![blip()]);
+        let error = Colab
+            .refresh_with(&http, &ColabClient::published(), "stored-refresh-token")
+            .await
+            .expect_err("a blip fails the attempt");
+        assert!(!crate::oauth::refresh::is_permanent(&error));
+    }
+
+    #[test]
+    fn a_stored_grant_becomes_the_token_set_the_refresh_reads() {
+        let tokens = token_set_from_grant(
+            "stored-access",
+            Some("stored-refresh"),
+            Some(4_102_444_800_000),
+            vec!["https://www.googleapis.com/auth/colaboratory".to_string()],
+        );
+        assert_eq!(tokens.access_token, "stored-access");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("stored-refresh"));
+        assert_eq!(tokens.expires_at.as_millis(), 4_102_444_800_000);
+        // A document with no expiry is spent, not trusted.
+        assert_eq!(
+            token_set_from_grant("a", None, None, Vec::new())
+                .expires_at
+                .as_millis(),
+            0
         );
     }
 

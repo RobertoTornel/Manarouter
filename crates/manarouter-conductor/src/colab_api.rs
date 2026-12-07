@@ -31,6 +31,9 @@
 //! | `/api/gpu/lanes/colab/sessions/{id}/wait` | GET | drive a job until it reaches a terminal state |
 //! | `/api/gpu/lanes/colab/serving` | GET | the serving facts: the documented refusal and why |
 //! | `/api/gpu/lanes/colab/serving` | POST | **always refused**, with the named reason |
+//! | `/api/gpu/lanes/colab/login` | POST | start a browser sign-in: returns the consent URL and a session id |
+//! | `/api/gpu/lanes/colab/login` | DELETE | abandon a pending sign-in |
+//! | `/api/gpu/lanes/colab/login/complete` | POST | finish it, store the grant at `colab:oauth`, report the lane state |
 //!
 //! ## What this module refuses to do
 //!
@@ -74,23 +77,35 @@
 //! are fetched with the documented `GET {url}/files/{path}`. Execution is isolated behind
 //! [`RuntimeExecutor`] so every wire-level claim is testable offline.
 //!
+//! ## Renewing the grant
+//!
+//! A Google access token lasts an hour. The lane therefore refreshes **before** the request:
+//! [`VaultCredentialResolver::resolve`] renews an expired grant and writes the result back over the
+//! stored document, so the operator never sees an authentication error for a credential that is
+//! perfectly renewable. The recorded expiry can still be wrong — a hand-pasted grant carries none,
+//! and a token can be revoked before its hour is up — so every upstream call also goes through
+//! [`google_call`], which forces one refresh on a 401 and replays the same request.
+//!
+//! When the grant cannot be renewed at all, the answer is the sign-in and not Google's error. A
+//! revoked refresh token, a missing one, and a second 401 all produce [`relogin_required`], whose
+//! message names the panel button (`Sign in with Google`) and the two routes behind it. That is the
+//! whole point of the path: `Request had invalid authentication credentials` describes a symptom
+//! the operator cannot act on, and the cure is one click they were never told about.
+//!
 //! ## How to wire it (the injection pattern)
 //!
-//! `ColabState` is a separate state object, exactly like `lane_kaggle::KaggleState`. The lane is
-//! not registered in the router because its credential source is not settled: the OAuth grant's
-//! shape, and whether it arrives through the OAuth credential store, an account record, or a
-//! future config field, must be decided by whoever wires the routes. This module defines
-//! [`CredentialResolver`], the trait that source must satisfy, and
-//! [`ColabState::with_vault_resolver`], a vault-backed implementation for the documented grant
-//! document. Wiring, once decided, is one field and one merge:
+//! `ColabState` is a separate state object, exactly like `lane_kaggle::KaggleState`. This module
+//! defines [`CredentialResolver`], the trait its credential source must satisfy, and
+//! [`ColabState::with_vault_resolver`], the vault-backed implementation for the documented grant
+//! document. Production wires it in `api::guarded_router` with the vault and the OAuth session
+//! store, which is what makes the browser login routes work:
 //!
 //! ```ignore
-//! // state.rs:      pub colab: crate::colab_api::ColabState,
-//! // api.rs, guarded_router:
-//! .merge(crate::colab_api::routes(state.colab.clone()))
+//! .merge(crate::colab_api::routes(
+//!     ColabState::with_vault_resolver(state.vault.clone())
+//!         .with_login(Arc::new(state.oauth_sessions.clone()), state.vault.clone()),
+//! ))
 //! ```
-//!
-//! Until then the module compiles, its tests run, and nothing on the control plane reaches Google.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -141,6 +156,14 @@ fn scope_satisfies(present: &[String], required: &str, write: bool) -> bool {
 /// project id, published in Google's colab-cli (see the module docs) — not the operator's, and
 /// not a secret: it is the project the request is billed against.
 const COLAB_QUOTA_PROJECT: &str = "1014160490159";
+
+/// The project Google names when the caller may not use the quota project the lane sent.
+///
+/// A user credential calling `colaboratory.googleapis.com` must name a Cloud project it may
+/// bill, and Google answers this exact sentence when it may not use the one it was sent. The
+/// lane matches on it so the failure is reported as the setup step it is instead of as an
+/// upstream error the operator cannot act on.
+const USER_PROJECT_DENIED_MARKER: &str = "does not have required permission to use project";
 
 /// The vault id holding the Colab OAuth grant, when no per-deployment override is configured.
 ///
@@ -204,6 +227,10 @@ pub enum ColabError {
         required: &'static str,
         present: Vec<String>,
     },
+    /// Google refused the quota project the call named. 403: a Cloud-side setup step, not a
+    /// problem with the grant — the operator has to name a project they own, or enable the API
+    /// there.
+    QuotaProjectDenied { project: String },
     /// The runtime exists but carries no usable `connectionInfo` (or its token expired). 409.
     RuntimeNotConnected(String),
     /// A Jupyter step failed. 502: the upstream answered, badly.
@@ -230,6 +257,10 @@ impl std::fmt::Display for ColabError {
             Self::ScopeInsufficient { required, .. } => {
                 write!(f, "the credential lacks the scope `{required}`")
             }
+            Self::QuotaProjectDenied { project } => write!(
+                f,
+                "Google refused the quota project `{project}`: this account may not bill calls to it. Set `quota_project` on the grant to a Cloud project you own and enable the Colab API there (`gcloud services enable colaboratory.googleapis.com --project <PROJECT>`), then store the grant again — the sign-in cannot know your project, so it stores Google's published colab-cli project, which a third-party client is not allowed to use"
+            ),
             Self::RuntimeNotConnected(m) => write!(f, "{m}"),
             Self::Jupyter(m) => write!(f, "the runtime's Jupyter server refused: {m}"),
             Self::Upstream(status, m) => write!(f, "Colab answered {status}: {m}"),
@@ -251,6 +282,7 @@ impl ColabError {
             Self::NoCredential(_) => "colab_oauth_unavailable",
             Self::CredentialRead(_) => "colab_credential_unreadable",
             Self::ScopeInsufficient { .. } => "colab_scope_insufficient",
+            Self::QuotaProjectDenied { .. } => "colab_quota_project_denied",
             Self::RuntimeNotConnected(_) => "colab_runtime_not_connected",
             Self::Jupyter(_) => "colab_jupyter_error",
             Self::Upstream(_, _) => "colab_upstream_error",
@@ -268,7 +300,9 @@ impl ColabError {
         match self {
             Self::NoCredential(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::CredentialRead(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::ScopeInsufficient { .. } => StatusCode::FORBIDDEN,
+            Self::ScopeInsufficient { .. } | Self::QuotaProjectDenied { .. } => {
+                StatusCode::FORBIDDEN
+            }
             Self::RuntimeNotConnected(_) => StatusCode::CONFLICT,
             Self::Jupyter(_) | Self::Upstream(_, _) => StatusCode::BAD_GATEWAY,
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
@@ -286,6 +320,7 @@ impl ColabError {
                 vec![json!({ "required_scope": required, "present_scopes": present })]
             }
             Self::Upstream(status, _) => vec![json!({ "upstream_status": status })],
+            Self::QuotaProjectDenied { project } => vec![json!({ "quota_project": project })],
             Self::ServingRefused => vec![json!({ "reason": SERVING_REFUSAL_REASON })],
             _ => Vec::new(),
         }
@@ -349,6 +384,35 @@ pub trait CredentialResolver: Send + Sync {
     /// Resolve the grant for a runtime action. `write` selects which scope is required; the
     /// implementation is free to mint, refresh, or refuse.
     async fn resolve(&self, write: bool) -> Result<OAuthGrant, ColabError>;
+
+    /// Repair the grant after Google refused `rejected` with a 401, and return the replacement.
+    ///
+    /// The pre-flight refresh in [`resolve`](Self::resolve) decides from the grant's *recorded*
+    /// expiry, and a record can be wrong — a hand-pasted grant with a stale `expires_at`, or a
+    /// token revoked before its hour is up. Only the caller that saw the refusal knows the token
+    /// is dead, so the repair is a separate step rather than a guess made in `resolve`.
+    ///
+    /// The default is the honest answer for a resolver whose credential cannot be renewed: there
+    /// is no repair, and the refusal has to reach the operator as the action it requires.
+    async fn refresh_after_rejection(
+        &self,
+        rejected: &str,
+        _write: bool,
+    ) -> Result<OAuthGrant, ColabError> {
+        Err(ColabError::CredentialRead(format!(
+            "Google refused the Colab access token and this deployment's credential source cannot \
+             renew it; re-run the Colab login: {COLAB_RELOGIN_HINT} (rejected token ending \
+             `{}`)",
+            tail_of(rejected)
+        )))
+    }
+}
+
+/// The last few characters of a token, for an error that has to tell two grants apart without
+/// ever printing one.
+fn tail_of(token: &str) -> &str {
+    let start = token.len().saturating_sub(4);
+    &token[start..]
 }
 
 /// A resolver that always answers "no credential".
@@ -368,11 +432,19 @@ impl CredentialResolver for NoCredentialResolver {
 
 /// The shape of the vault document that holds the Colab OAuth grant.
 ///
-/// Written by whoever obtains the grant — today the operator, through the panel's rental-account
-/// form (`POST /api/gpu/apply` action `create-account`, platform `colab`), which validates it with
-/// [`validate_grant_document`] and stores it at [`COLAB_CREDENTIAL_ID`]. Read here, never
-/// rewritten by this module, never logged, never echoed: a `Debug` or `Serialize` of a grant is
-/// a credential on the wire, so nothing in this file produces one.
+/// Written by whichever path minted the grant: the panel's browser sign-in
+/// (`POST /api/gpu/lanes/colab/login` then `/login/complete`), which is the only path that
+/// produces a renewable grant, or an operator pasting one through the rental-account form
+/// (`POST /api/gpu/apply` action `create-account`, platform `colab`). Both validate it with
+/// [`validate_grant_document`] and store it at [`COLAB_CREDENTIAL_ID`].
+///
+/// The one thing this module does rewrite is the token half: [`refresh_grant`] puts the renewed
+/// access token (and expiry) back over the stored document, so the next request starts from a
+/// live token instead of replaying the refresh. It never adds or drops the client identity, the
+/// scopes or the quota project — those describe how the grant was minted and are the operator's.
+///
+/// Never logged, never echoed: a `Debug` or `Serialize` of a grant is a credential on the wire,
+/// so nothing in this file produces one.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ColabGrantDocument {
     #[serde(default)]
@@ -455,10 +527,15 @@ pub(crate) fn grant_field_problem(field: &str, value: &Value) -> Option<String> 
 /// this write exists to end — so a document with no token is refused at the door rather than
 /// stored and discovered later as a lane that never becomes ready. `scopes`, when present, must
 /// be a list of strings: the lane pre-flights its write calls against that list.
+///
+/// The refusal names the sign-in, not just the field: this is the message an operator sees when
+/// they try to record a Colab account with nothing filled in, and the answer they need is the
+/// button that mints a renewable grant rather than a hint to hand-craft a token that expires
+/// within the hour.
 pub fn validate_grant_document(document: &ColabGrantDocument) -> Result<(), ColabError> {
     let Some(token) = document.access_token.as_deref() else {
         return Err(ColabError::Bad(
-            "the grant document needs an `access_token`: the OAuth access token the lane sends as a bearer credential. Mint one with the documented Google OAuth flow for the consumer Colab scopes first"
+            "the grant document needs an `access_token`: the OAuth access token the lane sends as a bearer credential. Press \"Sign in with Google\" in the Add account window (POST /api/gpu/lanes/colab/login, then /login/complete) to mint one, or paste a token you already hold"
                 .to_owned(),
         ));
     };
@@ -576,6 +653,9 @@ pub(crate) async fn lane_oauth_state(state: &ColabState) -> Value {
 pub struct VaultCredentialResolver {
     vault: Arc<tokio::sync::Mutex<mr_core::secret::Vault>>,
     credential_id: String,
+    /// The transport a refresh goes through. `None` means the process-wide HTTP client, which
+    /// is what production uses; tests inject a scripted one.
+    transport: Option<Arc<dyn mr_core::oauth::flow::OAuthHttp>>,
 }
 
 impl VaultCredentialResolver {
@@ -592,20 +672,46 @@ impl VaultCredentialResolver {
         Self {
             vault,
             credential_id,
+            transport: None,
         }
+    }
+
+    /// Answer token calls through `transport` instead of the process-wide HTTP client.
+    pub fn with_transport(mut self, transport: Arc<dyn mr_core::oauth::flow::OAuthHttp>) -> Self {
+        self.transport = Some(transport);
+        self
     }
 }
 
-#[async_trait::async_trait]
-impl CredentialResolver for VaultCredentialResolver {
-    async fn resolve(&self, write: bool) -> Result<OAuthGrant, ColabError> {
-        let vault = self.vault.lock().await;
-        let stored = match vault.get(&self.credential_id) {
+/// How long before its recorded expiry an access token is refreshed.
+///
+/// Google issues hour-long tokens, and the same five-minute lead every other platform here uses
+/// means a request that starts seconds before expiry does not go out with a bearer that dies in
+/// flight.
+const ACCESS_TOKEN_LEAD: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The sentence every failure to renew a Colab grant ends with.
+///
+/// This is the operator's whole recovery procedure, so it is one constant: a permanent refresh
+/// failure, an expired grant with no refresh token, and the 401 that says the token died anyway
+/// all tell the human to do the same thing, and the panel and the API answer must not drift
+/// apart in how they say it.
+const COLAB_RELOGIN_HINT: &str = "open the panel's GPU rentals tab, choose Add account, pick Google Colab and press \"Sign in with Google\" (or POST /api/gpu/lanes/colab/login and then /login/complete); a pasted access token expires within the hour and cannot renew itself";
+
+/// Read the stored grant document, mapping every storage failure onto the lane's errors.
+async fn read_grant_document(
+    vault: &Arc<tokio::sync::Mutex<mr_core::secret::Vault>>,
+    credential_id: &str,
+) -> Result<ColabGrantDocument, ColabError> {
+    // The conductor's vault handle is a startup snapshot, so a miss re-reads the file once
+    // before reporting the credential absent.
+    let stored = {
+        let handle = vault.lock().await;
+        match handle.get(credential_id) {
             Ok(Some(value)) => value,
             Ok(None) => {
                 return Err(ColabError::NoCredential(format!(
-                    "the vault holds no Colab credential at `{}`",
-                    self.credential_id
+                    "the vault holds no Colab credential at `{credential_id}`"
                 )))
             }
             Err(e) => {
@@ -613,31 +719,151 @@ impl CredentialResolver for VaultCredentialResolver {
                     "the vault could not be read: {e}"
                 )))
             }
-        };
-        drop(vault);
-        let document: ColabGrantDocument = serde_json::from_str(&stored).map_err(|e| {
-            ColabError::CredentialRead(format!(
-                "the Colab credential is not a valid grant document: {e}"
-            ))
-        })?;
-        let access_token = document.access_token.clone().ok_or_else(|| {
-            ColabError::CredentialRead(
-                "the grant document carries no access_token; mint one with the documented flow first"
-                    .to_owned(),
-            )
-        })?;
-        let now_millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or_default();
-        if let Some(expires_at) = document.expires_at {
-            if expires_at <= now_millis && document.refresh_token.is_none() {
-                return Err(ColabError::CredentialRead(
-                    "the stored access token is expired and the grant carries no refresh_token; mint a new one"
-                        .to_owned(),
-                ));
-            }
         }
+    };
+    serde_json::from_str(&stored).map_err(|e| {
+        ColabError::CredentialRead(format!(
+            "the Colab credential is not a valid grant document: {e}"
+        ))
+    })
+}
+
+/// Write a refreshed grant back over the stored document, so the next reader starts from the new
+/// access token instead of replaying the refresh on every request.
+async fn write_grant_document(
+    vault: &Arc<tokio::sync::Mutex<mr_core::secret::Vault>>,
+    credential_id: &str,
+    document: &ColabGrantDocument,
+) -> Result<(), ColabError> {
+    let text = serde_json::to_string(document).map_err(|e| {
+        ColabError::CredentialRead(format!("the refreshed grant could not be serialised: {e}"))
+    })?;
+    let mut handle = vault.lock().await;
+    handle.put(credential_id, &text).map_err(|e| {
+        ColabError::CredentialRead(format!(
+            "the refreshed Colab grant could not be stored: {e}"
+        ))
+    })
+}
+
+/// A grant that cannot be renewed, said in the terms the operator can act on.
+///
+/// `detail` names what failed; the hint names the button. A bare Google 401 is exactly the answer
+/// that made this lane unusable, because it describes the symptom and not the cure.
+fn relogin_required(detail: impl std::fmt::Display) -> ColabError {
+    ColabError::CredentialRead(format!(
+        "{detail}; re-run the Colab login: {COLAB_RELOGIN_HINT}"
+    ))
+}
+
+/// The client identity a stored grant must be refreshed with.
+///
+/// The grant names one only when it was minted in an operator's own Cloud project; the login this
+/// router performs uses Google's published colab-cli client, and a refresh has to present the same
+/// client that minted the refresh token or Google answers `invalid_client`.
+fn grant_client(document: &ColabGrantDocument) -> Result<mr_core::oauth::ColabClient, ColabError> {
+    match (&document.client_id, &document.client_secret) {
+        (Some(id), Some(secret)) if !id.trim().is_empty() && !secret.trim().is_empty() => {
+            mr_core::oauth::ColabClient::new(id, secret).map_err(|e| {
+                ColabError::CredentialRead(format!(
+                    "the grant's own OAuth client cannot be used: {e}"
+                ))
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => Err(ColabError::CredentialRead(
+            "the grant names half of an OAuth client: a client id and a client secret are only \
+             useful together, and the refresh cannot borrow the missing half from Google's \
+             published colab-cli client"
+                .to_owned(),
+        )),
+        _ => Ok(mr_core::oauth::ColabClient::published()),
+    }
+}
+
+/// Whether the access token is spent, or close enough that sending it wastes the round trip.
+fn access_token_expired(document: &ColabGrantDocument, now_ms: i64) -> bool {
+    match document.expires_at {
+        // A stored expiry is Google's own answer, converted once when the grant was parsed.
+        Some(expires_at) => {
+            expires_at.saturating_sub(ACCESS_TOKEN_LEAD.as_millis() as i64) <= now_ms
+        }
+        // An absent expiry is unknown, not spent. Treating it as expired would refuse every
+        // hand-pasted grant — those carry no expiry — even though such a grant is exactly the
+        // one that keeps working until Google says otherwise. The 401 repair is what covers
+        // this case, so the token is sent and the refusal is handled on the answer.
+        None => false,
+    }
+}
+
+/// Refresh an expired grant and store the result.
+async fn refresh_grant(
+    vault: &Arc<tokio::sync::Mutex<mr_core::secret::Vault>>,
+    credential_id: &str,
+    document: &mut ColabGrantDocument,
+    transport: Option<&Arc<dyn mr_core::oauth::flow::OAuthHttp>>,
+) -> Result<(), ColabError> {
+    let Some(refresh_token) = document
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+    else {
+        return Err(relogin_required(
+            "the stored Colab grant cannot be renewed: it carries no refresh_token and its \
+             access token is expired or missing",
+        ));
+    };
+    let client = grant_client(document)?;
+    // The transport is injectable so the refresh can be exercised against a scripted answer:
+    // the failure mode this path fixes is a Google answer, and a test that cannot produce one
+    // would have to reach the network to prove anything.
+    let shared;
+    let http: &dyn mr_core::oauth::flow::OAuthHttp = match transport {
+        Some(transport) => transport.as_ref(),
+        None => {
+            shared = mr_core::oauth::flow::Http::shared().map_err(|e| {
+                ColabError::CredentialRead(format!(
+                    "the Colab refresh transport could not be built: {e}"
+                ))
+            })?;
+            shared
+        }
+    };
+    let tokens = mr_core::oauth::Colab::new()
+        .refresh_with(http, &client, &refresh_token)
+        .await
+        .map_err(|error| {
+            // A permanent failure means Google will never accept this refresh token again, so the
+            // only cure is a new sign-in. A transient one is worth the operator's next click, so
+            // it is reported as what it is rather than dressed up as a credential problem.
+            if mr_core::oauth::refresh::is_permanent(&error) {
+                relogin_required(format!("the Colab refresh was rejected: {error}"))
+            } else {
+                ColabError::CredentialRead(format!("the Colab refresh failed: {error}"))
+            }
+        })?;
+    // Google only returns a new refresh token on a consent grant, so the old one is kept when the
+    // answer omits it — dropping it would leave a grant that can be refreshed exactly once.
+    document.access_token = Some(tokens.access_token);
+    if let Some(rotated) = tokens.refresh_token {
+        document.refresh_token = Some(rotated);
+    }
+    document.expires_at = Some(tokens.expires_at.as_millis());
+    if !tokens.scopes.is_empty() {
+        document.scopes = tokens.scopes;
+    }
+    write_grant_document(vault, credential_id, document).await
+}
+
+impl VaultCredentialResolver {
+    /// The scope pre-flight and the wire shape, once the document holds a live token.
+    fn grant_from(
+        &self,
+        document: ColabGrantDocument,
+        write: bool,
+    ) -> Result<OAuthGrant, ColabError> {
+        let access_token = document.access_token.clone().unwrap_or_default();
         let required = if write {
             COLAB_SCOPE_FULL
         } else {
@@ -650,13 +876,82 @@ impl CredentialResolver for VaultCredentialResolver {
             });
         }
         let quota_project = document.quota_project().to_owned();
-        let can_refresh = document.refresh_token.is_some();
+        let can_refresh = document
+            .refresh_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
         Ok(OAuthGrant {
             access_token,
             scopes: document.scopes,
             can_refresh,
             quota_project,
         })
+    }
+
+    /// Repair a grant after Google refused the access token with a 401.
+    ///
+    /// The pre-flight refresh decides from the *recorded* expiry, and the record can be wrong: an
+    /// operator pastes a grant with a stale or missing `expires_at`, or the token is revoked
+    /// before its hour is up. This is the second half of the fix — a 401 forces the refresh the
+    /// pre-flight skipped, and a grant that still cannot be renewed reports the re-login the
+    /// operator has to perform instead of forwarding Google's bare authentication error.
+    pub(crate) async fn repair_after_unauthorized(
+        &self,
+        rejected: &str,
+        write: bool,
+    ) -> Result<OAuthGrant, ColabError> {
+        let mut document = read_grant_document(&self.vault, &self.credential_id).await?;
+        // Nothing new to refresh with: the caller was refused with the very token this grant
+        // holds and the grant says it cannot renew itself.
+        if document.access_token.as_deref() == Some(rejected) && document.refresh_token.is_none() {
+            return Err(relogin_required(
+                "Google refused the stored Colab access token and the grant carries no refresh_token",
+            ));
+        }
+        refresh_grant(
+            &self.vault,
+            &self.credential_id,
+            &mut document,
+            self.transport.as_ref(),
+        )
+        .await?;
+        if document.access_token.is_none() {
+            return Err(relogin_required(
+                "the refreshed grant carries no access_token",
+            ));
+        }
+        self.grant_from(document, write)
+    }
+}
+
+#[async_trait::async_trait]
+impl CredentialResolver for VaultCredentialResolver {
+    async fn resolve(&self, write: bool) -> Result<OAuthGrant, ColabError> {
+        let mut document = read_grant_document(&self.vault, &self.credential_id).await?;
+        let now_ms = mr_core::ids::now_millis();
+        // Refresh *before* the request, not after the 401: an expired token that is renewed here
+        // never reaches Google, and the operator never sees an authentication error for a grant
+        // that is perfectly renewable. A document with no access token at all is refreshed for
+        // the same reason — `refresh_grant` is the only thing that can put one there, and it
+        // reports the re-login when the grant carries no refresh token either.
+        if document.access_token.is_none() || access_token_expired(&document, now_ms) {
+            refresh_grant(
+                &self.vault,
+                &self.credential_id,
+                &mut document,
+                self.transport.as_ref(),
+            )
+            .await?;
+        }
+        self.grant_from(document, write)
+    }
+
+    async fn refresh_after_rejection(
+        &self,
+        rejected: &str,
+        write: bool,
+    ) -> Result<OAuthGrant, ColabError> {
+        self.repair_after_unauthorized(rejected, write).await
     }
 }
 
@@ -1350,6 +1645,46 @@ impl ColabRequest {
     }
 }
 
+/// Whether an upstream failure is Google refusing the credential.
+///
+/// A 401 means the access token was not accepted — expired, revoked, or minted for another
+/// client. Nothing else in the lane's error set is repairable by a refresh, so this predicate is
+/// what decides whether the grant is renewed and the call replayed or the error is final.
+fn is_credential_refusal(error: &ColabError) -> bool {
+    matches!(error, ColabError::Upstream(401, _))
+}
+
+/// The project named by Google's refusal to let this caller use the quota project it sent.
+///
+/// Only a 403 whose body carries the documented marker counts: a plain 403 is a scope or
+/// permission answer about the *Colab resource*, and dressing that up as a quota-project problem
+/// would send the operator to the Cloud console for something that is not there.
+fn quota_project_refusal(status: http::StatusCode, body: &str) -> Option<String> {
+    if status != http::StatusCode::FORBIDDEN {
+        return None;
+    }
+    let message = serde_json::from_str::<Value>(body).ok().and_then(|v| {
+        v.get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    })?;
+    if !message.contains(USER_PROJECT_DENIED_MARKER) {
+        return None;
+    }
+    Some(quota_project_from_message(&message).unwrap_or_else(|| COLAB_QUOTA_PROJECT.to_owned()))
+}
+
+/// The project id inside Google's refusal sentence, when the sentence names one.
+fn quota_project_from_message(message: &str) -> Option<String> {
+    let tail = message
+        .split(USER_PROJECT_DENIED_MARKER)
+        .nth(1)?
+        .trim_start();
+    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
 /// Run one upstream call and decode the JSON body. Errors carry the upstream status and body;
 /// the Authorization header is never part of any message.
 async fn call_google(
@@ -1396,6 +1731,12 @@ async fn call_google(
     }
     let body = String::from_utf8_lossy(&bytes).to_string();
     if !status.is_success() {
+        // A refused quota project is a Cloud-side setup step, not a lane failure, and the
+        // operator cannot act on Google's sentence alone. It is classified here, while the body
+        // that names the project is still in hand.
+        if let Some(project) = quota_project_refusal(status, &body) {
+            return Err(ColabError::QuotaProjectDenied { project });
+        }
         // The documented error shape is a Google `error` object; carry its message verbatim.
         let message = serde_json::from_str::<Value>(&body)
             .ok()
@@ -1422,20 +1763,57 @@ async fn call_google(
     })
 }
 
-/// Resolve the grant once, mapping a resolver failure onto the wire.
-async fn resolve_grant(state: &ColabState, write: bool) -> ColabResult<OAuthGrant> {
-    state.resolver.resolve(write).await
+/// Run one Colab call, renewing the grant if Google refuses the access token.
+///
+/// This is the whole reason `specs` no longer answers a bare 401: the first attempt may carry a
+/// token the grant's recorded expiry called live, and when Google disagrees the lane refreshes
+/// once and replays the *same* request. A second refusal — or a grant that cannot be renewed —
+/// comes back as `relogin_required`, which names the sign-in the operator has to perform instead
+/// of forwarding Google's authentication error as if it were the whole story.
+async fn google_call(
+    state: &ColabState,
+    request: &ColabRequest,
+    write: bool,
+) -> ColabResult<Value> {
+    let first = state.resolver.resolve(write).await?;
+    match call_google(request.build(&first)?).await {
+        Ok(payload) => Ok(payload),
+        Err(error) if is_credential_refusal(&error) => {
+            let rejected = first.access_token.clone();
+            let repaired = match state
+                .resolver
+                .refresh_after_rejection(&rejected, write)
+                .await
+            {
+                Ok(grant) => grant,
+                // The repair failed, and that failure is more useful than the 401 it was
+                // repairing: it says whether the grant could not be renewed at all or whether
+                // Google refused the replacement too.
+                Err(repair_error) => return Err(repair_error),
+            };
+            match call_google(request.build(&repaired)?).await {
+                Ok(payload) => Ok(payload),
+                Err(ColabError::Upstream(401, _)) => Err(relogin_required(
+                    "Google refused the refreshed Colab access token as well; the grant has to be \
+                     replaced",
+                )),
+                Err(other) => Err(other),
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // The routes
 // ---------------------------------------------------------------------------
 
-/// The lane's router. Not merged anywhere yet — see the module docs for the injection pattern.
+/// The lane's router.
 ///
-/// The state is taken explicitly (rather than read from `AppState`) because the credential
-/// source is not settled; how `routes(state.colab)` composes with `api::guarded_router` is the
-/// wiring step's decision, not this module's.
+/// The state is taken explicitly (rather than read from `AppState`) because the credential source
+/// is an injected [`CredentialResolver`]: `api::guarded_router` merges this with the vault-backed
+/// resolver and the OAuth session store, and a test merges it with a fixed one. See the module
+/// docs for the wiring.
 pub fn routes(state: ColabState) -> Router<AppState> {
     Router::new()
         .route("/api/gpu/lanes/colab", get(status))
@@ -1597,8 +1975,12 @@ async fn login_complete(
         quota_project: Some(COLAB_QUOTA_PROJECT.to_owned()),
     };
     state.store_grant(&document).await?;
+    // Retire the attempt by its own id. `finish_browser` takes the session out of the store
+    // and puts it back with the tokens attached, so this is the call that actually forgets it;
+    // passing the provider id here instead would never find the session and turn a sign-in that
+    // stored the grant into a 500 the panel reports as a failed login.
     sessions
-        .acknowledge(COLAB_LOGIN_PROVIDER, COLAB_LOGIN_PROVIDER)
+        .acknowledge(&session_id, COLAB_LOGIN_PROVIDER)
         .await
         .map_err(|message| ColabErrorResponse(ColabError::CredentialRead(message)))?;
     let lane = lane_oauth_state(&state).await;
@@ -1667,9 +2049,8 @@ async fn status(State(state): State<ColabState>) -> Json<Value> {
 /// Discovered, never hardcoded: whatever `GET /v1beta/runtimespecs` lists is what the panel
 /// offers. Without a credential the call answers 503 `colab_oauth_unavailable`.
 async fn specs(State(state): State<ColabState>) -> ColabResult<Json<Value>> {
-    let grant = resolve_grant(&state, false).await?;
     let request = ColabRequest::get(format!("{COLAB_API_ROOT}/v1beta/runtimespecs"));
-    let payload = call_google(request.build(&grant)?).await?;
+    let payload = google_call(&state, &request, false).await?;
     let specs = parse_runtime_specs(&payload);
     Ok(Json(json!({ "specs": specs })))
 }
@@ -1678,9 +2059,8 @@ async fn specs(State(state): State<ColabState>) -> ColabResult<Json<Value>> {
 ///
 /// `connectionInfo` is reduced to a boolean; the proxy token never reaches a response.
 async fn list_runtimes(State(state): State<ColabState>) -> ColabResult<Json<Value>> {
-    let grant = resolve_grant(&state, false).await?;
     let request = ColabRequest::get(format!("{COLAB_API_ROOT}/v1beta/runtimes"));
-    let payload = call_google(request.build(&grant)?).await?;
+    let payload = google_call(&state, &request, false).await?;
     let runtimes: Vec<RuntimeSummary> = payload
         .get("runtimes")
         .and_then(Value::as_array)
@@ -1704,7 +2084,6 @@ async fn create_runtime(
             "the create body must be a runtime spec request (key, variant, accelerator, shape): {e}"
         ))
     })?;
-    let grant = resolve_grant(&state, true).await?;
     let body_bytes = serde_json::to_vec(&serialize_runtime_spec(&spec))
         .map_err(|e| ColabError::Internal(format!("cannot serialize the runtime body: {e}")))?;
     let request = ColabRequest {
@@ -1713,7 +2092,7 @@ async fn create_runtime(
         query: vec![("requestId".to_owned(), Uuid::new_v4().to_string())],
         body: body_bytes,
     };
-    let payload = call_google(request.build(&grant)?).await?;
+    let payload = google_call(&state, &request, true).await?;
     Ok(Json(payload))
 }
 
@@ -1722,9 +2101,8 @@ async fn get_runtime(
     State(state): State<ColabState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> ColabResult<Json<Value>> {
-    let grant = resolve_grant(&state, false).await?;
     let request = ColabRequest::get(runtime_path(&id));
-    let payload = call_google(request.build(&grant)?).await?;
+    let payload = google_call(&state, &request, false).await?;
     let summary = summarize_runtime(&payload).ok_or_else(|| {
         ColabError::Upstream(200, "the runtime resource carries no name".to_owned())
     })?;
@@ -1737,14 +2115,13 @@ async fn delete_runtime(
     State(state): State<ColabState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> ColabResult<Json<Value>> {
-    let grant = resolve_grant(&state, true).await?;
     let request = ColabRequest {
         method: "DELETE",
         path: runtime_path(&id),
         query: vec![("requestId".to_owned(), Uuid::new_v4().to_string())],
         body: Vec::new(),
     };
-    let payload = call_google(request.build(&grant)?).await?;
+    let payload = google_call(&state, &request, true).await?;
     Ok(Json(payload))
 }
 
@@ -1753,9 +2130,8 @@ async fn delete_runtime(
 /// This is the closest the documented API comes to a billing read; it does **not** expose
 /// remaining compute units, and the module does not pretend otherwise.
 async fn subscription(State(state): State<ColabState>) -> ColabResult<Json<Value>> {
-    let grant = resolve_grant(&state, false).await?;
     let request = ColabRequest::get(format!("{COLAB_API_ROOT}/v1beta/subscription"));
-    let payload = call_google(request.build(&grant)?).await?;
+    let payload = google_call(&state, &request, false).await?;
     Ok(Json(payload))
 }
 
@@ -1767,9 +2143,8 @@ async fn operation(
     State(state): State<ColabState>,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> ColabResult<Json<Value>> {
-    let grant = resolve_grant(&state, false).await?;
     let request = ColabRequest::get(operation_path(&name));
-    let payload = call_google(request.build(&grant)?).await?;
+    let payload = google_call(&state, &request, false).await?;
     Ok(Json(payload))
 }
 
@@ -1783,7 +2158,6 @@ async fn operation_wait(
     axum::extract::Path(name): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> ColabResult<Json<Value>> {
-    let grant = resolve_grant(&state, false).await?;
     let timeout = params
         .get("timeout")
         .cloned()
@@ -1799,7 +2173,7 @@ async fn operation_wait(
         query: vec![("timeout".to_owned(), format!("{bounded}s"))],
         body: Vec::new(),
     };
-    let payload = call_google(request.build(&grant)?).await?;
+    let payload = google_call(&state, &request, false).await?;
     Ok(Json(payload))
 }
 
@@ -1996,9 +2370,8 @@ async fn serving_refusal() -> ColabResult<Json<Value>> {
 /// Both the session-start path and the delete path need this; neither talks to Google any other
 /// way for runtime state.
 async fn fetch_runtime_resource(state: &ColabState, id: &str) -> ColabResult<Value> {
-    let grant = resolve_grant(state, false).await?;
     let request = ColabRequest::get(runtime_path(id));
-    call_google(request.build(&grant)?).await
+    google_call(state, &request, false).await
 }
 // ---------------------------------------------------------------------------
 // Tests — offline only: no Google call, no network, no real credential anywhere
@@ -2334,7 +2707,13 @@ mod tests {
             "expires_at": 1,
         }))
         .await;
-        let resolver = VaultCredentialResolver::new(vault);
+        // The transport is scripted even here: a resolver that refreshes must never be tested by
+        // letting it reach Google with a fake token.
+        let http = ScriptedHttp::new(vec![(
+            200,
+            r#"{"access_token":"renewed-access-token","expires_in":3600}"#,
+        )]);
+        let resolver = VaultCredentialResolver::new(vault).with_transport(http);
         let grant = resolver.resolve(false).await.expect("a refresher exists");
         assert!(grant.can_refresh);
     }
@@ -2348,6 +2727,302 @@ mod tests {
         assert!(resolver.resolve(true).await.is_ok());
     }
 
+    // --- refresh: the 401 this lane used to answer verbatim --------------------
+
+    /// A scripted token endpoint.
+    ///
+    /// The refresh path exists because of an answer only Google can give, so the only honest test
+    /// is one that supplies that answer. This records what the lane asked for and replays a script
+    /// — never a credential, never the network.
+    struct ScriptedHttp {
+        replies: std::sync::Mutex<Vec<(u16, String)>>,
+        bodies: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ScriptedHttp {
+        fn new(replies: Vec<(u16, &str)>) -> Arc<Self> {
+            Arc::new(Self {
+                replies: std::sync::Mutex::new(
+                    replies
+                        .into_iter()
+                        .map(|(s, b)| (s, b.to_owned()))
+                        .collect(),
+                ),
+                bodies: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn body(&self) -> String {
+            self.bodies.lock().map(|b| b.join("\n")).unwrap_or_default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl mr_core::oauth::flow::OAuthHttp for ScriptedHttp {
+        async fn post_form(
+            &self,
+            _url: &str,
+            _headers: &[(&str, &str)],
+            pairs: &[(&str, &str)],
+        ) -> mr_core::Result<mr_core::oauth::flow::HttpReply> {
+            if let Ok(mut bodies) = self.bodies.lock() {
+                bodies.push(
+                    pairs
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join("&"),
+                );
+            }
+            let next = self.replies.lock().ok().and_then(|mut q| {
+                if q.is_empty() {
+                    None
+                } else {
+                    Some(q.remove(0))
+                }
+            });
+            match next {
+                Some((status, body)) => Ok(mr_core::oauth::flow::HttpReply {
+                    status,
+                    body,
+                    content_type: Some("application/json".to_owned()),
+                }),
+                None => Err(mr_core::Error::InvalidState("script exhausted".to_owned())),
+            }
+        }
+
+        async fn post_json(
+            &self,
+            _url: &str,
+            _headers: &[(&str, &str)],
+            _body: String,
+        ) -> mr_core::Result<mr_core::oauth::flow::HttpReply> {
+            Err(mr_core::Error::InvalidState("never posts JSON".to_owned()))
+        }
+
+        async fn get(
+            &self,
+            _url: &str,
+            _headers: &[(&str, &str)],
+        ) -> mr_core::Result<mr_core::oauth::flow::HttpReply> {
+            Err(mr_core::Error::InvalidState("never gets".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_grant_is_refreshed_before_the_request_not_after_the_401() {
+        let vault = vault_with(json!({
+            "access_token": "expired-access-token",
+            "refresh_token": "stored-refresh-token",
+            "expires_at": 1,
+        }))
+        .await;
+        let http = ScriptedHttp::new(vec![(
+            200,
+            r#"{"access_token":"renewed-access-token","expires_in":3600}"#,
+        )]);
+        let resolver = VaultCredentialResolver::new(vault.clone()).with_transport(http.clone());
+        let grant = resolver
+            .resolve(false)
+            .await
+            .expect("the grant is renewable");
+        assert_eq!(grant.access_token, "renewed-access-token");
+        assert!(grant.can_refresh, "the refresh token survives the renewal");
+        assert!(
+            http.body().contains("grant_type=refresh_token"),
+            "the refresh is the grant_type Google documents: {}",
+            http.body()
+        );
+        // Stored back: the next request must not refresh a token that is already live, or every
+        // call would cost a token endpoint round trip.
+        let second = resolver
+            .resolve(false)
+            .await
+            .expect("a live token is usable");
+        assert_eq!(second.access_token, "renewed-access-token");
+        let stored: ColabGrantDocument = serde_json::from_str(
+            &vault
+                .lock()
+                .await
+                .get(COLAB_CREDENTIAL_ID)
+                .expect("read the vault")
+                .expect("the grant is stored"),
+        )
+        .expect("the document parses");
+        assert_eq!(
+            stored.access_token.as_deref(),
+            Some("renewed-access-token"),
+            "the renewed token is what the next request will send"
+        );
+        assert_eq!(
+            stored.refresh_token.as_deref(),
+            Some("stored-refresh-token"),
+            "Google returns no new refresh token, so the old one is kept rather than dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grant_that_only_carries_a_refresh_token_is_refreshed_rather_than_refused() {
+        // A hand-written grant may hold nothing but the refresh token; that is still a renewable
+        // credential, and refusing it would send the operator to a login they do not need.
+        let vault = vault_with(json!({
+            "refresh_token": "stored-refresh-token",
+        }))
+        .await;
+        let http = ScriptedHttp::new(vec![(
+            200,
+            r#"{"access_token":"renewed-access-token","expires_in":3600}"#,
+        )]);
+        let resolver = VaultCredentialResolver::new(vault).with_transport(http);
+        let grant = resolver
+            .resolve(false)
+            .await
+            .expect("the grant is renewable");
+        assert_eq!(grant.access_token, "renewed-access-token");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_refresh_names_the_sign_in_instead_of_forwarding_googles_401() {
+        // The reported failure: `Request had invalid authentication credentials`. That sentence
+        // names the symptom, and the operator's next step is a sign-in the message never mentions.
+        let vault = vault_with(json!({
+            "access_token": "expired-access-token",
+            "refresh_token": "revoked-refresh-token",
+            "expires_at": 1,
+        }))
+        .await;
+        let http = ScriptedHttp::new(vec![(
+            400,
+            r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#,
+        )]);
+        let resolver = VaultCredentialResolver::new(vault).with_transport(http);
+        let error = resolver
+            .resolve(false)
+            .await
+            .expect_err("a revoked grant cannot become live");
+        let text = error.to_string();
+        assert!(
+            text.contains("Sign in with Google"),
+            "the message has to name the button that fixes it: {text}"
+        );
+        assert!(
+            text.contains("colab/login"),
+            "and the routes behind it, for a caller that is not the panel: {text}"
+        );
+        assert!(
+            text.contains("oauth[permanent]"),
+            "the permanent classification is kept, so a caller can tell it from a blip: {text}"
+        );
+        assert!(
+            !text.contains("revoked-refresh-token"),
+            "the refresh token is never printed: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transient_refresh_failure_does_not_claim_the_credential_is_dead() {
+        let vault = vault_with(json!({
+            "access_token": "expired-access-token",
+            "refresh_token": "stored-refresh-token",
+            "expires_at": 1,
+        }))
+        .await;
+        let http = ScriptedHttp::new(vec![(503, r#"{"error":"backend_error"}"#)]);
+        let resolver = VaultCredentialResolver::new(vault).with_transport(http);
+        let error = resolver
+            .resolve(false)
+            .await
+            .expect_err("the refresh failed");
+        let text = error.to_string();
+        assert!(
+            !text.contains("Sign in with Google"),
+            "a Google outage is not a reason to make the operator sign in again: {text}"
+        );
+        assert!(text.contains("refresh failed"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_401_forces_the_refresh_the_recorded_expiry_skipped() {
+        // The record said the token was live; Google disagreed. Only a repair on the refusal can
+        // recover this, which is why the fix is two-part.
+        let vault = vault_with(json!({
+            "access_token": "revoked-but-unexpired-token",
+            "refresh_token": "stored-refresh-token",
+            "expires_at": 4_102_444_800_000i64,
+        }))
+        .await;
+        let http = ScriptedHttp::new(vec![(
+            200,
+            r#"{"access_token":"renewed-access-token","expires_in":3600}"#,
+        )]);
+        let resolver = VaultCredentialResolver::new(vault).with_transport(http);
+        let grant = resolver
+            .refresh_after_rejection("revoked-but-unexpired-token", false)
+            .await
+            .expect("the refusal is repaired");
+        assert_eq!(grant.access_token, "renewed-access-token");
+    }
+
+    #[tokio::test]
+    async fn a_401_on_a_grant_that_cannot_refresh_asks_for_the_sign_in() {
+        let vault = vault_with(json!({
+            "access_token": "pasted-access-token",
+            "expires_at": 4_102_444_800_000i64,
+        }))
+        .await;
+        let resolver = VaultCredentialResolver::new(vault);
+        let error = resolver
+            .refresh_after_rejection("pasted-access-token", false)
+            .await
+            .expect_err("nothing can renew a pasted token");
+        let text = error.to_string();
+        assert!(text.contains("refresh_token"), "{text}");
+        assert!(text.contains("Sign in with Google"), "{text}");
+        assert!(
+            !text.contains("pasted-access-token"),
+            "the rejected token is not echoed: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upstream_401_is_the_only_failure_that_triggers_a_repair() {
+        // A 403 is a scope refusal and a 500 is Google's problem; refreshing for either would
+        // burn the operator's refresh token on an answer a new token cannot change.
+        assert!(is_credential_refusal(&ColabError::Upstream(
+            401,
+            "x".to_owned()
+        )));
+        assert!(!is_credential_refusal(&ColabError::Upstream(
+            403,
+            "x".to_owned()
+        )));
+        assert!(!is_credential_refusal(&ColabError::Upstream(
+            500,
+            "x".to_owned()
+        )));
+        assert!(!is_credential_refusal(&ColabError::Timeout("x".to_owned())));
+    }
+
+    #[test]
+    fn the_expiry_lead_refreshes_a_token_that_is_about_to_die() {
+        let now = 1_700_000_000_000i64;
+        let document = |expires_at: Option<i64>| ColabGrantDocument {
+            access_token: Some("test-access-token".to_owned()),
+            refresh_token: Some("test-refresh-token".to_owned()),
+            expires_at,
+            ..ColabGrantDocument::default()
+        };
+        assert!(access_token_expired(&document(Some(now)), now));
+        assert!(
+            access_token_expired(&document(Some(now + 60_000)), now),
+            "a token with under five minutes left is renewed before it dies in flight"
+        );
+        assert!(!access_token_expired(&document(Some(now + 3_600_000)), now));
+        assert!(
+            !access_token_expired(&document(None), now),
+            "an unknown expiry sends the token and lets the 401 repair decide"
+        );
+    }
     // --- grant validation ------------------------------------------------------
 
     #[test]
@@ -2600,6 +3275,59 @@ mod tests {
         assert_eq!(document.quota_project(), COLAB_QUOTA_PROJECT);
     }
 
+    /// Google's refusal to lend its own project is a setup step, and the lane must say so.
+    #[test]
+    fn a_refused_quota_project_names_the_project_and_the_way_out() {
+        let body = r#"{"error":{"code":403,"message":"Caller does not have required permission to use project 1014160490159. Grant the caller the roles/serviceusage.serviceUsageConsumer role.","status":"PERMISSION_DENIED"}}"#;
+        let project = quota_project_refusal(http::StatusCode::FORBIDDEN, body)
+            .expect("the refusal is recognised");
+        assert_eq!(project, COLAB_QUOTA_PROJECT);
+
+        let error = ColabError::QuotaProjectDenied {
+            project: project.clone(),
+        };
+        let sentence = error.to_string();
+        // The operator needs three things and none of them is Google's original wording: which
+        // project was refused, the field that changes it, and the console step that makes a
+        // project usable. `roles/serviceusage.serviceUsageConsumer` is Google's answer to a
+        // different question and must not be the only instruction.
+        assert!(sentence.contains(&project), "{sentence}");
+        assert!(sentence.contains("quota_project"), "{sentence}");
+        assert!(sentence.contains("gcloud services enable"), "{sentence}");
+        assert!(
+            sentence.contains("colaboratory.googleapis.com"),
+            "{sentence}"
+        );
+        assert!(!sentence.contains("serviceUsageConsumer"), "{sentence}");
+        assert_eq!(error.code(), "colab_quota_project_denied");
+        assert_eq!(error.status(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    /// A 403 about the resource is not a 403 about the project.
+    #[test]
+    fn a_plain_403_is_left_as_an_upstream_error() {
+        // Classifying every 403 as a quota-project problem would send an operator to the Cloud
+        // console to fix a permission they already have, and hide the message Google wrote
+        // about the runtime they asked for.
+        let body = r#"{"error":{"code":403,"message":"The caller does not have permission"}}"#;
+        assert!(quota_project_refusal(http::StatusCode::FORBIDDEN, body).is_none());
+        // A 401 that happens to quote the sentence is still an authentication answer.
+        let quoted = r#"{"error":{"message":"Caller does not have required permission to use project 1014160490159"}}"#;
+        assert!(quota_project_refusal(http::StatusCode::UNAUTHORIZED, quoted).is_none());
+    }
+
+    /// The sentence is Google's, so its shape is not this module's to assume.
+    #[test]
+    fn a_refusal_that_names_no_project_falls_back_to_the_one_that_was_sent() {
+        let body =
+            r#"{"error":{"message":"Caller does not have required permission to use project ."}}"#;
+        assert_eq!(
+            quota_project_refusal(http::StatusCode::FORBIDDEN, body).as_deref(),
+            Some(COLAB_QUOTA_PROJECT)
+        );
+        // A body that is not JSON at all cannot be classified, and must not panic on the way.
+        assert!(quota_project_refusal(http::StatusCode::FORBIDDEN, "<html>no</html>").is_none());
+    }
     #[test]
     fn the_scope_constants_are_the_consumer_ones() {
         assert_eq!(
