@@ -217,6 +217,23 @@ rather than inventing a host. This is not hypothetical: a live 2026-11-27 deploy
 (HTTP 401 `missing credentials for proxy authorization`, i.e. up and correctly requiring the
 `Modal-Key`/`Modal-Secret` pair) — only the URL was wrong.
 
+**The printed URL is authoritative, and the conductor records it.** Because only `modal deploy`
+knows the final host, the conductor reads the endpoint out of that command's own output and
+writes it back onto the provider's `base_url` after a successful deploy. This is what keeps a
+rental's URL dynamic rather than a literal frozen at create time: swapping an account, changing
+the card, or requantising moves the app name, and the next deploy records wherever it actually
+landed. Modal wraps its output to the terminal width, so a long endpoint arrives split across two
+lines (`...-e7107f.` / `us-east.modal.run`); the parser reassembles it, and ignoring that wrap is
+how a deploy can succeed while `base_url` comes back empty.
+
+A `303 See Other` immediately after a deploy is not a broken URL. A rolling redeploy leaves the
+app's route table briefly pointing at a version that is going away, and Modal answers the first
+request with that redirect and an empty body; the relay logs it as a refused step and fails over.
+The very same request succeeds once the redeploy settles. Distinguish it from `404
+modal-http: invalid function call`, which is the URL naming an app nobody deployed, and from `401
+modal-http: missing credentials for proxy authorization`, which is a correct URL with an absent
+`Modal-Key`/`Modal-Secret` pair.
+
 The same rule is enforced in three places that must not drift: `mr_core::rental::modal_base_url`
 (the conductor's derivation), `rental_account_placeholders` (the multi-account template) and
 `panel/gpu-setup-model.js` (`modalBaseUrl`, the panel's preview). Each has a test; the panel and the
