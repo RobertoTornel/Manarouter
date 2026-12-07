@@ -242,6 +242,66 @@ pub const RENTAL_URL_PLACEHOLDERS: [&str; 2] = ["workspace", "app"];
 /// `None` when the account's workspace is empty: an account with no resolvable workspace cannot be
 /// given a URL, and inventing one would route its traffic to somebody else's workspace. The caller
 /// reports that account as unfilled rather than guessing.
+///
+/// The endpoint URL a deployment's provider should carry, recomputed from the deployment as it
+/// stands now.
+///
+/// A stored `base_url` is a *literal* baked once at create time, and every part of the app name can
+/// move afterwards: a renamed or swapped account changes `rental-<account>-...`, a different card
+/// changes the `-<mode>-<card>` suffix, and a requantise changes the repo half. When one of those
+/// changes and the URL does not, the provider keeps pointing at an app nobody deployed, and Modal
+/// answers the first request with `invalid function call` -- an error that names neither the URL nor
+/// the deployment, so it reads as though the model were broken.
+///
+/// So the URL is derived, not remembered: this is the one function that decides what a deployment's
+/// endpoint is, and both the write path and the read path call it. `None` means the URL cannot be
+/// derived (no workspace, or a hostname Modal would truncate); the caller then keeps whatever
+/// explicit `base_url` the operator recorded rather than replacing it with a guess.
+pub fn derived_provider_base_url(
+    deployment: &RentalDeployment,
+    accounts: &[RentalAccount],
+) -> Option<String> {
+    let selected = deployment.selected_accounts();
+
+    let enabled: Vec<&DeploymentAccountRef> =
+        selected.iter().filter(|entry| entry.enabled).collect();
+
+    if enabled.is_empty() {
+        return None;
+    }
+
+    if enabled.len() > 1 {
+        // Several workspaces under one provider id cannot share one hostname; the template lets the
+
+        // relay fill each account's own workspace/app at request time.
+
+        return Some(MULTI_ACCOUNT_RENTAL_URL_TEMPLATE.to_owned());
+    }
+
+    let account_id = &enabled[0].id;
+
+    let workspace = accounts
+        .iter()
+        .find(|account| &account.id == account_id)
+        .and_then(|account| account.workspace.as_deref())
+        .map(str::trim)
+        .filter(|workspace| !workspace.is_empty())?;
+
+    let shape = DeploymentShape {
+        account_id,
+
+        repo: &deployment.repo,
+
+        mode: deployment.mode,
+
+        gpu: &deployment.gpu,
+
+        gpu_count: deployment.gpu_count,
+    };
+
+    modal_base_url(workspace, shape)
+}
+
 pub fn rental_account_placeholders(
     workspace: &str,
     shape: DeploymentShape<'_>,
@@ -2319,5 +2379,105 @@ mod tests {
         let plan = plan_launch(RentalSchedule::Sequential, &[], &[]);
         assert!(plan.waves.is_empty());
         assert!(plan.problems.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod derived_url_tests {
+    use super::*;
+
+    fn account(id: &str, workspace: Option<&str>) -> RentalAccount {
+        let mut account = RentalAccount::new(id.to_owned());
+        account.workspace = workspace.map(str::to_owned);
+        account
+    }
+
+    fn deployment(account: &str) -> RentalDeployment {
+        RentalDeployment {
+            account: account.to_owned(),
+            accounts: None,
+            hf_token: None,
+            hf_secret_name: None,
+            repo: "Qwen/Qwen3-8B".to_owned(),
+            revision: None,
+            gpu: "H100".to_owned(),
+            gpu_count: 1,
+            weight_quant: "fp8".to_owned(),
+            kv_cache_dtype: "auto".to_owned(),
+            max_model_len: Some(8192),
+            max_num_seqs: Some(22),
+            shutdown_cooldown_secs: None,
+            mode: RentalMode::Streaming,
+            batch: None,
+            bundle_id: None,
+            requantize: None,
+            architecture: None,
+            sizing: None,
+            startup_flags: Vec::new(),
+            extra: Map::new(),
+        }
+    }
+
+    /// The bug this exists for: a stored URL is a literal, and renaming the account moves the app
+    /// name. Derived on read, the two cannot drift.
+    #[test]
+
+    fn the_url_follows_the_account_it_is_derived_from() {
+        let before_accounts = vec![account("m", Some("mana"))];
+
+        let before =
+            derived_provider_base_url(&deployment("m"), &before_accounts).expect("derivable");
+
+        // The same deployment after the account record is renamed. The identity half of the app
+
+        // name moves, so the URL must move with it -- this is the drift that left a provider
+
+        // pointing at an app nobody had deployed.
+
+        let after_accounts = vec![account("renamed", Some("mana"))];
+
+        let after =
+            derived_provider_base_url(&deployment("renamed"), &after_accounts).expect("derivable");
+
+        assert_ne!(
+            before, after,
+            "a renamed account must change the derived URL"
+        );
+
+        assert!(after.contains("renamed"), "{after}");
+    }
+
+    /// The shape that produced the real bug: `manarouter-rental-<account>-<repo>-streaming-
+    /// <card>-serve` under a workspace runs past DNS's 63 characters, and Modal truncates
+    /// from the front with a hash of its own. Deriving must refuse rather than return a
+    /// host that was never deployed.
+    #[test]
+    fn an_over_long_hostname_derives_nothing() {
+        let accounts = vec![account("ph-ytm", Some("ytmformana"))];
+
+        assert!(
+            derived_provider_base_url(&deployment("ph-ytm"), &accounts).is_none(),
+            "a label over the DNS limit has no derivable URL"
+        );
+    }
+
+    #[test]
+    fn a_missing_workspace_derives_nothing_rather_than_guessing() {
+        let accounts = vec![account("ph-ytm", None)];
+        assert!(derived_provider_base_url(&deployment("ph-ytm"), &accounts).is_none());
+    }
+
+    #[test]
+    fn several_enabled_accounts_fall_back_to_the_per_account_template() {
+        let mut record = deployment("a");
+        record.accounts = Some(vec![
+            DeploymentAccountRef::enabled("a"),
+            DeploymentAccountRef::enabled("b"),
+        ]);
+        let accounts = vec![account("a", Some("wa")), account("b", Some("wb"))];
+        assert_eq!(
+            derived_provider_base_url(&record, &accounts).as_deref(),
+            Some(MULTI_ACCOUNT_RENTAL_URL_TEMPLATE)
+        );
     }
 }
