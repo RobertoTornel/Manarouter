@@ -777,3 +777,33 @@
 .gpu-rentals .gpu-quota-figures { font-size: 12px; color: var(--tx2); }
 .gpu-rentals .gpu-quota-note { margin: 10px 0 0; font-size: 12px; }
 
+
+/* The priority cell: a grip that says the rows can be reordered, and the rank itself. The grip is
+ * decorative (≡) and aria-hidden, so a row is not announced as having a control it lacks; the
+ * rank is the readable thing, and it is a real sort key rather than a position label. */
+.gpu-rentals .gpu-priority-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.gpu-rentals .gpu-drag-grip {
+  color: var(--tx3);
+  cursor: grab;
+  letter-spacing: -2px;
+  user-select: none;
+}
+.gpu-rentals tr.row-draggable:hover .gpu-drag-grip { color: var(--tx2); }
+
+/* The endpoint is the one value on a deployment row that gets pasted somewhere else, so it may not
+ * be truncated into uselessness: the cell keeps the monospace run on one line and lets the copy
+ * button sit beside it, with the full URL always in the title. */
+.gpu-rentals .gpu-endpoint-cell { max-width: 260px; }
+.gpu-rentals .gpu-endpoint-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.gpu-rentals .gpu-endpoint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--tx1);
+}

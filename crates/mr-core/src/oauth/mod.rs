@@ -823,12 +823,15 @@ pub trait OAuthPlatform: Send + Sync {
 use antigravity::Antigravity;
 use claude::Claude;
 use codex::Codex;
-use colab::Colab;
 use copilot::Copilot;
 use cursor::Cursor;
 use mistral_api::MistralApi;
 mod colab;
 mod mistral_oidc;
+// The Colab lane lives in another crate but shares this module's token handling: the
+// conductor refreshes the grant document it stores, and re-exporting the seam is what lets
+// it reuse the platform's request shape instead of re-implementing Google's token call.
+pub use colab::{token_set_from_grant, Colab, ColabClient, COLAB_PLATFORM_ID};
 use zcode::Zcode;
 
 static CLAUDE: Claude = Claude;

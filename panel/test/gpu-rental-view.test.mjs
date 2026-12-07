@@ -431,7 +431,17 @@ function fire(el, type) {
   assert.ok(el, 'cannot dispatch an event on a missing element');
   const listeners = el.listeners?.[type] ?? [];
   assert.ok(listeners.length, `no ${type} listener on <${el.tagName?.toLowerCase()}>`);
-  const event = { type, target: el, currentTarget: el, stopPropagation() {}, preventDefault() {} };
+  const event = {
+    type,
+    target: el,
+    currentTarget: el,
+    stopPropagation() {},
+    preventDefault() {},
+    // A real drag event's target is an Element, so it answers closest(). The stub rows are not,
+    // and a listener that guards on the target would throw without this.
+    closest: () => null,
+    dataTransfer: { effectAllowed: '', dropEffect: '', setData() {}, getData: () => '' },
+  };
   for (const fn of listeners) fn(event);
 }
 
@@ -944,6 +954,37 @@ test('the edit window is drawn per platform too: Kaggle rotates its token, not M
     'the quota line is the platform\'s own terms');
 });
 
+test('a Colab edit window can re-point the stored grant at another quota project', async () => {
+  // The lane's 403 remedy is "set `quota_project` and store the grant again". Before this,
+  // the edit window drew the grant fields and sent none of them, so the only way to follow that
+  // advice was to delete the account — which also drops its ledger rows and combo selections.
+  const body = rentals();
+  body.accounts = [{ ...body.accounts[0], id: 'colab-main', platform: 'colab', workspace: '', quota_usd: 0 }];
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
+  const btn = editButton(mount, 'Edit account', accountRow);
+  let dlg;
+  await withGet({ '/api/gpu/rentals': body }, async () => {
+    fire(btn, 'click');
+    await settle(3);
+    dlg = newestDialog();
+  });
+  assert.ok(dlg.querySelector('[data-field="quotaProject"]'),
+    'the quota project is editable on the stored grant');
+  let sent;
+  await withPost({ ok: true }, async (posts) => {
+    setInput(dlg, 'quotaProject', 'operator-project');
+    const save = descendants(dlg).find((el) => el.tagName === 'BUTTON'
+      && String(el.textContent ?? '').trim() === 'Save account');
+    fire(save, 'click');
+    await settle(4);
+    sent = posts.find((p) => p.body?.action === 'update-account');
+  });
+  assert.ok(sent, 'the save goes through update-account');
+  // Only the field the operator filled is sent. The token half is absent on purpose: the
+  // conductor keeps the stored one, so a project change cannot cost a second sign-in.
+  assert.deepEqual(sent.body.account.oauth_grant, { quota_project: 'operator-project' });
+  assert.ok(!('access_token' in sent.body.account.oauth_grant), 'the token is never re-sent');
+});
 test('a Modal edit window keeps the plan select and the proxy rotation slots', async () => {
   const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
   const btn = editButton(mount, 'Edit account', accountRow);
@@ -1018,7 +1059,7 @@ test('the Add account window offers Colab and its fields are the OAuth grant', a
   for (const name of ['accessToken', 'refreshToken', 'clientId', 'clientSecret', 'scopes']) {
     assert.ok(dlg.querySelector(`[data-field="${name}"]`), `the ${name} field is offered`);
   }
-  assert.match(text, /access token is required|Required/, 'the required token says so');
+  assert.match(text, /Sign in with Google/, 'the sign-in is offered as the way to mint the grant');
   assert.match(text, /colab:oauth/, 'the window names the vault entry the grant lands in');
   // The Modal/Kaggle shapes are not on this platform's form.
   assert.equal(dlg.querySelector('[data-field="tokenId"]'), null, 'no Modal proxy id field');
@@ -1107,18 +1148,225 @@ test('the account quota cell says what each platform bills in, not dollars for a
   assert.match(text, /dollars this month/, 'the Modal row stays in dollars');
 });
 
-test('an incomplete Colab grant is refused locally with the field named', async () => {
+test('a Colab account can be recorded without a pasted grant, naming the stored one', async () => {
+  // The sign-in stores the grant at colab:oauth; the account record only has to name it. A
+  // pasted token here would be the shape the lane cannot renew, so the form must not demand
+  // one and must not send an empty grant document that the conductor would refuse.
   const dlg = await openAddAccount();
   choosePlatform(dlg, 'colab');
-  await withPost({ account_id: 'nope' }, async () => {
+  let sent;
+  await withPost({
+    account_id: 'colab-main',
+    lane_vault: { credential_id: 'colab:oauth', fingerprint: 'grant-fp-0123abcd' },
+    colab_lane: { state: 'ready', scopes: [], can_refresh: true },
+  }, async (posts) => {
     setInput(dlg, 'id', 'colab-main');
-    // No access token.
     const save = descendants(dlg).find((el) => el.tagName === 'BUTTON'
       && String(el.textContent ?? '').trim() === 'Add account');
     fire(save, 'click');
     await settle(3);
+    sent = posts[0];
   });
+  assert.equal(sent.path, '/api/gpu/apply');
+  assert.ok(!('oauth_grant' in sent.body.account),
+    'no empty grant document is sent: the sign-in already stored the real one');
+  assert.match(textOf(newestDialog()), /ready/, 'the lane verdict is on the recorded card');
+});
+
+test('the Add account window signs in to Colab and keeps the window open to name the account', async (t) => {
+  const dlg = await openAddAccount();
+  choosePlatform(dlg, 'colab');
+  const calls = [];
+  const replies = {
+    '/api/gpu/lanes/colab/login': { session_id: 'sess-1', authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=fake' },
+    '/api/gpu/lanes/colab/login/complete': {
+      account: { id: 'google-1', label: 'operator@example.com', email: 'operator@example.com' },
+      lane: { state: 'ready', scopes: [], can_refresh: true },
+    },
+  };
+  api.post = async (path, body) => {
+    calls.push({ path, body });
+    const reply = replies[path];
+    if (!reply) throw new Error('unexpected POST ' + path);
+    return reply;
+  };
+  // The consent page is opened in a real tab; the stub records the URL instead of navigating.
+  const opened = [];
+  const realOpen = globalThis.window.open;
+  globalThis.window.open = (url) => { opened.push(url); return {}; };
+  t.after?.(() => { globalThis.window.open = realOpen; });
+  const signIn = descendants(dlg).find((el) => el.tagName === 'BUTTON'
+    && String(el.textContent ?? '').trim() === 'Sign in with Google');
+  assert.ok(signIn, 'the sign-in button is on the Colab form');
+  fire(signIn, 'click');
+  await settle(6);
+  assert.deepEqual(calls.map((c) => c.path), [
+    '/api/gpu/lanes/colab/login',
+    '/api/gpu/lanes/colab/login/complete',
+  ], 'the start and the completion are the two calls the lane documents');
+  assert.equal(calls[1].body.session_id, 'sess-1',
+    'the completion names the attempt it finishes, so a retry cannot consume another sign-in');
+  assert.equal(opened.length, 1, 'the consent page is opened exactly once');
+  assert.match(opened[0], /accounts\.google\.com/,
+    'the URL is the conductor\'s authorization URL, not one rebuilt in the panel');
   const text = textOf(newestDialog());
-  assert.match(text, /access token/i, 'the refusal names the missing token');
-  assert.doesNotMatch(text, /Recorded/, 'nothing was recorded');
+  assert.match(text, /operator@example\.com/, 'the signed-in account is reported');
+  assert.match(text, /lane state: ready/, 'the lane verdict is reported, not just success');
+  assert.ok(!text.includes('fake'), 'nothing about the grant is echoed back');
+});
+
+// ---------------------------------------------------------------------------
+// Account priority.
+//
+// Rank is an operator decision, but it only means anything if the table renders in it and a drop
+// rewrites the ranks the server stores. These pin both halves: a wrong render would show an order
+// nobody set, and a drop that did not renumber would leave two accounts sharing a rank.
+// ---------------------------------------------------------------------------
+
+function rentalsWithPriorities(entries) {
+  const base = rentals();
+  return {
+    ...base,
+    accounts: entries.map((entry, index) => ({
+      id: entry.id,
+      label: entry.label ?? entry.id,
+      platform: entry.platform ?? 'modal',
+      plan: 'free',
+      effective_plan: 'free',
+      plan_is_known: true,
+      has_credential: true,
+      // Turned into a workspace below; `null` means the account records none.
+      workspace: entry.workspace ?? null,
+      priority: entry.priority,
+      secret_ref: 'rental:' + entry.id,
+    })),
+  };
+}
+
+test('a deployment shows its endpoint, and a placeholder URL is not passed off as live', async () => {
+  const base = rentals();
+  const live = { ...base.deployments[0], base_url: 'https://ws--qwen.us-east.modal.run' };
+  const pending = {
+    ...base.deployments[0],
+    provider_id: 'pending-vllm',
+    base_url: 'https://{modal_workspace}--qwen.us-east.modal.run',
+  };
+  const { mount } = await mountView({
+    handlers: { '/api/gpu/rentals': { ...base, deployments: [live, pending] } },
+  });
+  const text = textOf(mount);
+  assert.match(text, /Endpoint/, 'the column exists: the URL is what gets pasted elsewhere');
+  assert.match(text, /modal\.run/, 'a live URL is shown');
+  // The placeholder must not read as an address: it resolves only once an account supplies the
+  // workspace, so a copy button there would hand the operator a host that does not exist.
+  assert.match(text, /resolved from the account at request time/,
+    'a placeholder-derived URL is labelled rather than offered as live');
+});
+
+test('an account with no attributed spend reads as unmeasured, not as $0.00', async () => {
+  const base = rentals();
+  const payload = {
+    ...base,
+    accounts: [{
+      id: 'kaggle-main',
+      label: 'Kaggle main',
+      platform: 'kaggle',
+      plan: 'unknown',
+      plan_is_known: false,
+      has_credential: true,
+      // The conductor's shape for "nothing was attributed to this account": no usage at all,
+      // plus the reason. Printing $0.00 here would state a measurement nobody made.
+      usage: null,
+      usage_unavailable: 'no GPU spend has been attributed to this account in the window',
+      secret_ref: 'rental:kaggle-main',
+    }],
+  };
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': payload } });
+  const text = textOf(mount);
+  assert.doesNotMatch(text, /\$0\.00/, 'an unmeasured account must not claim it spent nothing');
+  assert.match(text, /no spend recorded/i, 'the cell says the spend is unknown');
+});
+
+test('a measured account still prints its figure', async () => {
+  const base = rentals();
+  const payload = {
+    ...base,
+    accounts: [{
+      ...base.accounts[0],
+      usage: { requests: 1, gpu_seconds: 60, cost_usd: 4.25 },
+    }],
+  };
+  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': payload } });
+  assert.match(textOf(mount), /\$4\.25/, 'a real figure is shown as a figure');
+});
+
+test('the accounts table is led by priority and shows each rank as sent', async () => {
+  const { mount } = await mountView({
+    handlers: {
+      '/api/gpu/rentals': rentalsWithPriorities([
+        { id: 'first', priority: 0, workspace: 'ws-first' },
+        { id: 'second', priority: 1, workspace: 'ws-second' },
+      ]),
+    },
+  });
+  const text = textOf(mount);
+  assert.match(text, /Priority/, 'the column exists, so the rank is visible at all');
+  assert.match(text, /ws-first/, 'the workspace reaches the table: it is how two accounts differ');
+  // The ranks are rendered as sent; the panel does not renumber what the server stored.
+  const firstAt = text.indexOf('first');
+  const secondAt = text.indexOf('second');
+  assert.ok(firstAt >= 0 && secondAt >= 0, 'both accounts render');
+  assert.ok(firstAt < secondAt, 'rows render in the order the server sent, which is priority order');
+});
+
+test('an account with no rank shows a dash rather than a made-up number', async () => {
+  const { mount } = await mountView({
+    handlers: {
+      '/api/gpu/rentals': rentalsWithPriorities([{ id: 'unranked', priority: undefined }]),
+    },
+  });
+  const text = textOf(mount);
+  assert.match(text, /\u2014/, 'an unranked account is a dash, not a zero that would read as first');
+  assert.doesNotMatch(text, /Priority[^]*?\u2261\s*0(?!\d)/, 'no invented rank is printed');
+});
+
+test('dropping one account onto another renumbers the whole list', async () => {
+  const { mount } = await mountView({
+    handlers: {
+      '/api/gpu/rentals': rentalsWithPriorities([
+        { id: 'alpha', priority: 0 },
+        { id: 'beta', priority: 1 },
+        { id: 'gamma', priority: 2 },
+      ]),
+    },
+  });
+  const rows = descendants(mount).filter((el) => el.tagName === 'TR'
+    && el.attrs && el.attrs['data-account-id']);
+  assert.equal(rows.length, 3, 'three draggable account rows');
+  const byId = Object.fromEntries(rows.map((row) => [row.attrs['data-account-id'], row]));
+
+  // The drop writes the ranks and then re-reads the table, so both stubs must outlive mountView:
+  // it restores the real api as soon as render() returns. The writes are collected by withPost's
+  // own array — a separate one passed to mountView would stay empty, since withPost swaps api.post.
+  const payload = rentalsWithPriorities([
+    { id: 'alpha', priority: 0 },
+    { id: 'beta', priority: 1 },
+    { id: 'gamma', priority: 2 },
+  ]);
+  await withPost({ ok: true }, async (posts) => {
+    await withGet(payload, async () => {
+      // Drag gamma onto alpha: the drop target decides where the dragged row lands.
+      fire(byId.gamma, 'dragstart');
+      fire(byId.alpha, 'drop');
+      await settle(8);
+
+      const writes = posts.filter((p) => p.body?.action === 'update-account');
+      assert.ok(writes.length >= 1, 'the drop persists through update-account');
+      const ranks = {};
+      for (const write of writes) ranks[write.body.account.id] = write.body.account.priority;
+      assert.equal(ranks.gamma, 0, 'the dragged account takes the top rank');
+      assert.equal(ranks.alpha, 1, 'the account it displaced moves down');
+      assert.equal(ranks.beta, 2, 'the rest are renumbered, so no two accounts share a rank');
+    });
+  });
 });

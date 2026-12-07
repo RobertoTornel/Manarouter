@@ -47,6 +47,26 @@
 //! an explicit full slug). It is never invented, never guessed from the credential, and never
 //! fetched: get_user_profile answers an empty request with "You must provide a username or user
 //! id", so it cannot be a source of identity.
+//!
+//! ## Freeing a stuck kernel
+//!
+//! Kaggle's hosted MCP server has **no tool that deletes a kernel**, and the one tool that stops a
+//! session, `cancel_notebook_session`, is refused for this credential ("Permission
+//! 'kernelSessions.cancel' was denied"), as is `kernels.get`. A queued accelerator kernel holds
+//! one of the account's two batch GPU session slots, so two of them that never start are not just
+//! wasted: every later accelerator submission is refused with "Maximum batch GPU session count of
+//! 2 reached" and the lane cannot recover on its own. The only operation that frees a slot is a
+//! delete, and the only client that can perform one is the `kaggle` CLI
+//! (`kernels delete <owner/kernel> -y`, which calls
+//! `kernels.KernelsApiService/DeleteKernel`). That is the one place this lane leaves MCP, and it
+//! is deliberate: a conductor that can fill a capped lane but never drain it has to be bailed out
+//! by hand.
+//!
+//! The CLI authenticates from `KAGGLE_API_TOKEN` in the child environment, so an account's KGAT
+//! token is read from the vault exactly as the MCP calls do — never an argument, never a log line.
+//! `HOME` is pointed at a scratch directory and `KAGGLE_CONFIG_DIR` at the config directory,
+//! because the CLI otherwise prefers an on-disk `~/.kaggle/access_token` and would delete under
+//! whichever identity happens to be logged in there instead of the account's.
 
 use axum::{
     extract::{Path, Query, State},
@@ -60,7 +80,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{header, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant};
@@ -95,6 +115,10 @@ const MCP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cap on an MCP response body: status and quota answers are small; an output listing is a page.
 /// A broken or hostile endpoint must not exhaust the control plane memory.
 const MAX_MCP_RESPONSE_BYTES: usize = 8 << 20;
+
+/// The subcommand the CLI needs to delete a kernel. Kept as a constant because the route's whole
+/// purpose is to run exactly this, and a test asserts the argument list it produces.
+const KAGGLE_CLI_DELETE_ARGS: [&str; 2] = ["kernels", "delete"];
 
 // ── Run state ───────────────────────────────────────────────────────────────────────────
 
@@ -467,6 +491,21 @@ pub struct RunListItem {
     pub submitted_at: String,
 }
 
+/// A request to delete one notebook, addressed by its full `owner/kernel-slug` ref.
+///
+/// The account is the one whose *credential* performs the delete, and it is required for the same
+/// reason it is required on a job spec: the token that holds the kernel is the token that must
+/// delete it. The two are almost always the same person, but the ref's owner is what Kaggle calls
+/// the notebook, not what authenticates the call — and a conductor that guessed would delete under
+/// whichever identity happened to be logged in on the host.
+#[derive(Debug, Deserialize)]
+pub struct DeleteKernelSpec {
+    /// The rental account whose vault token performs the delete.
+    pub account: String,
+    /// Full `owner/kernel-slug`, exactly as Kaggle names the notebook.
+    pub r#ref: String,
+}
+
 // ── Credentials ─────────────────────────────────────────────────────────────────────────
 
 /// The vault id where an account KGAT token is stored, unless the account names another.
@@ -535,6 +574,128 @@ async fn kaggle_credential(state: &AppState, account_name: &str) -> Result<Strin
             ))
         })?;
     Ok(token)
+}
+
+// ── The CLI, for the one operation MCP does not expose ──────────────────────────────────
+
+/// How to find the `kaggle` CLI on the control-plane host.
+///
+/// PATH is tried first, because that is how every other external tool this crate runs is found and
+/// it is what an operator's own shell resolves. `~/.local/bin` is tried second as a fallback: the
+/// supported install puts the binary there, while the systemd unit that runs the conductor in
+/// production sets a PATH that may not include it, and a conductor that cannot drain a capped lane
+/// because of a unit file is a failure with no useful error.
+///
+/// Returns `None` when neither location holds a `kaggle` that runs. The caller turns that into the
+/// same kind of loud, actionable refusal `gpu_api` gives for a missing `modal`.
+/// Find an executable named `name` on this process's PATH, or `None`.
+///
+/// The child that runs the CLI gets `env_clear`, so it cannot resolve a name itself; the lookup
+/// has to happen in the parent and hand down an absolute path.
+fn search_path_for(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+fn resolve_kaggle_cli() -> Option<std::path::PathBuf> {
+    // Resolved to an absolute path, never left as a bare name. The child is spawned with
+    // `env_clear` so it inherits no ambient token or proxy, and clearing the environment also
+    // clears PATH — a bare `kaggle` would then fail with ENOENT even though the probe that found
+    // it succeeded in *this* process's environment. Lookup and execution have to agree about the
+    // environment, so the search happens here explicitly and the answer is a path.
+    if let Some(found) = search_path_for("kaggle") {
+        return Some(found);
+    }
+
+    let home = std::env::var_os("HOME")?;
+    let candidate = std::path::PathBuf::from(home).join(".local/bin/kaggle");
+    candidate.is_file().then_some(candidate).filter(|path| {
+        std::process::Command::new(path)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    })
+}
+
+/// The child environment one CLI call runs under.
+///
+/// `KAGGLE_API_TOKEN` is the account's own credential: the CLI sends it as the bearer and derives
+/// the username from it, so the delete is performed by the account that owns the kernel and never
+/// by whoever is logged in on the host. There is no `kaggle.json` to write and no `--username`
+/// argument to get wrong.
+///
+/// `HOME` is redirected to a scratch directory and `KAGGLE_CONFIG_DIR` to the conductor's config
+/// directory — the one durable, writable location this process is guaranteed to own. Both are set
+/// for the same reason: without them the CLI reads `~/.kaggle/access_token` first and would act as
+/// whatever identity is stored there, which on this host is a *different* account from the one
+/// whose token is in the environment.
+///
+/// The map is built from scratch rather than inherited, so nothing else in the conductor's
+/// environment (`KAGGLE_USERNAME`, a proxy, another token) can steer the call.
+fn kaggle_cli_env(
+    token: &str,
+    scratch_home: &std::path::Path,
+    config_dir: &std::path::Path,
+) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("KAGGLE_API_TOKEN".to_owned(), token.to_owned()),
+        ("HOME".to_owned(), scratch_home.display().to_string()),
+        (
+            "KAGGLE_CONFIG_DIR".to_owned(),
+            config_dir.display().to_string(),
+        ),
+    ])
+}
+
+/// Reject a ref that is not the `owner/kernel-slug` Kaggle itself uses.
+///
+/// The CLI would eventually refuse a malformed ref, but with a 403 that reads like a permissions
+/// problem; the real fault is the request. Validated here so the answer says which character is
+/// wrong instead of sending a doomed call. A leading dot is refused because `kaggle kernels delete`
+/// resolves `.` and `..` against the filesystem when the ref is also a path.
+fn validated_kernel_ref(slug: &str) -> Result<String, KaggleError> {
+    let trimmed = slug.trim();
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() != 2 || !valid_part(parts[0]) || !valid_part(parts[1]) {
+        return Err(KaggleError::Api(ApiError::bad(
+            "invalid_kernel_ref",
+            format!(
+                "'{slug}' is not a full Kaggle notebook ref; it must be the owner/kernel-slug form \
+                 (for example 'maitwo/my-kernel'), because a bare slug names no account to delete \
+                 from"
+            ),
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// A trailing window of a CLI stream, for the per-account row.
+///
+/// Long enough to carry a Python traceback or an HTTP error body, short enough that a wedged
+/// command cannot put its whole output in the response. The leading ellipsis marks that something
+/// was dropped, so a reader does not mistake the tail for the whole message.
+fn cli_output_tail(bytes: &[u8]) -> String {
+    const LIMIT: usize = 1_500;
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim();
+    let count = text.chars().count();
+    if count <= LIMIT {
+        return text.to_owned();
+    }
+    let tail: String = text.chars().skip(count - LIMIT).collect();
+    format!("…{tail}")
 }
 
 // ── MCP transport ───────────────────────────────────────────────────────────────────────
@@ -832,6 +993,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/gpu/lanes/kaggle/serve/wake", post(wake_serve))
         .route("/api/gpu/lanes/kaggle/serves", get(list_serves))
+        .route("/api/gpu/lanes/kaggle/kernels/delete", post(delete_kernel))
 }
 
 /// GET /api/gpu/lanes/kaggle/status
@@ -1133,6 +1295,156 @@ async fn get_quota(
     })))
 }
 
+/// The command that deletes one kernel.
+///
+/// `-y` is part of the contract, not a convenience. Without it the CLI asks
+/// `Are you sure you want to delete the kernel: <ref>? [yes/no]` on stdin; a conductor has no
+/// stdin, so the child reads EOF and dies with `EOFError: EOF when reading a line` — a traceback
+/// the per-account row would then report as the reason the delete failed, when the delete never
+/// ran. stdin is closed explicitly for the same reason: if a future CLI drops `-y`'s effect, the
+/// failure is an immediate EOF rather than a child waiting forever on a pipe nobody will write.
+///
+/// Split out from the handler so the argument list can be asserted without running anything.
+fn kaggle_delete_command(cli: &std::path::Path, kernel_ref: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(cli);
+    command
+        .args(KAGGLE_CLI_DELETE_ARGS)
+        .arg(kernel_ref)
+        .arg("-y")
+        .stdin(std::process::Stdio::null());
+    command
+}
+
+/// POST /api/gpu/lanes/kaggle/kernels/delete
+///
+/// Delete one notebook by its full `owner/kernel-slug` ref.
+///
+/// # Why this route exists
+///
+/// A queued accelerator kernel holds one of the account's two batch GPU session slots, and
+/// Kaggle's MCP surface exposes nothing that releases one: there is no delete tool, and
+/// `cancel_notebook_session` answers "Permission 'kernelSessions.cancel' was denied" for this
+/// credential. Two kernels stuck in the queue therefore refuse every later accelerator submission
+/// ("Maximum batch GPU session count of 2 reached") and the lane cannot recover by itself. The
+/// `kaggle` CLI is the only client that can, so the lane shells out to it here — the one place
+/// this module leaves MCP, and the thing that turns a capped lane into a drainable one.
+///
+/// # What it answers
+///
+/// The same honest per-account row the GPU deploy routes use, so a partially-successful batch reads
+/// the same way everywhere: `{ref, ok, exit, duration_ms, output_tail, error_tail}` under
+/// `kernels`, with `ok`/`failed` counts beside it. A refused delete (a foreign ref is a 403) is
+/// reported as a row with `ok:false` and the CLI's own stderr tail rather than swallowed.
+///
+/// The deleted kernel is not written back into the lane's serve registry. It does not need to be:
+/// the serve supervisor polls every running kernel, and a kernel that has been deleted answers
+/// exactly as a finished one does — a persisted log with no endpoint — so the record retires
+/// itself on the next tick and a second writer here would only race it.
+async fn delete_kernel(
+    State(app_state): State<AppState>,
+    TypedJson(body): TypedJson<DeleteKernelSpec>,
+) -> Result<Json<Value>, KaggleError> {
+    delete_kernel_with(&app_state, body, resolve_kaggle_cli()).await
+}
+
+/// The body of [`delete_kernel`], with the CLI already located.
+///
+/// Split out only so a test can hand it a fake executable — or none, which is the case that must
+/// still produce a useful refusal. Locating the binary reads the process environment, so keeping
+/// that out of the body is what lets the tests avoid mutating PATH or HOME under other tests.
+async fn delete_kernel_with(
+    app_state: &AppState,
+    body: DeleteKernelSpec,
+    cli: Option<std::path::PathBuf>,
+) -> Result<Json<Value>, KaggleError> {
+    // Validate the request and resolve its credential before touching the host. A bad ref or an
+    // unknown account is the request's fault and must be answered as such whether or not the CLI
+    // happens to be installed.
+    let kernel_ref = validated_kernel_ref(&body.r#ref)?;
+    let token = kaggle_credential(app_state, &body.account).await?;
+
+    let config_dir = app_state
+        .config_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let cli = cli.ok_or_else(|| {
+        KaggleError::Api(ApiError::bad(
+            "kaggle_cli_unavailable",
+            "the `kaggle` CLI is not installed on the control plane host, and it is the only \
+             client that can delete a kernel — without it a queued accelerator session holds its \
+             slot until Kaggle reaps it. Looked on PATH and at $HOME/.local/bin/kaggle; install \
+             it (the project's kaggle-venv, or `pip install kaggle`) and retry",
+        ))
+    })?;
+
+    // A scratch HOME for the child, under the config directory: see [`kaggle_cli_env`] for why the
+    // CLI must not be allowed to read the host's own `~/.kaggle/access_token`.
+    let scratch_home = config_dir.join("kaggle-cli-home");
+    std::fs::create_dir_all(&scratch_home).map_err(|e| {
+        KaggleError::Internal(format!(
+            "could not create the kaggle CLI scratch HOME at {}: {e}",
+            scratch_home.display()
+        ))
+    })?;
+    let env = kaggle_cli_env(&token, &scratch_home, &config_dir);
+
+    // A subprocess must not run on a worker thread the runtime needs for other requests: a CLI
+    // waiting on a prompt or a slow API call would stall every other endpoint on this worker.
+    let started = Instant::now();
+    let cli_for_task = cli.clone();
+    let ref_for_task = kernel_ref.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        // `env_clear` rather than `.envs` alone: the child gets exactly the three variables above
+        // and nothing inherited, so no ambient token, username or proxy can steer the identity.
+        kaggle_delete_command(&cli_for_task, &ref_for_task)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .output()
+    })
+    .await
+    .map_err(|e| KaggleError::Internal(format!("the `kaggle kernels delete` task failed: {e}")))?;
+
+    let duration_ms = started.elapsed().as_millis();
+    let row = match outcome {
+        Ok(output) => json!({
+            "ref": kernel_ref,
+            "ok": output.status.success(),
+            "exit": output.status.code(),
+            "duration_ms": duration_ms,
+            "output_tail": cli_output_tail(&output.stdout),
+            "error_tail": cli_output_tail(&output.stderr),
+        }),
+        // The binary was found a moment ago and now will not spawn. Reporting it as a failed row
+        // keeps one command's problem inside that command's answer instead of turning the whole
+        // call into an opaque 500 — and the message is the OS's, which names the cause.
+        Err(e) => json!({
+            "ref": kernel_ref,
+            "ok": false,
+            "exit": Value::Null,
+            "duration_ms": duration_ms,
+            "output_tail": "",
+            "error_tail": format!("could not run `kaggle kernels delete`: {e}"),
+        }),
+    };
+    // The child's output is Kaggle's, and Kaggle does not print the token — but the CLI's own
+    // `--debug` mode dumps its environment, and a future version could put a request header in a
+    // traceback. The row is built from that output, so it is scrubbed with the same helper the
+    // Hugging Face probe uses: a credential that reaches a response is a credential that reaches a
+    // log, a bug report and a screenshot.
+    let mut row = row;
+    crate::gpu_api::scrub_secret(&mut row, Some(&token));
+    let ok = row.get("ok") == Some(&Value::Bool(true));
+
+    Ok(Json(json!({
+        "action": "delete-kernel",
+        "account": body.account,
+        "kernels": [row],
+        "ok": usize::from(ok),
+        "failed": usize::from(!ok),
+    })))
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1174,6 +1486,355 @@ mod tests {
             .expect("body");
         let json: Value = serde_json::from_slice(&bytes).expect("envelope JSON");
         (status, json)
+    }
+
+    // --- the delete route: the one operation the MCP surface does not expose ---
+
+    /// Configure a Kaggle rental account and put its token in the vault, the way the panel does.
+    async fn kaggle_account_with_token(app_state: &AppState, id: &str, token: &str) {
+        let mut config = app_state.current_config().await;
+        let mut account = mr_core::rental::RentalAccount::new(id);
+        account.platform = RentalPlatform::Kaggle;
+        config.rental_accounts.push(account);
+        app_state.commit(config).await.expect("commit");
+        let mut vault = app_state.vault.lock().await;
+        vault
+            .put(&rental_credential_id(id), token)
+            .expect("store the token");
+        vault.flush().expect("flush the vault");
+    }
+
+    /// Write an executable shell script standing in for the `kaggle` CLI.
+    fn fake_cli(dir: &std::path::Path, script: &str) -> std::path::PathBuf {
+        let path = dir.join("kaggle");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write the fake CLI");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).expect("stat").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).expect("chmod");
+        }
+        path
+    }
+
+    fn delete_spec(account: &str, kernel_ref: &str) -> DeleteKernelSpec {
+        DeleteKernelSpec {
+            account: account.to_owned(),
+            r#ref: kernel_ref.to_owned(),
+        }
+    }
+
+    /// The command is exactly `kaggle kernels delete <ref> -y`, with stdin closed.
+    ///
+    /// `-y` and the closed stdin are one decision seen twice. Without them the CLI asks
+    /// `Are you sure you want to delete the kernel: <ref>? [yes/no]`, and a conductor has no stdin
+    /// to answer with: the child dies on EOF and the row would carry a traceback as the reason the
+    /// delete failed, when the delete never ran.
+    #[test]
+    fn the_delete_command_is_the_documented_one_with_no_prompt() {
+        let command =
+            kaggle_delete_command(std::path::Path::new("/opt/bin/kaggle"), "mana/ft-test");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["kernels", "delete", "mana/ft-test", "-y"]);
+        assert_eq!(
+            command.get_program().to_string_lossy(),
+            "/opt/bin/kaggle",
+            "the resolved binary is the one that runs"
+        );
+        assert!(
+            command.get_args().any(|a| a.to_string_lossy() == "-y"),
+            "the confirmation prompt is answered by the flag, not by a reader"
+        );
+    }
+
+    /// Closed stdin, proved by behaviour rather than by inspecting the builder.
+    ///
+    /// The fake CLI does what the real one does without `-y`: it tries to read an answer. If stdin
+    /// were an open pipe the read would block and the request would hang until the task was killed;
+    /// with [`std::process::Stdio::null`] the read returns EOF at once, so the child finishes and
+    /// says so.
+    #[tokio::test]
+    async fn the_child_gets_a_closed_stdin_so_a_prompt_cannot_hang_the_request() {
+        let (app_state, state_dir) = kaggle_state();
+        kaggle_account_with_token(&app_state, "kaggle-main", "KGAT_fake_token_for_tests").await;
+        let cli = fake_cli(
+            state_dir.path(),
+            "if read -r answer; then echo \"prompted: $answer\"; exit 1; else echo 'stdin closed, no prompt'; fi",
+        );
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            delete_kernel_with(
+                &app_state,
+                delete_spec("kaggle-main", "mana/ft-test"),
+                Some(cli),
+            ),
+        )
+        .await
+        .expect("the delete must not wait on a prompt that nobody can answer")
+        .expect("a closed stdin is not an error")
+        .0;
+        assert_eq!(body["kernels"][0]["ok"], true);
+        assert!(
+            body["kernels"][0]["output_tail"]
+                .as_str()
+                .unwrap()
+                .contains("stdin closed, no prompt"),
+            "the child saw EOF instead of a wait: {body}"
+        );
+    }
+
+    /// The CLI path handed to a spawned child must be absolute.
+    ///
+    /// Regression: the resolver used to answer a bare `kaggle`, which the probe could run because it
+    /// inherited this process's PATH — but the child is spawned with `env_clear`, and clearing the
+    /// environment clears PATH too. The delete then failed with `No such file or directory` on a host
+    /// where the CLI was installed and working, which is the most confusing possible answer.
+    #[test]
+    fn a_resolved_cli_path_is_absolute_so_env_clear_cannot_break_it() {
+        let Some(found) = resolve_kaggle_cli() else {
+            // A host without the CLI has nothing to assert here; the 400 path covers that case.
+            return;
+        };
+        assert!(
+            found.is_absolute(),
+            "the child runs with a cleared environment, so `{}` would not resolve",
+            found.display()
+        );
+    }
+
+    /// A missing CLI is refused loudly, before any credential is used, and says what to install.
+    ///
+    /// This is the failure that matters most in practice: the supported install is
+    /// `$HOME/.local/bin/kaggle`, and the systemd unit that runs the conductor sets a PATH that need
+    /// not include it, so "not found" must be an actionable 400 rather than a 500 from a spawn.
+    #[tokio::test]
+    async fn a_missing_kaggle_cli_is_a_400_naming_the_binary() {
+        let (app_state, _state_dir) = kaggle_state();
+        kaggle_account_with_token(&app_state, "kaggle-main", "KGAT_fake_token_for_tests").await;
+
+        let (status, body) = error_parts(
+            delete_kernel_with(&app_state, delete_spec("kaggle-main", "mana/ft-test"), None)
+                .await
+                .unwrap_err(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "kaggle_cli_unavailable");
+        let message = body["error"]["message"].as_str().unwrap().to_owned();
+        assert!(
+            message.contains(".local/bin/kaggle"),
+            "the message must say where the binary was looked for: {message}"
+        );
+        assert!(
+            !message.contains("KGAT_"),
+            "a refusal must never carry the credential: {message}"
+        );
+    }
+
+    /// A successful delete is a row with ok:true, the exit code, and the CLI's own words.
+    #[tokio::test]
+    async fn a_delete_that_succeeds_reports_ok_and_keeps_the_cli_output() {
+        let (app_state, state_dir) = kaggle_state();
+        kaggle_account_with_token(&app_state, "kaggle-main", "KGAT_fake_token_for_tests").await;
+        let cli = fake_cli(
+            state_dir.path(),
+            "printf 'Kernel %s deleted successfully\\n' \"$3\"",
+        );
+
+        let body = delete_kernel_with(
+            &app_state,
+            delete_spec("kaggle-main", "mana/ft-test"),
+            Some(cli),
+        )
+        .await
+        .expect("a successful delete is not an error")
+        .0;
+        assert_eq!(body["action"], "delete-kernel");
+        assert_eq!(body["ok"], 1);
+        assert_eq!(body["failed"], 0);
+        assert_eq!(body["kernels"][0]["ref"], "mana/ft-test");
+        assert_eq!(body["kernels"][0]["ok"], true);
+        assert_eq!(body["kernels"][0]["exit"], 0);
+        assert!(
+            body["kernels"][0]["output_tail"]
+                .as_str()
+                .unwrap()
+                .contains("Kernel mana/ft-test deleted successfully"),
+            "the CLI's own confirmation is carried: {body}"
+        );
+    }
+
+    /// A refused delete is a failed row carrying the CLI's stderr, not a swallowed success.
+    ///
+    /// A foreign or already-deleted ref answers 403 `Forbidden ... DeleteKernel`. That is the
+    /// ordinary case when an operator tries to free a kernel the account does not own, and the
+    /// operator needs Kaggle's own sentence to understand it.
+    #[tokio::test]
+    async fn a_refused_delete_is_a_failed_row_with_the_cli_stderr() {
+        let (app_state, state_dir) = kaggle_state();
+        kaggle_account_with_token(&app_state, "kaggle-main", "KGAT_fake_token_for_tests").await;
+        let cli = fake_cli(
+            state_dir.path(),
+            "printf '403 Client Error: Forbidden for url: https://api.kaggle.com/v1/kernels.KernelsApiService/DeleteKernel\\n' >&2; exit 1",
+        );
+
+        let body = delete_kernel_with(
+            &app_state,
+            delete_spec("kaggle-main", "mana/someone-elses-kernel"),
+            Some(cli),
+        )
+        .await
+        .expect("a refused delete is a row, not a transport error")
+        .0;
+        assert_eq!(body["kernels"][0]["ok"], false);
+        assert_eq!(body["kernels"][0]["exit"], 1);
+        assert_eq!(body["ok"], 0);
+        assert_eq!(body["failed"], 1);
+        let error_tail = body["kernels"][0]["error_tail"].as_str().unwrap();
+        assert!(
+            error_tail.contains("DeleteKernel"),
+            "the CLI's reason is carried verbatim: {error_tail}"
+        );
+    }
+
+    /// The token is only ever an environment variable: it appears in no row, message or output.
+    ///
+    /// The fake CLI is deliberately hostile - it prints its whole environment on both streams and
+    /// fails - which is the worst thing a real CLI could do (a `--debug` traceback).
+    #[tokio::test]
+    async fn the_token_never_appears_in_the_row_the_output_or_an_error() {
+        const TOKEN: &str = "KGAT_fake_token_that_must_not_leak_4f2a";
+        let (app_state, state_dir) = kaggle_state();
+        kaggle_account_with_token(&app_state, "kaggle-main", TOKEN).await;
+        let cli = fake_cli(
+            state_dir.path(),
+            "echo \"stdout sees token=$KAGGLE_API_TOKEN\"; echo \"stderr sees token=$KAGGLE_API_TOKEN\" >&2; exit 1",
+        );
+
+        let body = delete_kernel_with(
+            &app_state,
+            delete_spec("kaggle-main", "mana/ft-test"),
+            Some(cli),
+        )
+        .await
+        .expect("a failed delete is still a row")
+        .0;
+        let rendered = serde_json::to_string(&body).expect("serialise");
+        assert!(
+            !rendered.contains(TOKEN),
+            "the credential must not survive into the response: {rendered}"
+        );
+    }
+
+    /// The child environment is built, not inherited: exactly three variables, and a HOME that is
+    /// **not** the operator's.
+    ///
+    /// The CLI prefers an on-disk `~/.kaggle/access_token` over the environment, and on this host
+    /// that file belongs to a different account than the token being used. Pointing HOME at a
+    /// scratch directory is what keeps the delete under the account the request named.
+    #[test]
+    fn the_child_environment_carries_only_the_account_token() {
+        let env = kaggle_cli_env(
+            "KGAT_fake_token",
+            std::path::Path::new("/srv/mr/kaggle-cli-home"),
+            std::path::Path::new("/srv/mr"),
+        );
+        let keys: Vec<&str> = env.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["HOME", "KAGGLE_API_TOKEN", "KAGGLE_CONFIG_DIR"]);
+        assert_eq!(env["KAGGLE_API_TOKEN"], "KGAT_fake_token");
+        assert_eq!(env["HOME"], "/srv/mr/kaggle-cli-home");
+        assert_eq!(env["KAGGLE_CONFIG_DIR"], "/srv/mr");
+    }
+
+    /// A ref that is not `owner/kernel-slug` is refused before anything runs.
+    ///
+    /// The CLI answers a malformed ref with a 403, which reads like a permissions problem when the
+    /// real fault is the request. `.` and `..` are refused separately because the CLI resolves a
+    /// path-shaped ref against the filesystem.
+    #[tokio::test]
+    async fn a_ref_without_an_owner_is_refused_before_the_cli_runs() {
+        for bad in [
+            "ft-test",
+            "mana/ft/extra",
+            "mana/",
+            "/ft-test",
+            "mana/..",
+            "../ft-test",
+            "",
+        ] {
+            let (status, body) = error_parts(validated_kernel_ref(bad).unwrap_err()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "for ref {bad:?}");
+            assert_eq!(
+                body["error"]["code"], "invalid_kernel_ref",
+                "for ref {bad:?}"
+            );
+        }
+        assert_eq!(
+            validated_kernel_ref("  mana/ft-test  ").unwrap(),
+            "mana/ft-test",
+            "surrounding whitespace is trimmed rather than sent to Kaggle"
+        );
+    }
+
+    /// A ref this credential cannot see is still attempted, and the CLI's refusal is the answer.
+    ///
+    /// Not every kernel in the lane's own registry is visible to `kernels list` - the serve records
+    /// hold slugs the list endpoint omits - so the route must not pre-screen refs it cannot prove
+    /// exist. It sends the delete and reports what Kaggle says.
+    #[tokio::test]
+    async fn a_delete_against_a_kernel_kaggle_will_not_show_is_attempted_and_reported() {
+        let (app_state, state_dir) = kaggle_state();
+        kaggle_account_with_token(&app_state, "kaggle-main", "KGAT_fake_token_for_tests").await;
+        let cli = fake_cli(
+            state_dir.path(),
+            "printf \"Cannot access kernel '%s' (Permission 'kernels.get' was denied).\\n\" \"$3\" >&2; exit 1",
+        );
+
+        let body = delete_kernel_with(
+            &app_state,
+            delete_spec("kaggle-main", "mana/caveling-live-g"),
+            Some(cli),
+        )
+        .await
+        .expect("a refusal is a row")
+        .0;
+        assert_eq!(body["kernels"][0]["ok"], false);
+        assert!(
+            body["kernels"][0]["error_tail"]
+                .as_str()
+                .unwrap()
+                .contains("kernels.get"),
+            "Kaggle's own sentence is what the operator reads: {body}"
+        );
+    }
+
+    /// A trailing window, not a prefix: the reason a command failed is at the end.
+    #[test]
+    fn the_output_tail_keeps_the_end_and_marks_what_it_dropped() {
+        let short = cli_output_tail(b"  deleted successfully\n");
+        assert_eq!(
+            short, "deleted successfully",
+            "short output is trimmed, not cut"
+        );
+
+        let long = "x".repeat(4_000);
+        let tail = cli_output_tail(format!("{long}THE-REASON").as_bytes());
+        assert!(
+            tail.starts_with('…'),
+            "a cut tail is marked: {}",
+            &tail[..8]
+        );
+        assert!(tail.ends_with("THE-REASON"), "the end survives");
+        assert_eq!(
+            tail.chars().count(),
+            1_501,
+            "one ellipsis plus the limit, so the window is bounded"
+        );
     }
 
     /// A run past its deadline is a 504 and is marked expired without asking Kaggle.

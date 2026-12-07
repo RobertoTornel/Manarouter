@@ -516,24 +516,33 @@ const PLATFORM_BILLING_TERMS = Object.freeze({
 });
 
 function quotaCell(account) {
-  const spent = Number.isFinite(account.costUsd) ? account.costUsd : 0;
+  // Absent is not zero. The conductor says `usage: null` plus a reason when nothing could be
+  // attributed to an account; printing `$0.00` for that states a measurement nobody made, and an
+  // operator reading it would conclude the account is free rather than unmeasured. Only a real
+  // number is formatted as money.
+  const measured = Number.isFinite(account.costUsd);
+  const spent = measured ? account.costUsd : 0;
   const terms = PLATFORM_BILLING_TERMS[asString(account.platform).trim().toLowerCase()]
     ?? 'dollars this month';
+  const spendText = measured ? '$' + spent.toFixed(2) : 'no spend recorded';
   if (!Number.isFinite(account.quotaUsd) || account.quotaUsd <= 0) {
     return h('div', { class: 'gpu-quota-cell' },
-      h('span', { class: 'mono' }, '$' + spent.toFixed(2)),
+      h('span', { class: measured ? 'mono' : 'mono hint' }, spendText),
       h('span', { class: 'hint' }, 'no ceiling set \u00b7 ' + terms));
   }
-  const share = Math.min(1, spent / account.quotaUsd);
+  // An unmeasured account draws no fill: a bar at zero is still a claim about spend.
+  const share = measured ? Math.min(1, spent / account.quotaUsd) : 0;
   const pct = Math.round(share * 100);
   const cell = h('div', { class: 'gpu-quota-cell' },
     h('div', { class: 'gpu-quota-bar', role: 'progressbar',
       'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct),
-      'aria-label': 'Spent $' + spent.toFixed(2) + ' of $' + account.quotaUsd.toFixed(2) },
+      'aria-label': measured
+        ? 'Spent $' + spent.toFixed(2) + ' of $' + account.quotaUsd.toFixed(2)
+        : 'No spend recorded against a ceiling of $' + account.quotaUsd.toFixed(2) },
       h('div', { class: 'gpu-quota-fill' + (share >= 1 ? ' is-over' : share >= 0.8 ? ' is-near' : ''),
         style: 'width:' + Math.max(2, Math.round(share * 100)) + '%' })),
     h('span', { class: 'mono gpu-quota-figures' },
-      '$' + spent.toFixed(2) + ' / $' + account.quotaUsd.toFixed(2)));
+      (measured ? '$' + spent.toFixed(2) : '\u2014') + ' / $' + account.quotaUsd.toFixed(2)));
   cell.append(h('span', { class: 'hint' }, terms));
   return cell;
 }
@@ -565,6 +574,9 @@ function normaliseAccount(raw) {
     // The operator's spend ceiling for this account, in USD per month. Absent means undeclared:
     // the row shows no bar rather than pretending the account is unlimited.
     quotaUsd: asNumber(pick(raw, 'quota_usd', 'quotaUsd')),
+    // The operator's preference rank, lowest first. Absent means unranked, which sorts last; the
+    // panel shows that as a dash rather than inventing a number.
+    priority: asNumber(pick(raw, 'priority')),
     note: asString(pick(raw, 'note')).trim(),
     gpuRequests: asNumber(pick(raw, 'gpu_requests', 'requests')) ?? asNumber(pick(usage, 'gpu_requests')),
     gpuSeconds: asNumber(pick(raw, 'gpu_seconds')) ?? asNumber(pick(usage, 'gpu_seconds')),
@@ -639,6 +651,28 @@ function normaliseDeployment(raw) {
   };
 }
 
+/**
+ * A deployment's endpoint, as something the operator can actually use.
+ *
+ * The URL is the one fact on this row that gets pasted somewhere else, so it is shown in full,
+ * monospaced, and offered as a copy rather than hidden behind a hover. A record that has never been
+ * deployed carries a URL derived from a placeholder (`https://{modal_workspace}--…`) that resolves
+ * only once an account supplies the workspace; printing that as if it were a live address would
+ * send the operator to a host that does not exist, so it is labelled as not-yet-live instead.
+ */
+function endpointCell(dep) {
+  const url = asString(dep.baseUrl).trim();
+  if (!url) return h('span', { class: 'hint' }, 'not deployed');
+  const derived = /\{[^}]+\}/.test(url);
+  const label = h('span', { class: 'mono gpu-endpoint' }, truncateMiddle(url, 42));
+  label.title = url;
+  if (derived) {
+    return h('div', { class: 'gpu-endpoint-wrap' },
+      label,
+      h('span', { class: 'hint' }, 'resolved from the account at request time'));
+  }
+  return h('div', { class: 'gpu-endpoint-wrap' }, label, copyButton(url, 'Copy endpoint URL'));
+}
 async function renderInventory(mount, ctx) {
   const view = {
     alive: true,
@@ -741,6 +775,7 @@ async function renderInventory(mount, ctx) {
             },
           },
           entry.id)))),
+        h('td', { class: 'gpu-endpoint-cell' }, endpointCell(dep)),
         h('td', {},
           dep.enabled === false
             ? chip('disabled', 'chip-neutral', 'Switched off on purpose: not a failure')
@@ -773,6 +808,7 @@ async function renderInventory(mount, ctx) {
       { label: 'Model' },
       { label: 'Card' },
       { label: 'Accounts' },
+      { label: 'Endpoint', title: 'Where the model is served. A deployment that has never been started has no live URL yet.' },
       { label: 'State' },
       { label: '' },
     ], rows));
@@ -793,7 +829,100 @@ async function renderInventory(mount, ctx) {
       accountsBox.append(card);
       return;
     }
-    const rows = accounts.map((account) => h('tr', {},
+    // Rows are rendered in the order the server sent, which is already priority order. Dragging
+    // one above another rewrites the ranks of the whole list: a rank is only meaningful relative
+    // to its neighbours, so moving one account has to renumber the rest or two accounts end up
+    // sharing a rank and the next render picks an order nobody chose.
+    // ---------------------------------------------------------------- priority
+
+    // Which row is mid-drag. Module-scope would leak across renders; this lives for one paint.
+    let draggedAccountId = null;
+
+    /// Re-rank every account to match the order the operator just dropped them into.
+    ///
+    /// Ranks are rewritten for the whole list rather than edited in place: consecutive integers
+    /// are the only representation where "sorts by rank" and "sorts by this list" mean the same
+    /// thing, and a half-renumbered list is how two accounts quietly end up tied.
+    async function persistPriorityOrder(ordered) {
+      const changed = ordered
+        .map((account, index) => ({ account, index }))
+        .filter(({ account, index }) => account.priority !== index);
+      if (!changed.length) return;
+      try {
+        for (const { account, index } of changed) {
+          await api.post('/api/gpu/apply', {
+            action: 'update-account',
+            account: { id: account.id, priority: index },
+          });
+        }
+        if (ctx && typeof ctx.toast?.success === 'function') {
+          ctx.toast.success('Account order saved: ' + ordered.map((a) => a.label).join(' \u2192 '));
+        }
+        await refresh(true);
+      } catch (err) {
+        // The panel does not know which of the writes landed, so it re-reads rather than guessing;
+        // the table then shows what the server actually stored.
+        if (ctx && typeof ctx.toast?.error === 'function') {
+          ctx.toast.error('The account order was not saved', err);
+        }
+        await refresh(true);
+      }
+    }
+
+    /// Make an account row draggable, using the same interaction as the Providers table.
+    function attachPriorityDrag(tr, account, index) {
+      tr.draggable = true;
+      tr.addEventListener('dragstart', (e) => {
+        if (e.target.closest('button, a, input, select, textarea')) { e.preventDefault(); return; }
+        draggedAccountId = account.id;
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          try { e.dataTransfer.setData('text/plain', account.id); } catch { /* Firefox needs this only for external drags. */ }
+        }
+        tr.classList.add('dragging');
+      });
+      tr.addEventListener('dragend', () => {
+        draggedAccountId = null;
+        tr.classList.remove('dragging');
+        for (const row of accountsBox.querySelectorAll('tr.drag-over')) row.classList.remove('drag-over');
+      });
+      tr.addEventListener('dragover', (e) => {
+        if (!draggedAccountId || draggedAccountId === account.id) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        for (const row of accountsBox.querySelectorAll('tr.drag-over')) {
+          if (row !== tr) row.classList.remove('drag-over');
+        }
+        tr.classList.add('drag-over');
+      });
+      tr.addEventListener('dragleave', (e) => {
+        if (e.relatedTarget && tr.contains(e.relatedTarget)) return;
+        tr.classList.remove('drag-over');
+      });
+      tr.addEventListener('drop', (e) => {
+        e.preventDefault();
+        const sourceId = draggedAccountId;
+        draggedAccountId = null;
+        tr.classList.remove('drag-over');
+        if (!sourceId || sourceId === account.id) return;
+        const from = accounts.findIndex((a) => a.id === sourceId);
+        if (from < 0) return;
+        const next = accounts.slice();
+        const [moved] = next.splice(from, 1);
+        // Dropping onto a row puts the dragged account where that row was, which is what the
+        // insertion line the operator was shown promised.
+        const targetAt = next.findIndex((a) => a.id === account.id);
+        next.splice(targetAt < 0 ? next.length : targetAt, 0, moved);
+        paintAccounts();
+        void persistPriorityOrder(next);
+      });
+    }
+
+    const rows = accounts.map((account, index) => {
+      const tr = h('tr', { class: 'row-draggable', 'data-account-id': account.id },
+      h('td', { class: 'gpu-priority-cell' },
+        h('span', { class: 'gpu-drag-grip', 'aria-hidden': 'true', title: 'Drag to change which account is tried first' }, '\u2261'),
+        mono(Number.isFinite(account.priority) ? account.priority : '\u2014')),
       h('td', {}, account.label,
         account.id && account.id !== account.label
           ? h('span', { class: 'hint mono' }, account.id) : null),
@@ -816,8 +945,12 @@ async function renderInventory(mount, ctx) {
           'aria-label': 'New deployment on account ' + account.id,
           title: 'Open the deploy window with this account already chosen',
           onclick: () => { void openDeployDialog(view, ctx, account.id, account.platform); },
-        }, 'Deploy'))));
+        }, 'Deploy')));
+      attachPriorityDrag(tr, account, index);
+      return tr;
+    });
     card.append(dataTable([
+      { label: 'Priority', title: 'Lower numbers are tried first. Drag a row to change the order; accounts without a rank are tried last.' },
       { label: 'Account' },
       { label: 'Platform' },
       { label: 'Workspace' },
@@ -3246,8 +3379,12 @@ const PLATFORM_ACCOUNT_SHAPES = Object.freeze({
     credentialLabel: 'OAuth grant',
     workspace: null,
     credential: [
+      // Not required: Sign in with Google below stores the whole grant at colab:oauth, and the
+      // Add account button then only records the account that names it. Requiring a token here
+      // would make the button useless — the one path that can mint a renewable grant would end
+      // at a form that refuses to be submitted without a hand-pasted, hour-long token.
       { name: 'accessToken', label: 'Colab OAuth access token', placeholder: 'ya29....', secret: true,
-        required: true, hint: 'Required. The access token minted for the consumer Colab scopes (colaboratory and colaboratory.readonly). Written to the vault at colab:oauth and never echoed back.' },
+        required: false, hint: 'Optional when you sign in below: the sign-in stores the whole grant at colab:oauth. Fill it only to paste a grant by hand, in which case the lane cannot renew it unless you also give a refresh token.' },
       { name: 'refreshToken', label: 'Refresh token', placeholder: '1//...', secret: true,
         required: false, hint: 'Optional. Lets the lane renew the access token after it expires.' },
       { name: 'clientId', label: 'Client id', placeholder: '...-apps.googleusercontent.com', secret: false,
@@ -3267,7 +3404,7 @@ const PLATFORM_ACCOUNT_SHAPES = Object.freeze({
     // only when the operator typed them: an absent field is the lane's "I do not know this"
     // state, and an empty string would claim the grant holds an empty value.
     grant: (values) => ({
-      access_token: String(values.accessToken ?? '').trim(),
+      ...(String(values.accessToken ?? '').trim() ? { access_token: String(values.accessToken ?? '').trim() } : {}),
       ...(String(values.refreshToken ?? '').trim() ? { refresh_token: String(values.refreshToken ?? '').trim() } : {}),
       ...(String(values.clientId ?? '').trim() ? { client_id: String(values.clientId ?? '').trim() } : {}),
       ...(String(values.clientSecret ?? '').trim() ? { client_secret: String(values.clientSecret ?? '').trim() } : {}),
@@ -3378,7 +3515,7 @@ function platformQuotaBlock(platformId, lanes) {
  * because the login stores the grant under the lane's own vault id and the operator still
  * names the account record themselves.
  */
-function colabLoginSection(onSignedIn) {
+function colabLoginSection() {
   const progress = h('div', { class: 'hint', style: 'margin-top:4px;' });
   const signIn = h('button', { class: 'btn btn-ghost', type: 'button' }, 'Sign in with Google');
   signIn.addEventListener('click', async () => {
@@ -3407,7 +3544,9 @@ function colabLoginSection(onSignedIn) {
         h('span', {}, ' — lane state: ' + (lane.state ?? 'unknown') + '. Close this window and add the account record to name it.'),
       );
       signIn.textContent = 'Signed in';
-      onSignedIn?.();
+      // The window stays open on purpose: the sign-in wrote the grant, and the account record
+      // that names it is the form the operator is already looking at. Closing here would send
+      // them back to the list to start a second Add account window for the same sign-in.
     } catch (error) {
       const message = error?.message ?? String(error);
       progress.replaceChildren(errorBlock(message));
@@ -3417,7 +3556,7 @@ function colabLoginSection(onSignedIn) {
   });
   return h('div', { style: 'margin-top:10px;' },
     h('p', { class: 'hint' },
-      'Or sign in directly: Google\'s consent page opens in a new tab, the grant is stored at colab:oauth, and the fields above can stay empty.'),
+      'Sign in first: Google\'s consent page opens in a new tab and the whole grant — access token, refresh token and the client it was minted for — is stored at colab:oauth. Then press Add account: the fields above can stay empty, and this is the only path that stores a grant the lane can renew by itself.'),
     h('div', { class: 'toolbar' }, signIn),
     progress,
   );
@@ -3592,7 +3731,7 @@ async function openAccountDialog(view, ctx, presetPlatformId = 'modal') {
         fields,
       );
       if (shape?.laneLogin) {
-        body.append(colabLoginSection(() => close(true)));
+        body.append(colabLoginSection());
       }
       if (state.error) body.append(applyFieldErrors(body, state.error));
       body.append(formActions(
@@ -3674,7 +3813,11 @@ async function openAccountDialog(view, ctx, presetPlatformId = 'modal') {
           quota_usd: payload.quotaUsd,
         };
         if (shape?.grant) {
-          wireAccount.oauth_grant = shape.grant(values);
+          // Only send a grant the operator actually filled in. An empty document would claim a
+          // pasted credential and be refused by the conductor, when the real answer is that the
+          // sign-in above already stored one at the lane's vault id.
+          const grant = shape.grant(values);
+          if (Object.keys(grant).length) wireAccount.oauth_grant = grant;
         } else if (shape) {
           for (const cred of shape.credential) {
             const value = String(values[cred.name] ?? '').trim();
@@ -3884,11 +4027,23 @@ async function editAccountDialog(view, ctx, existing) {
           },
         };
         // Only the fields the operator filled are sent: a blank rotation box means "keep", and
-        // sending an empty string would rotate the credential to nothing. The wire name is the
-        // row's own, so a grant-style credential (Colab) is simply absent here.
+        // sending an empty string would rotate the credential to nothing.
         for (const cred of shape?.credential ?? []) {
           const value = rotate(cred);
           if (value && cred.wire) payload.account[cred.wire] = value;
+        }
+        if (shape?.grant) {
+          // A grant-style credential (Colab) is one document, not separate vault halves, so the
+          // rows are re-mapped under their own names and the same builder the Add window uses
+          // produces the object. Without this the Save window had grant fields on screen that it
+          // never sent, and the only way to re-point a stored grant at another quota project was
+          // to delete the account — losing its ledger rows and combo-step selections.
+          const filled = {};
+          for (const cred of shape.credential) {
+            filled[cred.name] = values[cred.secret ? cred.name + 'Rotate' : cred.name];
+          }
+          const grant = shape.grant(filled);
+          if (Object.keys(grant).length) payload.account.oauth_grant = grant;
         }
         const response = objectOf(await api.post('/api/gpu/apply', payload)) ?? {};
         state.result = {

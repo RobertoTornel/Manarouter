@@ -141,6 +141,18 @@ pub(crate) fn oauth_failure(
 /// Everything unmarked is transient — transport failures, JSON decode failures and flow errors
 /// all leave the stored tokens intact, and treating them as "the token is dead" would sign an
 /// account out over a provider 500.
+/// Whether `error` says the stored credential can never be refreshed again.
+///
+/// The conductor has to make the same choice [`Refresher`] makes — back off and retry a live
+/// credential, or tell the operator to sign in again — for a refresh it drives itself: the Colab
+/// lane resolves its own grant document instead of going through a `Refresher`, because that
+/// document is the lane's contract and not an account's token record. Exposing the classifier
+/// keeps the bracketed class marker in the message a private encoding detail rather than a string
+/// a second crate re-parses.
+pub fn is_permanent(error: &Error) -> bool {
+    classify(error).is_permanent()
+}
+
 pub(crate) fn classify(error: &Error) -> FailureClass {
     match error {
         Error::InvalidState(message) if message.starts_with("oauth[permanent]") => {
