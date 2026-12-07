@@ -852,6 +852,65 @@ relay is not on the default `http://127.0.0.1:20900`. **Not built:** the panel h
 `Delete` — so reading a deployment's logs today means a `curl` against the conductor, and `mr` itself
 has no subcommand for it.
 
+## 6.8. v0.3.3 (2026-12-07): account priority, an honest rentals page, and two lanes made usable
+
+Four operator requests. Three are done and verified live; the fourth is done as far as the platform
+allows, and the wall is named rather than papered over.
+
+**Account priority.** A rental account may declare `priority` (`mr-core/src/rental.rs`), a whole
+number where **lower is tried first**. It lives on the account, not the deployment, because an
+account is a platform credential several deployments can share. `None` sorts after every ranked
+account and ties keep stored order, so a configuration written before the field existed is read in
+the order its operator arranged it — that is what makes the addition non-destructive. Order is
+honoured in behaviour, not just display: `accounts_in_preference_order` joins rank onto a
+deployment's enabled list and is used by bring-online, stop, restart and logs. The Accounts table
+leads with a Priority column and supports drag reordering; a drop rewrites the ranks of the whole
+list to consecutive integers, because a half-renumbered list is how two accounts quietly end up
+tied. Verified live: setting `gmail` to rank 0 moved it to the top of `GET /api/gpu/rentals`.
+
+**The rentals page told three lies, each now fixed at the source.** Rendering the real view against
+the live payload — not the hardcoded fixtures — is what exposed them:
+
+1. **A workspace column that was always empty.** The panel read `workspace`; the conductor never sent
+   it. It is in the payload now, which matters because several Modal accounts routinely point at
+   different workspaces under one login, and a table showing only the id leaves them
+   indistinguishable.
+2. **`$0.00` for spend nobody measured.** The cell formatted `costUsd ?? 0`, so `usage: null` — the
+   conductor's shape for "nothing was attributed to this account" — printed as a confident zero,
+   contradicting the file's own rule that absent is not zero. It now reads *no spend recorded*, and
+   a ceilinged account with no measurement shows a dash against its ceiling with an empty bar.
+3. **No endpoint at all.** The URL is the one value on a deployment row that gets pasted elsewhere.
+   A live URL now gets a copy button; a record that has never been deployed carries a
+   placeholder-derived URL and is labelled *resolved from the account at request time* rather than
+   offered as an address that does not resolve.
+
+**The Kaggle lane can free a stuck kernel.** A queued accelerator session holds one of the account's
+two batch GPU slots, so two stuck kernels block every later push and the lane cannot recover on its
+own. Nothing in Kaggle's API can free one: MCP `cancel_notebook_session` answers `Permission
+'kernelSessions.cancel' was denied`, and `api.kaggle.com` refuses `DeleteKernel` from a token that
+did not create the kernel. `POST /api/gpu/lanes/kaggle/kernels/delete` therefore shells out to the
+one client that can (`kaggle kernels delete <ref> -y`), with `env_clear` so no ambient token or
+proxy can steer the identity, and the row is scrubbed of the token before it is returned. Verified
+live: a real QUEUED kernel deleted, `ok: true`, `exit: 0`, gone from the account list; and
+account-scoped, since the same ref under the wrong account answers Kaggle's 403 faithfully. Two bugs
+were found on the way — one the subagent's (the resolver answered a bare `kaggle` while the child ran
+with a cleared environment, which clears `PATH`, so a working install failed with ENOENT) and one
+pre-existing and **not fixed**: serve records are written with a caller-supplied `username`, so a job
+whose `username` is not the account's own identity records a ref that 403s. That is a separate defect
+with its own fix.
+
+**Colab refreshes.** `specs` answered a bare `401` because the stored grant was never renewed. There
+is now a pre-flight refresh and a refresh-and-replay on a credential refusal, classified through
+`is_permanent` so a dead grant reports `relogin_required` rather than a 401 the operator cannot act
+on. Verified live: the answer moved from `401` to `403`, which is the refresh working. **What remains
+is not ours to fix:** consumer Colab pins its own quota project on every call, and no third-party
+client may borrow colab-cli's `1014160490159`. A grant carrying no `quota_project` cannot list specs,
+and a fresh sign-in does not change that; the operator must point `quota_project` at a Cloud project
+they own with the Colab API enabled. The refusal is now `colab_quota_project_denied` with that
+sentence in it, instead of Google's raw 403. Also fixed: `login/complete` passed the provider id
+where the session id belongs, so every successful sign-in 500'd *after* storing the grant.
+
+
 ## 7. Why this file is in the repository
 
 A reader deciding whether to use this project needs to know which of its sentences are backed by

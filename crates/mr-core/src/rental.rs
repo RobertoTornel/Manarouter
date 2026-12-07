@@ -550,6 +550,19 @@ pub struct RentalAccount {
     /// this is `None` rather than a guess.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_containers: Option<u32>,
+    /// This account's place in the operator's preference order, lowest first.
+    ///
+    /// Rental accounts are interchangeable in a way providers are not: any of them can host the
+    /// same deployment, so *which* one a deployment lands on is an operator decision, not a
+    /// technical one. Some accounts are free-tier with a small monthly allowance, others are paid;
+    /// an operator wants the free ones tried first and the card left alone.
+    ///
+    /// `None` sorts after every account that declared one, so an existing configuration that never
+    /// set a priority keeps its stored order and is never silently reordered by this field's
+    /// arrival. Ties keep stored order, which makes the sort stable and the panel's drag order
+    /// meaningful.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u32>,
     /// The operator's spend ceiling for this account, in US dollars per calendar month.
     ///
     /// The allowance the operator is willing to lose on this account; the ledger measures the
@@ -569,6 +582,22 @@ fn default_platform() -> RentalPlatform {
     RentalPlatform::Modal
 }
 
+/// Order accounts by the operator's preference, lowest priority first.
+///
+/// The sort is stable and `None` sorts last: an account that never declared a priority keeps its
+/// stored position relative to its neighbours instead of jumping ahead of accounts that did. That
+/// is what makes this field's arrival non-destructive — a configuration written before priorities
+/// existed is still read in the order its operator arranged it.
+///
+/// Returns owned clones because the callers are building a response and need to keep the config
+/// borrowed; an account list is small (single digits), so this is not a hot path.
+pub fn accounts_in_priority_order(accounts: &[RentalAccount]) -> Vec<RentalAccount> {
+    let mut ordered: Vec<RentalAccount> = accounts.to_vec();
+    // `sort_by_key` is stable, so equal priorities keep their stored order.
+    ordered.sort_by_key(|account| account.priority.unwrap_or(u32::MAX));
+    ordered
+}
+
 impl RentalAccount {
     /// An account with the given id, everything else defaulted.
     pub fn new(id: impl Into<String>) -> Self {
@@ -582,6 +611,7 @@ impl RentalAccount {
             api_secret_ref: None,
             hf_secret_ref: None,
             max_concurrent_containers: None,
+            priority: None,
             quota_usd: None,
             note: None,
             extra: Map::new(),
@@ -2222,6 +2252,66 @@ mod tests {
             RentalSchedule::parse("Batched:4"),
             Some(RentalSchedule::Batched { max_live: 4 })
         );
+    }
+
+    #[test]
+    fn accounts_sort_by_priority_with_undeclared_last_and_ties_stable() {
+        // The rule that makes this field safe to add to an existing config: an account that never
+        // declared a rank must not jump ahead of one that did, and must keep its stored position
+        // among its unranked neighbours. A sort that ignored either would silently reorder a
+        // config the operator arranged before priorities existed.
+        let mut free = RentalAccount::new("free");
+        free.priority = Some(1);
+        let mut paid = RentalAccount::new("paid");
+        paid.priority = Some(5);
+        let unranked_a = RentalAccount::new("unranked-a");
+        let unranked_b = RentalAccount::new("unranked-b");
+
+        let ordered = accounts_in_priority_order(&[unranked_a, paid, free, unranked_b]);
+        let ids: Vec<&str> = ordered.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["free", "paid", "unranked-a", "unranked-b"]);
+    }
+
+    #[test]
+    fn equal_priorities_keep_stored_order() {
+        let mut first = RentalAccount::new("first");
+        first.priority = Some(3);
+        let mut second = RentalAccount::new("second");
+        second.priority = Some(3);
+        let ids: Vec<String> = accounts_in_priority_order(&[first, second])
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(ids, vec!["first", "second"]);
+    }
+
+    #[test]
+    fn a_priority_survives_a_config_round_trip() {
+        let mut account = RentalAccount::new("ytm");
+        account.priority = Some(2);
+        let json = serde_json::to_string(&account).unwrap();
+        assert!(
+            json.contains("priority\":2"),
+            "written config names the rank: {json}"
+        );
+        let back: RentalAccount = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.priority, Some(2));
+    }
+
+    #[test]
+    fn an_unranked_account_omits_the_key_entirely() {
+        // Omitted, not null: an existing config re-serialised by this version must not grow a
+        // field on every account, which would make an untouched file look edited.
+        let account = RentalAccount::new("ytm");
+        let json = serde_json::to_string(&account).unwrap();
+        assert!(!json.contains("priority"), "no rank, no key: {json}");
+    }
+
+    #[test]
+    fn an_unranked_account_reads_out_of_an_older_config() {
+        let account: RentalAccount =
+            serde_json::from_str(r#"{"id":"old","platform":"modal"}"#).unwrap();
+        assert_eq!(account.priority, None);
     }
 
     #[test]

@@ -103,6 +103,39 @@ state through the session-status tools.
 | `POST` | `/api/gpu/lanes/kaggle/run/{run_id}/cancel` | cancel the session; `409 session_id_unknown` before the first poll |
 | `GET` | `/api/gpu/lanes/kaggle/runs` | every run this process knows about |
 | `GET` | `/api/gpu/lanes/kaggle/quota?account=` | live `get_accelerator_quota` for one account — the only network probe, free |
+| `POST` | `/api/gpu/lanes/kaggle/kernels/delete` | delete one notebook by `owner/kernel-slug` — the only route that leaves MCP, and the only one that frees a stuck GPU slot |
+
+**Delete a kernel** (`POST /api/gpu/lanes/kaggle/kernels/delete`, body `{"account", "ref"}`) is
+the one route here that does not speak MCP, and it exists because nothing in MCP can do this job.
+
+A queued accelerator kernel occupies one of the account's **two** concurrent batch GPU sessions, and
+Kaggle offers no way to release it through the MCP surface: the server exposes no delete tool at all,
+and `cancel_notebook_session` — the one tool that stops a session — answers
+`Permission 'kernelSessions.cancel' was denied` for this credential. Two kernels stuck in the queue
+therefore refuse every later accelerator submission with `Maximum batch GPU session count of 2
+reached`, and the lane cannot recover on its own: it can fill the cap but never drain it. The
+`kaggle` CLI can (`kernels delete <ref> -y`, which calls `kernels.KernelsApiService/DeleteKernel`),
+so the route shells out to it.
+
+Three properties make it safe to expose:
+
+- **The token decides the identity, not the ref.** The delete runs under the *account's* vault token,
+  passed as `KAGGLE_API_TOKEN` and never as an argument, so it cannot act as whoever happens to be
+  logged in on the host. Measured: `maitwo/cli-free-probe3` is refused with a 403 under
+  `fornite200009` and deleted when the account is `gmail-colab` — the account is the credential, and
+  the ref's owner is only the notebook's name.
+- **The child environment is built, not inherited.** `env_clear` plus exactly
+  `KAGGLE_CONFIG_DIR`/`KAGGLE_API_TOKEN`/`HOME`; `HOME` points at a scratch directory under the
+  config dir, because the CLI prefers an on-disk `~/.kaggle/access_token` over the environment and
+  on a host with two accounts that file belongs to the wrong one.
+- **The row is scrubbed.** The CLI's own output is the row's `output_tail`/`error_tail`, and it goes
+  through the same `scrub_secret` the Hugging Face probe uses before it reaches a response, because
+  `--debug` dumps the child's environment and a token that reaches a response reaches a log.
+
+The binary is looked for on `PATH` first and then at `$HOME/.local/bin/kaggle`, because the supported
+install puts it there while the systemd unit's `PATH` need not include it; with neither present the
+route answers `400 kaggle_cli_unavailable` naming both locations and what to install, rather than
+failing obscurely at spawn time.
 
 **Status** answers `{lane, kind, ready, credential_configured, accounts, transport, job_contract,
 tools, sources, notes}`. `kind` is `"fine-tune"` — the lane has no prompt/completion surface, and the
