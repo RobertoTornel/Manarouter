@@ -20,6 +20,24 @@ secrets/
 *.pem
 .env
 .env.*
+# CLI login profiles that hold a live credential in plaintext. The Modal CLI writes
+# `token_id`/`token_secret` here and the Kaggle CLI writes its `KGAT_` token, so a
+# `modal token set` or `kaggle` run inside the checkout would drop a real secret into
+# the tree. They live in $HOME by default; these rules mean a stray copy cannot be
+# committed by accident, which is the only way one would ever get out.
+.modal.toml
+access_token
+.kaggle/
+# The installation's own config and encrypted vault. They belong in the XDG config
+# directory, but `--config-dir` and the test suite can both point at the checkout.
+config.json
+vault.enc
+# Other common credential stores, for the same reason.
+.netrc
+.npmrc
+.pypirc
+*.p12
+*.pfx
 
 # --- research scratch (kept locally, not published) ---
 /.research/

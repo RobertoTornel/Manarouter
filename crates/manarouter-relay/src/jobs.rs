@@ -638,6 +638,12 @@ fn build_job_client() -> Result<JobClient, String> {
     )
 }
 
+/// The same client for callers outside this module - the Kaggle waker POSTs to the conductor's
+/// loopback control plane and must not build a second connection pool to do it.
+pub(crate) fn rental_client() -> Result<&'static JobClient, String> {
+    job_client()
+}
+
 fn job_client() -> Result<&'static JobClient, String> {
     static CLIENT: OnceLock<Result<JobClient, String>> = OnceLock::new();
     match CLIENT.get_or_init(build_job_client) {

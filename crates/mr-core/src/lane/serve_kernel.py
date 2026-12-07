@@ -4,7 +4,12 @@ MODEL_URL = os.environ["MR_MODEL_URL"]
 DRAFT_URL = os.environ.get("MR_DRAFT_URL", "")
 SERVE_DIR = pathlib.Path(os.environ.get("MR_SERVE_DIR", "/kaggle/working/serve"))
 CTX = os.environ.get("MR_CTX", "8192")
-GPUS = os.environ.get("MR_GPUS", "0")
+# Which cards to expose. Unset means *every* card the machine has: Kaggle's NvidiaTeslaT4 is two
+# 16 GB cards, and pinning to one silently halves the memory a job can use. A 14 GB model then
+# cannot fit however small the context is, and llama.cpp reports it as a plain CUDA OOM - so the
+# failure looked like an oversized model rather than the one-card limit this line imposed.
+# MR_GPUS is set only when the job asked for a specific card.
+GPUS = os.environ.get("MR_GPUS", "")
 SPEC = os.environ.get("MR_SPEC", "draft-mtp")
 NDRAFT = os.environ.get("MR_NDRAFT", "3")
 LLAMA_TAG = os.environ.get("MR_LLAMA_TAG", "b12948")

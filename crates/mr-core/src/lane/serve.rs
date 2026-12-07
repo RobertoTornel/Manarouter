@@ -366,6 +366,38 @@ mod tests {
         }
     }
 
+    /// A job that names no card must expose every card.
+    ///
+    /// Kaggle's T4 shape is *two* 16 GB cards. The kernel defaulted MR_GPUS to "0", so a job that
+    /// asked for no particular card - which is how "use all of them" is spelled - was silently
+    /// pinned to one, halving the memory. A 14.2 GB model then could not load at ctx 4096, and
+    /// llama.cpp reported only "cudaMalloc failed: out of memory", which reads as a model too big
+    /// for the machine rather than a limit the kernel itself imposed.
+    #[test]
+    fn a_job_without_a_gpu_index_leaves_every_card_visible() {
+        assert_eq!(
+            job().visible_devices().as_deref(),
+            Some("0"),
+            "an explicit index pins that one card"
+        );
+        let mut all = job();
+        all.gpu_index = None;
+        assert_eq!(
+            all.visible_devices(),
+            None,
+            "no index means no MR_GPUS at all, so the kernel does not narrow the device list"
+        );
+        let env = all.kernel_env();
+        assert!(
+            !env.iter().any(|(key, _)| key == "MR_GPUS"),
+            "MR_GPUS must be absent, not defaulted to one card: {env:?}"
+        );
+        assert!(
+            !SERVE_KERNEL.contains("\"MR_GPUS\", \"0\""),
+            "the kernel must not default MR_GPUS to a single card"
+        );
+    }
+
     #[test]
     fn renders_the_kernel_with_parameters_bound() {
         let script = render_serve_script(&job()).unwrap();
