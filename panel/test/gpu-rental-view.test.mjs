@@ -595,7 +595,8 @@ const applyAnswer = {
 action: 'stop-deployment',
 ok: true,
 failed: 0,
-applies_on: [{ account: 'mana-modal', workspace: 'mana-modal', app: 'qwen3-vllm', ok: true, exit: 0, duration_ms: 900 }],
+applies_on: 'immediately',
+  accounts: [{ account: 'mana-modal', workspace: 'mana-modal', app: 'qwen3-vllm', ok: true, exit: 0, duration_ms: 900 }],
 };
 const originalGet = api.get;
 const originalPost = api.post;
@@ -624,7 +625,8 @@ const applyAnswer = {
 action: 'stop-deployment',
 ok: false,
 failed: 1,
-applies_on: [{ account: 'mana-modal', app: 'qwen3-vllm', ok: false, exit: 3,
+applies_on: 'immediately',
+  accounts: [{ account: 'mana-modal', app: 'qwen3-vllm', ok: false, exit: 3,
 error_tail: 'modal: deployment not found' }],
 };
 const originalGet = api.get;
@@ -644,6 +646,34 @@ api.post = originalPost;
 }
 });
 
+test('a lifecycle answer whose rows live under `accounts` renders them', async () => {
+  // Regression: the conductor sends `applies_on` as a STRING ('immediately' | 'never') alongside
+  // `accounts` as the row array. The panel once read `applies_on` first, and because `listOf`
+  // returns [] for a non-array every row vanished behind 'The server answered with no per-account
+  // detail.' This fixture is the server's actual shape, so it fails if that regresses.
+  const applyAnswer = {
+    action: 'stop-deployment',
+    ok: true,
+    failed: 0,
+    applies_on: 'immediately',
+    accounts: [{ account: 'mana-modal', app: 'qwen3-vllm', ok: true, exit: 0, duration_ms: 900 }],
+  };
+  const originalGet = api.get;
+  const originalPost = api.post;
+  api.get = async (path) => rentals();
+  api.post = async (path, body) => applyAnswer;
+  try {
+    const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
+    fire(findButton(mount, 'Stop'), 'click');
+    await settle(4);
+    const text = textOf(mount);
+    assert.doesNotMatch(text, /no per-account detail/, 'the rows are read from `accounts`');
+    assert.match(text, /mana-modal/, 'the account row renders');
+  } finally {
+    api.get = originalGet;
+    api.post = originalPost;
+  }
+});
 // ---------------------------------------------------------------------------
 // The windows: deploy and account
 // ---------------------------------------------------------------------------

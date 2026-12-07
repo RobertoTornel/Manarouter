@@ -1,4 +1,7 @@
-//! `mr doctor` — read-only checks for the local installation.
+//! `mr doctor` - checks for the local installation.
+//!
+//! Without flags this is read-only. `--live` is the documented exception: it writes a throwaway
+//! client key, sends at most one completion, and removes the key again (see [`crate::doctor_live`]).
 //!
 //! This command deliberately avoids opening `Vault`: `Vault::open` creates a directory and may
 //! create a key on first use. Doctor inspects only paths and metadata, and decodes existing routing
@@ -58,7 +61,13 @@ impl DoctorReport {
 }
 
 /// Run `mr doctor`. Read-only: no bind probes, vault opening, provider calls, or file repairs.
-pub async fn run(ctx: &Ctx) -> Result<(), CliError> {
+///
+/// The one exception is `--live`, described below.
+///
+/// `--live` is the one exception to "read-only", and it is deliberately explicit: it writes a
+/// throwaway client key, sends at most one completion, and removes the key again. Without the flag
+/// this function touches nothing.
+pub async fn run(ctx: &Ctx, cmd: crate::DoctorCmd) -> Result<(), CliError> {
     let config_dir = ctx.config_dir();
     let config_path = ctx.config_path();
     let state_dir = mr_core::config::state_dir();
@@ -96,7 +105,47 @@ pub async fn run(ctx: &Ctx) -> Result<(), CliError> {
         }
     }
 
-    if failed {
+    let live = match cmd.live.as_deref() {
+        // An empty value means `--live` with no model: authentication only, no upstream cost.
+        Some(model) => {
+            let model = model.trim();
+            let model = if model.is_empty() { None } else { Some(model) };
+            Some(crate::doctor_live::run(ctx, model).await?)
+        }
+        None => None,
+    };
+
+    if let Some(live) = &live {
+        if ctx.json {
+            print_json(live)?;
+        } else {
+            say(format!(
+                "live checks against {}: {}",
+                live.relay,
+                live.status.to_ascii_uppercase()
+            ));
+            for step in &live.steps {
+                say(format!(
+                    "{}: {} — {}",
+                    step.status.to_ascii_uppercase(),
+                    step.name,
+                    step.summary
+                ));
+                if let Some(detail) = &step.detail {
+                    say(format!("  {detail}"));
+                }
+            }
+            say(format!(
+                "probe key removed: {}",
+                if live.probe_key_removed { "yes" } else { "NO" }
+            ));
+        }
+    }
+
+    // A failed live step is as much an installation problem as a broken path: the operator asked
+    // for a request to work and it did not, so the exit status must say so.
+    let live_failed = live.as_ref().is_some_and(|live| live.has_failures());
+    if failed || live_failed {
         Err(CliError::validation(
             "doctor found one or more installation problems",
         ))

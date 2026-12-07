@@ -56,7 +56,7 @@ given so you can re-run it.
 | `mr-dialects` — OpenAI, Anthropic, Responses, Google, Command Code translation | **Reachable, test coverage uneven** | Relay dispatches request and response translation per selected step. The Responses implementation now covers the arms that are only reachable in combination — reasoning replay, a mid-conversation system turn keeping its place, the encrypted-reasoning include, a dropped output cap, and a truncated stream closed with an error — and the relay drives it through a per-stream `responses::Translator`; the other dialects are better covered than it is. `docs/24-provider-dialects.md` documents the twelve dialects, including `google-ai-studio`, whose thinking fragment is level-only because the public API refuses a level and a budget together. `ClaudeCli` is the twelfth and newest member (dialect 11): Anthropic Messages presented as the Claude Code CLI presents it, so an Anthropic client's `system` field is rewritten to open with the CLI identity sentence and the request carries `anthropic-beta: claude-code-20250219,oauth-2025-04-20`, `x-app: cli` and a `claude-cli/<version>` user agent. `Zcode` is dialect 10 (added by the merged PR 15): it is Anthropic Messages on the ZCode app's plan surface, so an Anthropic client passes through and an OpenAI client is translated through the same `anthropic` arms every other Anthropic-shaped upstream uses (`crates/mr-dialects/src/lib.rs:210-211`, `:294-295`, `:348-350`). Its attribution headers are the part that is not Anthropic: the relay mints them per attempt (`zcode_attribution_headers`, `crates/manarouter-relay/src/server.rs:4159`) so that every try carries a fresh request and trace id, keeps the operator's own `anthropic-version` when one was pinned, and reuses the client's conversation marker as `x-session-id` when it sent one rather than minting an unrelated id. |
 | `manarouter-relay` — HTTP API, auth, snapshot, account selection, translation | **Runs; the hedged race runs and the winner's recovery works** | Startup, flag/config precedence, listener bind selection and the 2 s `config.json` reload poller live in `crates/manarouter-relay/src/startup.rs` (declared at `crates/manarouter-relay/src/lib.rs:54`; 17 tests). The step loop and the race share one attempt implementation (`attempt_step` in `crates/manarouter-relay/src/server.rs`), so the sequential and concurrent paths cannot drift; `hedge_decide` decides the race and the losers are dropped when a winner is committed; the participants that passed the race are kept for the recovery to use. Winner recovery is implemented in `crates/manarouter-relay/src/recovery.rs` (`pick-highest-passed`, the default): the winner's body is watched, and a failure is recovered from the highest-priority participant that passed — silently before any byte reached the client, with the `manarouter.retry` boundary after, refused after a tool-call delta. All four `WinnerFailMode`s are implemented: `pick-highest-passed` and `pick-highest-passed-different-provider` reuse the participants that passed the race, while `rerun-excluding` and `stable-fallback` issue new upstream work only when the winner actually fails, bounded by `max_rounds` (one round for `stable-fallback`). Priority combos with `hedge.enabled` now remember the successful provider/model for a configurable inactivity window (default 1800s), combo-wide across callers; the preference is process-local and rechecked against current eligibility on each request. Client-key scan exits at first match (a deliberate latency tradeoff that reveals configured match position to a local timing observer). |
 | `manarouter-conductor` — auth, API, state, serving, provider quota refresh | **Partial** | `/api/quota` returns cached provider/account quota snapshots and declares refresh routes. Provider-specific OAuth refresh is reported unsupported. `GET /api/usage` serves the per-request usage ledger with the provider's prompt/completion counts, its cache-read and cache-write split, the generation window and a derived tokens-per-second figure (an em dash, never a zero, when the provider reported no timing); where the provider reported no counts the router's estimate is used and the row says so, and that estimate is computed in the panel process, never on the relay's request path. Every authenticated request is recorded, not only those made with a capped key. The older per-account `usage` table is still never written. `mr-core` carries a configurable candidate-endpoint walk for the generic OpenAI-compatible reader (`quotaProbe`, `crates/mr-core/src/quota/probe.rs`), tested against a scripted transport, and this crate now reaches it: `reports_quota` counts a generic account when it declares a `quotaEndpoint` **or** when a walk would really run for it (`probe::walk_configured` — section enabled with a non-empty list), `refresh_all` filters on the same predicate, and `fetch_and_store` places the configured section in the fetch context, so the configured list rather than only the built-in one is what a refresh walks. An account-declared list is still read where it lives, in account metadata, and refused there if it is malformed. The panel edits the section under Settings → Quota probing, and an account card names the candidate that answered. No live/provider refresh was exercised in this audit. |
-| `mr-cli` | **Partial** | Account/provider/combo/key/model families dispatch; `mr key rotate` is supported; `mr doctor` performs read-only config, vault metadata, snapshot freshness, and listener exposure checks; it fails if no enabled client key is present while relay bind is not confirmed loopback-only. `mr migrate omniroute` imports OAuth grants (by one refresh) and API keys (copied to the vault), model lists, effort-variant aliases and reference-defined OpenAI-compatible nodes — dry run by default, `--apply` to write, reading a copy of the reference database. `mr serve` runs both service binaries as child processes for a foreground session (`crates/mr-cli/src/serve.rs`, 6 tests, committed as `65f543d`; one Ctrl-C stops both, either child exiting stops the other, and the failure message names the child and its status — `mr serve` itself exits 1, it does not forward the child's code); `config` and `vault` remain unimplemented (`crates/mr-cli/src/config.rs:46`, `crates/mr-cli/src/vault.rs:24`). `mr raw send <provider> <path>` sends one fully custom HTTP request to a provider base URL (any method, path, `--header` repeatable, body via `--body`/`--body-file`/`--body-stdin`),
+| `mr-cli` | **Partial** | Account/provider/combo/key/model families dispatch; `mr key rotate` is supported; `mr doctor` performs read-only config, vault metadata, snapshot freshness, and listener exposure checks; it fails if no enabled client key is present while relay bind is not confirmed loopback-only. `mr doctor --live [MODEL]` adds one real request against the running relay, and is the one exception to read-only: it creates a throwaway client key, sends `GET /v1/models`, optionally one 8-token completion, and removes the key on every exit path without ever printing it. `mr migrate omniroute` imports OAuth grants (by one refresh) and API keys (copied to the vault), model lists, effort-variant aliases and reference-defined OpenAI-compatible nodes — dry run by default, `--apply` to write, reading a copy of the reference database. `mr serve` runs both service binaries as child processes for a foreground session (`crates/mr-cli/src/serve.rs`, 6 tests, committed as `65f543d`; one Ctrl-C stops both, either child exiting stops the other, and the failure message names the child and its status — `mr serve` itself exits 1, it does not forward the child's code); `config` and `vault` remain unimplemented (`crates/mr-cli/src/config.rs:46`, `crates/mr-cli/src/vault.rs:24`). `mr raw send <provider> <path>` sends one fully custom HTTP request to a provider base URL (any method, path, `--header` repeatable, body via `--body`/`--body-file`/`--body-stdin`),
   with the credential taken from the vault rather than typed, non-2xx exiting 1 with the body still printed (`crates/mr-cli/src/raw.rs`, 9 tests); it is verified end-to-end against a local echo server, not against a live vendor. |
 | `panel/` | **Implemented; critical browser workflow verified** | Firefox E2E covers panel login, client-key creation, and rotation against an isolated mock API; other routes remain unverified. The Combos nav entry also carries a live view fed by `GET /api/activity`, which the control plane proxies to the relay's loopback `GET /control/activity` (a 24-entry in-memory ring, newest first, ending when the client-facing body drops); `panel/combo-live.js` is a pure decision over that payload and is covered by Node tests, not by the browser E2E. |
 | OAuth | **Partial; flows wired, paste fallback verified live** | Conductor OAuth routes cover seven platforms: Codex (browser **and** device-code flows), Copilot (device code), Antigravity (loopback authorization code), Cursor (`POST /api/oauth/{platform}/screen` starts the page login, the existing session `poll` route finishes it), Z Code (a login link at `zcode.z.ai`, polled the same way) Mistral Vibe API (loopback PKCE against Mistral's Ory at `auth.mistral.ai`, minted via the Chrome-impersonated transport because the host is Cloudflare-fronted; token-against-`api.mistral.ai` acceptance is unverified — an earlier revision of the catalogue recorded the API rejecting both Ory tokens — and no live login was performed for this revision; existing API-key accounts keep working via the vault-secret fallback regardless), and Claude Code (`POST /api/oauth/{platform}/paste` starts a session that binds no port; the human pastes the `code#state` Anthropic's callback page shows and `POST /api/oauth/sessions/{id}/redirect` hands it to the waiting exchange). Config changes written by the CLI are adopted without a restart by both the conductor (on the next authenticated `GET`) and the relay (2 s poll of `config.json`); tokens are vault-backed, metadata lives in SQLite, and relay resolves/refreshes credentials. Antigravity's interactive loopback OAuth exchange/refresh, v2 userinfo identity, free-tier Cloud Code onboarding with bounded LRO polling, encrypted token context persistence, and account-bound relay project injection are implemented. Paid-tier onboarding remains fail-closed without explicit project input. `mr migrate omniroute` transfers Codex and Antigravity grants by one refresh each, using the client identities in `mr-core/src/published.rs`; this was exercised against a live installation (10 grants imported, all re-refreshed with the reference stopped, and a real completion served through the relay). Copilot tokens issued as `ghu_` GitHub App tokens are refused by GitHub's mint endpoint and are reported as needing a fresh login. T2 client metadata and PKCE remain reverse-engineered/unverified. Cursor's login, poll cadence, expiry derivation, and refresh are reverse-engineered from CLI traffic and tested against a scripted transport; no live Cursor login has been performed. Its chat transport is implemented and now verified live: `crates/mr-dialects/src/cursor.rs` (frames, protobuf, the stream state machine) and `crates/manarouter-relay/src/cursor_transport.rs` (a raw HTTP/2 `RunSSE` stream plus unary `BidiAppend` writes) are pinned on canned bytes, and against a Free-plan account `cursor/auto` returned a real streamed answer while a premium id was refused with the plan's own sentence and parked per model. Continuity across turns is verified (a three-turn history answered in one conversation), reasoning effort is selected by the model id rather than a field (`grok-4.7-medium` answers; `-low`/`-high` are real names the plan refuses), and the operator's model list is now derived from the desktop app's picker and proved id by id (26 answers of `200`/`429`/`404`, with Claude versions written `5-5`). A real system prompt sent as a server-side blob remains unproven, images never reach this dialect because `routing.defaults.image` reroutes them first, and a turn that asks this client to run a tool is refused rather than half-supported. Cline remains unavailable. **Paste fallback (Codex + Antigravity) and paste-only (Claude Code):** the panel reveals a "paste the URL you were redirected to" field the moment the browser tab opens, and `POST /api/oauth/sessions/{id}/redirect` hands that URL (full URL, bare query, or `code#state`) to the sign-in that is already waiting; the exchange still happens in the single waiting `complete` call, so the pasted and automatic paths cannot diverge. The pasted `state` is compared against the session's own, a bare code is accepted where PKCE binds it to the attempt (and refused with an explanation where it does not), and a second paste for one sign-in is refused. Because a waiting `complete` takes its session out of the registry, pasted redirects are parked in a separate slot keyed by session id and raced against the loopback listener — a paste that arrives before the wait starts is still found. Verified end to end against an isolated conductor: wrong state 400, correct state 202, duplicate 400, and a retry now succeeds because a new attempt releases the redirect port the abandoned one held (Antigravity has one registered port and no fallback, so retrying otherwise failed for the whole ten-minute session TTL). Claude Code is the same slot machinery with no listener at all: `Claude::paste_redirect_uri()` returns Anthropic's fixed `https://console.anthropic.com/oauth/code/callback`, so `start_paste` binds nothing, the panel labels the box `Use this code` with `code#state` as its placeholder, and the token exchange is JSON with the same `state` repeated (`crates/mr-core/src/oauth/claude.rs`); its token is a subscription `sk-ant-oat01-…` bearer, never an API key. Covered by unit and panel tests; **no live Claude subscription login was performed for this revision**. |
@@ -82,7 +82,9 @@ For the revision described here the Rust and panel lines were re-run and passed:
 tests** (0 failed, 4 ignored — the reference-vault refresh test and three doc-tests), clean strict
 Clippy (`cargo clippy --workspace --all-targets --all-features -- -D warnings`), **405/405 panel Node
 tests**, and `scripts/check-secrets.sh` (325 files, OK). The release binaries `mr`,
-`manarouter-relay` and `manarouter-conductor` 0.3.1 were built from this revision. `tools/mock-upstream`,
+`manarouter-relay` and `manarouter-conductor` 0.3.1 were built from the revision this paragraph was
+written against; the workspace version has since moved to 0.3.2 for the work in §6.7, and no release
+binary has been rebuilt and re-checked at that version. `tools/mock-upstream`,
 the installer simulation and `tests/smoke_e2e.py` were **not** re-run locally for this revision; they
 were last green at the revision recorded in §1's history, and nothing in this revision touches
 installation or the startup path. The **smoke test, the installer test and the panel Node tests are
@@ -297,14 +299,17 @@ in the conductor, presentation in the panel, and the request path in the relay.
 * `crates/manarouter-conductor/src/gpu_api.rs` — **six routes**: `GET /api/gpu/catalog`,
   `GET /api/lanes`, `POST /api/gpu/probe`, `GET /api/gpu/rentals`, `POST /api/gpu/apply` and
   `POST /api/gpu/launch-plan`. `apply` dispatches to `create-account`,
-  `create-hf-token`, `create-deployment`, `update-account` (rotate credential or label),
-  `delete-account`, `update-deployment`, `delete-deployment`, `deploy-deployment`,
-  `stop-deployment` and `restart-deployment`. `deploy` stages the generated bundle and runs
-  `modal deploy` on the host when the CLI is present; `stop` runs `modal app stop` and
-  `restart` runs `modal app rollover`, each per enabled account, and reports one row per
-  account with the exit code, duration and output tail —
-  the explicit, opt-in, potentially costly path; without it the panel hands the operator the command
-  and the recorded `base_url` to paste back in.
+  `create-hf-token`, `create-deployment`, `create-serve-deployment`, `update-account` (rotate
+  credential or label), `delete-account`, `update-deployment`, `delete-deployment`,
+  `deploy-deployment`, `stop-deployment`, `restart-deployment` and `deployment-logs`. `deploy`
+  stages the generated bundle and runs `modal deploy` on the host when the CLI is present; `stop`
+  runs `modal app stop`, `restart` runs `modal app rollover`, and `deployment-logs` runs
+  `modal app logs <app> --tail <n>`, each per enabled account, and reports one row per account with
+  the exit code, duration and output tail. Deploy, stop and restart are the explicit, opt-in,
+  potentially costly path; without them the panel hands the operator the command and the recorded
+  `base_url` to paste back in. `deployment-logs` reads and changes nothing, and answers
+  `applies_on: "never"`; a row that read no output is `ok: false` with `empty: true` rather than a
+  silent success.
 * `crates/manarouter-conductor/src/lane_kaggle.rs` — the **Kaggle fine-tune lane**, rewritten onto
   the hosted MCP API (`https://www.kaggle.com/mcp`; the CLI lane was removed): `status` (no
   network), `run`, `run/{id}`, `run/{id}/cancel`, `runs` and `quota?account=` (the only route that
@@ -759,6 +764,93 @@ accelerator kernel blocks further ones until it is deleted (`kaggle kernels dele
 the CLI exposes no session-kill. The wake path therefore remains **implemented and exercised at the
 conductor/relay level** (endpoint returns `{"woken": true}` and submits a real kernel; dedupe and
 404/400 paths are tested) while a *scheduled* GPU kernel could not be demonstrated on this account.
+
+## 6.7. v0.3.2 (2026-12-07): a deployment's logs, and one real request from `mr doctor`
+
+Two capabilities, both exercised against live infrastructure rather than a mock: the log action
+against a real Modal app, and the doctor probe against a running relay. Neither invents a number or
+a verdict it did not observe.
+
+**`deployment-logs` reads an app instead of changing it.** `POST /api/gpu/apply` takes
+`action: "deployment-logs"`, a required `provider_id` and an optional `tail` (1–5 000, default 200 —
+`DEFAULT_LOG_TAIL` and `MAX_LOG_TAIL`, `crates/manarouter-conductor/src/gpu_api.rs:3157`), and runs
+`modal app logs <app> --tail <n>` once per enabled account. The tail is always passed rather than
+left to Modal, because `modal app logs` with no bound streams until something kills it and this call
+has no way to hang up on it; it is capped because the whole tail is held in memory before the answer
+is written, so an unbounded body would let one request pay for a million lines. The response is the
+shape `stop-deployment` and `restart-deployment` already return — `action`, `provider_id`,
+`accounts[]`, `ok`, `failed` — with `applies_on: "never"`, because `Lifecycle::mutates` is false for
+a read (`:3218`). Answering `"immediately"` there would be a claim about state that was only
+observed.
+
+**An empty read is its own outcome, not a success.** `modal app logs` for an app that does not exist
+exits **0** and prints nothing in a workspace that never had it, so a bare exit-status check reports
+`ok` for a read that returned no evidence at all — the least useful answer available to an operator
+asking why a model is failing. A row therefore requires output as well as a zero exit: one that read
+nothing answers `ok: false` with `empty: true` and an `error_tail` naming the two explanations (the
+app was never deployed in that workspace, or it has been stopped long enough for its logs to age out).
+The key is present on every row and `false` for the mutating verbs, and an empty read counts toward
+`failed`, because "read nothing" is not a result an operator should have to distinguish from success
+by reading the tail.
+
+**The app name addressed is the one that was deployed.** A deployment's Modal app name is derived from
+the account and repository slugs, so adding, removing or renaming an account moves the derived name
+while the published app keeps the one it was created under. A deployment in that state answered
+`No App with name … found` for an app that was running and billing. `DeploymentAccountRef::app_name`
+(`crates/mr-core/src/rental.rs:995`) carries the name a deploy actually used, and `deployed_app_name`
+(`gpu_api.rs:3246`) prefers it over derivation — for `stop` and `restart` as much as for `logs`, since
+all three address the same app. The Modal URL is deliberately not parsed back into a name: it carries
+a truncated, hashed slug (`…-uncens-str-e7107f`), so parsing it would invent a name that matches
+nothing.
+
+**The field is read on every path and written on none.** `deploy-deployment` derives the name, runs
+`modal deploy` and reports `bundle_id`, exit code and output tail per account (`gpu_api.rs:3120`) —
+but never records the name it published, so the field is only ever filled in by hand. The rental
+listing the panel reads does not include it either (`gpu_api.rs:1344` sends `id` and `enabled` per
+account), and the per-account toggle writes those two fields straight back
+(`panel/view-gpu-rentals.js:4152`), where `parse_deployment_accounts` rebuilds each entry from the
+body it was given (`gpu_api.rs:3720`): a hand-added name is discarded by the next toggle, which is
+the case the comment at `:3717` says must not happen. Until a writer exists this half rests on the
+derivation test, and a drifted deployment is still repaired by editing the provider's rental record.
+
+Six tests hold the action: the bounded tail and the absent `-y`, the empty-read rule, the
+`applies_on` value, and the refusals (no `provider_id`, an out-of-range `tail`, an unknown provider)
+that must answer before any CLI runs. The empty-read test reproduces the rule on two strings rather
+than driving `control_deployment`, because the branch it protects sits between a subprocess and a
+`json!` call.
+
+**`mr doctor --live [MODEL]` closes the gap the offline checks cannot.** Those read paths and
+metadata; none of them can say whether a request completes. `--live` creates a throwaway client key
+labelled `doctor-live-probe` with the note "safe to remove", sends one `GET /v1/models` to prove the
+key path and the running snapshot, and — only when a model is named — one chat completion with
+`max_tokens: 8`, which may incur a provider charge. With no value the run stops after authentication
+and spends nothing upstream; the model step reports itself as skipped and says how to promote the run.
+A failed step makes `mr doctor` exit non-zero, because the operator asked for a request to work and
+it did not.
+
+The relay re-reads the routing snapshot on a 2 s timer, so a key written a moment ago is not visible
+to it yet. That is the single most likely way this probe could fail, and reporting it as a broken
+installation would be a false alarm, so the authentication step retries on `401` — eight attempts,
+1.5 s apart — before it calls the key rejected. The key is removed on every path the command
+completes, including a failed request and a relay that never answered; the cleanup re-reads the
+configuration first so it cannot revert an edit someone else made while the probe ran, and a cleanup
+that fails is reported as its own failing step naming `mr key remove <id>` rather than being
+swallowed. A `SIGINT` during the probe is the one gap: no handler covers it, so a killed run leaves
+the key behind — **enabled, uncapped and valid** — distinguishable from a real key only by its
+`doctor-live-probe` label. The plaintext is never printed, never serialised into `--json`, and never
+placed in `curl`'s argv: it travels as an `authorization` header in a 0600 file created with
+`O_CREAT|O_EXCL` and read with `-K`, then deleted, because a doctor run is exactly the moment
+someone is watching. The probe shells out to `curl` rather than taking a new HTTP dependency, so the
+failure text is the same text an operator reproduces by hand.
+
+`401`, `404`, `429`, `303` and `502`–`504` each get their own sentence — key not yet reloaded, no
+such route, every account rate-limited, the Modal proxy redirecting while a scaled-to-zero container
+boots, a bad upstream — with the relay's own words appended, bounded to 300 characters so a doctor
+report pasted into an issue stays readable. `MANAROUTER_RELAY_URL` overrides the base URL when the
+relay is not on the default `http://127.0.0.1:20900`. **Not built:** the panel has no button for
+`deployment-logs` — its deployment row still carries `Deploy now`, `Stop`, `Restart`, `Edit` and
+`Delete` — so reading a deployment's logs today means a `curl` against the conductor, and `mr` itself
+has no subcommand for it.
 
 ## 7. Why this file is in the repository
 

@@ -153,12 +153,18 @@ develop the command on `demo` first.
 mr serve
 mr serve --relay-port <port> --control-port <port>
 mr doctor
+mr doctor --live
+mr doctor --live <provider/model>
 mr version
 ```
 
 `mr serve` runs relay and conductor together in the foreground; Ctrl-C stops the foreground session. Port options override the configured ports for that invocation. The default relay API port is 20900 and panel/control port is 20901. Both listeners bind the host configured in `config.json` (loopback by default); do not move them to a public interface without authentication, TLS, and a firewall. For unattended operation, use the deployment instructions in the project README rather than treating this foreground command as a service manager.
 
-`mr doctor` is a read-only diagnostic: it checks config validation, vault metadata, snapshot status, client keys, and listener addresses. It does not probe/bind ports, contact providers, open the vault, or repair anything. `mr version` prints the version and configuration locations.
+`mr doctor` checks config validation, vault metadata, snapshot status, client keys, and listener addresses. Without flags it is read-only: it does not probe/bind ports, contact providers, open the vault, or repair anything.
+
+`--live [MODEL]` is the one exception, and the only way to find out whether a request actually completes. It creates a throwaway client key labelled `doctor-live-probe`, sends one `GET /v1/models` against the running relay, and removes the key again when the run finishes, whether or not the request worked; its plaintext is never printed. A run killed mid-probe leaves that key enabled and uncapped, recognisable by its label — remove it with `mr key remove <id>`. With a `provider/model` argument it also sends one chat completion capped at 8 output tokens, **which may be billed by the provider** — omit the value to prove authentication and spend nothing upstream. The relay reloads its routing snapshot on a timer, so a `401` on a key created a moment ago is retried for up to about ten seconds before it is reported as a failure. A failed live step makes `mr doctor` exit non-zero. The relay is assumed to be at `http://127.0.0.1:20900`; set `MANAROUTER_RELAY_URL` to override it. With `--json` the live report is printed as a second JSON document after the offline one, so a caller that parses stdout should expect two objects, and neither contains the probe key.
+
+`mr version` prints the version and configuration locations.
 
 ## Configuration and vault command status
 
