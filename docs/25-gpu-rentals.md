@@ -251,6 +251,7 @@ rank and return the account to the unranked group.
 Priority is honoured in behaviour, not only in the table: bringing a deployment online, stopping it,
 restarting it, and reading its logs all walk the deployment's enabled accounts in this order, so the
 free account is the one that answers first.
+
 One more name was doing damage by being vague: the rentals response carried a bare
 `checked_at`, which is the GPU **price catalogue** reconciliation date, on a payload about
 accounts and deployments that had not been checked at all. Nothing read it. It is now
