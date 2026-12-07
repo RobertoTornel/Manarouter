@@ -48,11 +48,17 @@ So Manarouter does the honest thing:
 **Modal flow: prepare the deployment → explicitly choose how to run it → record the endpoint.** The
 panel generates and shows the `modal_app.py` bundle and command. It can record deployment intent and
 configure the provider without itself starting a GPU. The backend also exposes explicit
-`deploy-deployment`, `stop-deployment` and `restart-deployment` operations that may invoke the
-local Modal CLI; these are the costly, opt-in paths and must remain behind explicit operator
+`deploy-deployment`, `stop-deployment`, `restart-deployment` and `deployment-logs` operations that
+may invoke the local Modal CLI; these are the opt-in paths and must remain behind explicit operator
 actions. `stop` releases the card by terminating every container (billing stops with it) and
-`restart` rolls containers onto the same deployed app version. The panel's standard setup flow remains reviewable
-and distinguishes a saved provider record from a live Modal app.
+`restart` rolls containers onto the same deployed app version. `deployment-logs` is the one that
+changes nothing: it runs `modal app logs <app> --tail <n>` for each enabled account, defaults to the
+last 200 lines and refuses a tail outside 1–5 000. A row that read no output is reported as `empty`
+rather than `ok`, because `modal app logs` exits 0 and prints nothing for an app that was never
+deployed in that workspace — a zero exit on its own would call an empty read a success. The command
+is API-only: the panel has no button for it, so it is a `curl` against the conductor. The panel's
+standard setup flow remains reviewable and distinguishes a saved provider record from a live Modal
+app.
 
 Everything else in this document is built on that split: Manarouter computes and plans, and any
 operation that can start billable compute requires explicit operator action.

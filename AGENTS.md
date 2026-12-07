@@ -42,7 +42,9 @@ Useful CLI commands (use `mr <command> --help` for exact options):
 
 `mr serve` now runs both processes together for a foreground session, and is the quickest way to
 start everything; the README still documents the two-process launch and the systemd units, which are
-the supported way to run it unattended. `mr doctor` is implemented; `mr config` (show/validate/edit)
+the supported way to run it unattended. `mr doctor` is implemented, and `mr doctor --live [MODEL]`
+makes one real request through the running relay (a throwaway key, one `GET /v1/models`, optionally
+one 8-token completion that a provider may bill); `mr config` (show/validate/edit)
 and `mr vault` are planned but not implemented yet — they print an explicit error, do not assume
 either works. Likewise,
 consult `docs/23-implementation-status.md` before claiming a feature is implemented; command names may

@@ -12,6 +12,8 @@ mr models list
 
 `mr doctor` reads the configuration and checks its validation, vault-file metadata, routing snapshot, client-key setup, and configured listener addresses. It does not open the vault, contact providers, bind or probe ports, or repair files. `mr version` shows the configuration path. `mr models list` prints the stored model catalogue from earlier syncs without fetching anything. These checks do not change Manarouter state.
 
+`mr doctor --live` is the one check that talks to the running relay, and it is the only way to find out whether a request actually completes rather than whether the files look right. It creates a throwaway client key, sends one `GET /v1/models`, removes the key again when the run finishes, and prints nothing secret. `mr doctor --live <provider/model>` also sends one 8-token completion, which the provider may bill, so use the bare flag unless you mean to spend money. If the live step fails, `mr doctor` exits non-zero.
+
 Do not use `mr models sync` as a read-only check: it contacts the provider and saves the returned model list. `mr provider test <provider>` makes a real authenticated upstream request — by default a model-list probe; `--model` adds a one-token completion that may consume quota. Use either only when you intend that network request.
 
 ## The relay or panel will not start
