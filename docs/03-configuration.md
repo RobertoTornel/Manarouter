@@ -59,6 +59,7 @@ state and restart" is only safe when neither of those matters to you.
 | `MANAROUTER_CONTROL_PORT` | One-run override of `control.port`. The conductor parses no command-line arguments, so this is the only way to move the panel for a single run; `mr serve --control-port` sets it for the child. An unparseable value is a startup error, never a silent fallback. |
 | `RUST_LOG` | Tracing filter for both services and `mr` (for example `RUST_LOG=manarouter_relay=debug`). On the relay it wins over `--log`; the conductor has no `--log` flag. |
 | `MANAROUTER_FORCE_REFRESH` | Test-only. `=1` makes the opt-in live credential test force a real OAuth rotation instead of accepting a stored token that is not yet due to refresh. Never needed to run the router. |
+| `MANAROUTER_RELAY_URL` | Base URL `mr doctor --live` sends its probe request to. Defaults to `http://127.0.0.1:20900`; set it when the relay is listening somewhere else. Read by no other command. |
 | `NO_COLOR` | Disables ANSI colour in `mr` output. Colour is also off whenever stdout is not a terminal. |
 
 ---

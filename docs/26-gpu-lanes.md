@@ -287,7 +287,9 @@ into `#/gpu-rentals` at the same time and now redirects there.
 What the page does keep is the part an operator acts on: the deployment rows carry `Deploy now`,
 `Stop`, `Restart`, `Edit` and `Delete`, and the account rows carry `Edit`, `Delete` and a
 `Deploy` shortcut that opens the window with that account preselected. Both windows report the
-conductor's own words — a refusal is quoted, never paraphrased into a verdict.
+conductor's own words — a refusal is quoted, never paraphrased into a verdict. The conductor's
+`deployment-logs` action has **no** button here, so reading an app's logs is a `curl` against
+`POST /api/gpu/apply` with `{"action": "deployment-logs", "provider_id": …}`, optionally `tail`.
 
 Where a lane reports `warnings`, `GET /api/gpu/lanes/...` returns them and blocks nothing; a lane
 driven from a script sees the same list. Kaggle carries its one-account constraint in `notes`

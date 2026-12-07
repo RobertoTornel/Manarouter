@@ -17,6 +17,7 @@ mod alias;
 mod combo;
 mod config;
 mod doctor;
+mod doctor_live;
 mod jobs;
 mod key;
 mod migrate;
@@ -110,9 +111,22 @@ enum Command {
     /// Import a previous OmniRoute installation (reads a copy, dry-run by default).
     Migrate(migrate::MigrateCmd),
     /// Check the installation: config, credentials, routing snapshot, ports.
-    Doctor,
+    Doctor(DoctorCmd),
     /// Print version and configuration locations.
     Version,
+}
+
+/// `mr doctor`: the offline checks, and optionally one real request.
+#[derive(Debug, clap::Args)]
+pub struct DoctorCmd {
+    /// Also send a real request, naming the model to call (for example
+    /// `provider/model`). Creates a throwaway client key and removes it afterwards.
+    ///
+    /// Without a value the live half stops after authentication, which proves the key path and the
+    /// running relay's snapshot without spending anything upstream. A named model sends one small
+    /// chat completion, which may incur a provider charge.
+    #[arg(long, value_name = "MODEL", num_args = 0..=1, default_missing_value = "")]
+    pub live: Option<String>,
 }
 
 /// Everything a subcommand needs from the invocation: the output mode. The configuration
@@ -282,7 +296,7 @@ async fn dispatch(command: Command, ctx: &Ctx) -> Result<(), CliError> {
         Command::Config(c) => config::run(c, ctx).await,
         Command::Serve(c) => serve::run(c, ctx).await,
         Command::Migrate(c) => migrate::run(c, ctx).await,
-        Command::Doctor => doctor::run(ctx).await,
+        Command::Doctor(cmd) => doctor::run(ctx, cmd).await,
         Command::Version => version(ctx),
     }
 }
@@ -869,7 +883,18 @@ mod tests {
         assert!(parse(&["mr", "migrate"]).is_err());
         assert!(parse(&["mr", "migrate", "chrome"]).is_err());
         match parse(&["mr", "doctor"]).unwrap().command {
-            Command::Doctor => {}
+            Command::Doctor(cmd) => assert!(cmd.live.is_none(), "no --live by default"),
+            other => panic!("{other:?}"),
+        }
+        // `--live` with no value must parse: it is the authentication-only mode, and clap's
+        // optional-value handling is easy to get wrong (a bare flag parsing as a missing value
+        // would make the documented invocation an error).
+        match parse(&["mr", "doctor", "--live"]).unwrap().command {
+            Command::Doctor(cmd) => assert_eq!(cmd.live.as_deref(), Some("")),
+            other => panic!("{other:?}"),
+        }
+        match parse(&["mr", "doctor", "--live", "p/m"]).unwrap().command {
+            Command::Doctor(cmd) => assert_eq!(cmd.live.as_deref(), Some("p/m")),
             other => panic!("{other:?}"),
         }
         match parse(&["mr", "version"]).unwrap().command {

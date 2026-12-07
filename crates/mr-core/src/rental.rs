@@ -981,6 +981,18 @@ pub struct DeploymentAccountRef {
     /// Whether this account is currently in rotation for this model.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// The Modal app name this account was last deployed under, when it differs from the derived
+    /// name.
+    ///
+    /// The derived name is built from the account and repository names, so it moves whenever the
+    /// deployment's shape does: adding or renaming an account changes the slug while the app that
+    /// is already deployed keeps the name it was published under. Recording the name the deploy
+    /// actually used keeps `stop`, `rollover` and `logs` pointed at the running app instead of at
+    /// a name that was never published.
+    ///
+    /// `None` means "derive it", which is correct for a deployment that has not drifted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -993,6 +1005,7 @@ impl DeploymentAccountRef {
         Self {
             id: id.into(),
             enabled: true,
+            app_name: None,
         }
     }
 }

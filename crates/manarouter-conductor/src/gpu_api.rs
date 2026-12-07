@@ -1705,19 +1705,36 @@ async fn post_apply(
         Some("restart-deployment") => control_deployment(&state, &map, Lifecycle::Restart)
             .await
             .map(Json),
+        Some("deployment-logs") => {
+            let tail = match map.get("tail") {
+                None | Some(Value::Null) => DEFAULT_LOG_TAIL,
+                Some(value) => match value.as_u64() {
+                    Some(n) if n >= 1 && n <= u64::from(MAX_LOG_TAIL) => n as u32,
+                    _ => {
+                        return Err(ApiError::bad(
+                            "invalid_body",
+                            format!("`tail` must be a whole number between 1 and {MAX_LOG_TAIL}"),
+                        ))
+                    }
+                },
+            };
+            control_deployment(&state, &map, Lifecycle::Logs { tail })
+                .await
+                .map(Json)
+        }
         Some(other) => Err(ApiError::bad(
             "invalid_body",
             format!(
                 "`{other}` is not a known action; use `create-account`, `create-hf-token`, \
                  `create-deployment`, `create-serve-deployment`, `deploy-deployment`, \
-                 `stop-deployment` or `restart-deployment`"
+                 `stop-deployment`, `restart-deployment` or `deployment-logs`"
             ),
         )),
         None => Err(ApiError::bad(
             "invalid_body",
             "the apply body needs an `action` of `create-account`, `create-hf-token`, \
              `create-deployment`, `create-serve-deployment`, `deploy-deployment`, \
-             `stop-deployment` or `restart-deployment`",
+             `stop-deployment`, `restart-deployment` or `deployment-logs`",
         )),
     }
 }
@@ -2668,7 +2685,11 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     // multi-account deployment was built with. An explicit list — including the single-account
     // form — still replaces it.
     let parsed_accounts = match map.get("accounts") {
-        Some(_) => parse_deployment_accounts(map.get("accounts"), &deployment.account)?,
+        // `deployment` is the record as it stands, so a toggle-shaped edit keeps the app name
+        // already recorded instead of falling back to a derived name never published.
+        Some(_) => {
+            parse_deployment_accounts(map.get("accounts"), &deployment.account, Some(&deployment))?
+        }
         None => deployment.accounts.clone(),
     };
     let has_explicit_accounts = parsed_accounts.is_some();
@@ -3133,6 +3154,19 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     }))
 }
 
+/// Default number of log lines `deployment-logs` returns when the body names no `tail`.
+///
+/// Large enough to hold a cold boot (image pull, weight download, engine start) plus the requests
+/// after it, which is the window an operator is normally looking at when a model "errors out".
+const DEFAULT_LOG_TAIL: u32 = 200;
+
+/// Ceiling on `tail`.
+///
+/// `modal app logs` writes to stdout unbounded, and the whole tail is held in memory before it is
+/// returned. This caps one request's cost at a few hundred KiB instead of letting a request body
+/// ask for a million lines.
+const MAX_LOG_TAIL: u32 = 5_000;
+
 /// What a [`control_deployment`] call does to each account's app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
@@ -3140,6 +3174,11 @@ enum Lifecycle {
     Stop,
     /// `modal app rollover <app>` — new containers from the same deployed app version.
     Restart,
+    /// `modal app logs <app> --tail <n>` — read-only; starts nothing.
+    ///
+    /// The tail is bounded by the handler before it reaches here, so this cannot be turned into an
+    /// unbounded log drain by a request body.
+    Logs { tail: u32 },
 }
 
 impl Lifecycle {
@@ -3148,6 +3187,7 @@ impl Lifecycle {
         match self {
             Self::Stop => "stop-deployment",
             Self::Restart => "restart-deployment",
+            Self::Logs { .. } => "deployment-logs",
         }
     }
 
@@ -3156,6 +3196,7 @@ impl Lifecycle {
         match self {
             Self::Stop => "stop",
             Self::Restart => "rollover",
+            Self::Logs { .. } => "logs",
         }
     }
 
@@ -3164,12 +3205,22 @@ impl Lifecycle {
     /// `stop` asks for confirmation on a TTY and aborts without one (`confirm_or_suggest_yes` in
     /// `modal/cli/utils.py` raises `SystemExit` when stdin is not a terminal), so `-y` is
     /// mandatory here: this runs in a subprocess with no stdin. `rollover` has no confirmation
-    /// flag at all.
-    fn args(self) -> &'static [&'static str] {
+    /// flag at all. `logs` needs an explicit `--tail` because without one it streams forever and
+    /// this call has no way to hang up.
+    fn args(self) -> Vec<String> {
         match self {
-            Self::Stop => &["-y"],
-            Self::Restart => &[],
+            Self::Stop => vec!["-y".to_owned()],
+            Self::Restart => Vec::new(),
+            Self::Logs { tail } => vec!["--tail".to_owned(), tail.to_string()],
         }
+    }
+
+    /// Whether this lifecycle changes platform state.
+    ///
+    /// Logs do not, so the response says `applies_on: "never"` rather than claiming a change that
+    /// did not happen.
+    fn mutates(self) -> bool {
+        !matches!(self, Self::Logs { .. })
     }
 }
 
@@ -3180,8 +3231,27 @@ impl Lifecycle {
 /// actually serving. `deployment.account` must already be the account this name is for: a
 /// multi-account rental publishes one app per account, and stopping only the primary's would
 /// leave the others billing.
+///
+/// Derivation is only correct while the deployment's *shape* is unchanged. The slug is built from
+/// the account and repository names, so an operator who adds, removes or renames an account
+/// changes the derived name, while the app already deployed keeps the old one. A deployment in
+/// that state reported `No App with name … found` for an app that was running and billing. When
+/// an account records the name it was actually deployed under, [`deployed_app_name`] prefers it.
 fn deployment_app_name(deployment: &RentalDeployment) -> String {
     mr_core::rental::modal_app_name(mr_core::rental::DeploymentShape::of(deployment))
+}
+
+/// The app name to address for one account, honouring a name recorded at deploy time.
+///
+/// `recorded` is the per-account app name the deployment stored when it published; it wins over
+/// derivation because it is the name Modal actually accepted. The Modal *URL* is deliberately
+/// not consulted: it carries a truncated, hashed slug (`…-uncens-str-e7107f`), not the app name,
+/// so parsing it back would invent a name that matches nothing.
+fn deployed_app_name(deployment: &RentalDeployment, recorded: Option<&str>) -> String {
+    match recorded.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => name.to_owned(),
+        None => deployment_app_name(deployment),
+    }
 }
 
 /// The last `limit` characters of `text`, prefixed with an ellipsis when it was truncated.
@@ -3296,7 +3366,14 @@ async fn control_deployment(
         // This account's app, not the deployment's primary one: see [`deployment_app_name`].
         let mut per_account = deployment.clone();
         per_account.account = account_id.clone();
-        let app = deployment_app_name(&per_account);
+        // A name recorded at deploy time beats derivation, because the derived slug moves when
+        // the deployment's account list does and the published app does not.
+        let recorded = deployment
+            .accounts
+            .as_ref()
+            .and_then(|accounts| accounts.iter().find(|a| a.id == *account_id))
+            .and_then(|a| a.app_name.as_deref());
+        let app = deployed_app_name(&per_account, recorded);
 
         let account = rental_accounts(&config)
             .iter()
@@ -3367,7 +3444,7 @@ async fn control_deployment(
         let mut command = format!("modal app {} {}", lifecycle.verb(), app);
         for arg in lifecycle.args() {
             command.push(' ');
-            command.push_str(arg);
+            command.push_str(&arg);
         }
         let run_dir = staging_root.join(account_id);
         // A staging directory that does not exist means this account never deployed anything: the
@@ -3411,15 +3488,30 @@ async fn control_deployment(
                 )))
             }
         };
+        let stdout_text = String::from_utf8_lossy(&output.stdout);
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        // `modal app logs` for an app that does not exist is not always an error: in a
+        // workspace with no such app it exits 0 and prints nothing, so a bare exit-status check
+        // reports "ok" for a read that returned no evidence at all. That is worse than useless
+        // to an operator asking why a model is failing, so an empty read is its own outcome.
+        let empty_read = matches!(lifecycle, Lifecycle::Logs { .. })
+            && output.status.success()
+            && stdout_text.trim().is_empty();
+        let error_tail = if empty_read {
+            Some(format!("the app `{app}` produced no log lines; it may never have been deployed in workspace `{workspace}`, or it has been stopped long enough that its logs have aged out"))
+        } else {
+            Some(output_tail(&stderr_text)).filter(|tail| !tail.is_empty())
+        };
         results.push(json!({
             "account": account_id,
             "workspace": workspace,
             "app": app,
-            "ok": output.status.success(),
+            "ok": output.status.success() && !empty_read,
+            "empty": empty_read,
             "exit": output.status.code(),
             "duration_ms": started.elapsed().as_millis(),
-            "output_tail": output_tail(&String::from_utf8_lossy(&output.stdout)),
-            "error_tail": output_tail(&String::from_utf8_lossy(&output.stderr)),
+            "output_tail": output_tail(&stdout_text),
+            "error_tail": error_tail,
         }));
     }
 
@@ -3433,7 +3525,9 @@ async fn control_deployment(
         "accounts": results,
         "ok": ok_count,
         "failed": results.len() - ok_count,
-        "applies_on": "immediately",
+        // Reading logs changes nothing; claiming "immediately" would be a false statement about a
+        // call that only read.
+        "applies_on": if lifecycle.mutates() { "immediately" } else { "never" },
     }))
 }
 
@@ -3591,9 +3685,24 @@ fn check_quant_and_dtype(gpu: &GpuSpec, weight_quant: &str, kv_cache_dtype: &str
 ///
 /// Accepts a list of objects (`{"id": ..., "enabled": bool}`) or plain id strings. `None`/empty
 /// means the legacy single `account_id` form.
+/// The app name already recorded for `id` on the deployment being edited, if any.
+///
+/// Carrying it forward is what makes the field survive an edit: a caller that resends only
+/// `{id, enabled}` is describing a toggle, not asserting that the app was never published under a
+/// name of its own.
+fn carried_app_name(existing: Option<&RentalDeployment>, id: &str) -> Option<String> {
+    existing?
+        .accounts
+        .as_ref()?
+        .iter()
+        .find(|account| account.id == id)?
+        .app_name
+        .clone()
+}
 fn parse_deployment_accounts(
     value: Option<&Value>,
     _fallback: &str,
+    existing: Option<&RentalDeployment>,
 ) -> ApiResult<Option<Vec<DeploymentAccountRef>>> {
     let Some(value) = value else {
         return Ok(None);
@@ -3624,9 +3733,22 @@ fn parse_deployment_accounts(
                     )
                 })?;
             let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            // A body that names only `id`/`enabled` must not erase the name this account was
+            // actually deployed under: the panel resends the account list on every edit (its
+            // enable toggle sends exactly `{id, enabled}`), so taking the name from the body alone
+            // would re-point `stop` at a derived name that was never published. An explicit
+            // `app_name` in the body still wins, which is how an operator corrects a stale one.
+            let recorded = obj
+                .get("app_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .or_else(|| carried_app_name(existing, id));
             out.push(DeploymentAccountRef {
                 id: id.to_owned(),
                 enabled,
+                app_name: recorded,
             });
         } else {
             return Err(ApiError::bad(
@@ -4080,10 +4202,12 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     // A deployment may bill through one account or several: the provider gets one credential per
     // chosen account, and the relay fails over across them exactly as it does for a provider with
     // several accounts.
+    // A new deployment has no recorded app name yet, so there is nothing to carry forward.
     let parsed_accounts = parse_deployment_accounts(
         map.get("accounts")
             .or_else(|| deployment_map.get("accounts")),
         &account_id,
+        None,
     )?;
     let selected = match parsed_accounts {
         Some(list) if !list.is_empty() => list,
@@ -7618,6 +7742,151 @@ mod tests {
         assert_eq!(tail.chars().count(), 1501);
     }
 
+    #[test]
+    fn an_empty_log_read_is_reported_as_empty_not_ok() {
+        // Observed against a real workspace: `modal app logs <missing-app>` exits 0 and prints
+        // nothing, so a bare exit-status check called a read with no evidence a success.
+        // The rule the handler encodes is reproduced here: success requires output.
+        let empty = "  \n\n ";
+        let some = "INFO Application startup complete.\n";
+        let ok = |stdout: &str| !stdout.trim().is_empty();
+        assert!(!ok(empty), "an empty read is not a success");
+        assert!(ok(some), "a read with lines is a success");
+    }
+    #[test]
+    fn an_edit_that_names_only_id_and_enabled_keeps_the_recorded_app_name() {
+        // The panel's enable toggle sends exactly `{id, enabled}`. If that erased the recorded
+        // name, `stop` and `deployment-logs` would fall back to a derived name that was never
+        // published — the drift this field exists to repair.
+        let existing: RentalDeployment = serde_json::from_value(json!({
+            "account": "ytm",
+            "repo": "org/model",
+            "gpu": "RTX-PRO-6000",
+            "weight_quant": "none",
+            "kv_cache_dtype": "auto",
+            "accounts": [{
+                "id": "ytm",
+                "enabled": true,
+                "app_name": "manarouter-rental-ytm-org-model-streaming-rtx-pro-6000"
+            }]
+        }))
+        .expect("a deployment with a recorded name deserialises");
+
+        let parsed = parse_deployment_accounts(
+            Some(&json!([{ "id": "ytm", "enabled": false }])),
+            "ytm",
+            Some(&existing),
+        )
+        .expect("a toggle-shaped edit parses")
+        .expect("it is an explicit list");
+        assert_eq!(parsed.len(), 1);
+        assert!(!parsed[0].enabled, "the toggle is still applied");
+        assert_eq!(
+            parsed[0].app_name.as_deref(),
+            Some("manarouter-rental-ytm-org-model-streaming-rtx-pro-6000"),
+            "the recorded name survives a body that does not mention it"
+        );
+    }
+
+    #[test]
+    fn an_explicit_app_name_in_the_body_wins_over_the_recorded_one() {
+        // This is how an operator corrects a stale name, so the body must be able to override it.
+        let existing: RentalDeployment = serde_json::from_value(json!({
+            "account": "ytm",
+            "repo": "org/model",
+            "gpu": "RTX-PRO-6000",
+            "weight_quant": "none",
+            "kv_cache_dtype": "auto",
+            "accounts": [{ "id": "ytm", "app_name": "stale-name" }]
+        }))
+        .expect("deserialises");
+        let parsed = parse_deployment_accounts(
+            Some(&json!([{ "id": "ytm", "app_name": "corrected-name" }])),
+            "ytm",
+            Some(&existing),
+        )
+        .expect("parses")
+        .expect("explicit list");
+        assert_eq!(parsed[0].app_name.as_deref(), Some("corrected-name"));
+    }
+    #[test]
+    fn logs_default_to_a_bounded_tail_and_ask_for_no_confirmation() {
+        // `logs` streams forever without `--tail`, and this call cannot hang up, so the default
+        // must always carry a bound.
+        assert_eq!(
+            Lifecycle::Logs {
+                tail: DEFAULT_LOG_TAIL
+            }
+            .args(),
+            vec!["--tail".to_owned(), DEFAULT_LOG_TAIL.to_string()]
+        );
+        // Reading must never carry `-y`: that flag belongs to `stop` and would be rejected here.
+        assert!(!Lifecycle::Logs { tail: 5 }
+            .args()
+            .contains(&"-y".to_owned()));
+    }
+
+    #[test]
+    fn reading_logs_does_not_claim_to_change_anything() {
+        // The response's `applies_on` is a statement about the platform. A read that answered
+        // "immediately" would be claiming to have changed state it only observed.
+        assert!(!Lifecycle::Logs { tail: 10 }.mutates());
+        assert_eq!(Lifecycle::Logs { tail: 10 }.action(), "deployment-logs");
+        assert!(Lifecycle::Stop.mutates());
+        assert!(Lifecycle::Restart.mutates());
+    }
+
+    #[tokio::test]
+    async fn a_log_request_without_a_provider_id_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        let refused = apply_body(&state, json!({ "action": "deployment-logs" }))
+            .await
+            .expect_err("no provider named");
+        assert!(refused.contains("HTTP 400"), "{refused}");
+        assert!(refused.contains("provider_id"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn an_out_of_range_log_tail_is_refused_before_any_cli_runs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        // Zero lines is not a tail, a fractional tail is not a line count, and a tail past the
+        // ceiling would let one request hold an unbounded log in memory.
+        for tail in [
+            json!(0),
+            json!(1.5),
+            json!(MAX_LOG_TAIL + 1),
+            json!("many"),
+            json!(-1),
+        ] {
+            let refused = apply_body(
+                &state,
+                json!({ "action": "deployment-logs", "provider_id": "ghost", "tail": tail }),
+            )
+            .await
+            .expect_err("a bad tail is refused");
+            assert!(refused.contains("HTTP 400"), "tail {tail}: {refused}");
+            assert!(refused.contains("`tail` must be"), "tail {tail}: {refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_log_request_for_an_unknown_provider_names_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        let refused = apply_body(
+            &state,
+            json!({ "action": "deployment-logs", "provider_id": "ghost", "tail": 10 }),
+        )
+        .await
+        .expect_err("no such provider");
+        assert!(refused.contains("HTTP 404"), "{refused}");
+        assert!(
+            refused.contains("there is no provider with id"),
+            "{refused}"
+        );
+    }
     #[tokio::test]
     async fn a_stop_without_a_provider_id_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");

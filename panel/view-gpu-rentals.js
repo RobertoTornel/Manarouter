@@ -4284,11 +4284,12 @@ function outcomeBlock(outcome) {
     box.append(errorBlock(outcome.error));
     return box;
   }
-  // The conductor's apply answer names its per-account rows applies_on; the older spelling
-  // is read too so a cached or hand-built answer still renders.
+  // The conductor answers a lifecycle call with `accounts` (the per-account rows) and
+  // `applies_on` (the string "immediately" or "never"). Reading `applies_on` first made every
+  // row disappear: it is a string, `listOf` returns [] for a non-array, and the panel then
+  // claimed there was no per-account detail for an answer that carried it.
   const bodyBox = objectOf(outcome.body ?? {});
-  const rawRows = pick(bodyBox, 'applies_on') ?? pick(bodyBox, 'accounts');
-  const rows = listOf(rawRows).map(objectOf).filter(Boolean);
+  const rows = listOf(pick(bodyBox, 'accounts')).map(objectOf).filter(Boolean);
   if (!rows.length) {
     box.append(hint('The server answered with no per-account detail.'));
     return box;
