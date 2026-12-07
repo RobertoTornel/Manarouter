@@ -1330,6 +1330,10 @@ pub async fn rentals_body(state: &AppState) -> Value {
                     .into_iter()
                     .map(|(gpu, message)| json!({"gpu": gpu, "message": message}))
                     .collect();
+                let derived_endpoint = mr_core::rental::derived_provider_base_url(
+                    &deployment,
+                    &config.rental_accounts,
+                );
                 deployments.push(json!({
                 // The combos that still route through this provider, so the panel can say why a
                 // delete would refuse and what accepting it would drop.
@@ -1337,7 +1341,10 @@ pub async fn rentals_body(state: &AppState) -> Value {
                     "provider_id": provider.id.as_ref(),
                     "label": provider.label,
                     "enabled": provider.enabled,
-                    "base_url": provider.base_url,
+                    // Derived, never the stored literal: every part of the app name can move
+                    // after create time, and a frozen URL then names an app nobody deployed.
+                    "base_url": derived_endpoint.clone().unwrap_or_else(|| provider.base_url.clone()),
+                    "base_url_derived": derived_endpoint.is_some(),
                     "model": model,
                     "model_in_provider": model.is_some(),
                     "account": deployment.account,
@@ -3025,6 +3032,19 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         }
     }
 
+    // A deployment whose shape changed must not keep the URL of the app it used to be. The
+    // explicit override above wins when the operator sent one; otherwise the stored URL is
+    // brought back in line with the account/repo/card this record now names. Without this an
+    // edit that swapped the account left a literal naming the old app, and Modal answered the
+    // first request with `invalid function call`.
+    if !deployment_map.contains_key("base_url") {
+        if let Some(derived) =
+            mr_core::rental::derived_provider_base_url(&deployment, &current.rental_accounts)
+        {
+            provider.base_url = derived;
+        }
+    }
+
     let mut next = current.clone();
     next.providers[provider_index] = provider.clone();
     let restart_reason = change_needs_restart(&current, &next);
@@ -3152,6 +3172,10 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         ApiError::bad("invalid_body", "the deployment's GPU is not in the catalog")
     })?;
 
+    // The real endpoint per account, exactly as `modal deploy` printed it. Collected so it can
+    // be written back to the provider: a locally derived URL cannot reproduce the hash Modal
+    // appends when it has to truncate an over-long hostname label.
+    let mut printed_endpoints: Vec<(String, String)> = Vec::new();
     let mut results: Vec<Value> = Vec::with_capacity(account_ids.len());
     for account_id in &account_ids {
         let mut per_account = deployment.clone();
@@ -3306,6 +3330,12 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
                 text.to_string()
             }
         };
+        let printed_url = printed_modal_url(&stdout);
+        if ok.success() {
+            if let Some(url) = printed_url.as_deref() {
+                printed_endpoints.push((account_id.clone(), url.to_owned()));
+            }
+        }
         results.push(json!({
             "account": account_id,
             "workspace": workspace,
@@ -3314,6 +3344,7 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             "duration_ms": started.elapsed().as_millis(),
             "bundle_id": bundle.id,
             "bundle_file": format!("{}/{}", dir.display(), bundle.filename),
+            "base_url": printed_url,
             "output_tail": tail(&stdout),
             "error_tail": tail(&stderr),
         }));
@@ -3324,6 +3355,26 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         }
     }
 
+    // Write the printed endpoint back onto the provider. This is the whole point of reading it:
+    // a deployment's derived URL and the app Modal actually published diverge whenever the
+    // hostname label is over DNS's limit, and a provider left pointing at the derived guess
+    // answers every request with `modal-http: invalid function call`. A single-account deployment
+    // records it as `base_url`; a multi-account one carries the template and fills per account.
+    if let Some((_, url)) = printed_endpoints.first() {
+        if printed_endpoints.len() == 1 {
+            let mut next = config.clone();
+            if let Some(row) = next
+                .providers
+                .iter_mut()
+                .find(|p| p.id.as_ref() == provider_id.as_str())
+            {
+                row.base_url = url.clone();
+                if let Err(error) = state.commit_locked(next).await {
+                    return Err(error.into());
+                }
+            }
+        }
+    }
     let ok_count = results
         .iter()
         .filter(|r| r.get("ok") == Some(&json!(true)))
@@ -3337,6 +3388,49 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         "failed": results.len() - ok_count,
         "applies_on": "immediately",
     }))
+}
+
+/// The endpoint URL a `modal deploy` run printed, if it printed one.
+///
+/// This is the only authoritative endpoint a deployment has. Modal derives the host from
+/// `<workspace>--<app-name>-serve`, but when that label exceeds DNS's 63 characters it truncates
+/// from the front and appends a hash of its own choosing (`...-qwen3-8-27b-unce-b76d15`). No
+/// amount of local arithmetic reproduces that hash, so a derived URL in that case names a host
+/// nobody deployed and the first request answers `modal-http: invalid function call`.
+///
+/// The conductor is the only thing that runs `modal deploy`, so this is the only place the real
+/// URL can be learned -- which is why it is read from the output and stored, rather than
+/// recomputed later from the deployment's shape.
+///
+/// Returns `None` when the output carries no URL (an old CLI, a failed deploy, or output that was
+/// truncated before the line), leaving any existing value alone rather than replacing it with a
+/// guess.
+fn printed_modal_url(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    // Modal wraps its output to the terminal width, so a long endpoint arrives split across lines:
+    //
+    //     └── https://ytmformana--manarouter-rental-ytm-qwen3-8-27b-uncens-str-e7107f.
+    //         us-east.modal.run 🔑
+    //
+    // A whitespace-splitting parser sees two fragments and returns neither. Collapsing whitespace
+    // first reassembles the host, and bounding each candidate at the next `https://` keeps the
+    // later `View Deployment: https://modal.com/apps/...` line from being mistaken for an endpoint.
+    let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut from = 0;
+    while let Some(start) = flat[from..].find("https://").map(|i| i + from) {
+        let end = flat[start..]
+            .find("https://")
+            .filter(|offset| *offset > 0)
+            .map(|offset| start + offset)
+            .unwrap_or(flat.len());
+        let candidate = &flat[start..end];
+        if let Some(at) = candidate.find("modal.run") {
+            let url = &candidate[..at + "modal.run".len()];
+            return Some(url.trim_end_matches('/').to_owned());
+        }
+        from = start + "https://".len();
+    }
+    None
 }
 
 /// Default number of log lines `deployment-logs` returns when the body names no `tail`.
@@ -9234,6 +9328,33 @@ mod tests {
         };
         let text = error_text(error).await;
         assert!(text.contains("never-recorded"), "{text}");
+    }
+
+    /// The exact output shape Modal produced on a real deploy: the endpoint wrapped mid-hostname.
+    /// A naive whitespace split returned neither fragment, which is how `base_url` came back null
+    /// for a deployment that had in fact succeeded.
+    #[test]
+    fn a_wrapped_modal_url_is_reassembled() {
+        let stdout = b"\xe2\x9c\x93 Created objects.\n\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80 \xe2\x9c\x93 Created Function serve\n    \xe2\x94\x94\xe2\x94\x80\xe2\x94\x80 https://ytmformana--manarouter-rental-ytm-qwen3-8-27b-uncens-str-e7107f.\n        us-east.modal.run \xf0\x9f\x94\x91\n\xe2\x9c\x93 App deployed in 2.622s! \xf0\x9f\x8e\x89\n\nView Deployment: \nhttps://modal.com/apps/ytmformana/main/deployed/manarouter-rental-ytm-qwen3-8-27\nb-uncens-streaming-rtx-pro-6000\n";
+        assert_eq!(
+            printed_modal_url(stdout).as_deref(),
+            Some(
+                "https://ytmformana--manarouter-rental-ytm-qwen3-8-27b-uncens-str-e7107f.us-east.modal.run"
+            )
+        );
+    }
+
+    /// The `View Deployment:` line points at modal.com, not at an endpoint. It must never win.
+    #[test]
+    fn the_dashboard_link_is_not_mistaken_for_an_endpoint() {
+        let stdout =
+            b"View Deployment: \nhttps://modal.com/apps/ytmformana/main/deployed/whatever\n";
+        assert_eq!(printed_modal_url(stdout), None);
+    }
+
+    #[test]
+    fn no_url_in_the_output_yields_none() {
+        assert_eq!(printed_modal_url(b"nothing to see here"), None);
     }
 }
 
