@@ -504,6 +504,13 @@ pub struct ProviderPlan {
     /// writes, and only for a tunnel this instance opened - or when the dialect is
     /// [`crate::dialect::Dialect::ModalVllm`], which is a Modal app by construction.
     pub rental: bool,
+    /// Which rental platform this provider's machine runs on, when it is a rental.
+    ///
+    /// Carried so a dead machine can park its **whole platform** rather than the one account it
+    /// happened to run on: one kernel dying says something about Kaggle's capacity right now, not
+    /// about that Kaggle account alone, and re-submitting immediately is what turns a single death
+    /// into a burst of doomed submissions. `None` for a hosted API, which has no platform to park.
+    pub rental_platform: Option<String>,
     /// One step per visible model, so a `provider/model` or bare-model request can be served
     /// without a combo. Hidden models are absent.
     pub steps: Vec<StepPlan>,
@@ -849,6 +856,20 @@ impl RoutingSnapshot {
                 cold_start_ttfb_timeout_ms: provider.cold_start_ttfb_timeout_ms,
                 rental: provider.dialect == crate::dialect::Dialect::ModalVllm
                     || provider.extra.contains_key("serve"),
+                // Read from the serve record rather than inferred from the dialect: a Kaggle
+                // serve is an ordinary OpenAI-dialect provider pointing at a tunnel, so the
+                // dialect says nothing about where the machine came from. A Modal provider
+                // carries no serve record when it is hand-written, and its dialect is the proof.
+                rental_platform: provider
+                    .extra
+                    .get("serve")
+                    .and_then(|serve| serve.get("platform"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        (provider.dialect == crate::dialect::Dialect::ModalVllm)
+                            .then(|| "modal".to_owned())
+                    }),
                 steps: Vec::new(),
                 hidden_models: provider
                     .models
@@ -2674,6 +2695,8 @@ fn encode_provider(encoder: &mut Encoder, provider: &ProviderPlan) {
     // One byte, after the last field of the previous layout, so a relay reading an older
     // snapshot fails the version check rather than misreading this as something else.
     encoder.put_u8(u8::from(provider.rental));
+    let rental_platform = encoder.opt_str_id(provider.rental_platform.as_deref());
+    encoder.put_u32(rental_platform);
     encoder.put_u32(provider.steps.len() as u32);
     for step in &provider.steps {
         encode_step(encoder, step);
@@ -3220,6 +3243,7 @@ fn decode_providers(reader: &mut Reader, strings: &[String]) -> Result<Vec<Provi
             n => Some(n),
         };
         let rental = reader.bool()?;
+        let rental_platform = reader.opt_string(strings)?;
 
         let mut provider = ProviderPlan {
             id,
@@ -3246,6 +3270,7 @@ fn decode_providers(reader: &mut Reader, strings: &[String]) -> Result<Vec<Provi
             price_per_second,
             cold_start_ttfb_timeout_ms,
             rental,
+            rental_platform,
             steps: Vec::new(),
             hidden_models: Vec::new(),
         };

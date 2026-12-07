@@ -190,6 +190,69 @@ impl Health {
         });
     }
 
+    /// Park a whole rental platform until `until_ms`, whatever provider or account it uses.
+    ///
+    /// The failure count is deliberately **not** carried forward across platform parks. The count
+    /// feeding `cooldown_until`'s growth models a credential that keeps refusing; a platform park
+    /// is already a fixed multi-hour window, and letting it grow would turn a second dead kernel
+    /// into a day-long outage for every rental on the platform.
+    pub fn cool_platform(&self, platform: &str, until_ms: u64, reason: CooldownReason) {
+        self.map.rcu(|current| {
+            let mut next = HashMap::with_capacity(current.len() + 1);
+            next.extend(current.iter().map(|(k, v)| (k.clone(), *v)));
+            next.insert(
+                platform_key(platform),
+                Cooldown {
+                    until_ms,
+                    reason,
+                    failures: 1,
+                },
+            );
+            std::sync::Arc::new(next)
+        });
+    }
+
+    /// Park a platform for a randomised wait drawn from the configured range, and report the
+    /// instant it ends.
+    ///
+    /// The randomisation lives here rather than at the call site so every path that parks a
+    /// platform draws its wait the same way: a range that is honoured by one caller and ignored
+    /// by another is the burst this mechanism exists to prevent.
+    pub fn park_platform(
+        &self,
+        platform: &str,
+        config: &mr_core::config::RentalCooldownConfig,
+    ) -> (u64, u64) {
+        let secs = config.sample_secs(rand::random::<f64>());
+        let until_ms = now_millis().max(0) as u64 + secs.saturating_mul(1000);
+        self.cool_platform(platform, until_ms, CooldownReason::Backoff);
+        (until_ms, secs)
+    }
+
+    /// When a platform park ends, if one is live. `None` when the platform is free.
+    pub fn platform_parked_until(&self, platform: &str) -> Option<u64> {
+        let now_ms = now_millis().max(0) as u64;
+        let map = self.map.load();
+        match map.get(&platform_key(platform)) {
+            Some(cooldown) if !cooldown.is_over(now_ms) => Some(cooldown.until_ms),
+            _ => None,
+        }
+    }
+
+    /// Clear a platform park, for the operator's "try it now" action.
+    pub fn clear_platform(&self, platform: &str) {
+        let key = platform_key(platform);
+        self.map.rcu(|current| {
+            if !current.contains_key(&key) {
+                return current.clone();
+            }
+            let mut next = HashMap::with_capacity(current.len());
+            next.extend(current.iter().map(|(k, v)| (k.clone(), *v)));
+            next.remove(&key);
+            std::sync::Arc::new(next)
+        });
+    }
+
     /// Clear everything recorded against one account, for the operator's "try it now" action.
     ///
     /// The prefix covers the model-shaped keys as well: "try this account now" means every route on
@@ -286,6 +349,20 @@ fn model_key(account_id: &str, model: &str) -> String {
 /// The provider-shaped key: every credential of this provider, for this one model.
 fn provider_key(provider_id: &str, model: &str) -> String {
     format!("{PROVIDER_PREFIX}{provider_id}{SCOPE_SEPARATOR}{model}")
+}
+
+/// The prefix that marks a cooldown recorded against a whole **rental platform**.
+///
+/// Distinct from [`PROVIDER_PREFIX`] because the two answer different questions. A provider park
+/// says "this configured provider is unhealthy"; a platform park says "the machine supply behind
+/// every provider on this platform is unhealthy". On Kaggle that is the only reading that helps:
+/// the account that hit the session cap is not the account that is broken, and failing over to a
+/// sibling Kaggle account spends a second doomed submission to learn the same thing.
+const PLATFORM_PREFIX: char = '';
+
+/// The platform-shaped key: every rental on this platform, whatever provider or account it uses.
+pub fn platform_key(platform: &str) -> String {
+    format!("{PLATFORM_PREFIX}{platform}")
 }
 
 /// Whether the cooldown recorded under `key` has elapsed, or there is none.
@@ -1184,6 +1261,7 @@ mod tests {
             price_per_second: None,
             cold_start_ttfb_timeout_ms: None,
             rental: false,
+            rental_platform: None,
             steps: Vec::new(),
             hidden_models: Vec::new(),
         }
@@ -2567,5 +2645,87 @@ mod tests {
         assert!(!step_has_usable_account(&p, &health, 0, &step));
         // The unselected account is healthy, and that must not rescue the step.
         assert!(account_available_for("p0", "a2", "m", &health, 0));
+    }
+
+    // ── Platform parks ───────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_platform_park_is_visible_to_every_provider_on_that_platform() {
+        // The whole point of a platform park: the account that hit the cap is not the broken
+        // thing, so a sibling Kaggle account must not be tried to learn the same lesson.
+        let health = Health::new();
+        assert_eq!(health.platform_parked_until("kaggle"), None);
+
+        // A real instant well ahead of the wall clock: the park is read against `now_millis`.
+        let until = now_millis().max(0) as u64 + 3_600_000;
+        health.cool_platform("kaggle", until, CooldownReason::Backoff);
+
+        // Both Kaggle providers see the same park.
+        assert_eq!(health.platform_parked_until("kaggle"), Some(until));
+        // A different platform is untouched.
+        assert_eq!(health.platform_parked_until("modal"), None);
+    }
+
+    #[test]
+    fn a_platform_park_does_not_leak_into_the_account_map_shapes() {
+        // A platform park is recorded under its own prefix. If it ever landed on a bare account
+        // id, clearing one account would silently free the whole platform.
+        let health = Health::new();
+        let until = now_millis().max(0) as u64 + 3_600_000;
+        health.cool_platform("kaggle", until, CooldownReason::Backoff);
+        let map = health.snapshot();
+        let key = crate::select::platform_key("kaggle");
+        assert!(map.contains_key(&key));
+        assert!(!map.contains_key("kaggle"));
+        // And an ordinary account lookup sees nothing for an account literally named "kaggle".
+        assert!(account_available_for("p0", "kaggle", "m", &map, 0));
+    }
+
+    #[test]
+    fn clearing_a_platform_park_restores_the_platform_and_nothing_else() {
+        let health = Health::new();
+        let now = now_millis().max(0) as u64;
+        health.cool_platform("kaggle", now + 3_600_000, CooldownReason::Backoff);
+        health.cool_platform("modal", now + 7_200_000, CooldownReason::Backoff);
+
+        health.clear_platform("kaggle");
+
+        assert_eq!(health.platform_parked_until("kaggle"), None);
+        assert_eq!(health.platform_parked_until("modal"), Some(now + 7_200_000));
+    }
+
+    #[test]
+    fn an_elapsed_platform_park_no_longer_reports_as_live() {
+        let health = Health::new();
+        // A park that ended long ago is not a park. This is what lets a cooled platform come back
+        // without an operator clearing anything.
+        health.cool_platform("kaggle", 1, CooldownReason::Backoff);
+        assert_eq!(health.platform_parked_until("kaggle"), None);
+    }
+
+    #[test]
+    fn a_platform_park_draws_its_wait_from_the_configured_range() {
+        let health = Health::new();
+        let config = mr_core::config::RentalCooldownConfig {
+            enabled: true,
+            min_secs: 3 * 3600,
+            max_secs: 4 * 3600,
+            while_cooling: mr_core::config::RentalCoolingAction::Hold,
+        };
+        // Ten draws must all land inside the range, and must not all be the same instant: a
+        // fixed wait would hand every parked client the same resume second, which is the burst
+        // the randomisation exists to avoid.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10 {
+            let (until_ms, secs) = health.park_platform("kaggle", &config);
+            assert!(
+                (3 * 3600..=4 * 3600).contains(&secs),
+                "secs {secs} out of range"
+            );
+            assert!(until_ms > 0);
+            seen.insert(secs);
+            health.clear_platform("kaggle");
+        }
+        assert!(seen.len() > 1, "the wait was not randomised at all");
     }
 }

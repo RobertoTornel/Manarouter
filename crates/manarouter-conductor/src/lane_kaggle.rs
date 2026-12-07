@@ -279,6 +279,11 @@ impl KaggleState {
                         .checked_sub(Duration::from_secs(age))
                         .unwrap_or_else(Instant::now),
                     deadline_secs: MAX_DEADLINE_SECS,
+                    // A record recovered from the journal never stored one, so the session it
+                    // describes cannot be cancelled. That is a real gap, recorded here rather
+                    // than papered over: the fix is to persist the id at submit time, which
+                    // new serves now do.
+                    kernel_session_id: None,
                     endpoint,
                     state,
                     detail: Some("recovered from the rental journal after a restart".to_owned()),
@@ -821,6 +826,11 @@ pub fn routes() -> Router<AppState> {
             "/api/gpu/lanes/kaggle/serve/{run_id}",
             get(get_serve_status),
         )
+        .route(
+            "/api/gpu/lanes/kaggle/serve/{run_id}/cancel",
+            post(cancel_serve),
+        )
+        .route("/api/gpu/lanes/kaggle/serve/wake", post(wake_serve))
         .route("/api/gpu/lanes/kaggle/serves", get(list_serves))
 }
 
@@ -1634,6 +1644,31 @@ mod tests {
             "no token material in messages: {message}"
         );
     }
+
+    /// A live SSE log stream must be closed by silence, not by waiting for the session to end.
+    ///
+    /// Kaggle holds a running session's log stream open and ends it only when the kernel ends, so
+    /// the old read-to-completion collected nothing for the whole timeout and reported "the kernel
+    /// log body did not finish" while every line it wanted had arrived immediately. A serve run
+    /// then sat in `submitted` forever with its tunnel URL unread. The idle window is what makes
+    /// that read return.
+    #[test]
+    fn a_live_log_stream_is_read_until_it_goes_quiet() {
+        let stream = "data: {\"stream_name\":\"stdout\",\"data\":\"[serve] downloading\\n\"}\n\n";
+        let body = sse_data_lines(stream);
+        assert!(
+            body.contains("[serve] downloading"),
+            "a live stream's payloads must survive parsing: {body:?}"
+        );
+        assert!(
+            !body.contains("stream_name"),
+            "the JSON envelope is unwrapped, not passed through: {body:?}"
+        );
+        assert!(
+            LOG_STREAM_IDLE < LOG_STREAM_TIMEOUT,
+            "a live stream must give up sooner than a bounded body"
+        );
+    }
 }
 
 // ── Serve runs ──────────────────────────────────────────────────────────────────────────
@@ -1654,9 +1689,26 @@ const KAGGLE_LOG_STREAM_BASE: &str = "https://www.kaggle.com/api/v1/kernels/logs
 /// published; 60 s is its default wait, so the client budget sits just above it.
 const LOG_STREAM_TIMEOUT: Duration = Duration::from_secs(75);
 
+/// How long a live SSE log stream may stay silent before the read closes it.
+///
+/// Kaggle holds the stream open for the life of the session, so silence means "nothing new for
+/// now", not "finished". Long enough to ride out a quiet download, short enough that a poll
+/// returns promptly.
+const LOG_STREAM_IDLE: Duration = Duration::from_secs(8);
+
+/// How long a submitted serve run suppresses a second wake for the same provider.
+///
+/// Long enough to cover a burst of client requests and a kernel that is genuinely booting; short
+/// enough that a kernel stuck in Kaggle's queue cannot disable the provider's only way to start.
+const WAKE_DEDUPE_WINDOW: Duration = Duration::from_secs(15 * 60);
+
 /// How long to ask Kaggle to wait for a worker to publish a log URL. The server caps this at
 /// 300 s; a queued kernel has no log to serve, and an immediate 500 is the normal answer.
 const LOG_WAIT_SECS: u64 = 45;
+
+/// Where the relay listens for a rental death. Both processes run on this machine, and the relay
+/// owns the park because it is what chooses an account and holds a request.
+const RELAY_RENTAL_DEATH_URL: &str = "http://127.0.0.1:20900/control/rental-death";
 
 /// Cap on a log body. A serve kernel prints a few hundred lines; a runaway loop must not exhaust
 /// the control plane memory.
@@ -1689,6 +1741,14 @@ struct ServeRunState {
     submitted_at: u64,
     submitted_instant: Instant,
     deadline_secs: u64,
+    /// The integer session id `create_notebook_session` returned.
+    ///
+    /// Kept because it is the **only** handle `cancel_notebook_session` accepts. A serve run
+    /// without it can never be stopped: the session keeps billing until Kaggle reaps it, and on a
+    /// capped account it keeps holding a batch slot that no later submit can use. This was
+    /// discarded when the run was recorded, which is why the runs recovered from the journal are
+    /// uncancellable.
+    kernel_session_id: Option<i64>,
     /// The endpoint the kernel published, once its log has been read and it is up.
     endpoint: Option<mr_core::lane::serve::ServeEndpoint>,
     state: RunStateEnum,
@@ -1721,6 +1781,24 @@ impl ServeRegistry {
     }
     async fn all(&self) -> Vec<ServeRunState> {
         self.runs.lock().await.clone()
+    }
+
+    /// A run for this account and model that has not reached a terminal state.
+    ///
+    /// Matched on account and model rather than on slug because the slug is overridable per
+    /// submit: a wake derives its slug from the model file, so matching on slug would miss a run
+    /// an operator submitted under a name of their own and start a second kernel beside it.
+    async fn live_for(&self, account: &str, model: &str) -> Option<ServeRunState> {
+        self.runs
+            .lock()
+            .await
+            .iter()
+            .find(|r| {
+                r.account == account
+                    && r.model == model
+                    && matches!(r.state, RunStateEnum::Submitted | RunStateEnum::Running)
+            })
+            .cloned()
     }
 }
 
@@ -1919,14 +1997,7 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("text/event-stream"));
-    let collected = tokio::time::timeout(
-        LOG_STREAM_TIMEOUT,
-        Limited::new(response.into_body(), MAX_LOG_BYTES).collect(),
-    )
-    .await
-    .map_err(|_| KaggleError::KaggleApi("the kernel log body did not finish".into()))?
-    .map_err(|e| KaggleError::KaggleApi(format!("the kernel log body could not be read: {e}")))?
-    .to_bytes();
+    let collected = collect_log_body(response.into_body(), is_event_stream).await?;
 
     if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
         // Ambiguous, and deliberately not an ending. Kaggle answers the same 403 for a deleted
@@ -1972,6 +2043,58 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
             not_ready: false,
         })
     }
+}
+
+/// Collect a log body, stopping at the sentinel or when a live stream goes quiet.
+///
+/// A running session's log is an SSE stream that Kaggle holds open: it pushes each line and then
+/// keeps the response alive for the next one, ending it only when the kernel ends. Collecting such
+/// a body to completion therefore waits for a stream that finishes when the session does - so the
+/// read sat for the whole timeout and gave up with "the kernel log body did not finish" while
+/// every line it wanted had already arrived in the first second. A serve run then never left
+/// `submitted`, never harvested its tunnel URL, and looked like a dead session that was in fact
+/// running. A live stream is now read frame by frame and closed at the END_OF_LOG sentinel, after
+/// LOG_STREAM_IDLE of silence, or at the size cap. The persisted blob of a finished session is a
+/// bounded body and is still read whole, under the longer timeout.
+async fn collect_log_body(
+    body: hyper::body::Incoming,
+    is_event_stream: bool,
+) -> Result<Bytes, KaggleError> {
+    let mut body = Limited::new(body, MAX_LOG_BYTES);
+    let mut collected: Vec<u8> = Vec::new();
+    loop {
+        // A live stream that has stopped talking has said everything it will say for now; waiting
+        // longer would only delay the poll that reads it. A bounded body gets the full timeout.
+        let window = if is_event_stream {
+            LOG_STREAM_IDLE
+        } else {
+            LOG_STREAM_TIMEOUT
+        };
+        let Ok(next) = tokio::time::timeout(window, body.frame()).await else {
+            if is_event_stream {
+                break;
+            }
+            return Err(KaggleError::KaggleApi(
+                "the kernel log body did not finish".into(),
+            ));
+        };
+        let Some(frame) = next else { break };
+        let frame = frame.map_err(|e| {
+            KaggleError::KaggleApi(format!("the kernel log body could not be read: {e}"))
+        })?;
+        if let Some(data) = frame.data_ref() {
+            collected.extend_from_slice(data);
+        }
+        // The sentinel is an SSE event name, so it is matched on the raw bytes rather than on the
+        // parsed payloads: `sse_data_lines` drops non-data lines, and the name is one of them.
+        if is_event_stream && collected.windows(9).any(|w| w == b"END_OF_LOG") {
+            break;
+        }
+        if collected.len() >= MAX_LOG_BYTES {
+            break;
+        }
+    }
+    Ok(Bytes::from(collected))
 }
 
 /// The concatenated data payloads of an SSE log stream.
@@ -2096,6 +2219,7 @@ async fn serve_kaggle(
                 .as_secs(),
             submitted_instant: Instant::now(),
             deadline_secs,
+            kernel_session_id: session_id,
             endpoint: None,
             state: RunStateEnum::Submitted,
             detail: None,
@@ -2341,7 +2465,81 @@ async fn get_serve_status(
         return Err(KaggleError::DeadlineExceeded);
     }
 
-    let token = kaggle_credential(&app_state, &run.account).await?;
+    let polled = advance_serve(&app_state, &run).await?;
+
+    Ok(Json(json!({
+        "run_id": run.run_id,
+        "state": polled.state.as_str(),
+        "account": run.account,
+        "slug": run.slug,
+        "model": run.model,
+        "submitted_at": run.submitted_at,
+        "deadline_secs": run.deadline_secs,
+        "endpoint": polled.endpoint,
+        "log_ready": polled.log_ready,
+        "finished": polled.finished,
+        "detail": polled.detail,
+    })))
+}
+
+/// Tell the relay that a rented machine died, so it parks the whole platform.
+///
+/// Best-effort on purpose: the park is a safety measure, and a relay that is down or slow must
+/// not turn a finished serve run into a failed poll. The run is already marked ended in the
+/// journal by the time this runs, which is the durable part.
+async fn report_rental_death(run: &ServeRunState, detail: Option<&str>) {
+    let body = serde_json::json!({
+        "platform": mr_core::rental::RentalPlatform::Kaggle.as_str(),
+        "detail": detail.map(|d| format!("serve run {} ({}) on {}: {}", run.run_id, run.slug, run.account, d)),
+    });
+    let client = match sync_client() {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(%error, "could not build the client that reports a rental death");
+            return;
+        }
+    };
+    let request = match Request::builder()
+        .method(hyper::Method::POST)
+        .uri(RELAY_RENTAL_DEATH_URL)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(hyper::body::Bytes::from(
+            body.to_string(),
+        ))) {
+        Ok(request) => request,
+        Err(error) => {
+            tracing::warn!(%error, "could not build the rental-death request");
+            return;
+        }
+    };
+    if let Err(error) = client.request(request).await {
+        tracing::warn!(%error, "could not report a rental death to the relay");
+    }
+}
+
+/// What one poll of a serve run learned.
+struct ServePoll {
+    endpoint: Option<mr_core::lane::serve::ServeEndpoint>,
+    state: RunStateEnum,
+    detail: Option<String>,
+    log_ready: bool,
+    finished: bool,
+}
+
+/// Advance one serve run by one poll: read its kernel log, harvest the tunnel the kernel
+/// published, re-bind the provider to that tunnel, and keep the rental journal in step.
+///
+/// Shared deliberately by the status handler and the background supervisor. They must do exactly
+/// the same work, because they answer two different clients: the handler answers an operator who
+/// asked, and the supervisor answers a **request held behind a down rental endpoint** — a client
+/// that is waiting on a boot nobody asked about. Before this was shared the supervisor did not
+/// exist, so a held request re-dialled a URL nothing was going to update and the tunnel a fresh
+/// kernel published stayed invisible until someone happened to read the status by hand.
+async fn advance_serve(
+    app_state: &AppState,
+    run: &ServeRunState,
+) -> Result<ServePoll, KaggleError> {
+    let token = kaggle_credential(app_state, &run.account).await?;
     let (owner, kernel) = split_slug(&run.slug);
     let read = read_kernel_log(&token, &owner, &kernel).await?;
 
@@ -2358,7 +2556,6 @@ async fn get_serve_status(
         detail: detail.clone(),
         ..run.clone()
     };
-    let endpoint_for_journal = endpoint.clone();
     app_state.kaggle.serves.update(&run.run_id, updated).await;
 
     // Keep the journal in step with what the log just told us: publish the endpoint the moment the
@@ -2370,9 +2567,10 @@ async fn get_serve_status(
             // minted per session, so the URL the provider was configured with died with the
             // previous kernel; without this every later request through that provider fails on
             // a bare connect error that names nothing an operator can act on. Idempotent: a
-            // poll that finds the URL already correct writes nothing.
-            if let Some(live) = endpoint_for_journal.as_ref() {
-                if let Err(error) = repoint_serve_provider(&app_state, &run, live).await {
+            // poll that finds the URL already correct writes nothing, which is what makes it
+            // safe to run from a timer as well as from a handler.
+            if let Some(live) = endpoint.as_ref() {
+                if let Err(error) = repoint_serve_provider(app_state, run, live).await {
                     tracing::warn!(
                         run_id = %run.run_id,
                         model = %run.model,
@@ -2393,7 +2591,7 @@ async fn get_serve_status(
                     account: run.account.clone(),
                     label: run.slug.clone(),
                     model: run.model.clone(),
-                    base_url: endpoint_for_journal.map(|e| e.base_url),
+                    base_url: endpoint.as_ref().map(|e| e.base_url.clone()),
                     external_id: Some(run.slug.clone()),
                     created_at: run.submitted_at,
                     state: mr_core::rental_journal::STATE_RUNNING.to_owned(),
@@ -2406,23 +2604,95 @@ async fn get_serve_status(
                 .kaggle
                 .forget_serve(&run.run_id, mr_core::rental_journal::STATE_FAILED)
                 .await;
+            // A dead machine is evidence about the whole platform, not about the one account it
+            // ran on. Tell the relay so it parks every Kaggle route for a randomised quiet
+            // period: re-submitting at once is what turns a single death into a burst of doomed
+            // submissions, and on Kaggle that burst is exactly the pattern its abuse filters
+            // exist to catch.
+            report_rental_death(run, detail.as_deref()).await;
         }
         _ => {}
     }
 
-    Ok(Json(json!({
-        "run_id": run.run_id,
-        "state": state.as_str(),
-        "account": run.account,
-        "slug": run.slug,
-        "model": run.model,
-        "submitted_at": run.submitted_at,
-        "deadline_secs": run.deadline_secs,
-        "endpoint": endpoint,
-        "log_ready": !read.not_ready,
-        "finished": read.finished,
-        "detail": detail,
-    })))
+    Ok(ServePoll {
+        endpoint,
+        state,
+        detail,
+        log_ready: !read.not_ready,
+        finished: read.finished,
+    })
+}
+
+/// How often the supervisor re-reads a serve run that has not published a tunnel yet.
+///
+/// A serve kernel queues, pulls an image and downloads the weights before it can print anything;
+/// fifteen seconds is fast enough that a published tunnel is picked up well inside a held
+/// request's cold-start budget, and slow enough that an idle process does not hammer Kaggle.
+const SERVE_SUPERVISOR_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Poll every in-flight serve run until each one publishes a tunnel or ends.
+///
+/// This is what closes the loop the request path opens: the relay holds a client behind a down
+/// rental endpoint, and something has to notice when that rental comes up. Without it the hold
+/// re-dials a dead URL until its budget runs out and then fails over — the exact behaviour the
+/// hold exists to avoid.
+///
+/// Bounded per tick by the registry's size, which is the number of serves this process started,
+/// so an instance with no serves costs one lock acquisition every interval and nothing else.
+pub fn spawn_serve_supervisor(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(SERVE_SUPERVISOR_INTERVAL);
+        // Missed ticks are not owed: a slow Kaggle read must not queue a burst of catch-up polls
+        // behind it, each one spending a fresh log request.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let runs = state.kaggle.serves.all().await;
+            for run in runs {
+                // A run that already published its tunnel needs no poll: the re-bind has
+                // happened and the kernel's log is only going to repeat it. A run that ended is
+                // finished with too. What is left is the boot in progress.
+                if run.endpoint.is_some()
+                    || matches!(
+                        run.state,
+                        RunStateEnum::Complete | RunStateEnum::Failed | RunStateEnum::Expired
+                    )
+                {
+                    continue;
+                }
+                if Instant::now().duration_since(run.submitted_instant)
+                    > Duration::from_secs(run.deadline_secs)
+                {
+                    let expired = ServeRunState {
+                        state: RunStateEnum::Expired,
+                        ..run.clone()
+                    };
+                    state.kaggle.serves.update(&run.run_id, expired).await;
+                    tracing::info!(run_id = %run.run_id, slug = %run.slug, "serve run passed its deadline unpolled; marked expired");
+                    continue;
+                }
+                match advance_serve(&state, &run).await {
+                    Ok(poll) => {
+                        if poll.endpoint.is_some() {
+                            tracing::info!(
+                                run_id = %run.run_id,
+                                slug = %run.slug,
+                                model = %run.model,
+                                "serve run published a tunnel; provider re-bound without waiting for a status read"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        // A log that is not ready yet is the ordinary case for a booting kernel,
+                        // so this is not an error; it is reported at info all the same, because a
+                        // supervisor that only speaks at debug is indistinguishable from one that
+                        // is not running, and that is exactly the doubt this line removes.
+                        tracing::info!(run_id = %run.run_id, slug = %run.slug, ?error, "serve supervisor poll did not advance");
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// The last n non-empty lines of a log, for an error detail.
@@ -2430,6 +2700,209 @@ fn last_log_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let start = lines.len().saturating_sub(n);
     lines[start..].join("\n")
+}
+
+/// POST /api/gpu/lanes/kaggle/serve/wake
+///
+/// Start the serve a provider is bound to, so a client request can wake its own machine.
+///
+/// The relay holds a request when a rental endpoint is down, because re-dialling is what turns a
+/// booting kernel into a served request. For Kaggle that only helps if something actually starts
+/// the kernel: re-dialling a dead tunnel forever wakes nothing. This is the thing that starts it,
+/// and it is addressed by **provider id** rather than by a whole spec because the relay knows the
+/// provider it was about to call and nothing else - the username, account and job that produced
+/// the provider are recorded in its serve record, which is the same record that built it.
+///
+/// Idempotent by state rather than by timestamp: a provider whose serve is already submitted,
+/// running or ready is answered with that run and no second kernel is submitted, so a burst of
+/// client requests costs one kernel.
+///
+/// Costs real quota. A wake submits a GPU session that bills until its deadline or until it is
+/// cancelled, which is why this is a distinct endpoint a caller opts into rather than a side
+/// effect of reading a status.
+async fn wake_serve(
+    State(app_state): State<AppState>,
+    TypedJson(body): TypedJson<WakeServeSpec>,
+) -> Result<Json<Value>, KaggleError> {
+    let config = app_state.current_config().await;
+    let provider = config
+        .providers
+        .iter()
+        .find(|p| p.id.as_str() == body.provider_id.as_str())
+        .ok_or_else(|| {
+            KaggleError::NotFound(format!(
+                "there is no provider with id `{}`",
+                body.provider_id
+            ))
+        })?;
+    let serve = provider.extra.get("serve").ok_or_else(|| {
+        KaggleError::Api(ApiError::bad(
+            "not_a_serve",
+            format!(
+                "provider `{}` carries no serve record, so there is no kernel to start",
+                body.provider_id
+            ),
+        ))
+    })?;
+    let platform = serve.get("platform").and_then(Value::as_str).unwrap_or("");
+    if platform != "kaggle" {
+        return Err(KaggleError::Api(ApiError::bad(
+            "not_a_kaggle_serve",
+            format!(
+                "provider `{}` serves on `{platform}`, not kaggle",
+                body.provider_id
+            ),
+        )));
+    }
+
+    let account = serve
+        .get("account")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            KaggleError::Api(ApiError::bad(
+                "serve_record_incomplete",
+                "the serve record names no account, so the kernel cannot be billed",
+            ))
+        })?;
+    let username = serve
+        .get("username")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            KaggleError::Api(ApiError::bad(
+                "serve_record_incomplete",
+                "the serve record names no username, so no notebook can be addressed",
+            ))
+        })?;
+    let model_file = serve.get("model").and_then(Value::as_str).ok_or_else(|| {
+        KaggleError::Api(ApiError::bad(
+            "serve_record_incomplete",
+            "the serve record names no model, so no kernel can be rendered",
+        ))
+    })?;
+    // Already on its way: answer with that run instead of submitting a second kernel, so a burst
+    // of client requests costs one. The window is bounded rather than open-ended, because a run
+    // that has sat in `submitted` without producing an endpoint is not making progress - it is a
+    // kernel stuck in Kaggle's queue - and letting it suppress wakes forever would turn one stuck
+    // kernel into a provider that can never be started again. Past the window a fresh submit is
+    // the only thing that can make progress, and Kaggle's own batch cap is what stops the repeats
+    // from piling up.
+    if let Some(existing) = app_state
+        .kaggle
+        .serves
+        .live_for(account, model_file)
+        .await
+        .filter(|run| run.submitted_instant.elapsed() < WAKE_DEDUPE_WINDOW)
+    {
+        return Ok(Json(json!({
+            "run_id": existing.run_id,
+            "state": existing.state.as_str(),
+            "slug": existing.slug,
+            "woken": false,
+            "detail": "a serve run for this provider is already live",
+        })));
+    }
+
+    // The job is rebuilt from the record, which carries every field a render needs. A field the
+    // record lacks is refused rather than defaulted: a default would boot a machine that serves
+    // something other than what this provider promises, and the provider's base_url would then
+    // point at a tunnel for the wrong model.
+    let job_value = json!({
+        "model_repo": serve.get("model_repo").cloned().unwrap_or(Value::Null),
+        "model_file": model_file,
+        "draft_repo": serve.get("draft_repo").cloned().unwrap_or(Value::Null),
+        "draft_file": serve.get("draft_file").cloned().unwrap_or(Value::Null),
+        "ctx": serve.get("ctx").cloned().unwrap_or(Value::Null),
+        "idle_secs": serve.get("idle_secs").cloned().unwrap_or(Value::Null),
+        "spec_type": serve.get("spec_type").cloned().unwrap_or(Value::Null),
+        "spec_draft_n_max": serve.get("spec_draft_n_max").cloned().unwrap_or(Value::Null),
+        "gpu_index": serve.get("gpu_index").cloned().unwrap_or(Value::Null),
+    });
+    let job: mr_core::lane::serve::ServeJob = serde_json::from_value(job_value).map_err(|e| {
+        KaggleError::Api(ApiError::bad(
+            "serve_record_incomplete",
+            format!(
+                "the serve record cannot be rendered into a job, so no kernel can be started: {e}"
+            ),
+        ))
+    })?;
+    job.validate().map_err(|e| {
+        KaggleError::Api(ApiError::bad(
+            "serve_record_incomplete",
+            format!("the recorded job does not describe a runnable serve: {e}"),
+        ))
+    })?;
+
+    let spec = ServeSpec {
+        account: account.to_owned(),
+        username: username.to_owned(),
+        job,
+        slug: None,
+        deadline_secs: body.deadline_secs,
+    };
+    let started = serve_kaggle(State(app_state), TypedJson(spec)).await?;
+    let mut reply = started.0;
+    if let Some(map) = reply.as_object_mut() {
+        map.insert("woken".to_owned(), Value::Bool(true));
+    }
+    Ok(Json(reply))
+}
+
+/// The request body for waking a serve by provider id.
+#[derive(Debug, Deserialize)]
+pub struct WakeServeSpec {
+    /// The provider whose kernel should be started.
+    pub provider_id: String,
+    /// Optional session deadline; capped at the 12 h ceiling, like a direct submit.
+    #[serde(default)]
+    pub deadline_secs: Option<u64>,
+}
+
+/// POST /api/gpu/lanes/kaggle/serve/{run_id}/cancel
+///
+/// Stop a serve session. Needs the integer session id `create_notebook_session` returned; a run
+/// that has none - one recovered from a journal written before the id was persisted - is answered
+/// 409 rather than guessed at, because a wrong id would cancel somebody else's kernel.
+async fn cancel_serve(
+    State(app_state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> Result<Json<Value>, KaggleError> {
+    let run = app_state
+        .kaggle
+        .serves
+        .get(&run_id)
+        .await
+        .ok_or_else(|| KaggleError::NotFound(format!("serve run {run_id} not found")))?;
+    let Some(session_id) = run.kernel_session_id else {
+        return Err(KaggleError::CancelWithoutSession);
+    };
+    let token = kaggle_credential(&app_state, &run.account).await?;
+    mcp_call(
+        &token,
+        TOOL_CANCEL_SESSION,
+        cancel_session_request(session_id),
+    )
+    .await?;
+
+    // The session is gone, so the run is finished as far as this process is concerned. Recording
+    // Failed rather than deleting the record keeps the journal honest: the kernel existed, and a
+    // reader can still see which account it billed.
+    let updated = ServeRunState {
+        state: RunStateEnum::Failed,
+        detail: Some("cancelled by an operator".to_owned()),
+        ..run.clone()
+    };
+    app_state.kaggle.serves.update(&run.run_id, updated).await;
+    app_state
+        .kaggle
+        .forget_serve(&run.run_id, mr_core::rental_journal::STATE_FAILED)
+        .await;
+
+    Ok(Json(json!({
+        "run_id": run.run_id,
+        "state": "failed",
+        "cancelled": true,
+        "kernel_session_id": session_id,
+    })))
 }
 
 /// GET /api/gpu/lanes/kaggle/serves

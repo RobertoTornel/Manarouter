@@ -147,6 +147,12 @@ async fn main() -> anyhow::Result<()> {
     // session that is still reachable and still costing money.
     state.kaggle.recover_serves().await;
 
+    // Keep every in-flight serve run polled for the tunnel its kernel publishes. The request path
+    // holds a client behind a down rental endpoint; without a poller on a timer, nothing notices
+    // when that rental comes up, so the hold re-dials a dead URL until its budget runs out and
+    // then fails over - the exact behaviour the hold exists to avoid.
+    manarouter_conductor::lane_kaggle::spawn_serve_supervisor(state.clone());
+
     serve::serve(state.clone())
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;

@@ -273,6 +273,8 @@ pub fn build_state(
         jobs,
         auto_start_rentals: config.auto_start_rentals,
         waker: Arc::new(crate::modal_wake::ModalWaker::new(waker_dir)),
+        kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        rental_cooldown: config.rental_cooldown.clone(),
     };
     if config.auto_start_rentals {
         tracing::info!(
@@ -383,6 +385,8 @@ fn degraded_state(config: &Config, message: String) -> AppState {
         waker: Arc::new(crate::modal_wake::ModalWaker::new(
             mr_core::config::config_dir(),
         )),
+        kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        rental_cooldown: config.rental_cooldown.clone(),
     };
     batch_executor.install(state.clone());
     state
