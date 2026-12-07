@@ -4856,7 +4856,23 @@ fn deployment_bundle(
         .clone()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "manarouter-hf".to_owned());
-    let secret_decl = if deployment.hf_token.is_some() {
+    // Whether the app mounts a secret is decided by whether the *deployment names one*, not by
+    // whether this build can see a token id.
+    //
+    // The old test was `hf_token.is_some()`, which is a stored *reference* to a token in the
+    // panel's vault - and the vault belongs to the panel, not to Modal. A deployment whose HF
+    // secret was created directly in the operator's Modal workspace (the documented way to serve
+    // a gated repo) therefore rendered **no** secret at all: vLLM started without `HF_TOKEN`,
+    // could not download the gated checkpoint, and the web server never opened its port. The
+    // container then died at the 300 s boot budget with nothing in the log but a timeout, which
+    // reads exactly like a slow boot rather than a missing credential.
+    //
+    // `hf_secret_name` is the honest signal: it is recorded by whoever set the deployment up and
+    // defaulted to the name every bundle has always mounted. Mounting a secret that does not
+    // exist fails the deploy loudly at `deploy` time, which is the correct failure for a gated
+    // repo configured without its secret; silently starting without one is not.
+    let mounts_hf_secret = deployment.hf_secret_name.is_some() || deployment.hf_token.is_some();
+    let secret_decl = if mounts_hf_secret {
         format!(
             "\n# The token itself lives in this Modal secret, never in this file.\n\
              HF_SECRET = modal.Secret.from_name({})\n",
@@ -4944,11 +4960,18 @@ image = (
 )
 @modal.concurrent(max_inputs={max_inputs})
 # The web-server boot budget: how long Modal waits for the port before failing the container.
-# 300 s, per the operator: measured cold boots are ~152 s (twice, 2026-12-01, waker deploy to
-# first PONG), so 300 s holds a 2x margin. The older 306.1 s bench figure included a cold image
-# pull; if that ever happens again the container is killed at the cap and the request fails
-# over visibly rather than holding a broken boot for 20 minutes.
-@modal.web_server(port=8000, startup_timeout=300, requires_proxy_auth=True)
+#
+# The cap has to cover the *worst* boot this deployment can have, because a container killed at
+# it is discarded and restarted from an empty disk - the request never succeeds, it just loops.
+# 300 s was tuned on a small model whose cold boot measured ~152 s. A 27B FP8 checkpoint does
+# not fit that: measured 2026-12-07, the same container spent ~110 s downloading 28.75 GiB and
+# ~126 s loading it into the GPU, then ~68 s in torch.compile before the port could open - over
+# 300 s in total, so every boot was killed seconds before it would have answered.
+#
+# 900 s covers that with ~2.5x margin and still bounds a broken boot: it is the same ceiling
+# `startup_timeout` above already uses, so a wedged container fails visibly at a bound an
+# operator can reason about rather than holding a request open indefinitely.
+@modal.web_server(port=8000, startup_timeout=900, requires_proxy_auth=True)
 def serve() -> None:
     args = [
         "vllm",
@@ -6053,6 +6076,66 @@ mod tests {
         assert!(bundle
             .text
             .contains("deadline = time.monotonic() + BATCH_TIMEOUT"));
+    }
+
+    #[test]
+    fn a_deployment_naming_an_hf_secret_mounts_it_without_a_stored_token() {
+        // The regression: a gated checkpoint is served by creating the Modal secret directly in
+        // the operator's workspace, which records `hf_secret_name` and no `hf_token` (there is no
+        // token in the panel's vault to point at). Rendering gated only on `hf_token` produced a
+        // bundle with no secret at all, so vLLM started without HF_TOKEN, could not fetch the
+        // checkpoint, and the web server never opened its port - a 300 s timeout that read like a
+        // slow boot rather than a missing credential.
+        let mut deployment = RentalDeployment::new(
+            "acc",
+            "orcarouter/Qwen3.8-27B-Uncensored-FP8",
+            "RTX-PRO-6000",
+        );
+        deployment.hf_secret_name = Some("manarouter-hf".to_owned());
+        deployment.hf_token = None;
+        let gpu = gpu_by_id("RTX-PRO-6000").expect("RTX-PRO-6000 is in the catalog");
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
+        assert!(
+            bundle
+                .text
+                .contains("HF_SECRET = modal.Secret.from_name(\"manarouter-hf\")"),
+            "a deployment that names a secret must mount it: {}",
+            bundle.text
+        );
+        assert!(bundle.text.contains("    secrets=[HF_SECRET],"));
+    }
+
+    #[test]
+    fn a_deployment_with_neither_a_token_nor_a_secret_mounts_nothing() {
+        // The other half: a public checkpoint must not mount a secret, because mounting an absent
+        // one fails the deploy before the container starts. Only an explicit name may opt in.
+        let deployment =
+            RentalDeployment::new("acc", "orcarouter/Public-Checkpoint", "RTX-PRO-6000");
+        let gpu = gpu_by_id("RTX-PRO-6000").expect("RTX-PRO-6000 is in the catalog");
+        let bundle = deployment_bundle("rental-acc-public", &deployment, gpu).expect("bundle");
+        assert!(!bundle.text.contains("HF_SECRET"));
+        assert!(!bundle.text.contains("secrets=["));
+    }
+
+    #[test]
+    fn the_web_server_boot_budget_covers_a_large_checkpoint() {
+        // A boot killed at the budget restarts from an empty disk, so the cap has to cover the
+        // slowest real boot rather than the fastest: a 27B FP8 checkpoint measured >300 s across
+        // download, weight load and torch.compile, and every boot under the old 300 s cap died
+        // seconds before it could answer.
+        let deployment = RentalDeployment::new(
+            "acc",
+            "orcarouter/Qwen3.8-27B-Uncensored-FP8",
+            "RTX-PRO-6000",
+        );
+        let gpu = gpu_by_id("RTX-PRO-6000").expect("RTX-PRO-6000 is in the catalog");
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
+        assert!(
+            bundle.text.contains("startup_timeout=900"),
+            "the web-server budget must exceed a large model's cold boot: {}",
+            bundle.text
+        );
+        assert!(!bundle.text.contains("startup_timeout=300"));
     }
 
     #[test]
@@ -8664,11 +8747,23 @@ async fn create_serve_deployment(state: &AppState, map: &Map<String, Value>) -> 
     account_row.max_concurrent = 1;
     provider.accounts = vec![account_row];
 
+    // The job's own parameters are recorded beside the identity, because a wake has to render the
+    // same kernel again from nothing but this record: the relay knows which provider it was about
+    // to call and nothing else, so anything missing here is a machine that cannot be restarted.
+    // `model_repo` in particular is not derivable from the model file name - it is the Hugging
+    // Face repository, which the operator picked and the file name does not encode.
     let serve_record = json!({
         "platform": platform,
         "account": spec.account,
         "username": spec.username,
         "model": model_id,
+        "model_repo": spec.job.model_repo,
+        "model_file": spec.job.model_file,
+        "draft_repo": spec.job.draft_repo,
+        "draft_file": spec.job.draft_file,
+        "ctx": spec.job.ctx,
+        "idle_secs": spec.job.idle_secs,
+        "spec_draft_n_max": spec.job.spec_draft_n_max,
         "base_url": base_url,
         "spec_type": spec.job.spec_type,
         "gpu_index": spec.job.gpu_index,

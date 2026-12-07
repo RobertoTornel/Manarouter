@@ -171,6 +171,19 @@ pub struct AppState {
     /// [`auto_start_rentals`], so a waker pointed at a configuration directory with no
     /// staged bundles costs nothing on the normal path.
     pub waker: Arc<crate::modal_wake::ModalWaker>,
+
+    /// The waker that starts a Kaggle serve, which is a kernel rather than a staged bundle.
+    ///
+    /// Separate from [`Self::waker`] because the two start different things through different
+    /// machinery, and neither can start the other's. Both are gated by
+    /// [`Self::auto_start_rentals`].
+    pub kaggle_waker: Arc<crate::kaggle_wake::KaggleWaker>,
+    /// How a dead rental parks its whole platform before anything may try it again.
+    ///
+    /// A startup posture like `auto_start_rentals`, and for the same reason: it decides how long a
+    /// client may be held and how much of the operator's quota a retry loop may spend, and neither
+    /// is something a mid-day hand edit should change silently.
+    pub rental_cooldown: mr_core::config::RentalCooldownConfig,
 }
 
 /// Build the route table.
@@ -248,6 +261,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/control/probe", post(control_probe))
         .route("/control/activity", get(control_activity))
+        .route("/control/rental-death", post(control_rental_death))
         // The families that keep their own state rather than forwarding it. Each module owns its
         // paths and returns a router without state; merging them before `.with_state` is what lets
         // one listener answer both halves. `Router::merge` panics on a path registered twice, so a
@@ -562,6 +576,60 @@ async fn control_activity(
     json_response(
         StatusCode::OK,
         serde_json::json!({ "entries": entries, "cooldowns": cooldowns }),
+    )
+}
+
+/// The request the control plane sends when a rented machine under it has died.
+#[derive(serde::Deserialize)]
+struct PlatformDeath {
+    /// The rental platform whose machine died, e.g. `kaggle`.
+    platform: String,
+    /// A human-readable note for the log; carries no credential.
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+/// POST /control/rental-death
+///
+/// Park a whole rental platform after one of its machines died. The control plane is the only
+/// component that watches a rental's real state, so it is the only one that can report a death;
+/// the relay owns the park because the relay is what picks an account and holds a request.
+///
+/// Deliberately loopback-only and unauthenticated, like the rest of `/control`: it spends no
+/// credential and reveals none, and it is reachable only from this machine.
+async fn control_rental_death(
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    State(app): State<AppState>,
+    Json(death): Json<PlatformDeath>,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return (
+            StatusCode::FORBIDDEN,
+            [("content-type", "application/json")],
+            r#"{"error":{"code":"rental_death_not_local","message":"the rental-death endpoint only accepts loopback callers"}}"#,
+        )
+            .into_response();
+    }
+    let config = &app.rental_cooldown;
+    if !config.enabled {
+        return json_response(
+            StatusCode::OK,
+            serde_json::json!({ "parked": false, "reason": "rental cooldown is disabled" }),
+        );
+    }
+    // Randomised inside the configured range so several parked requests do not resume on the
+    // same second and arrive as a burst, which is the shape this whole mechanism exists to avoid.
+    let (until_ms, secs) = app.health.park_platform(&death.platform, config);
+    tracing::warn!(
+        platform = %death.platform,
+        secs,
+        until_ms,
+        detail = death.detail.as_deref().unwrap_or(""),
+        "a rented machine died; the whole platform is parked before anything may try it again"
+    );
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({ "parked": true, "platform": death.platform, "until_ms": until_ms, "secs": secs }),
     )
 }
 
@@ -5476,6 +5544,44 @@ async fn attempt_step(
                     && is_rental_endpoint(provider, step.dialect)
                     && dial_is_down(&other)
                 {
+                    // A platform that is still inside its post-death quiet period must not be
+                    // retried, held or otherwise: the whole point of the park is that a dead
+                    // machine is evidence about the platform, so a second submission would spend
+                    // the operator's quota to rediscover it. The door out is the configured
+                    // action - `reject` answers at once, `hold` keeps the client waiting in case
+                    // the platform returns inside its own budget - and either way nothing about
+                    // this attempt is retried on this platform.
+                    if let Some(platform) = provider.rental_platform.as_deref() {
+                        if let Some(until_ms) = app.health.platform_parked_until(platform) {
+                            match app.rental_cooldown.while_cooling {
+                                // Fail fast: the operator has said the platform will not be back
+                                // inside a client's patience, so holding would only turn a prompt
+                                // 503 into a late one. Breaking with the down signal is the ordinary
+                                // park-and-failover, which is the wanted outcome here.
+                                mr_core::config::RentalCoolingAction::Reject => {
+                                    tracing::info!(
+                                        provider = %step.provider_id,
+                                        model = model_name,
+                                        platform,
+                                        until_ms,
+                                        "not holding: the rental platform is inside its post-death quiet period and the action is to reject"
+                                    );
+                                    break other;
+                                }
+                                // Hold: the platform is expected back, so keep the client waiting
+                                // the way an ordinary boot is waited out.
+                                mr_core::config::RentalCoolingAction::Hold => {
+                                    tracing::info!(
+                                        provider = %step.provider_id,
+                                        model = model_name,
+                                        platform,
+                                        until_ms,
+                                        "holding: the rental platform is inside its post-death quiet period but is expected back"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     // Conductor stages bundles under `gpu-deploys/{provider}/{rental_slug}`, and
                     // stores the CLI's `ak-…` API pair at `rental:{slug}:api` beside the proxy
                     // pair at `rental:{slug}`. Resolve both when the account names a rental slot,
@@ -5506,6 +5612,11 @@ async fn attempt_step(
                     // re-dialling while the rental boots, and nothing is deployed. Reporting
                     // this as `NoBundle` rather than a new outcome keeps the waker's contract
                     // intact - the deploy is impossible, which is exactly what that means.
+                    // Two wakers, one per kind of machine. A Modal provider has a staged
+                    // bundle and a CLI to deploy it with; a Kaggle provider has neither, and is
+                    // started by asking the conductor to submit a serve. Neither waker can start
+                    // the other's machine, so the dialect picks - and a rental that matches
+                    // neither is not woken at all, which keeps this from becoming a guess.
                     let outcome = if step.dialect == Dialect::ModalVllm {
                         app.waker
                             .wake(
@@ -5515,15 +5626,36 @@ async fn attempt_step(
                             )
                             .await
                     } else {
-                        crate::modal_wake::WakeOutcome::NoBundle
+                        app.kaggle_waker
+                            .wake(
+                                step.provider_id.as_str(),
+                                provider.rental_platform.as_deref(),
+                            )
+                            .await
                     };
                     // A hold starts for Waking and RecentDeploy (the waker started or joined a
                     // boot), and for a rental nobody here can start, because re-dialling is the
                     // only thing that turns a booting kernel into a served request. NoCredential
                     // and NoBundle on a *Modal* provider stay today's park-and-failover: there
                     // the boot depends on a deploy that provably will not happen.
-                    let holds = outcome.holds()
-                        || (step.dialect != Dialect::ModalVllm && credential.is_some());
+                    // A rental this process cannot start still holds, because re-dialling is
+                    // the only thing that turns a booting kernel into a served request. That
+                    // used to be gated on the account having a credential, which silently
+                    // excluded every Kaggle serve: a serve kernel publishes an open quick
+                    // tunnel, so its provider is configured with a bearer auth and *no stored
+                    // secret*. The gate therefore never fired for the one lane whose whole
+                    // startup is a kernel queue that re-dialling is designed to sit out.
+                    // A hold starts for Waking and RecentDeploy (a waker started or joined a
+                    // boot), and for a rental nobody here can start, because re-dialling is the
+                    // only thing that turns a booting kernel into a served request. NoCredential
+                    // and NoBundle on a *Modal* provider stay today's park-and-failover: there
+                    // the boot depends on a deploy that provably will not happen.
+                    //
+                    // Kaggle keeps the unconditional hold it had before it could be woken: a
+                    // kernel whose wake was refused (no conductor, no serve record) may still be
+                    // queued at Kaggle from an earlier submit, and re-dialling is what notices.
+                    // Waking only adds a start; it removes nothing.
+                    let holds = outcome.holds() || step.dialect != Dialect::ModalVllm;
                     if holds {
                         let now = std::time::Instant::now();
                         let hold = auto_start_hold.get_or_insert_with(|| {
@@ -10243,6 +10375,7 @@ mod tests {
             price_per_second: None,
             cold_start_ttfb_timeout_ms: None,
             rental: false,
+            rental_platform: None,
             steps: Vec::new(),
             hidden_models: Vec::new(),
         }
@@ -11135,7 +11268,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         }
     }
 
@@ -13728,7 +13863,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         (state, text_seen, vision_seen)
     }
@@ -13827,7 +13964,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         (state, seen)
     }
@@ -13938,7 +14077,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let response = dispatch(
@@ -14115,7 +14256,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         (state, seen)
     }
@@ -14347,7 +14490,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         (state, upstream_seen)
     }
@@ -14691,7 +14836,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         (state, first_seen, second_seen)
     }
@@ -14778,7 +14925,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let response = dispatch(
@@ -14854,7 +15003,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         let response = dispatch(
             state,
@@ -15028,7 +15179,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         // Both accounts cooling; the dead one recovers soonest, so recovery order dials it first.
@@ -15142,7 +15295,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         // The account is parked for six days: far beyond the last-resort horizon.
@@ -15279,7 +15434,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let response = chat(state.clone(), "shared/shared-model").await;
@@ -15362,7 +15519,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         let resp = dispatch(
             state,
@@ -15457,7 +15616,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let response = dispatch(
@@ -15545,7 +15706,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let response = dispatch(
@@ -15652,7 +15815,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let started = std::time::Instant::now();
@@ -15747,7 +15912,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let response = dispatch(
@@ -15828,7 +15995,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         let resp = dispatch(
             state,
@@ -15902,7 +16071,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         let resp = dispatch(
             state,
@@ -15999,7 +16170,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let response = dispatch(
@@ -16095,7 +16268,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let response = dispatch(
@@ -16195,7 +16370,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let resp = dispatch(
@@ -16308,7 +16485,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let started = std::time::Instant::now();
@@ -16431,7 +16610,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let response = dispatch(
@@ -16563,7 +16744,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         (state, first_seen, second_seen)
     }
@@ -16715,7 +16898,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         // Two requests, each baking its own nonce into the prompt, dispatched together.
@@ -16935,7 +17120,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         // Deliberately *not* streaming: this is the path that folded the answer into nothing.
@@ -17048,7 +17235,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let response = dispatch(
@@ -17183,7 +17372,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let response = dispatch(
@@ -17421,7 +17612,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         }
     }
 
@@ -17468,7 +17661,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let request_body =
@@ -17552,7 +17747,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let request_body = r#"{"model":"p/m","messages":[{"role":"developer","content":"You are terse."},{"role":"user","content":"hello"}]}"#;
@@ -17619,7 +17816,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let request_body = r#"{"model":"p/m","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object"}}}],"tool_choice":"auto"}"#;
@@ -17722,7 +17921,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let request_body = r#"{"model":"p/m","messages":[{"role":"user","content":"hello"}]}"#;
@@ -17791,7 +17992,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let request_body = r#"{"model":"p/m","store":false,"metadata":{"a":"b"},"prompt_cache_key":"k","service_tier":"auto","messages":[{"role":"developer","content":"be terse"},{"role":"assistant","reasoning_content":"I was thinking","reasoning":"a summary of the thinking","reasoning_details":[{"type":"reasoning.encrypted","data":"Q-PaDg"}],"content":"an earlier answer"},{"role":"assistant","assistant":{"reasoning":"thinking nested under the assistant turn","reasoning_details":[{"type":"reasoning.encrypted","data":"X"}],"content":"nested answer"}},{"role":"user","content":"hello"}],"temperature":0.5}"#;
@@ -17926,7 +18129,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let request_body = r#"{"model":"p/m","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
@@ -18008,7 +18213,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         // `mistral_property` names a field no re-encode would invent; its presence in the
@@ -18488,7 +18695,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         (state, winner_seen)
     }
@@ -18918,7 +19127,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         (state, seen, dir)
     }
@@ -19258,7 +19469,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         }
     }
 
@@ -19467,7 +19680,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         (state, seen)
     }
@@ -19598,7 +19813,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         (state, seen)
     }
@@ -19814,7 +20031,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
 
         let mut headers = HeaderMap::new();
@@ -20036,7 +20255,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         };
         (state, seen, dir)
     }
@@ -20314,7 +20535,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         }
     }
 

@@ -261,3 +261,67 @@ What is worth borrowing, and what is not:
 route is ever added, the session's own quota and idle behaviour must be read from the platform
 (`get_accelerator_quota`, §4) rather than assumed from either published ceiling, and its ingress must
 be ours, not a third party's quick tunnel.
+
+## 10. Waking a serve from a client request
+
+A serve kernel publishes a Cloudflare quick tunnel. When the kernel ends, the tunnel dies with it,
+and re-dialling a dead tunnel wakes nothing: the request is held for its whole cold-start budget and
+then answered with the down signal. So a request **cannot** wake a dead Kaggle serve on its own. Two
+pieces make it possible.
+
+### `POST /api/gpu/lanes/kaggle/serve/wake` (conductor)
+
+Starts the serve a provider is bound to, addressed by **provider id**:
+
+```json
+{ "provider_id": "kaggle-<slug>", "deadline_secs": 43200 }
+```
+
+The account, username and job come from the provider's `serve` record, which is the same record that
+built the provider, so a caller needs to know nothing but the name it was about to call. It answers
+`{"run_id", "state", "slug", "woken": true}` on a new submit, and `"woken": false` with the existing
+run when one is already live.
+
+Two properties are load-bearing:
+
+- **Idempotent by state, bounded in time.** A wake for a provider that already has a `submitted` or
+  `running` run returns that run, so a burst of client requests costs one kernel. The suppression is
+  capped at `WAKE_DEDUPE_WINDOW` (15 min): a run stuck in `submitted` is a kernel sitting in Kaggle's
+  queue, not progress, and letting it suppress wakes forever would turn one stuck kernel into a
+  provider that can never be started again.
+- **Refuses rather than guesses.** A `serve` record missing any field a render needs is a 400
+  (`serve_record_incomplete`). A default would boot a machine serving something other than what the
+  provider's `base_url` promises.
+
+### `KaggleWaker` (relay, `kaggle_wake.rs`)
+
+The dial path already wakes a rental whose endpoint is down. `ModalWaker` covers that for Modal, by
+deploying a staged bundle through the CLI; Kaggle has no bundle, so it was a no-op there. The relay
+now picks the waker by dialect: `ModalVllm` goes to `ModalWaker`, everything else to `KaggleWaker`,
+which POSTs the wake above and answers the same `WakeOutcome` so both hold identically. A
+`MIN_DEPLOY_INTERVAL` (30 s) mark per provider keeps this process from asking twice a second; the
+conductor's own state check is what actually makes it one kernel.
+
+A wake that cannot work — no conductor, no serve record, a non-Kaggle platform — is `NoBundle`, which
+is the ordinary park-and-failover. The feature adds a start; it removes no path.
+
+### What the `serve` record must carry
+
+Because a wake renders a kernel from nothing but this record, it holds the whole job, not just the
+identity: `platform`, `account`, `username`, `model`, `model_repo`, `model_file`, `draft_repo`,
+`draft_file`, `ctx`, `idle_secs`, `spec_type`, `spec_draft_n_max`, `gpu_index`, `base_url`,
+`ephemeral`. `model_repo` is the one that cannot be derived: it is the Hugging Face repository, which
+the file name does not encode. Records written before this field existed answer `400` and must be
+completed by hand from the model's repository.
+
+### Verified, and not
+
+The wake endpoint is verified end to end against the live conductor: a real call returned `200` with
+`woken: true` and submitted `maitwo/serve-inkling-2-mini-obliterated-v2e-iq4-nl`. The kernel reached
+`QUEUED` and stayed there.
+
+It did **not** reach `RUNNING`, and that is not this path's failure: a three-line CPU kernel pushed
+with the official CLI in the same window is equally `QUEUED`, while other users' public kernels
+complete in minutes (see §5). Kaggle is not scheduling this account's kernels at all. Until that
+clears, a wake submits correctly and the request still holds to its deadline and answers down.
+

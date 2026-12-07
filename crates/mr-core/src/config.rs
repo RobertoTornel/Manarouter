@@ -140,6 +140,9 @@ pub struct Config {
     /// Quota-tracking behaviour.
     pub quota: QuotaConfig,
 
+    /// How a dead rental parks its whole platform before anything may try it again.
+    pub rental_cooldown: RentalCooldownConfig,
+
     /// The candidate endpoints to try when no quota reader knows where a provider publishes one.
     ///
     /// A sibling of [`Self::quota`] rather than part of it: [`QuotaConfig`] says *whether* and how
@@ -320,6 +323,86 @@ impl Default for ControlListener {
             password_hash: None,
             tls: None,
         }
+    }
+}
+
+/// How a dead rental is treated before its platform may be tried again.
+///
+/// A rented GPU that dies is not a throttled API key: redeploying immediately is what turns one
+/// dead kernel into a rapid-fire loop of submissions, and on Kaggle in particular a burst of
+/// doomed submissions is exactly the pattern its abuse filters exist to catch. This is the rule
+/// that a dead machine buys its *whole platform* a quiet period, not merely the account it
+/// happened to run on — one account's death is evidence about the platform's capacity right now,
+/// not about that account alone.
+///
+/// The wait is randomised inside `[min_secs, max_secs]` so a platform that did cool off does not
+/// receive every parked request at the same instant when it comes back.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RentalCooldownConfig {
+    /// Whether a dead rental parks its platform at all. Off restores immediate retry.
+    pub enabled: bool,
+    /// The shortest quiet period a dead rental buys, in seconds.
+    pub min_secs: u64,
+    /// The longest quiet period a dead rental buys, in seconds.
+    pub max_secs: u64,
+    /// What a request that arrives during the quiet period does.
+    ///
+    /// `hold` keeps the client waiting on the chance the platform comes back inside its budget;
+    /// `reject` answers immediately with a 503, which is the honest answer when the operator knows
+    /// the platform will not return before the client's own timeout.
+    pub while_cooling: RentalCoolingAction,
+}
+
+/// What to do with a request for a platform inside its post-death quiet period.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RentalCoolingAction {
+    /// Hold the request, re-dialling until the platform returns or the budget runs out.
+    #[default]
+    Hold,
+    /// Refuse at once with a 503 naming the platform and when it is expected back.
+    Reject,
+}
+
+impl Default for RentalCooldownConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            // Three to four hours: long enough that a dead Kaggle kernel is not immediately
+            // followed by another doomed submission, short enough that a weekly 30 h GPU quota is
+            // not spent sitting out a single failure.
+            min_secs: 3 * 60 * 60,
+            max_secs: 4 * 60 * 60,
+            while_cooling: RentalCoolingAction::Hold,
+        }
+    }
+}
+
+impl RentalCooldownConfig {
+    /// A quiet period somewhere in the configured range.
+    ///
+    /// Randomised on purpose: several parked requests that all resume on the same second would
+    /// arrive as a burst, which is the shape this whole mechanism exists to avoid. A range that is
+    /// inverted or empty still yields a usable number rather than panicking — a hand-edited config
+    /// should degrade to `min_secs`, not take the process down.
+    pub fn sample_secs(&self, roll: f64) -> u64 {
+        let (low, high) = if self.min_secs <= self.max_secs {
+            (self.min_secs, self.max_secs)
+        } else {
+            (self.max_secs, self.min_secs)
+        };
+        if high == low {
+            return low;
+        }
+        let span = high - low;
+        // `roll` is expected in [0, 1); anything else is clamped rather than trusted.
+        let clamped = if roll.is_finite() {
+            roll.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        low + ((span as f64) * clamped) as u64
     }
 }
 
@@ -759,6 +842,7 @@ impl Default for Config {
             aliases: Vec::new(),
             client_keys: Vec::new(),
             quota: QuotaConfig::default(),
+            rental_cooldown: RentalCooldownConfig::default(),
             quota_probe: QuotaProbeConfig::default(),
             rate_limit_retry: RateLimitRetryConfig::default(),
             debug_log_messages: false,
@@ -4521,5 +4605,83 @@ mod tests {
         assert_ne!(before, retagged);
         config.people.push(person("carol", "laptop"));
         assert_ne!(retagged, config.routing_digest());
+    }
+
+    // ── Rental cooldown sampling ────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_rental_cooldown_defaults_to_a_three_to_four_hour_hold() {
+        // The default is the product decision: a dead Kaggle kernel must not be followed at once
+        // by another doomed submission, and the operator must not lose a whole quota day to one
+        // failure. Both halves of that are asserted here so a change to either is visible.
+        let config = RentalCooldownConfig::default();
+        assert!(config.enabled);
+        assert_eq!(config.min_secs, 3 * 60 * 60);
+        assert_eq!(config.max_secs, 4 * 60 * 60);
+        assert_eq!(config.while_cooling, RentalCoolingAction::Hold);
+    }
+
+    #[test]
+    fn a_rental_cooldown_wait_stays_inside_its_range() {
+        let config = RentalCooldownConfig {
+            enabled: true,
+            min_secs: 3 * 3600,
+            max_secs: 4 * 3600,
+            while_cooling: RentalCoolingAction::Hold,
+        };
+        // Both ends and the middle, because a sampler that only works in the interior would
+        // still be wrong at the edges a caller can pass.
+        assert_eq!(config.sample_secs(0.0), 3 * 3600);
+        assert_eq!(config.sample_secs(1.0), 4 * 3600);
+        let middle = config.sample_secs(0.5);
+        assert!((3 * 3600..=4 * 3600).contains(&middle), "middle {middle}");
+    }
+
+    #[test]
+    fn a_rental_cooldown_tolerates_a_hand_edited_range() {
+        // An inverted range, a single value, and a nonsense roll are all things a person editing
+        // JSON produces. None of them may panic, and each must still yield a usable number.
+        let inverted = RentalCooldownConfig {
+            min_secs: 4 * 3600,
+            max_secs: 3 * 3600,
+            ..RentalCooldownConfig::default()
+        };
+        assert!((3 * 3600..=4 * 3600).contains(&inverted.sample_secs(0.5)));
+
+        let single = RentalCooldownConfig {
+            min_secs: 100,
+            max_secs: 100,
+            ..RentalCooldownConfig::default()
+        };
+        assert_eq!(single.sample_secs(0.9), 100);
+
+        let wild = RentalCooldownConfig::default();
+        assert!((3 * 3600..=4 * 3600).contains(&wild.sample_secs(f64::NAN)));
+        assert!((3 * 3600..=4 * 3600).contains(&wild.sample_secs(-5.0)));
+        assert!((3 * 3600..=4 * 3600).contains(&wild.sample_secs(42.0)));
+    }
+
+    #[test]
+    fn a_rental_cooldown_round_trips_through_json() {
+        let config = RentalCooldownConfig {
+            enabled: false,
+            min_secs: 60,
+            max_secs: 120,
+            while_cooling: RentalCoolingAction::Reject,
+        };
+        let text = serde_json::to_string(&config).expect("serialises");
+        let back: RentalCooldownConfig = serde_json::from_str(&text).expect("parses");
+        assert_eq!(back, config);
+        // The action is spelled the way a person would write it in config.json.
+        assert!(text.contains("\"reject\""), "{text}");
+    }
+
+    #[test]
+    fn a_config_without_a_rental_cooldown_gets_the_default() {
+        // Every existing config.json predates this field. Loading one must not fail, and must not
+        // silently disable the park.
+        let text = r#"{"relay":{"host":"127.0.0.1","port":20900},"control":{"host":"127.0.0.1","port":20901}}"#;
+        let config: Config = serde_json::from_str(text).expect("parses without the field");
+        assert_eq!(config.rental_cooldown, RentalCooldownConfig::default());
     }
 }

@@ -1626,7 +1626,9 @@ mod tests {
             batch: crate::batch::BatchLane::inert(),
             jobs: Arc::new(crate::jobs::JobLane::inert()),
             auto_start_rentals: false,
+            rental_cooldown: Default::default(),
             waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: std::sync::Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         }
     }
 

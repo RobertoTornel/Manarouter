@@ -82,7 +82,7 @@ For the revision described here the Rust and panel lines were re-run and passed:
 tests** (0 failed, 4 ignored — the reference-vault refresh test and three doc-tests), clean strict
 Clippy (`cargo clippy --workspace --all-targets --all-features -- -D warnings`), **405/405 panel Node
 tests**, and `scripts/check-secrets.sh` (325 files, OK). The release binaries `mr`,
-`manarouter-relay` and `manarouter-conductor` 0.3.0 were built from this revision. `tools/mock-upstream`,
+`manarouter-relay` and `manarouter-conductor` 0.3.1 were built from this revision. `tools/mock-upstream`,
 the installer simulation and `tests/smoke_e2e.py` were **not** re-run locally for this revision; they
 were last green at the revision recorded in §1's history, and nothing in this revision touches
 installation or the startup path. The **smoke test, the installer test and the panel Node tests are
@@ -713,6 +713,52 @@ tried, trades a working tree for a note — and the note can live outside the bu
   digest-stable ones compiled by older logic.
 - **Catalog ceilings** — bundled model metadata now carries `max_output_tokens`/`context_length`
   (+4,605 models), and the snapshot compiler falls back to it (fixed agnes `max_tokens` 400s).
+
+## 6.6. v0.3.1 (2026-12-07): the cold-boot budget, the mounted secret, and the Kaggle wake path
+
+Three defects found by running the GPU-rental path end to end against a 27B checkpoint, plus the
+Kaggle lane's wake-on-request path.
+
+- **A gated bundle rendered no secret when the deployment named one.** `deployment_bundle` gated the
+  `modal.Secret` mount on `deployment.hf_token.is_some()` — a *reference into the panel's vault*, not
+  a fact about Modal. A deployment whose secret was created directly in the operator's Modal
+  workspace recorded `hf_secret_name` and no `hf_token`, so the app mounted **nothing**, vLLM started
+  without `HF_TOKEN`, the gated download stalled, and the web server never opened its port: a 300 s
+  boot timeout that read like a slow boot rather than a missing credential. The mount is now gated on
+  `hf_secret_name.is_some() || hf_token.is_some()`. A public checkpoint still mounts nothing (an absent
+  secret fails the deploy before the container starts), and a gated repo configured without its secret
+  now fails loudly at `deploy` time instead of silently at request time.
+
+- **The web-server boot budget was tuned on a model 20x smaller.** `@modal.web_server(startup_timeout=300)`
+  came from a cold boot measured at ~152 s. The 27B FP8 checkpoint measured, on 2026-12-07: ~110 s to
+  download 28.75 GiB, ~126 s to load it (28.51 GiB resident), and ~68 s in `torch.compile` — every boot
+  was killed seconds before it could answer, and restarted from an empty disk, so no request could
+  ever succeed. Now 900 s, matching the `startup_timeout` the function already used.
+
+- **The Kaggle lane can wake a serve from a client request.** `crates/manarouter-relay/src/kaggle_wake.rs`
+  (`KaggleWaker`) posts to the conductor's `/api/gpu/lanes/kaggle/serve/wake`, which submits a real
+  kernel and is deduped per provider over a 15-minute window; the relay picks the waker by dialect
+  (`ModalVllm` → the existing Modal waker, every other dialect → `KaggleWaker`). Also fixed here:
+  `collect_log_body` read an SSE log stream frame-by-frame with an `END_OF_LOG` sentinel (the previous
+  body read hung with "the kernel log body did not finish"), `ServeRunState` records the
+  `kernel_session_id` so a run can be cancelled, and `POST /api/gpu/lanes/kaggle/serve/{run_id}/cancel`
+  exists.
+
+- **`MR_GPUS` defaulted to `"0"`**, restricting a serve kernel to one card and making a 14.2 GB
+  checkpoint OOM on a multi-GPU host. It now defaults to empty, so every card the host grants is
+  visible.
+
+**Not fixed, and not fixable from this repository:** this Kaggle account's *accelerator* work is not
+scheduled. CPU kernels pushed with the official CLI run to `COMPLETE` in ~40 s, while GPU and TPU
+kernels — batch and interactive, with and without an explicit `--accelerator` — sit at `QUEUED`
+indefinitely, with clean quota (`time_used 715.588s` of `108000s`, `time_reserved 0s`) and no live
+session holding a slot; 98 kernels from other accounts ran in a single hour of the same window. Two
+stuck GPU kernels do consume the account's `Maximum batch GPU session count of 2`, so a queued
+accelerator kernel blocks further ones until it is deleted (`kaggle kernels delete <ref> -y`).
+`kernels.KernelsApiService/CancelKernelSession` exists in the SDK but returns 403 for this token, and
+the CLI exposes no session-kill. The wake path therefore remains **implemented and exercised at the
+conductor/relay level** (endpoint returns `{"woken": true}` and submits a real kernel; dedupe and
+404/400 paths are tested) while a *scheduled* GPU kernel could not be demonstrated on this account.
 
 ## 7. Why this file is in the repository
 
