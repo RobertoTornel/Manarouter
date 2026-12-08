@@ -6021,12 +6021,23 @@ async fn attempt_step(
                     let is_count_limit = carried_modalities.len() == 1
                         && matches!(carried_modalities.first(), Some(InputModality::Image))
                         && refusal_is_media_count_limit(&response_body);
+                    // A 400 is not, by itself, evidence about the modality. Only a body that
+                    // names the modality as unsupported clears it; anything else advances the
+                    // step and leaves the model's declared capabilities alone.
+                    let names_modality_unsupported =
+                        refusal_is_modality_unsupported(&response_body);
                     if is_count_limit {
                         tracing::info!(
                             provider = %step.provider_id,
                             model = %step.model,
                             modality = "image",
                             "media count limit; not marking the modality unsupported"
+                        );
+                    } else if !names_modality_unsupported {
+                        tracing::info!(
+                            provider = %step.provider_id,
+                            model = %step.model,
+                            "upstream refused an image-bearing request without naming the modality; not marking it unsupported"
                         );
                     } else {
                         for modality in &carried_modalities {
@@ -7030,6 +7041,45 @@ fn names_an_unavailable_model(body: &[u8]) -> bool {
 
 /// Whether this refusal names a per-request capacity bound rather than denying the modality.
 ///
+/// A 400 that never names the modality must not clear it.
+///
+/// The bug this locks out: an image-bearing request was refused for its tool choice, the
+/// relay recorded "this model has no vision", and every later image was refused locally with
+/// `does not accept images` -- for a model whose own configuration declares image support.
+#[test]
+fn a_refusal_that_never_names_the_modality_is_not_evidence() {
+    for body in [
+        r#"{"error":{"message":"\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set"}}"#,
+        r#"{"error":{"message":"thinking_token_budget is set but reasoning_config is not configured"}}"#,
+        r#"{"error":{"message":"maximum context length is 262144 tokens"}}"#,
+        r#"{"error":{"message":"temperature must be between 0 and 2"}}"#,
+        r#"{"error":{"message":"the total number of images exceeds the maximum allowed"}}"#,
+        "not json at all",
+        "",
+    ] {
+        assert!(
+            !crate::server::refusal_is_modality_unsupported(body.as_bytes()),
+            "must not treat this as a missing modality: {body}"
+        );
+    }
+}
+
+/// An upstream that names the modality *is* evidence, in the spellings providers use.
+#[test]
+fn an_upstream_that_names_the_modality_is_evidence() {
+    for body in [
+        r#"{"error":{"message":"this model does not support image input"}}"#,
+        r#"{"error":{"message":"model does not accept image_url content"}}"#,
+        r#"{"error":{"message":"image input is not supported for this model"}}"#,
+        r#"{"error":{"message":"unsupported content type: image_url"}}"#,
+        r#"{"error":{"message":"vision is not supported by this checkpoint"}}"#,
+    ] {
+        assert!(
+            crate::server::refusal_is_modality_unsupported(body.as_bytes()),
+            "must treat this as a missing modality: {body}"
+        );
+    }
+}
 /// The bound itself may be healthy. Three independent Mistral lines proved `#`, so
 /// the model accepts images and this request simply named too many of them. A relay that turns
 /// this into evidence of no vision creates the authority to mark a supported modality unsupported
@@ -9686,6 +9736,47 @@ pub(crate) fn authorize_batch_request(app: &AppState, headers: &HeaderMap) -> Op
     } else {
         Some(auth_error(&outcome, Dialect::OpenAi))
     }
+}
+
+/// Whether a refusal body actually says the model cannot accept this modality.
+///
+/// Learning a modality failure is permanent for the life of the process, so the evidence has to
+/// be the upstream naming the modality itself. A 400 is not that evidence: a request that carries
+/// an image is also a request that can be refused for its tool choice, its sampling parameters,
+/// its context length or a dozen other fields. Treating any refusal of an image-bearing request
+/// as "this model has no vision" turned a transient, unrelated 400 into a permanent, local
+/// refusal of every later image -- the router inventing a limitation the upstream never declared,
+/// which is exactly what `effective_modalities` says it must never do.
+///
+/// So this looks for the upstream *naming* the modality: "does not support image", "image input is
+/// not supported", "unsupported content type: image_url". A body that never mentions an image, or
+/// that mentions images only to count them, is not evidence and must not clear the modality.
+fn refusal_is_modality_unsupported(body: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    let message = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .as_ref()
+        .map(refusal_text)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    contains_modality_unsupported_phrase(&message) || contains_modality_unsupported_phrase(&lower)
+}
+
+fn contains_modality_unsupported_phrase(text: &str) -> bool {
+    // Every phrase pairs a negative with the modality, so a body that merely contains the word
+    // "image" -- a count limit, a size limit, an echo of the request -- cannot match.
+    matches!(
+        text,
+        _ if text.contains("does not support image")
+            || text.contains("does not accept image")
+            || text.contains("image input is not supported")
+            || text.contains("image_input is not supported")
+            || text.contains("images are not supported")
+            || text.contains("unsupported content type: image")
+            || text.contains("unsupported modality: image")
+            || text.contains("no image support")
+            || text.contains("vision is not supported")
+    )
 }
 
 #[cfg(test)]
