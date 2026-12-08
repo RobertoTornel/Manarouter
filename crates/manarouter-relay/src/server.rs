@@ -13887,6 +13887,25 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     // The modality fallback
     // -----------------------------------------------------------------------------------------
 
+    /// A provider with three accounts, used to model a step whose accounts are all cooling down.
+    fn parked_provider(id: &str, base_url: &str, model: &str) -> mr_core::model::Provider {
+        let mut provider = mr_core::model::Provider::new(id, Dialect::OpenAi, base_url);
+        provider.capabilities = vec![Capability::Chat, Capability::Models];
+        provider.accounts = vec![
+            mr_core::model::Account::new("parked-a"),
+            mr_core::model::Account::new("parked-b"),
+            mr_core::model::Account::new("parked-c"),
+        ];
+        for account in &mut provider.accounts {
+            account.secret_ref = Some("test-credential".to_owned());
+        }
+        let mut entry = dm();
+        entry.id = model.to_owned();
+        entry.input_modalities = vec![InputModality::Text];
+        provider.models = vec![entry];
+        provider
+    }
+
     /// A provider serving one model, with the modalities that model accepts.
     fn provider_serving(
         id: &str,
@@ -15681,6 +15700,127 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             seen.lock().unwrap().len(),
             3,
             "two 429s were absorbed, the third attempt served"
+        );
+    }
+
+    /// A step whose every account is parked must never be dialled, and must not delay the step
+    /// that can answer.
+    ///
+    /// The ordering pass sorts steps that cannot serve behind the ones that can (
+    /// `order_steps_with`), so the parked provider is never attempted and the healthy one answers
+    /// the request on the first try. This is what keeps a fully-cooled provider from costing the
+    /// client the hold ceiling: the request does not fail over *from* the parked step, it never
+    /// reaches it at all.
+    #[tokio::test]
+    async fn a_step_with_every_account_parked_is_never_dialled() {
+        // The parked provider points at a live upstream on purpose: dialling it would be
+        // recorded, so "the parked step was never tried" is an observation, not an inference
+        // from the healthy step's success.
+        let (parked_url, parked_seen) = refusing_upstream(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"too many requests"}}"#,
+        )
+        .await;
+        let (second_url, second_seen) = fake_upstream().await;
+
+        let mut combo = mr_core::model::Combo::new(
+            "failover",
+            mr_core::model::ComboStep::new("parked", "shared-model"),
+        );
+        combo
+            .steps
+            .push(mr_core::model::ComboStep::new("healthy", "shared-model"));
+
+        let parked = parked_provider("parked", &parked_url, "shared-model");
+        let parked_accounts = parked.accounts.clone();
+        let config = mr_core::config::Config {
+            providers: vec![
+                parked,
+                provider_serving(
+                    "healthy",
+                    &second_url,
+                    "shared-model",
+                    &[InputModality::Text],
+                ),
+            ],
+            combos: vec![combo],
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let health = Arc::new(crate::select::Health::new());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        // Throttled, never spent, so only the availability ordering can rescue this request.
+        // `Account::new` generates the id and keeps the label apart, so the park must name the
+        // generated id or the accounts stay usable.
+        for account in &parked_accounts {
+            health.cool_down(
+                account.id.as_str(),
+                now + 600_000,
+                select::CooldownReason::RateLimited,
+            );
+        }
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health,
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let started = std::time::Instant::now();
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the healthy step answers while the parked one is unusable"
+        );
+        assert_eq!(
+            second_seen.lock().unwrap().len(),
+            1,
+            "the healthy step is dialled exactly once"
+        );
+        assert!(
+            parked_seen.lock().unwrap().is_empty(),
+            "a step with no usable account must not be dialled at all"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a fully parked step must not delay the request: took {:?}",
+            started.elapsed()
         );
     }
 
