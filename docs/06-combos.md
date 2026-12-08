@@ -228,9 +228,13 @@ Retries and hedging compose. A hedge dispatches several steps at once; the retry
 the attempt that is committed to answering, following the combo's own rules. A losing participant
 that is cancelled before its first byte costs nothing to abandon and does not consume a retry.
 
-> **Status.** `max_retries` and `retry_delay_ms` are compiled into the plan and validated, but the
-> relay's request loop does not yet run the retry pass: a failed step currently falls straight through
-> to the next step. The composition with a hedge is part of the same unwired path.
+> **Status.** Implemented. A pass over the step list that ends without an answer is followed by
+> another pass, up to `max_retries` times, waiting `retry_delay_ms` between them. Each pass re-reads
+> the clock, so the accounts the previous pass parked are judged against the time that actually
+> elapsed rather than the instant the request arrived -- a retry is only worth making because the
+> cooldowns it is waiting on have had a chance to lapse. A pass that answers, or that ends in a
+> failure the combo treats as terminal, does not retry. The hedged race runs before this loop and is
+> not itself retried.
 
 ---
 
