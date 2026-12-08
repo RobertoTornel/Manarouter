@@ -604,7 +604,19 @@ pub fn order_steps_with(
 
     match combo.strategy {
         ComboStrategy::Priority => stable_partition_by(&available, true),
-        ComboStrategy::RoundRobin => rotate_by(&stable_partition_by(&available, true), counter),
+        ComboStrategy::RoundRobin => {
+            // Rotate inside the healthy group only. Rotating the partitioned list moves entries
+            // across the availability boundary, so a counter of 1 hands the request to a parked
+            // step first -- discarding the partition on exactly the requests that need it. The
+            // parked steps keep their operator order behind the healthy ones, which is what makes
+            // "no usable account, therefore tried last" hold for every counter value.
+            let partitioned = stable_partition_by(&available, true);
+            let healthy_len = available.iter().filter(|ok| **ok).count();
+            let (healthy, parked) = partitioned.split_at(healthy_len);
+            let mut order = rotate_by(healthy, counter);
+            order.extend_from_slice(parked);
+            order
+        }
         ComboStrategy::ResetAwarePriority => {
             // Healthy steps keep the operator's order; unavailable steps follow, soonest reset first.
             // The sort is stable and only ever reorders *within* the unavailable group, so the
@@ -1684,6 +1696,49 @@ mod tests {
             "the spent-model step is demoted behind the healthy one; seen={:?}",
             seen.borrow()
         );
+    }
+
+    /// A rotation must not lift a parked step back to the front.
+    ///
+    /// The availability partition puts unusable steps last so the pass does not waste a dial on
+    /// them. `rotate_by` then rotates the *whole* list, which moves entries across that boundary:
+    /// with two healthy steps and one parked one, a counter of 2 rotates the parked step into
+    /// position 0. The partition's guarantee is then worth nothing on exactly the requests that
+    /// need it -- the ones where a step is unusable.
+    #[test]
+    fn round_robin_keeps_a_parked_step_behind_the_healthy_ones() {
+        let c = combo(
+            ComboStrategy::RoundRobin,
+            vec![step(0, "a"), step(1, "b"), step(2, "c")],
+        );
+        let ps = vec![
+            provider("p0", vec![account("a0")]),
+            provider("p1", vec![account("a1")]),
+            provider("p2", vec![account("a2")]),
+        ];
+        // The third provider's only account is parked, so step 2 is unavailable.
+        let mut health = healthy();
+        health.insert(
+            "a2".to_owned(),
+            crate::select::Cooldown {
+                until_ms: u64::MAX / 2,
+                reason: crate::select::CooldownReason::RateLimited,
+                failures: 1,
+            },
+        );
+        for counter in 0..6u64 {
+            let order = order_steps(&c, &ps, &health, counter, 0);
+            assert_eq!(
+                order.len(),
+                3,
+                "every step stays in the list: counter={counter}"
+            );
+            assert_eq!(
+                *order.last().unwrap(),
+                2,
+                "the parked step stays last at counter={counter}: {order:?}"
+            );
+        }
     }
 
     #[test]
