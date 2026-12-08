@@ -1634,6 +1634,52 @@ mod tests {
         );
     }
 
+    /// Every strategy keeps a parked step in the list, behind the healthy ones.
+    ///
+    /// The three strategies differ in how they order the *healthy* group, never in whether an
+    /// unusable step survives. That is the invariant a combo depends on: the parked step is what
+    /// the request falls back to when everything healthy has failed, so removing it would turn a
+    /// temporary throttle into a hard failure. `Priority` did not hold it -- it demoted by
+    /// dropping, which is why the round-robin and reset-aware tests could not have caught it.
+    #[test]
+    fn no_strategy_removes_a_parked_step_from_the_order() {
+        let ps = vec![
+            provider("p0", vec![account("a0")]),
+            provider("p1", vec![account("a1")]),
+            provider("p2", vec![account("a2")]),
+        ];
+        let mut h = HashMap::new();
+        h.insert(
+            "a0".to_owned(),
+            Cooldown {
+                until_ms: 5_000,
+                reason: CooldownReason::RateLimited,
+                failures: 1,
+            },
+        );
+
+        for strategy in [
+            ComboStrategy::Priority,
+            ComboStrategy::RoundRobin,
+            ComboStrategy::ResetAwarePriority,
+        ] {
+            for counter in 0..4 {
+                let c = combo(strategy, vec![step(0, "a"), step(1, "b"), step(2, "c")]);
+                let order = order_steps(&c, &ps, &h, counter, 1_000);
+                assert_eq!(
+                    order.len(),
+                    3,
+                    "{strategy:?} at {counter} dropped a step instead of demoting it: {order:?}"
+                );
+                assert_eq!(
+                    *order.last().unwrap(),
+                    0,
+                    "{strategy:?} at {counter} must leave the parked step last: {order:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn reset_aware_demotes_instead_of_removing() {
         // The core rule: the demoted step is still in the list, so it is reachable when everything
