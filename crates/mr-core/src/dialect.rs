@@ -1018,7 +1018,17 @@ impl KeyStrategy {
 #[serde(rename_all = "kebab-case")]
 #[repr(u8)]
 pub enum ComboStrategy {
-    /// Always start at step 0 and fall forward on failure. The operator's order is absolute.
+    /// Always start at step 0 and fall forward on failure.
+    ///
+    /// "Always" is about the *healthy* steps: the operator order is absolute among steps
+    /// that can serve. A step whose every account is parked is moved behind them, because
+    /// dialling a provider known to have no usable key spends a request to learn what the
+    /// health map already says. The step keeps its place in the list and returns on its own
+    /// when the cooldown lapses; only its position within this request changes.
+    ///
+    /// The difference from [`Self::ResetAwarePriority`] is the order *within* that demoted
+    /// group: here the parked steps keep the operator order, there they are sorted by
+    /// earliest reset.
     #[default]
     Priority = 0,
     /// Start at a rotating index, then fall forward from there.
