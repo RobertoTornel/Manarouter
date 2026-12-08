@@ -3227,7 +3227,7 @@ async fn dispatch_routed(
             let later_available = steps
                 .iter()
                 .skip(step_index + 1)
-                .any(|next| step_can_serve(&app, &table, next, now_ms));
+                .any(|next| step_can_serve(&app, &table, next, live_now_ms()));
             let is_sticky = sticky_step_is(combo, sticky_index, step);
             if activity.is_some() {
                 attempted = Some(participant_id(step));
@@ -3711,7 +3711,15 @@ async fn dispatch_routed(
                         // the request should be answered by the sibling that is available instead of
                         // failing or parking. `stop_advancing` only applies when this step is the
                         // request's only option.
-                        if !later_available {
+                        // Re-judged against the live clock: this arm runs *after* the step may have held for
+                        // its whole budget, so a sibling that was parked when the pass started can be usable
+                        // now. The pass-start verdict would end the request on a 429 while the step that
+                        // could answer it stood idle.
+                        let sibling_free_now = steps
+                            .iter()
+                            .skip(step_index + 1)
+                            .any(|next| step_can_serve(&app, &table, next, live_now_ms()));
+                        if !later_available && !sibling_free_now {
                             stop_advancing = true;
                         }
                     }
@@ -9088,6 +9096,17 @@ fn step_has_a_live_account(
     now_ms: u64,
 ) -> bool {
     step_can_serve(app, table, step, now_ms)
+}
+
+/// The wall clock, read fresh, for decisions that are made more than once per request.
+///
+/// `now_ms` is captured once when a request is admitted and carried on the context, which is
+/// right for anything that describes the request itself. A cooldown is not one of those: it is a
+/// comparison against a moving clock, and the request path can spend a hold budget waiting before
+/// it asks the question again. Re-reading here keeps "can this step serve" an answer about now
+/// rather than about the instant the client connected.
+fn live_now_ms() -> u64 {
+    mr_core::ids::now_millis().max(0) as u64
 }
 
 /// Whether a step can accept a request right now, by every test an attempt would apply.
@@ -16477,6 +16496,120 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert!(
             elapsed < std::time::Duration::from_millis(700),
             "the hold must not be paid twice for one recovery window: took {elapsed:?}"
+        );
+    }
+
+    /// `later_available` must be judged against the clock as it is when the question is asked.
+    ///
+    /// The step loop can spend a whole hold budget on one step before it asks whether the next
+    /// one could serve. With the request-start clock, a sibling that was parked on arrival and
+    /// recovered during the hold still reads as parked, so the request holds a second time -- or
+    /// fails over to nothing -- instead of taking the step that is now healthy.
+    #[tokio::test]
+    async fn a_sibling_that_recovers_during_a_hold_is_recognised() {
+        let body = r#"{"error":{"message":"too many requests"}}"#;
+        let (first_url, _first_seen) = refusing_upstream(StatusCode::TOO_MANY_REQUESTS, body).await;
+        let (second_url, second_seen) = fake_upstream().await;
+
+        let mut combo = mr_core::model::Combo::new(
+            "failover",
+            mr_core::model::ComboStep::new("first", "shared-model"),
+        );
+        combo
+            .steps
+            .push(mr_core::model::ComboStep::new("second", "shared-model"));
+
+        let second = provider_serving(
+            "second",
+            &second_url,
+            "shared-model",
+            &[InputModality::Text],
+        );
+        // Park the healthy step's only account just long enough that it is unusable when the
+        // request arrives and usable by the time the first step's hold has run.
+        let parked_account = second.accounts[0].id.clone();
+
+        let config = mr_core::config::Config {
+            providers: vec![
+                provider_serving("first", &first_url, "shared-model", &[InputModality::Text]),
+                second,
+            ],
+            combos: vec![combo],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: true,
+                max_wait_ms: 400,
+                max_stated_wait_ms: 400,
+                poll_interval_ms: 100,
+                max_total_hold_ms: 600,
+            },
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let health = Arc::new(crate::select::Health::new());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        health.cool_down(
+            parked_account.as_str(),
+            now + 250,
+            select::CooldownReason::RateLimited,
+        );
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health,
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let started = std::time::Instant::now();
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the sibling that recovered during the hold must serve"
+        );
+        assert_eq!(
+            second_seen.lock().unwrap().len(),
+            1,
+            "the recovered sibling is dialled exactly once"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_500),
+            "the request must take the recovery, not hold again: took {elapsed:?}"
         );
     }
     /// A priority combo exhausts the first step's throttle budget before advancing: the request
