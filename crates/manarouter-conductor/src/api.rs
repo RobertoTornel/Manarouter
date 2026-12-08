@@ -1795,20 +1795,20 @@ async fn oauth_platforms() -> Json<Value> {
                 // platform that offers either of those has a shape the panel can automate.
                 flows.push("paste");
             }
-            // The Vibe platform is the one place where the two flows mint *different* credentials,
-            // so the default decides whether the account can spend the subscription at all:
-            // loopback returns an OIDC ID token plus the tenant, which draws `vibe_budget`, while
-            // the screen login returns a platform API key that bills the org's `api_budget`
-            // (docs/providers/mistral-vibe-api.md, "The credential decides the bucket").
-            // Measured live (2026-12-05, `rtornel` EDU): `vibe_budget` 0% of 127.5 EUR while
-            // `api_budget` sat at 100%, and the screen-minted key answered 402
-            // `billing_api_budget_exhausted` on every model, `mistral-large-latest` included.
-            // Preferring loopback here is what makes a browser sign-in spend the allowance the
-            // operator pays for; a platform whose screen login is its only flow is unaffected.
-            let flow = if p.begins_with_loopback() {
-                "browser"
-            } else if p.begins_with_screen_login() {
+            // The Vibe platform is the one place where the two flows mint *different*
+            // credentials, and the screen login is the default. What each returns, measured live
+            // (2026-12-08, `rtornel` EDU): the screen flow returns a platform API key that the
+            // relay presents on every request and that works the moment the body carries the
+            // CLI's billing metadata (see `inject_vibe_metadata` in the relay) — the OIDC
+            // loopback flow returns an ID token that Mistral's chat surface answered `401
+            // "Invalid API Key"` in every probe, and whose refresh grant dies the moment the
+            // operator signs out of the console session. No probe of the ID token has ever
+            // recorded a live `200`, so the loopback flow is offered but not preferred.
+            // (docs/providers/mistral-vibe-api.md has the full matrix.)
+            let flow = if p.begins_with_screen_login() {
                 "screen"
+            } else if p.begins_with_loopback() {
+                "browser"
             } else if p.paste_redirect_uri().is_some() {
                 "paste"
             } else {
@@ -3910,21 +3910,22 @@ mod tests {
             .expect("a flows array")
             .contains(&serde_json::json!("device")));
         // Mistral Vibe is the one platform whose two flows mint different credentials, so its
-        // default is not cosmetic: loopback yields the OIDC ID token that spends `vibe_budget`,
-        // while the screen login yields an API key that bills the org's `api_budget`. Inverting
-        // this default silently routes a paid subscription through the empty bucket — measured
-        // live on `rtornel` EDU with 127.5 EUR of Vibe allowance untouched.
+        // default is not cosmetic: the screen login yields a platform API key the relay can
+        // present on every request, while the loopback OIDC flow yields an ID token that
+        // Mistral's chat surface answered 401 in every probe. (The billing bucket itself is
+        // decided by the request body's `metadata` block, not by the credential — but only the
+        // API key has ever been seen to complete a request.)
         let vibe = find("mistral-vibe-api");
         assert_eq!(
-            vibe["flow"], "browser",
-            "a Vibe sign-in must default to the flow whose credential can spend the subscription"
+            vibe["flow"], "screen",
+            "a Vibe sign-in must default to the flow whose credential completes a request"
         );
         assert!(
             vibe["flows"]
                 .as_array()
                 .expect("a flows array")
-                .contains(&serde_json::json!("screen")),
-            "the API-key sign-in stays offered, just not as the default"
+                .contains(&serde_json::json!("browser")),
+            "the OIDC sign-in stays offered, just not as the default"
         );
     }
 

@@ -323,13 +323,17 @@ pub mod mistral {
     pub const USERINFO: &str = "https://auth.mistral.ai/userinfo";
     /// The OpenAI-compatible API origin the minted token addresses.
     pub const API: &str = "https://api.mistral.ai";
+    /// The CLI version the relay quotes on the wire, kept separate so the request body's
+    /// `metadata` block (see `inject_vibe_metadata` in the relay) and the `User-Agent` name
+    /// the same release. Bumped when the CLI ships a new version; the wheel is the source of
+    /// truth (3.2.1 verified against 3.2.0: the OIDC registration and wire shape are
+    /// unchanged, only internals moved). Keep in sync with `USER_AGENT` below.
+    pub const VIBE_CLIENT_VERSION: &str = "3.2.1";
     /// The `User-Agent` the official Mistral Vibe CLI sends with its completions: the Python
     /// `vibe.utils.http.get_user_agent("mistral")` builds `mistral-client-python/` plus
     /// `Mistral-Vibe/<version>`. Relay requests for this dialect send the same identity so a
     /// request through Manarouter is indistinguishable from one Vibe itself made — the
-    /// platform is known to gate on the CLI's marker. Bumped when the CLI ships a new
-    /// version; the wheel is the source of truth (3.2.1 verified against 3.2.0: the OIDC
-    /// registration and wire shape are unchanged, only internals moved).
+    /// platform is known to gate on the CLI's marker. Keep in sync with `VIBE_CLIENT_VERSION`.
     pub const USER_AGENT: &str = "mistral-client-python/Mistral-Vibe/3.2.1";
     /// The OAuth client id embedded in the Mistral Vibe desktop app (v1.2.0), from its shipped bundle.
     pub const CLIENT_ID: &str = "88df79e3-3a98-4624-92fe-c607ecf06f1d";
