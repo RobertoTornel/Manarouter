@@ -16401,7 +16401,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     #[tokio::test]
     async fn a_pass_that_already_waited_is_not_retried() {
         let body = r#"{"error":{"message":"too many requests"}}"#;
-        let (first_url, first_seen) = refusing_upstream(StatusCode::TOO_MANY_REQUESTS, body).await;
+        let (first_url, _first_seen) = refusing_upstream(StatusCode::TOO_MANY_REQUESTS, body).await;
 
         let mut combo = mr_core::model::Combo::new(
             "failover",
