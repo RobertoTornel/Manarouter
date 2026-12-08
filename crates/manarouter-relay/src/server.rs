@@ -3210,6 +3210,11 @@ async fn dispatch_routed(
     let retry_delay_ms = combo.map_or(0, |c| c.retry_delay_ms);
     let mut round: u8 = 0;
     'rounds: loop {
+        // Set when this pass actually slept on a hold. A retry re-runs the same steps
+        // against the same accounts, so a pass that already spent the hold budget would
+        // spend it a second time for one recovery window -- doubling the client wait for
+        // an answer that never came. A pass that paid the wait must not repeat it.
+        let mut waited_this_pass = false;
         for (step_index, step) in steps.iter().enumerate() {
             // A step that was in the race has already been tried.
             if raced.iter().any(|tried| std::ptr::eq(*tried, *step)) {
@@ -3653,6 +3658,7 @@ async fn dispatch_routed(
                         "absorbing upstream rate limit; waiting and retrying"
                     );
                     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    waited_this_pass = true;
                     // The wait just spent real time, so the clock the selection reads has to move with
                     // it. `now_ms` is taken once per request, and a cooldown is a comparison against
                     // it: with a frozen clock a park never elapses, however long the loop sleeps, so
@@ -3743,7 +3749,7 @@ async fn dispatch_routed(
         // The pass ended without serving the request. Retry the whole list when the
         // operator asked for it and budget remains; the accounts that failed have cooled
         // down by then, so the next pass sees a different, smaller candidate set.
-        if round >= max_retries {
+        if round >= max_retries || waited_this_pass {
             break 'rounds;
         }
         round += 1;
@@ -16385,6 +16391,94 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         );
     }
 
+    /// A pass that already spent its hold budget must not be retried.
+    ///
+    /// The hold is the waiting. When a priority combo exhausts a throttled step it already slept
+    /// out the ceiling before the pass ended, so retrying the list sleeps that ceiling again for
+    /// the same account and the same window -- the client waits twice for one recovery that never
+    /// came. Retries exist for a failure that clears *without* waiting; a failure that was already
+    /// waited out is not one.
+    #[tokio::test]
+    async fn a_pass_that_already_waited_is_not_retried() {
+        let body = r#"{"error":{"message":"too many requests"}}"#;
+        let (first_url, first_seen) = refusing_upstream(StatusCode::TOO_MANY_REQUESTS, body).await;
+
+        let mut combo = mr_core::model::Combo::new(
+            "failover",
+            mr_core::model::ComboStep::new("only", "shared-model"),
+        );
+        // The default. Nothing here is exotic: this is what every priority combo ships with.
+        combo.max_retries = 1;
+        combo.retry_delay_ms = 0;
+
+        let config = mr_core::config::Config {
+            providers: vec![provider_serving(
+                "only",
+                &first_url,
+                "shared-model",
+                &[InputModality::Text],
+            )],
+            combos: vec![combo],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: true,
+                max_wait_ms: 300,
+                max_stated_wait_ms: 300,
+                poll_interval_ms: 100,
+                max_total_hold_ms: 400,
+            },
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let started = std::time::Instant::now();
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        // One hold, not two. The bound is generous -- the point is that it is well under the
+        // 800 ms two passes would cost, and far under what a live 15 s ceiling would cost.
+        assert!(
+            elapsed < std::time::Duration::from_millis(700),
+            "the hold must not be paid twice for one recovery window: took {elapsed:?}"
+        );
+    }
     /// A priority combo exhausts the first step's throttle budget before advancing: the request
     /// holds silently on the throttled step (retrying within its recovery budget), and only then
     /// fails the combo over to the available sibling step.
