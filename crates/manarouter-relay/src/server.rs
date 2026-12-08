@@ -16849,6 +16849,93 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             seen.lock().unwrap().len()
         );
     }
+
+    /// The retry pass must not resurrect a step the ordering already demoted.
+    ///
+    /// A pass re-runs the same `steps` vector. If the ordering placed a step last because every
+    /// account was parked, a retry that re-dialled it would waste a request on a provider the
+    /// first pass already proved unusable -- and on a priority combo it would cost a hold at the
+    /// *first* step's position, which is exactly the stall the retry is meant to avoid.
+    #[tokio::test]
+    async fn a_retry_does_not_revive_a_step_the_ordering_demoted() {
+        let (dead_url, dead_seen) = refusing_upstream(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":{"message":"broken"}}"#,
+        )
+        .await;
+        let (live_url, live_seen) = fake_upstream().await;
+
+        let mut combo = mr_core::model::Combo::new(
+            "failover",
+            mr_core::model::ComboStep::new("dead", "shared-model"),
+        );
+        combo
+            .steps
+            .push(mr_core::model::ComboStep::new("live", "shared-model"));
+        combo.max_retries = 3;
+        combo.retry_delay_ms = 0;
+
+        let config = mr_core::config::Config {
+            providers: vec![
+                provider_serving("dead", &dead_url, "shared-model", &[InputModality::Text]),
+                provider_serving("live", &live_url, "shared-model", &[InputModality::Text]),
+            ],
+            combos: vec![combo],
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the healthy step must answer on the first pass"
+        );
+        assert_eq!(
+            dead_seen.lock().unwrap().len(),
+            1,
+            "a served request must not retry at all"
+        );
+        assert_eq!(live_seen.lock().unwrap().len(), 1);
+    }
     /// A priority combo exhausts the first step's throttle budget before advancing: the request
     /// holds silently on the throttled step (retrying within its recovery budget), and only then
     /// fails the combo over to the available sibling step.
