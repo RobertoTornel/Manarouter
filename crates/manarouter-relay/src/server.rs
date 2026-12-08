@@ -11667,6 +11667,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     /// allowance is spent while Lite keeps working, and the sentence says so), AMD's Token Lab
     /// has no scope to read and is read as the account it is.
     #[test]
+
     fn a_429_body_that_states_a_spent_quota_is_read_before_the_status_wins() {
         let deepseek = br#"{"message":"You've used this month's 1M tokens on Pro models, which is what the free plan includes. Lite and other models still work on your plan. Upgrade for unlimited Pro model use.","type":"pro_tier_token_limit"}"#;
         let refusal =
@@ -11685,6 +11686,19 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert_eq!(
             refusal.scope, None,
             "nothing in the body narrows it to one model"
+        );
+
+        // The same plan limit also arrives with the numbers attached, which is the shape the
+        // openadapter accounts answered with in the journal that produced this fix: a 100% month,
+        // 1_083_986 of 1_000_000 pro tokens. It must read the same way.
+        let monthly = br#"{"error":{"message":"Monthly quota reached (100%). Upgrade your plan for more capacity.","limits":{"plan":"free","month":{"percent":100},"proTokens":{"used":1083986,"limit":1000000,"percent":100}}}}"#;
+        let refusal =
+            exhausted_by_body(monthly).expect("a reached monthly limit is a quota statement");
+        assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
+        assert_eq!(
+            refusal.scope,
+            Some(mr_core::model::CooldownScope::Model),
+            "the plan's Pro allowance is spent while its other models keep working"
         );
 
         // The per-minute limit that motivated the blanket filter still reads as a throttle, so
