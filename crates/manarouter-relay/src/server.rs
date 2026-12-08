@@ -13151,6 +13151,51 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     fn an_absent_retry_after_is_none() {
         assert_eq!(retry_after_ms(&HeaderMap::new()), None);
     }
+
+    #[test]
+    fn a_reset_delay_in_seconds_is_read_as_seconds() {
+        // The ordinary case: a provider states minutes.
+        assert_eq!(stated_reset_delay_secs(252), 252);
+        assert_eq!(stated_reset_delay_secs(3_600), 3_600);
+        assert_eq!(stated_reset_delay_secs(0), 0);
+    }
+
+    #[test]
+    fn a_reset_delay_in_milliseconds_is_not_read_as_seconds() {
+        // Observed in the wild: a field named resets_in_seconds carrying 86_400_000, which is
+        // a millisecond count. Read as seconds that is millennia, so the park clamps to the
+        // 24-hour ceiling and the account sits out a day instead of the stated window. The
+        // floor is 100e6 s (about 3.2 years): nothing states a reset that far out, so a value
+        // at or beyond it is a millisecond count of a much shorter delay.
+        assert_eq!(stated_reset_delay_secs(86_400_000), 86_400);
+        // Three days in milliseconds, which the ceiling still cuts to one day.
+        assert_eq!(stated_reset_delay_secs(252_000_000), 86_400);
+        // The floor is a guess, not a parser: a short window expressed in milliseconds is
+        // below it and is still read as seconds, which the ceiling then cuts to a day. That
+        // is the documented trade -- the alternative is guessing on every value.
+        assert_eq!(stated_reset_delay_secs(3_600_000), 86_400);
+    }
+
+    #[test]
+    fn a_reset_delay_beyond_a_day_is_clamped() {
+        // A stated month is a real value, and it still may not park past the ceiling.
+        assert_eq!(stated_reset_delay_secs(2_600_000), 86_400);
+        assert_eq!(stated_reset_delay_secs(86_401), 86_400);
+        assert_eq!(stated_reset_delay_secs(86_400), 86_400);
+    }
+
+    #[test]
+    fn a_reset_instant_in_epoch_seconds_is_taken_as_an_instant() {
+        // 2026-12-08T00:00:00Z, a plausible `resets_at`.
+        assert_eq!(stated_reset_instant_secs(1_796_688_000), 1_796_688_000);
+    }
+
+    #[test]
+    fn a_reset_instant_in_epoch_milliseconds_is_converted() {
+        // Epoch milliseconds read as epoch seconds puts the recovery in the year 58,000, which
+        // clamps the park to the 24-hour ceiling and loses the real window entirely.
+        assert_eq!(stated_reset_instant_secs(1_796_688_000_000), 1_796_688_000);
+    }
     #[test]
     fn a_media_count_limit_is_not_treated_as_a_modality_denial() {
         // The exact Mistral invalid-argument body seen 2026-11-25: an over-eight-image request.
