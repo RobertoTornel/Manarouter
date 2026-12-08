@@ -16612,6 +16612,139 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             "the request must take the recovery, not hold again: took {elapsed:?}"
         );
     }
+
+    /// A spent account must hand the request to its sibling, not fail the step.
+    ///
+    /// An account is a key, and keys spend independently: one being out of credit says nothing
+    /// about the next. The sweep is only worth having if it actually reaches the second key, so
+    /// the upstream here refuses the first credential and serves the second -- an assertion on the
+    /// status alone would pass even if the relay simply retried the same dead key.
+    #[tokio::test]
+    async fn a_spent_account_hands_the_step_to_its_sibling() {
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let app = Router::new().fallback(any(move |headers: HeaderMap| {
+            let sink = Arc::clone(&sink);
+            async move {
+                let credential = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                sink.lock().unwrap().push(credential.clone());
+                // The first key is out of credit; the second is fine.
+                // The vault value for the first account, as it arrives: "Bearer sk-first".
+                if credential.contains("sk-first") {
+                    (
+                        StatusCode::PAYMENT_REQUIRED,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":{"message":"insufficient credit","status":"RESOURCE_EXHAUSTED"}}"#
+                            .to_owned(),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#
+                            .to_owned(),
+                    )
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut provider = mr_core::model::Provider::new("alpha", Dialect::OpenAi, &url);
+        provider.capabilities = vec![Capability::Chat, Capability::Models];
+        let mut first = mr_core::model::Account::new("first");
+        first.id = mr_core::ids::AccountId::from_raw("a1");
+        first.priority = 0;
+        first.secret_ref = Some("first-credential".to_owned());
+        let mut second = mr_core::model::Account::new("second");
+        second.id = mr_core::ids::AccountId::from_raw("a2");
+        second.priority = 1;
+        second.secret_ref = Some("second-credential".to_owned());
+        provider.accounts = vec![first, second];
+        let mut entry = dm();
+        entry.id = "shared-model".to_owned();
+        entry.input_modalities = vec![InputModality::Text];
+        provider.models = vec![entry];
+
+        let mut combo = mr_core::model::Combo::new(
+            "failover",
+            mr_core::model::ComboStep::new("alpha", "shared-model"),
+        );
+        // Only the account sweep may reach the second key. With a retry pass the request would
+        // recover on a later pass over the same step, and the test would pass even if the sweep
+        // never tried the sibling at all -- which is exactly the behaviour under test.
+        combo.max_retries = 0;
+        let config = mr_core::config::Config {
+            providers: vec![provider],
+            combos: vec![combo],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("first-credential", "sk-first").unwrap();
+        opened.put("second-credential", "sk-second").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the sibling account must serve a step whose first key is spent"
+        );
+        let credentials = seen.lock().unwrap().clone();
+        assert!(
+            credentials.iter().any(|c| c.contains("sk-first")),
+            "the spent key is tried first: {credentials:?}"
+        );
+        assert!(
+            credentials.iter().any(|c| c.contains("sk-second")),
+            "the healthy sibling must be dialled: {credentials:?}"
+        );
+    }
     /// A priority combo exhausts the first step's throttle budget before advancing: the request
     /// holds silently on the throttled step (retrying within its recovery budget), and only then
     /// fails the combo over to the available sibling step.
