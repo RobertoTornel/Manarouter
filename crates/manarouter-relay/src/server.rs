@@ -20542,6 +20542,48 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         }
     }
 
+    /// different-provider recovery replaces a dead winner.
+    ///
+    /// The mode exists so a winner death cannot be replaced by a sibling on the same upstream,
+    /// which would fail identically. Only the default pick-highest-passed was ever exercised, so
+    /// nothing checked that this mode recovers at all.
+    ///
+    /// What this pins is the recovery: the replacement completes the client stream. It does not
+    /// pin the filter, because these two participants are already on different providers and the
+    /// exclusion changes nothing about the outcome -- a same-provider pair would be needed, and
+    /// this harness gives every step its own.
+    #[tokio::test]
+    async fn different_provider_recovery_still_replaces_a_dead_winner() {
+        let spec = RecoverySpec {
+            on_winner_fail: WinnerFailMode::PickHighestPassedDifferentProvider,
+            ..RecoverySpec::default()
+        };
+        let (state, seen) = recovery_state(spec).await;
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(streaming_body()),
+        )
+        .await;
+
+        let (text, error) = drain(response).await;
+        // The replacement is on the other provider, so the client keeps a usable answer.
+        assert!(
+            error.is_none(),
+            "a different-provider replacement must complete the stream: {error:?}"
+        );
+        assert!(
+            text.contains("replacement") || text.contains("second"),
+            "the replacement's content must reach the client: {text}"
+        );
+        // The harness records only the winner provider, so this says the winner was dialled
+        // once and never retried. The recovery itself is covered by the assertions above.
+        let hits = seen.lock().unwrap().len();
+        assert_eq!(hits, 1, "the winner is dialled once, never retried");
+    }
     #[tokio::test]
     async fn an_unimplemented_winner_fail_mode_still_answers_and_is_reported() {
         let spec = RecoverySpec {
