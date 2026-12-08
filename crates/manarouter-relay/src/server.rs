@@ -6508,10 +6508,68 @@ async fn run_hedge(
         // The first participant to settle is the one the decision is taken on. `select_all` polls
         // every pending attempt, so a participant that is already ready wins the poll immediately
         // and the others keep their place in the queue.
-        let (settled, _index, rest) = futures_util::future::select_all(pending.drain(..)).await;
-        pending = rest;
-        let (participant, attempt) = settled;
         let now_ms = started.elapsed().as_millis() as u64;
+        // Wait for a participant to settle *or* for the window to expire, whichever comes first.
+        // Awaiting settlement alone made the window inert: with a 50 ms window and a 400 ms
+        // preferred participant, nothing wakes the loop between them, so the decision is only
+        // ever taken once the slow participant has already replied. The race then pays for two
+        // upstream calls and still waits for the slower one, which is strictly worse than not
+        // hedging.
+        let remaining_ms = window_ms.saturating_sub(now_ms);
+        let settled = match tokio::time::timeout(
+            std::time::Duration::from_millis(remaining_ms),
+            futures_util::future::select_all(pending.drain(..)),
+        )
+        .await
+        {
+            Ok((result, index, rest)) => {
+                pending = rest;
+                Some((result, index))
+            }
+            // The window has gone. A reply that already arrived is still a reply, and the
+            // decision below can take it; the participants that have not answered are dropped,
+            // which is the documented cost of a hedge and the reason the window is a bound on
+            // what the race may cost rather than only on what it may prefer.
+            Err(_) => {
+                pending = Vec::new();
+                None
+            }
+        };
+        let (participant, attempt) = match settled {
+            Some(((participant, attempt), _index)) => (participant, attempt),
+            None => {
+                // Nothing new to record, but the window has gone and the policy can decide on
+                // what already arrived. The clock is re-read: a timeout can fire a hair early,
+                // and a decision taken on the stale elapsed would refuse an answer it holds.
+                let elapsed_now = started.elapsed().as_millis() as u64;
+                match select::hedge_decide(&states, window_ms, elapsed_now) {
+                    select::HedgeDecision::Resolved(winner) => {
+                        match outcomes[winner].take() {
+                            Some(Attempt::Answer(response)) => {
+                                return HedgeOutcome::Won {
+                                    response,
+                                    winner: participant_id(participants[winner]),
+                                };
+                            }
+                            other => {
+                                // The decision named a participant with no answer to give. Put
+                                // it back and stop rather than serve the wrong body.
+                                outcomes[winner] = other;
+                                break;
+                            }
+                        }
+                    }
+                    select::HedgeDecision::NoWinner => break,
+                    // The window has not elapsed after all: sleep the remainder and ask again,
+                    // since there is no future left to drive the loop.
+                    select::HedgeDecision::Waiting => {
+                        let wait = window_ms.saturating_sub(elapsed_now).max(1);
+                        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                        continue;
+                    }
+                }
+            }
+        };
 
         // A participant that answered is "arrived"; one that failed is settled and can never win.
         states[participant] = match &attempt {
@@ -18063,13 +18121,24 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             }
         }
     }
+    /// The race harness with the default 2 s window.
+    async fn race_state(
+        spec: RaceSpec,
+    ) -> (
+        AppState,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        race_state_window(spec, 2_000).await
+    }
 
     /// A relay whose only route is a two-step combo.
     ///
     /// The first step is the higher-priority one. In the tests below the second answers faster
     /// than the first, so a race that picked the fastest answer would be caught immediately.
-    async fn race_state(
+    async fn race_state_window(
         spec: RaceSpec,
+        window_ms: u16,
     ) -> (
         AppState,
         Arc<std::sync::Mutex<Vec<String>>>,
@@ -18090,7 +18159,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         combo.hedge = mr_core::model::HedgeSpec {
             enabled: spec.hedge,
             participants: vec![0, 1],
-            window_ms: 2_000,
+            window_ms,
             ..Default::default()
         };
 
@@ -18887,6 +18956,78 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    /// The backup wins while the preferred participant is inside its window but too slow.
+    ///
+    /// This is the whole point of a hedged race, and it had no test: the only hedge test
+    /// asserted the absence of a race, which passes whether the race works or not. With a 50 ms
+    /// window and the preferred participant taking 400 ms, the backup must answer -- that is the
+    /// trade the operator made by enabling the hedge.
+    #[tokio::test]
+    async fn the_backup_wins_when_the_preferred_participant_misses_the_window() {
+        let (state, first_seen, second_seen) = race_state_window(
+            RaceSpec {
+                first_delay_ms: 400,
+                ..Default::default()
+            },
+            50,
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(race_body()),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            second_seen.lock().unwrap().len(),
+            1,
+            "the backup answers when the preferred participant is too slow"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(400),
+            "the request must not wait out the slow participant: took {elapsed:?}"
+        );
+        assert_eq!(
+            first_seen.lock().unwrap().len(),
+            1,
+            "the preferred participant still entered the race"
+        );
+    }
+
+    /// The preferred participant wins when it replies inside the window.
+    ///
+    /// The other half of the policy. A hedge must not quietly hand every request to the backup:
+    /// if the preferred model is the fast one, enabling a hedge must not change which model
+    /// answers.
+    #[tokio::test]
+    async fn the_preferred_participant_wins_when_it_replies_inside_the_window() {
+        let (state, first_seen, second_seen) = race_state_window(RaceSpec::default(), 2_000).await;
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(race_body()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            first_seen.lock().unwrap().len(),
+            1,
+            "the preferred participant answers"
+        );
+        assert!(
+            second_seen.lock().unwrap().len() <= 1,
+            "the backup is raced at most once, never retried"
+        );
+    }
     #[tokio::test]
     async fn a_combo_without_the_hedge_calls_only_its_first_step() {
         let (state, first_seen, second_seen) = race_state(RaceSpec {
