@@ -6012,8 +6012,22 @@ async fn attempt_step(
             // which is terminal for the step, when the provider had said the opposite: a
             // per-minute window. Only 402 and 400 bodies are read as balance statements; a 403
             // keeps its own reading because plans state themselves under it.
-            let refusal_wait =
-                refusal_wait.filter(|_| response.status != StatusCode::TOO_MANY_REQUESTS);
+            // A 429 whose body says the *quota* is spent is not a throttle, and swallowing that
+            // reading is what turned a spent plan into a client-visible failure. The body used to
+            // be discarded wholesale because sailresearch words its per-minute limit as "only
+            // promotional sign-up credits, which allow a limited number of requests per minute",
+            // and a spent-balance phrase matched it. That case is handled where it belongs now:
+            // `exhausted_by_body` reads the sentence as `RateLimited` on its own, so the blanket
+            // filter no longer protects anything and only costs the readings that matter -- a
+            // monthly Pro token allowance that is used up, a prepaid point balance that is gone.
+            // Those arrive as 429 with the only statement of the truth in the body.
+            //
+            // A `RateLimited` verdict is still dropped: the status already says it, and the
+            // per-provider wordings that reach it are exactly what the filter was built for.
+            let refusal_wait = refusal_wait.filter(|refusal| {
+                response.status != StatusCode::TOO_MANY_REQUESTS
+                    || refusal.reason != select::CooldownReason::RateLimited
+            });
             if let Some(refusal) = refusal_wait {
                 reason = refusal.reason;
                 named_wait = refusal.wait_ms.or(named_wait);
@@ -11643,6 +11657,42 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             probe_route(&state, "p/missing"),
             "/v1/chat/completions",
             "an unknown model keeps the chat default so it reports model_not_found, not a route surprise"
+        );
+    }
+
+    /// The two quota refusals that reach the relay as a bare 429.
+    ///
+    /// Both are account-level exhaustion stated only in the body, and both used to be discarded
+    /// with the rest of the 429 bodies. DeepSeek's is scoped to the model (the plan's Pro
+    /// allowance is spent while Lite keeps working, and the sentence says so), AMD's Token Lab
+    /// has no scope to read and is read as the account it is.
+    #[test]
+    fn a_429_body_that_states_a_spent_quota_is_read_before_the_status_wins() {
+        let deepseek = br#"{"message":"You've used this month's 1M tokens on Pro models, which is what the free plan includes. Lite and other models still work on your plan. Upgrade for unlimited Pro model use.","type":"pro_tier_token_limit"}"#;
+        let refusal =
+            exhausted_by_body(deepseek).expect("the plan's own sentence is a quota statement");
+        assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
+        assert_eq!(
+            refusal.scope,
+            Some(mr_core::model::CooldownScope::Model),
+            "the body says other models on the plan still work, so the park belongs on the model"
+        );
+
+        let tokenlab = br#"{"message":"You have used all your Token Lab points for this period. Request more at https://notebooks.amd.com/tokenlab","type":"insufficient_quota","param":null,"code":"insufficient_quota"}"#;
+        let refusal =
+            exhausted_by_body(tokenlab).expect("a spent point balance is a quota statement");
+        assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
+        assert_eq!(
+            refusal.scope, None,
+            "nothing in the body narrows it to one model"
+        );
+
+        // The per-minute limit that motivated the blanket filter still reads as a throttle, so
+        // narrowing the filter did not reopen the misread it was written for.
+        let sail = br#"{"error":{"message":"Your organization has only promotional sign-up credits, which allow a limited number of requests per minute. Purchase credits at https://app.sailresearch.com/billing to remove this limit permanently.","type":"rate_limit_error","param":null,"code":"rate_limited"}}"#;
+        assert!(
+            exhausted_by_body(sail).is_none(),
+            "a per-minute window is not a spent balance"
         );
     }
 
@@ -17383,6 +17433,114 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             second_seen.lock().unwrap().len(),
             1,
             "the throttled step exhausts its hold ceiling, then the combo fails over"
+        );
+    }
+
+    /// A 429 whose body says the plan's quota is spent must fail over at once, not hold.
+    ///
+    /// DeepSeek answers a used-up monthly Pro allowance with 429 and `pro_tier_token_limit`;
+    /// AMD's Token Lab answers a spent point balance with 429 and `insufficient_quota`. Both are
+    /// statements that no amount of waiting on *this* account will resolve within the request,
+    /// and both put the only evidence of that in the body. The relay discarded every 429 body --
+    /// a rule written when a spent-balance phrase misread sailresearch's per-minute limit -- so
+    /// both arrived as an ordinary throttle: the request held on the spent step for its whole
+    /// budget, then failed with the upstream 429 even though a later step could serve it.
+    ///
+    /// `exhausted_by_body` already reads these correctly; what this pins is that the reading
+    /// survives the 429 and reaches `advance_step`. The count is the assertion: a throttle
+    /// re-probes its step several times before giving up, a spent quota must not be dialled twice.
+    #[tokio::test]
+    async fn a_429_that_states_a_spent_quota_advances_the_combo_at_once() {
+        let (first_url, first_seen) = refusing_upstream(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"message":"You've used this month's 1M tokens on Pro models, which is what the free plan includes. Lite and other models still work on your plan. Upgrade for unlimited Pro model use.","type":"pro_tier_token_limit"}"#,
+        )
+        .await;
+        let (second_url, second_seen) = fake_upstream().await;
+
+        let mut combo = mr_core::model::Combo::new(
+            "failover",
+            mr_core::model::ComboStep::new("first", "shared-model"),
+        );
+        combo
+            .steps
+            .push(mr_core::model::ComboStep::new("second", "shared-model"));
+
+        let config = mr_core::config::Config {
+            providers: vec![
+                provider_serving("first", &first_url, "shared-model", &[InputModality::Text]),
+                provider_serving(
+                    "second",
+                    &second_url,
+                    "shared-model",
+                    &[InputModality::Text],
+                ),
+            ],
+            combos: vec![combo],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: true,
+                max_wait_ms: 800,
+                max_stated_wait_ms: 1_200,
+                poll_interval_ms: 200,
+                max_total_hold_ms: 2_000,
+            },
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a spent quota must not fail a request a later step can serve"
+        );
+        assert_eq!(
+            first_seen.lock().unwrap().len(),
+            1,
+            "a spent quota is not a throttle: the step must not be re-probed"
+        );
+        assert_eq!(
+            second_seen.lock().unwrap().len(),
+            1,
+            "the sibling serves it"
         );
     }
 
