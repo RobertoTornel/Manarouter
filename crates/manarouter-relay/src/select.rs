@@ -1551,6 +1551,38 @@ mod tests {
         assert_ne!(plan.steps[0].level, plan.steps[1].level);
     }
 
+    /// `priority` demotes a step with no usable account behind the healthy ones.
+    ///
+    /// The variant describes the operator order as absolute, which is true only among steps that
+    /// can serve. The docs and the panel both used to describe plain `priority` as retrying an
+    /// exhausted step on every request, and nothing contradicted them: the only ordering test used
+    /// an all-healthy list, where a demotion has nothing to demote.
+    #[test]
+    fn priority_demotes_a_parked_step_but_keeps_the_rest_in_order() {
+        let c = combo(
+            ComboStrategy::Priority,
+            vec![step(0, "a"), step(1, "b"), step(2, "c")],
+        );
+        let ps = vec![
+            provider("p0", vec![account("a0")]),
+            provider("p1", vec![account("a1")]),
+            provider("p2", vec![account("a2")]),
+        ];
+        let mut health = healthy();
+        health.insert(
+            "a0".to_owned(),
+            crate::select::Cooldown {
+                until_ms: u64::MAX / 2,
+                reason: crate::select::CooldownReason::RateLimited,
+                failures: 1,
+            },
+        );
+        // The first step is parked, so it moves behind the two that can serve, and those two
+        // keep the operator order relative to each other.
+        assert_eq!(order_steps(&c, &ps, &health, 0, 0), vec![1, 2, 0]);
+        // Deterministic: the same state gives the same order, twice.
+        assert_eq!(order_steps(&c, &ps, &health, 0, 0), vec![1, 2, 0]);
+    }
     #[test]
     fn priority_keeps_the_operator_order_when_everything_is_healthy() {
         let c = combo(
