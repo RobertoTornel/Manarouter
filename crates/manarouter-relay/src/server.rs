@@ -16037,6 +16037,211 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             "the healthy step answers"
         );
     }
+
+    /// Every step of a combo throttled: the request must still try all of them before failing.
+    ///
+    /// A throttled step does not advance the combo (`advance_step` is false for a rate limit)
+    /// because the hold is supposed to absorb it. When *every* step throttles, that rule must not
+    /// turn into "never try the third step": each step still gets its attempt, and only when all
+    /// of them have refused does the request surface a 429. The count is the whole assertion --
+    /// short-circuiting after the second step would look identical from the client's side.
+    #[tokio::test]
+    async fn every_throttled_step_is_still_tried_before_the_request_fails() {
+        let body = r#"{"error":{"message":"too many requests"}}"#;
+        let (first_url, first_seen) = refusing_upstream(StatusCode::TOO_MANY_REQUESTS, body).await;
+        let (second_url, second_seen) =
+            refusing_upstream(StatusCode::TOO_MANY_REQUESTS, body).await;
+        let (third_url, third_seen) = refusing_upstream(StatusCode::TOO_MANY_REQUESTS, body).await;
+
+        let mut combo = mr_core::model::Combo::new(
+            "failover",
+            mr_core::model::ComboStep::new("first", "shared-model"),
+        );
+        combo
+            .steps
+            .push(mr_core::model::ComboStep::new("second", "shared-model"));
+        combo
+            .steps
+            .push(mr_core::model::ComboStep::new("third", "shared-model"));
+
+        let config = mr_core::config::Config {
+            providers: vec![
+                provider_serving("first", &first_url, "shared-model", &[InputModality::Text]),
+                provider_serving(
+                    "second",
+                    &second_url,
+                    "shared-model",
+                    &[InputModality::Text],
+                ),
+                provider_serving("third", &third_url, "shared-model", &[InputModality::Text]),
+            ],
+            combos: vec![combo],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: true,
+                max_wait_ms: 200,
+                max_stated_wait_ms: 400,
+                poll_interval_ms: 100,
+                max_total_hold_ms: 600,
+            },
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        assert!(
+            response.status().is_client_error() || response.status().is_server_error(),
+            "every step throttled, so the request cannot succeed: got {}",
+            response.status()
+        );
+        assert!(
+            !first_seen.lock().unwrap().is_empty(),
+            "the first step is tried"
+        );
+        assert!(
+            !second_seen.lock().unwrap().is_empty(),
+            "the second step is tried after the first throttles"
+        );
+        assert!(
+            !third_seen.lock().unwrap().is_empty(),
+            "the third step is tried too; stopping at the second would be invisible to the client"
+        );
+    }
+
+    /// A throttled step must not take the remaining steps down with it.
+    ///
+    /// `stop_advancing` exists so a held 429 surfaces instead of silently ending, and it is right
+    /// when the throttled step is the request's last option. It is wrong when the stop is set on an
+    /// *early* step: the loop breaks and the remaining steps are never dialled, even ones that are
+    /// merely cooling and would answer in a second. The client gets the 429 as though the combo had
+    /// no other step at all.
+    #[tokio::test]
+    async fn a_throttled_step_does_not_cancel_the_steps_after_it() {
+        let body = r#"{"error":{"message":"too many requests"}}"#;
+        let (first_url, first_seen) = refusing_upstream(StatusCode::TOO_MANY_REQUESTS, body).await;
+        let (second_url, second_seen) = fake_upstream().await;
+
+        let mut combo = mr_core::model::Combo::new(
+            "failover",
+            mr_core::model::ComboStep::new("first", "shared-model"),
+        );
+        combo
+            .steps
+            .push(mr_core::model::ComboStep::new("second", "shared-model"));
+
+        let config = mr_core::config::Config {
+            providers: vec![
+                provider_serving("first", &first_url, "shared-model", &[InputModality::Text]),
+                provider_serving(
+                    "second",
+                    &second_url,
+                    "shared-model",
+                    &[InputModality::Text],
+                ),
+            ],
+            combos: vec![combo],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: true,
+                max_wait_ms: 150,
+                max_stated_wait_ms: 300,
+                poll_interval_ms: 100,
+                max_total_hold_ms: 400,
+            },
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the healthy step after a throttled one must still answer"
+        );
+        assert!(
+            !first_seen.lock().unwrap().is_empty(),
+            "the first step is tried"
+        );
+        assert_eq!(
+            second_seen.lock().unwrap().len(),
+            1,
+            "the step after the throttled one must be dialled"
+        );
+    }
     /// A priority combo exhausts the first step's throttle budget before advancing: the request
     /// holds silently on the throttled step (retrying within its recovery budget), and only then
     /// fails the combo over to the available sibling step.
