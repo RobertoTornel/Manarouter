@@ -5183,35 +5183,6 @@ fn deployment_bundle(
     };
     // Operator-supplied vLLM startup flags: each entry becomes one command-line argument, passed
     // through verbatim after the generated ones so an explicit flag can override a default.
-
-    // Tool calling. vLLM refuses every request carrying `tool_choice: "auto"` unless it was
-    // started with `--enable-auto-tool-choice` and a parser matching the model's chat template:
-    //
-    //     400 "auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser
-    //
-    // A harness that sends tools unconditionally therefore got a 400 on every request and the
-    // step failed over, which reads as "the rental is broken" when in fact the flag was absent.
-    // The parser is chosen by the model's family: `hermes` is what the Qwen chat template emits,
-    // and it is the widest-compatible choice for the models rented here. A deployment may
-    // override it through `startup_flags` -- an explicit `--tool-call-parser` there wins, because
-    // these args are emitted before the operator's and vLLM takes the last occurrence.
-    let tool_args = {
-        let operator_set_one = deployment.startup_flags.iter().any(|flag| {
-            flag.trim() == "--tool-call-parser" || flag.trim().starts_with("--tool-call-parser=")
-        });
-        let operator_set_auto = deployment
-            .startup_flags
-            .iter()
-            .any(|flag| flag.trim() == "--enable-auto-tool-choice");
-        let mut out = String::new();
-        if !operator_set_auto {
-            out.push_str("        \"--enable-auto-tool-choice\",\n");
-        }
-        if !operator_set_one {
-            out.push_str("        \"--tool-call-parser\",\n        \"hermes\",\n");
-        }
-        out
-    };
     let startup_flags_args = {
         let mut out = String::new();
         for flag in &deployment.startup_flags {
@@ -5436,7 +5407,7 @@ def serve() -> None:
         {vllm_port_arg},
         "--served-model-name",
         MODEL,
-{tool_args}{quant_args}{kv_args}{max_len_args}{max_seqs_args}{startup_flags_args}    ]
+{quant_args}{kv_args}{max_len_args}{max_seqs_args}{startup_flags_args}    ]
 {serve_tail}
 "#,
         filename = "modal_app.py",
@@ -5453,7 +5424,6 @@ def serve() -> None:
         max_len_args = max_len_args,
         max_seqs_args = max_seqs_args,
         startup_flags_args = startup_flags_args,
-        tool_args = tool_args,
         image_env = image_env,
         batch_block = batch_block,
         max_inputs = max_inputs,
@@ -6412,37 +6382,6 @@ mod tests {
         );
     }
 
-    /// A harness that sends tools sets `tool_choice: "auto"`, and vLLM answers 400 unless the
-    /// server was started with both flags. That 400 failed over silently and read as a broken
-    /// rental, so the bundle must carry them by default.
-    #[test]
-    fn every_bundle_enables_auto_tool_choice_with_a_parser() {
-        let deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
-        let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
-        let bundle = deployment_bundle("rental-acc-tools", &deployment, gpu).expect("bundle");
-        assert!(
-            bundle.text.contains("--enable-auto-tool-choice"),
-            "the bundle must allow auto tool choice: {}",
-            bundle.text
-        );
-        assert!(bundle.text.contains("--tool-call-parser"));
-    }
-
-    /// An operator who names a parser must not get two of them: vLLM takes the last, so a
-    /// duplicate would silently override the operator's choice with the default.
-    #[test]
-    fn an_operator_parser_is_not_duplicated() {
-        let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
-        let mut deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
-        deployment.startup_flags = vec!["--tool-call-parser".to_owned(), "mistral".to_owned()];
-        let bundle = deployment_bundle("rental-acc-tools", &deployment, gpu).expect("bundle");
-        assert_eq!(
-            bundle.text.matches("--tool-call-parser").count(),
-            1,
-            "the operator's parser must stand alone: {}",
-            bundle.text
-        );
-    }
     #[test]
     fn a_streaming_bundle_serves_vllm_on_the_public_port_and_generates_no_assembler() {
         let deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
