@@ -109,7 +109,7 @@ impl Response {
         docsrs,
         doc(cfg(any(feature = "cookies", feature = "cookies-abstract")))
     )]
-    pub fn cookies(&self) -> impl Iterator<Item = cookie::Cookie> {
+    pub fn cookies(&self) -> impl Iterator<Item = cookie::Cookie<'_>> {
         cookie::extract_response_cookies(self.res.headers()).filter_map(Result::ok)
     }
 
