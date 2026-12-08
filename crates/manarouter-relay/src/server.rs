@@ -3200,301 +3200,337 @@ async fn dispatch_routed(
         matches!(combo, Some(c) if c.strategy == mr_core::ComboStrategy::Priority);
     let mut stop_advancing = false;
 
-    for (step_index, step) in steps.iter().enumerate() {
-        // A step that was in the race has already been tried.
-        if raced.iter().any(|tried| std::ptr::eq(*tried, *step)) {
-            continue;
-        }
-        // Whether any *later* combo step can serve this request right now, judged against the
-        // same view the attempts use — cooldowns and the declared-quota ledger. When true, a
-        // rate-limited or parked step must not end the request or hold it: the loop continues to
-        // the step that can answer.
-        let later_available = steps
-            .iter()
-            .skip(step_index + 1)
-            .any(|next| step_can_serve(&app, &table, next, now_ms));
-        let is_sticky = sticky_step_is(combo, sticky_index, step);
-        if activity.is_some() {
-            attempted = Some(participant_id(step));
-        }
-        // One step can hold several accounts, and an account that is throttled or spent is not a
-        // failed *step*: the sibling accounts are still there to serve the request. The attempt
-        // cools the account it used down before returning, so retrying the same step resolves its
-        // candidates again and lands on the next account. Bounded by the number of accounts, so a
-        // provider whose every account refuses costs one attempt each and then falls through to
-        // the next step as before.
-        let mut attempt = attempt_step_across_accounts(&attempt_ctx, step, is_sticky, false).await;
+    // max_retries is the operator budget for a whole combo attempt: extra passes over the
+    // step list after a pass comes back empty-handed. It was compiled into the plan,
+    // validated and shown in the panel, but never read here, so a combo configured to
+    // retry four times behaved exactly like one configured to retry never.
+    // retry_delay_ms is the pause between passes: the failure a retry is meant to survive
+    // is transient, and an immediate second pass hammers an upstream that is already unhappy.
+    let max_retries = combo.map_or(0, |c| c.max_retries);
+    let retry_delay_ms = combo.map_or(0, |c| c.retry_delay_ms);
+    let mut round: u8 = 0;
+    'rounds: loop {
+        for (step_index, step) in steps.iter().enumerate() {
+            // A step that was in the race has already been tried.
+            if raced.iter().any(|tried| std::ptr::eq(*tried, *step)) {
+                continue;
+            }
+            // Whether any *later* combo step can serve this request right now, judged against the
+            // same view the attempts use — cooldowns and the declared-quota ledger. When true, a
+            // rate-limited or parked step must not end the request or hold it: the loop continues to
+            // the step that can answer.
+            let later_available = steps
+                .iter()
+                .skip(step_index + 1)
+                .any(|next| step_can_serve(&app, &table, next, now_ms));
+            let is_sticky = sticky_step_is(combo, sticky_index, step);
+            if activity.is_some() {
+                attempted = Some(participant_id(step));
+            }
+            // One step can hold several accounts, and an account that is throttled or spent is not a
+            // failed *step*: the sibling accounts are still there to serve the request. The attempt
+            // cools the account it used down before returning, so retrying the same step resolves its
+            // candidates again and lands on the next account. Bounded by the number of accounts, so a
+            // provider whose every account refuses costs one attempt each and then falls through to
+            // the next step as before.
+            let mut attempt =
+                attempt_step_across_accounts(&attempt_ctx, step, is_sticky, false).await;
 
-        // Silent rate-limit handling. A throttled account is not dead: the request must neither
-        // surface the 429 nor advance to another combo step. Try sibling accounts first, then wait
-        // and retry this provider indefinitely until one succeeds. Set `enabled: false` to return
-        // the upstream 429 immediately. Google/Vertex's RESOURCE_EXHAUSTED wording is ambiguous
-        // between exhausted quota and a temporary cooldown, so it is treated as an account-local
-        // cooldown: siblings can serve, and if none can, this request remains parked.
-        if rate_limit_retry.enabled {
-            let mut absorbing = false;
-            let mut patience_started = std::time::Instant::now();
-            // The hard ceiling on the whole hold: the silent-retry cycles below otherwise wait
-            // forever on a provider that is permanently throttled, which looks like a dead
-            // request to the client and stalls a combo's failover. Bound the total time this
-            // request may spend parked on a 429.
-            let total_hold_started = std::time::Instant::now();
-            // The wait horizon: the configured budget, extended to honor a stated recovery
-            // (`Retry-After`) up to `max_stated_wait_ms`. A provider that says "retry after 35s"
-            // is telling the truth; surfacing the 429 the moment that outlives a short default
-            // budget would defeat silent handling.
-            let mut wait_horizon_ms = rate_limit_retry.max_wait_ms;
-            // The unstated-429 poll backoff. A provider that names no reset (antigravity answers a
-            // bare `RESOURCE_EXHAUSTED`) is re-probed on a schedule that grows from the poll
-            // interval toward the per-attempt horizon, instead of being hit at full rate for the
-            // whole ceiling. Zero means "no unstated refusal seen yet".
-            let mut unstated_poll_ms: u64 = 0;
-            'patience: loop {
-                // Only a refusal the hold could absorb sits here: a success — or any other
-                // state — leaves immediately, so the failover log below never fires for a
-                // request that was answered.
-                let absorbable = matches!(
-                    &attempt,
-                    Attempt::Failed { .. }
-                        | Attempt::Skip {
-                            cause: SkipCause::NoUsableAccount,
-                            ..
-                        }
-                );
-                if !absorbable {
-                    break 'patience;
-                }
-                // A later combo step can serve this request right now: do not park it on this
-                // provider's refusal. Break out so the outer loop fails over to the available
-                // step; this step will be retried by later requests once it recovers. The
-                // reason is named honestly — a rate limit reads differently from a request
-                // the upstream refused to parse. A priority combo skips this escape: it
-                // exhausts the current step's quota first and only advances after its hold
-                // budget is spent (see priority_exhausts_step).
-                if later_available && !priority_exhausts_step {
-                    match &attempt {
-                        Attempt::Failed {
-                            resource_exhausted: true,
-                            ..
-                        } => {
-                            tracing::info!(
-                                provider = %step.provider_id,
-                                model = %step.model,
-                                "resource-exhausted refusal; failing over to a later combo step"
-                            );
-                        }
-                        Attempt::Failed {
-                            response: Some(resp),
-                            ..
-                        } => {
-                            tracing::info!(
-                                provider = %step.provider_id,
-                                model = %step.model,
-                                upstream_status = %resp.status(),
-                                "a later combo step can serve this refusal; failing over to it"
-                            );
-                        }
-                        _ => {
-                            tracing::info!(
-                                provider = %step.provider_id,
-                                model = %step.model,
-                                "every account of this step is cooling down; failing over to a later combo step"
-                            );
-                        }
-                    }
-                    break 'patience;
-                }
-                // The hold ceiling is shorter when a later step can serve the request right now.
-                // Waiting on a throttle is only worth it when there is nowhere better to be: with
-                // a healthy sibling available, a hold that outlasts a few poll intervals has
-                // already spent more of the client's time than failing over would have cost.
-                // Measured on antigravity (2026-11-28): every absorbed 429 that did not clear
-                // within the first polls went on to burn the entire two-minute budget and fail
-                // anyway, so the long tail of that ceiling was never once a recovery.
-                //
-                // A step with nothing behind it keeps the full budget: failing it would fail the
-                // request, so waiting is the only answer it has.
-                // The ceiling applies with no sibling too. The old rule — "a step with nothing
-                // behind it keeps the full budget, because waiting is the only answer it has" —
-                // assumed the wait could still end in an answer. Measured on antigravity
-                // (2026-11-29), it could not: a single-step combo absorbed a 429 every ten seconds
-                // for the whole two-minute budget and then failed anyway, with the client having
-                // seen nothing at all for those two minutes. A refusal that will not clear is
-                // better surfaced in fifteen seconds than hidden for a hundred and twenty; a
-                // throttle that *would* have cleared inside the budget still clears inside fifteen
-                // seconds, so nothing recoverable is lost. An operator who genuinely wants to wait
-                // out a longer window states it through `max_total_hold_ms`, which still caps the
-                // value here.
-                let hold_ceiling_ms =
-                    rate_limit_hold_ceiling_ms(rate_limit_retry.max_total_hold_ms);
-                if total_hold_started.elapsed().as_millis() as u64 >= hold_ceiling_ms {
-                    tracing::warn!(
-                        provider = %step.provider_id,
-                        model = %step.model,
-                        hold_ms = hold_ceiling_ms,
-                        sibling_available = later_available,
-                        "rate limit hold ceiling reached; stopping silent retry"
+            // Silent rate-limit handling. A throttled account is not dead: the request must neither
+            // surface the 429 nor advance to another combo step. Try sibling accounts first, then wait
+            // and retry this provider indefinitely until one succeeds. Set `enabled: false` to return
+            // the upstream 429 immediately. Google/Vertex's RESOURCE_EXHAUSTED wording is ambiguous
+            // between exhausted quota and a temporary cooldown, so it is treated as an account-local
+            // cooldown: siblings can serve, and if none can, this request remains parked.
+            if rate_limit_retry.enabled {
+                let mut absorbing = false;
+                let mut patience_started = std::time::Instant::now();
+                // The hard ceiling on the whole hold: the silent-retry cycles below otherwise wait
+                // forever on a provider that is permanently throttled, which looks like a dead
+                // request to the client and stalls a combo's failover. Bound the total time this
+                // request may spend parked on a 429.
+                let total_hold_started = std::time::Instant::now();
+                // The wait horizon: the configured budget, extended to honor a stated recovery
+                // (`Retry-After`) up to `max_stated_wait_ms`. A provider that says "retry after 35s"
+                // is telling the truth; surfacing the 429 the moment that outlives a short default
+                // budget would defeat silent handling.
+                let mut wait_horizon_ms = rate_limit_retry.max_wait_ms;
+                // The unstated-429 poll backoff. A provider that names no reset (antigravity answers a
+                // bare `RESOURCE_EXHAUSTED`) is re-probed on a schedule that grows from the poll
+                // interval toward the per-attempt horizon, instead of being hit at full rate for the
+                // whole ceiling. Zero means "no unstated refusal seen yet".
+                let mut unstated_poll_ms: u64 = 0;
+                'patience: loop {
+                    // Only a refusal the hold could absorb sits here: a success — or any other
+                    // state — leaves immediately, so the failover log below never fires for a
+                    // request that was answered.
+                    let absorbable = matches!(
+                        &attempt,
+                        Attempt::Failed { .. }
+                            | Attempt::Skip {
+                                cause: SkipCause::NoUsableAccount,
+                                ..
+                            }
                     );
-                    break 'patience;
-                }
-                let stated_wait = match &attempt {
-                    Attempt::Failed {
-                        response: Some(resp),
-                        ..
-                    } if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
-                        retry_after_ms(resp.headers())
+                    if !absorbable {
+                        break 'patience;
                     }
-                    _ => None,
-                };
-                // Quota exhaustion (402, spent-balance and exhausted-window refusals) is NOT a
-                // throttle: waiting cannot restore a balance or a window, so a request must
-                // fail over to the next step rather than hold silently. Only RateLimited holds.
-                {
-                    let quota_exhausted = match &attempt {
-                        Attempt::Failed {
-                            response: Some(resp),
-                            ..
-                        } if matches!(resp.status(), StatusCode::PAYMENT_REQUIRED) => true,
-                        // Every other shape is first checked against the attempt's own
-                        // bookkeeping: a FAILED attempt whose response exists carries the
-                        // status the caller already classified when it built the failure.
-                        // The `advance_step` flag is false only for a RateLimited throttle
-                        // (which must hold), and true for everything else — spent quota, bad
-                        // credential, transport error — so it is the direct failover signal.
-                        Attempt::Failed { advance_step, .. } => *advance_step,
-                        Attempt::Skip {
-                            cause: SkipCause::NoUsableAccount,
-                            ..
-                        } => {
-                            // Every account of THIS STEP parked as QuotaExhausted (402 /
-                            // spent balance): waiting cannot restore a balance or a window,
-                            // so fail over rather than hold. A skip parked by a throttle
-                            // still holds. The scan is scoped to this step's provider and
-                            // model — a global scan let one unrelated spent account
-                            // anywhere in the health map turn every later skip into
-                            // "quota exhausted", so a plain antigravity throttle was
-                            // reported as spend and surfaced instead of being held.
-                            // A cooldown key is the bare account id for an account-wide park,
-                            // `account_id\x1fmodel` for a model on one credential, and
-                            // `\x1eprovider\x1fmodel` for a model across a provider. Only an
-                            // account that belongs to THIS step counts, so the match is by
-                            // membership in the step's own account list plus the provider-wide
-                            // shape for this model.
-                            let provider_sep = '\u{1e}';
-                            let scope_sep = '\u{1f}';
-                            let provider_model = format!(
-                                "{provider_sep}{}{scope_sep}{}",
-                                step.provider_id, step.model
-                            );
-                            // "All parked" means every account of this step is parked, not that
-                            // *one* of them is. The difference is a whole provider going dark: a
-                            // step with three accounts where one is genuinely spent (402) and two
-                            // are throttled (429, quota intact) was read as exhausted here, so the
-                            // request failed over instead of holding the eleven seconds those
-                            // throttled siblings needed. Live on sailresearch (2026-12-04): one
-                            // credits_exhausted key silenced two per-minute-limited accounts that
-                            // were answering again seconds later.
-                            let accounts = table
-                                .snapshot
-                                .providers()
-                                .get(step.provider_index as usize)
-                                .map(|p| p.accounts.as_slice())
-                                .unwrap_or(&[]);
-                            let health = app.health.view();
-                            // The provider-wide key for this model parks every account at once.
-                            let provider_parked = health.iter().any(|(key, c)| {
-                                key == &provider_model
-                                    && c.reason == select::CooldownReason::QuotaExhausted
-                                    && c.until_ms > now_ms
-                            });
-                            let parked = |account: &str| {
-                                health.iter().any(|(key, c)| {
-                                    c.until_ms > now_ms
-                                        && c.reason == select::CooldownReason::QuotaExhausted
-                                        && key.split(scope_sep).next().unwrap_or(key) == account
-                                })
-                            };
-                            // A step is exhausted only when it has no unparked account left.
-                            // An empty account list can serve nothing, so it counts as parked.
-                            provider_parked
-                                || (!accounts.is_empty()
-                                    && accounts.iter().all(|a| parked(a.id.as_str())))
-                        }
-                        _ => false,
-                    };
-                    if quota_exhausted
-                        && !matches!(
-                            &attempt,
+                    // A later combo step can serve this request right now: do not park it on this
+                    // provider's refusal. Break out so the outer loop fails over to the available
+                    // step; this step will be retried by later requests once it recovers. The
+                    // reason is named honestly — a rate limit reads differently from a request
+                    // the upstream refused to parse. A priority combo skips this escape: it
+                    // exhausts the current step's quota first and only advances after its hold
+                    // budget is spent (see priority_exhausts_step).
+                    if later_available && !priority_exhausts_step {
+                        match &attempt {
                             Attempt::Failed {
                                 resource_exhausted: true,
                                 ..
+                            } => {
+                                tracing::info!(
+                                    provider = %step.provider_id,
+                                    model = %step.model,
+                                    "resource-exhausted refusal; failing over to a later combo step"
+                                );
                             }
-                        )
-                    {
-                        // A 402, or an account sweep parked by one, is genuine quota
-                        // exhaustion: waiting cannot restore a balance or a window. Every
-                        // other advance_step failure is a refusal of *this* step — a request
-                        // shape the upstream rejects, a credential it refuses, a broken
-                        // transport — not a balance matter: the next combo step may accept
-                        // exactly what this one refused. Log the two cases honestly; both
-                        // fail over.
-                        let quota = match &attempt {
                             Attempt::Failed {
                                 response: Some(resp),
                                 ..
-                            } => resp.status() == StatusCode::PAYMENT_REQUIRED,
-                            Attempt::Skip {
-                                cause: SkipCause::NoUsableAccount,
-                                ..
-                            } => app.health.view().values().any(|c| {
-                                c.reason == select::CooldownReason::QuotaExhausted
-                                    && c.until_ms > now_ms
-                            }),
-                            _ => false,
-                        };
-                        if quota {
-                            tracing::info!(
-                                provider = %step.provider_id,
-                                model = %step.model,
-                                "quota exhausted; failing over instead of holding"
-                            );
-                        } else {
-                            tracing::info!(
-                                provider = %step.provider_id,
-                                model = %step.model,
-                                "upstream refused the step; failing over instead of holding"
-                            );
+                            } => {
+                                tracing::info!(
+                                    provider = %step.provider_id,
+                                    model = %step.model,
+                                    upstream_status = %resp.status(),
+                                    "a later combo step can serve this refusal; failing over to it"
+                                );
+                            }
+                            _ => {
+                                tracing::info!(
+                                    provider = %step.provider_id,
+                                    model = %step.model,
+                                    "every account of this step is cooling down; failing over to a later combo step"
+                                );
+                            }
                         }
                         break 'patience;
                     }
-                }
-                match &attempt {
-                    // RESOURCE_EXHAUSTED is not a throttle to sit on: it is the reset-aware
-                    // failover signal, and the account sweep has already tried every sibling.
-                    // Break out so the failure advances to the next combo step instead of
-                    // parking this request on a provider whose windows are all exhausted. A
-                    // priority combo exhausts this step first: Google/Vertex windows recover on
-                    // their own schedule, so hold and retry within the budget instead.
-                    Attempt::Failed {
-                        resource_exhausted: true,
-                        response,
-                        ..
-                    } => {
-                        // RESOURCE_EXHAUSTED is ambiguous: Google answers it for a *spent window*
-                        // (waiting cannot help) and also for a *short per-minute throttle* (waiting
-                        // is exactly right). The status separates them. A 429 is a throttle — the
-                        // account is not spent, it is being rate-limited right now — so it is held
-                        // and re-probed inside the silent-retry budget, bounded by
-                        // `max_total_hold_ms` so a genuinely dead provider still surfaces instead of
-                        // hanging. Everything else that carries the code (a 402, a 403) is a real
-                        // refusal and fails over.
-                        let is_throttle = response
-                            .as_ref()
-                            .is_some_and(|r| r.status() == StatusCode::TOO_MANY_REQUESTS);
-                        if is_throttle {
-                            if let Some(stated) =
-                                retry_after_ms(response.as_ref().unwrap().headers())
-                            {
+                    // The hold ceiling is shorter when a later step can serve the request right now.
+                    // Waiting on a throttle is only worth it when there is nowhere better to be: with
+                    // a healthy sibling available, a hold that outlasts a few poll intervals has
+                    // already spent more of the client's time than failing over would have cost.
+                    // Measured on antigravity (2026-11-28): every absorbed 429 that did not clear
+                    // within the first polls went on to burn the entire two-minute budget and fail
+                    // anyway, so the long tail of that ceiling was never once a recovery.
+                    //
+                    // A step with nothing behind it keeps the full budget: failing it would fail the
+                    // request, so waiting is the only answer it has.
+                    // The ceiling applies with no sibling too. The old rule — "a step with nothing
+                    // behind it keeps the full budget, because waiting is the only answer it has" —
+                    // assumed the wait could still end in an answer. Measured on antigravity
+                    // (2026-11-29), it could not: a single-step combo absorbed a 429 every ten seconds
+                    // for the whole two-minute budget and then failed anyway, with the client having
+                    // seen nothing at all for those two minutes. A refusal that will not clear is
+                    // better surfaced in fifteen seconds than hidden for a hundred and twenty; a
+                    // throttle that *would* have cleared inside the budget still clears inside fifteen
+                    // seconds, so nothing recoverable is lost. An operator who genuinely wants to wait
+                    // out a longer window states it through `max_total_hold_ms`, which still caps the
+                    // value here.
+                    let hold_ceiling_ms =
+                        rate_limit_hold_ceiling_ms(rate_limit_retry.max_total_hold_ms);
+                    if total_hold_started.elapsed().as_millis() as u64 >= hold_ceiling_ms {
+                        tracing::warn!(
+                            provider = %step.provider_id,
+                            model = %step.model,
+                            hold_ms = hold_ceiling_ms,
+                            sibling_available = later_available,
+                            "rate limit hold ceiling reached; stopping silent retry"
+                        );
+                        break 'patience;
+                    }
+                    let stated_wait = match &attempt {
+                        Attempt::Failed {
+                            response: Some(resp),
+                            ..
+                        } if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
+                            retry_after_ms(resp.headers())
+                        }
+                        _ => None,
+                    };
+                    // Quota exhaustion (402, spent-balance and exhausted-window refusals) is NOT a
+                    // throttle: waiting cannot restore a balance or a window, so a request must
+                    // fail over to the next step rather than hold silently. Only RateLimited holds.
+                    {
+                        let quota_exhausted = match &attempt {
+                            Attempt::Failed {
+                                response: Some(resp),
+                                ..
+                            } if matches!(resp.status(), StatusCode::PAYMENT_REQUIRED) => true,
+                            // Every other shape is first checked against the attempt's own
+                            // bookkeeping: a FAILED attempt whose response exists carries the
+                            // status the caller already classified when it built the failure.
+                            // The `advance_step` flag is false only for a RateLimited throttle
+                            // (which must hold), and true for everything else — spent quota, bad
+                            // credential, transport error — so it is the direct failover signal.
+                            Attempt::Failed { advance_step, .. } => *advance_step,
+                            Attempt::Skip {
+                                cause: SkipCause::NoUsableAccount,
+                                ..
+                            } => {
+                                // Every account of THIS STEP parked as QuotaExhausted (402 /
+                                // spent balance): waiting cannot restore a balance or a window,
+                                // so fail over rather than hold. A skip parked by a throttle
+                                // still holds. The scan is scoped to this step's provider and
+                                // model — a global scan let one unrelated spent account
+                                // anywhere in the health map turn every later skip into
+                                // "quota exhausted", so a plain antigravity throttle was
+                                // reported as spend and surfaced instead of being held.
+                                // A cooldown key is the bare account id for an account-wide park,
+                                // `account_id\x1fmodel` for a model on one credential, and
+                                // `\x1eprovider\x1fmodel` for a model across a provider. Only an
+                                // account that belongs to THIS step counts, so the match is by
+                                // membership in the step's own account list plus the provider-wide
+                                // shape for this model.
+                                let provider_sep = '\u{1e}';
+                                let scope_sep = '\u{1f}';
+                                let provider_model = format!(
+                                    "{provider_sep}{}{scope_sep}{}",
+                                    step.provider_id, step.model
+                                );
+                                // "All parked" means every account of this step is parked, not that
+                                // *one* of them is. The difference is a whole provider going dark: a
+                                // step with three accounts where one is genuinely spent (402) and two
+                                // are throttled (429, quota intact) was read as exhausted here, so the
+                                // request failed over instead of holding the eleven seconds those
+                                // throttled siblings needed. Live on sailresearch (2026-12-04): one
+                                // credits_exhausted key silenced two per-minute-limited accounts that
+                                // were answering again seconds later.
+                                let accounts = table
+                                    .snapshot
+                                    .providers()
+                                    .get(step.provider_index as usize)
+                                    .map(|p| p.accounts.as_slice())
+                                    .unwrap_or(&[]);
+                                let health = app.health.view();
+                                // The provider-wide key for this model parks every account at once.
+                                let provider_parked = health.iter().any(|(key, c)| {
+                                    key == &provider_model
+                                        && c.reason == select::CooldownReason::QuotaExhausted
+                                        && c.until_ms > now_ms
+                                });
+                                let parked = |account: &str| {
+                                    health.iter().any(|(key, c)| {
+                                        c.until_ms > now_ms
+                                            && c.reason == select::CooldownReason::QuotaExhausted
+                                            && key.split(scope_sep).next().unwrap_or(key) == account
+                                    })
+                                };
+                                // A step is exhausted only when it has no unparked account left.
+                                // An empty account list can serve nothing, so it counts as parked.
+                                provider_parked
+                                    || (!accounts.is_empty()
+                                        && accounts.iter().all(|a| parked(a.id.as_str())))
+                            }
+                            _ => false,
+                        };
+                        if quota_exhausted
+                            && !matches!(
+                                &attempt,
+                                Attempt::Failed {
+                                    resource_exhausted: true,
+                                    ..
+                                }
+                            )
+                        {
+                            // A 402, or an account sweep parked by one, is genuine quota
+                            // exhaustion: waiting cannot restore a balance or a window. Every
+                            // other advance_step failure is a refusal of *this* step — a request
+                            // shape the upstream rejects, a credential it refuses, a broken
+                            // transport — not a balance matter: the next combo step may accept
+                            // exactly what this one refused. Log the two cases honestly; both
+                            // fail over.
+                            let quota = match &attempt {
+                                Attempt::Failed {
+                                    response: Some(resp),
+                                    ..
+                                } => resp.status() == StatusCode::PAYMENT_REQUIRED,
+                                Attempt::Skip {
+                                    cause: SkipCause::NoUsableAccount,
+                                    ..
+                                } => app.health.view().values().any(|c| {
+                                    c.reason == select::CooldownReason::QuotaExhausted
+                                        && c.until_ms > now_ms
+                                }),
+                                _ => false,
+                            };
+                            if quota {
+                                tracing::info!(
+                                    provider = %step.provider_id,
+                                    model = %step.model,
+                                    "quota exhausted; failing over instead of holding"
+                                );
+                            } else {
+                                tracing::info!(
+                                    provider = %step.provider_id,
+                                    model = %step.model,
+                                    "upstream refused the step; failing over instead of holding"
+                                );
+                            }
+                            break 'patience;
+                        }
+                    }
+                    match &attempt {
+                        // RESOURCE_EXHAUSTED is not a throttle to sit on: it is the reset-aware
+                        // failover signal, and the account sweep has already tried every sibling.
+                        // Break out so the failure advances to the next combo step instead of
+                        // parking this request on a provider whose windows are all exhausted. A
+                        // priority combo exhausts this step first: Google/Vertex windows recover on
+                        // their own schedule, so hold and retry within the budget instead.
+                        Attempt::Failed {
+                            resource_exhausted: true,
+                            response,
+                            ..
+                        } => {
+                            // RESOURCE_EXHAUSTED is ambiguous: Google answers it for a *spent window*
+                            // (waiting cannot help) and also for a *short per-minute throttle* (waiting
+                            // is exactly right). The status separates them. A 429 is a throttle — the
+                            // account is not spent, it is being rate-limited right now — so it is held
+                            // and re-probed inside the silent-retry budget, bounded by
+                            // `max_total_hold_ms` so a genuinely dead provider still surfaces instead of
+                            // hanging. Everything else that carries the code (a 402, a 403) is a real
+                            // refusal and fails over.
+                            let is_throttle = response
+                                .as_ref()
+                                .is_some_and(|r| r.status() == StatusCode::TOO_MANY_REQUESTS);
+                            if is_throttle {
+                                if let Some(stated) =
+                                    retry_after_ms(response.as_ref().unwrap().headers())
+                                {
+                                    let capped = stated.min(rate_limit_retry.max_stated_wait_ms);
+                                    wait_horizon_ms = wait_horizon_ms.max(capped);
+                                }
+                                if !absorbing {
+                                    tracing::info!(
+                                        provider = %step.provider_id,
+                                        model = %step.model,
+                                        "absorbing resource-exhausted rate limit; retrying silently"
+                                    );
+                                }
+                                absorbing = true;
+                            } else {
+                                tracing::info!(
+                                    provider = %step.provider_id,
+                                    model = %step.model,
+                                    "resource-exhausted refusal; failing over instead of holding"
+                                );
+                                break 'patience;
+                            }
+                        }
+                        Attempt::Failed {
+                            response: Some(resp),
+                            ..
+                        } if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
+                            if let Some(stated) = retry_after_ms(resp.headers()) {
                                 let capped = stated.min(rate_limit_retry.max_stated_wait_ms);
                                 wait_horizon_ms = wait_horizon_ms.max(capped);
                             }
@@ -3502,230 +3538,220 @@ async fn dispatch_routed(
                                 tracing::info!(
                                     provider = %step.provider_id,
                                     model = %step.model,
-                                    "absorbing resource-exhausted rate limit; retrying silently"
+                                    "absorbing upstream rate limit; retrying silently"
                                 );
                             }
                             absorbing = true;
-                        } else {
+                        }
+                        // A refusal the attempt itself marked as non-advancing is, by that flag's own
+                        // contract, a throttle: `advance_step` is false only for RateLimited. Holding
+                        // is the right answer for every one of them, whatever status carried it. A
+                        // 429 reaches the arm above for its `retry-after`; a Google
+                        // `503 MODEL_CAPACITY_EXHAUSTED` reaches this one, and without it the generic
+                        // `_ => break 'patience` ended the hold on the first refusal — the request
+                        // failed in 0.7 s while the pool it wanted refilled in about a second.
+                        Attempt::Failed {
+                            advance_step: false,
+                            ..
+                        } => {
+                            if !absorbing {
+                                tracing::info!(
+                                    provider = %step.provider_id,
+                                    model = %step.model,
+                                    "upstream throttled the step; holding and re-probing silently"
+                                );
+                            }
+                            absorbing = true;
+                        }
+                        // Every account of this step is cooling down — the same condition as above, just
+                        // learned from the health map instead of from a fresh refusal. The log is not
+                        // cosmetic: a skip produced no upstream trace at all, so an operator watching
+                        // the journal would see two minutes of silence between one step's refusal and
+                        // the next step's attempt — the exact window the 2026-11-26 good-subagent
+                        // compaction diagnosis stalled on. Name the step and the live parks so the
+                        // silence reads as a wait, not as a lost request.
+                        Attempt::Skip {
+                            cause: SkipCause::NoUsableAccount,
+                            ..
+                        } => {
+                            absorbing = true;
+                            let parks = park_census(&app.health, now_ms);
                             tracing::info!(
                                 provider = %step.provider_id,
                                 model = %step.model,
-                                "resource-exhausted refusal; failing over instead of holding"
+                                parks = %parks.join(", "),
+                                "step has no usable account right now; holding before the retry probe"
                             );
-                            break 'patience;
                         }
+                        _ => break 'patience,
                     }
-                    Attempt::Failed {
-                        response: Some(resp),
-                        ..
-                    } if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
-                        if let Some(stated) = retry_after_ms(resp.headers()) {
-                            let capped = stated.min(rate_limit_retry.max_stated_wait_ms);
-                            wait_horizon_ms = wait_horizon_ms.max(capped);
-                        }
-                        if !absorbing {
-                            tracing::info!(
+                    let spent = patience_started.elapsed().as_millis() as u64;
+                    let remaining = wait_horizon_ms.saturating_sub(spent);
+                    if remaining == 0 {
+                        // A priority combo exhausts the step before moving on: keep holding and
+                        // retrying past the first narrow budget, all the way to the total-hold
+                        // ceiling checked above — the next step is not spent while this one can
+                        // still recover. Every other strategy surfaces or fails over here.
+                        if priority_exhausts_step
+                            || matches!(
+                                &attempt,
+                                Attempt::Failed {
+                                    response: Some(resp),
+                                    ..
+                                } if resp.status() == StatusCode::TOO_MANY_REQUESTS
+                            )
+                        {
+                            tracing::warn!(
                                 provider = %step.provider_id,
                                 model = %step.model,
-                                "absorbing upstream rate limit; retrying silently"
+                                wait_ms = wait_horizon_ms,
+                                "rate limit persists; continuing to hold request silently"
                             );
+                            patience_started = std::time::Instant::now();
+                            wait_horizon_ms = rate_limit_retry.max_wait_ms;
+                            continue 'patience;
                         }
-                        absorbing = true;
+                        break 'patience;
                     }
-                    // A refusal the attempt itself marked as non-advancing is, by that flag's own
-                    // contract, a throttle: `advance_step` is false only for RateLimited. Holding
-                    // is the right answer for every one of them, whatever status carried it. A
-                    // 429 reaches the arm above for its `retry-after`; a Google
-                    // `503 MODEL_CAPACITY_EXHAUSTED` reaches this one, and without it the generic
-                    // `_ => break 'patience` ended the hold on the first refusal — the request
-                    // failed in 0.7 s while the pool it wanted refilled in about a second.
-                    Attempt::Failed {
-                        advance_step: false,
-                        ..
-                    } => {
-                        if !absorbing {
-                            tracing::info!(
-                                provider = %step.provider_id,
-                                model = %step.model,
-                                "upstream throttled the step; holding and re-probing silently"
-                            );
+                    // With a stated recovery, sleep straight to it. An unstated refusal is polled on a
+                    // growing schedule: the first retry is prompt (the poll interval), and each later
+                    // one doubles toward the per-attempt horizon, so a provider that names no reset is
+                    // probed a handful of times rather than hundreds while the request is held.
+                    let sleep_ms = if let Some(stated) = stated_wait {
+                        // A stated recovery names a real window, and sleeping straight to it is the
+                        // whole point: the account is *known* to be free at that instant. But the hold
+                        // ceiling is a promise about when the client hears something, so a stated wait
+                        // longer than the silent budget does not extend the wait — the request surfaces
+                        // at the ceiling as it always did.
+                        stated.min(hold_ceiling_ms).min(remaining)
+                    } else {
+                        if unstated_poll_ms == 0 {
+                            unstated_poll_ms = rate_limit_retry.poll_interval_ms.max(1);
                         }
-                        absorbing = true;
+                        let wait = unstated_poll_ms.min(rate_limit_retry.max_wait_ms);
+                        unstated_poll_ms = unstated_poll_ms.saturating_mul(2);
+                        remaining.min(wait)
+                    };
+                    // The ceiling is a promise about when the client hears something, so the sleep has
+                    // to respect it too. Without this the loop overshoots by one whole poll: the
+                    // ceiling is only checked at the top, so a request with 14.9 s spent could still
+                    // sleep a further 10 s before noticing. Measured on the scratch harness
+                    // (2026-11-29): a 15 s ceiling surfaced at 20.0 s for exactly this reason.
+                    let hold_left = hold_ceiling_ms
+                        .saturating_sub(total_hold_started.elapsed().as_millis() as u64);
+                    if hold_left == 0 {
+                        // Nothing left to spend, and the top of the loop is about to say so. Break
+                        // here rather than sleeping zero and dialling once more: that dial would be a
+                        // real upstream request made purely to be thrown away.
+                        break 'patience;
                     }
-                    // Every account of this step is cooling down — the same condition as above, just
-                    // learned from the health map instead of from a fresh refusal. The log is not
-                    // cosmetic: a skip produced no upstream trace at all, so an operator watching
-                    // the journal would see two minutes of silence between one step's refusal and
-                    // the next step's attempt — the exact window the 2026-11-26 good-subagent
-                    // compaction diagnosis stalled on. Name the step and the live parks so the
-                    // silence reads as a wait, not as a lost request.
-                    Attempt::Skip {
-                        cause: SkipCause::NoUsableAccount,
-                        ..
-                    } => {
-                        absorbing = true;
-                        let parks = park_census(&app.health, now_ms);
-                        tracing::info!(
-                            provider = %step.provider_id,
-                            model = %step.model,
-                            parks = %parks.join(", "),
-                            "step has no usable account right now; holding before the retry probe"
-                        );
-                    }
-                    _ => break 'patience,
+                    let sleep_ms = sleep_ms.min(hold_left);
+                    tracing::debug!(
+                        provider = %step.provider_id,
+                        model = %step.model,
+                        wait_ms = sleep_ms,
+                        "absorbing upstream rate limit; waiting and retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    // The wait just spent real time, so the clock the selection reads has to move with
+                    // it. `now_ms` is taken once per request, and a cooldown is a comparison against
+                    // it: with a frozen clock a park never elapses, however long the loop sleeps, so
+                    // the re-probe kept skipping exactly the account whose reset it was waiting for
+                    // and the request burned the whole hold ceiling instead of taking the recovery it
+                    // had already paid for. Re-read the clock here, where the waiting happened.
+                    attempt_ctx.now_ms = mr_core::ids::now_millis().max(0) as u64;
+                    // Re-probe with cooldowns ignored: the whole point of the wait is to *test* the
+                    // recovery, and a selection that respects the prediction would skip the cooling
+                    // account and learn nothing. The polling budget is the bound on how often.
+                    attempt =
+                        attempt_step_across_accounts(&attempt_ctx, step, is_sticky, true).await;
                 }
-                let spent = patience_started.elapsed().as_millis() as u64;
-                let remaining = wait_horizon_ms.saturating_sub(spent);
-                if remaining == 0 {
-                    // A priority combo exhausts the step before moving on: keep holding and
-                    // retrying past the first narrow budget, all the way to the total-hold
-                    // ceiling checked above — the next step is not spent while this one can
-                    // still recover. Every other strategy surfaces or fails over here.
-                    if priority_exhausts_step
-                        || matches!(
-                            &attempt,
-                            Attempt::Failed {
-                                response: Some(resp),
-                                ..
-                            } if resp.status() == StatusCode::TOO_MANY_REQUESTS
-                        )
-                    {
-                        tracing::warn!(
-                            provider = %step.provider_id,
-                            model = %step.model,
-                            wait_ms = wait_horizon_ms,
-                            "rate limit persists; continuing to hold request silently"
-                        );
-                        patience_started = std::time::Instant::now();
-                        wait_horizon_ms = rate_limit_retry.max_wait_ms;
-                        continue 'patience;
-                    }
-                    break 'patience;
-                }
-                // With a stated recovery, sleep straight to it. An unstated refusal is polled on a
-                // growing schedule: the first retry is prompt (the poll interval), and each later
-                // one doubles toward the per-attempt horizon, so a provider that names no reset is
-                // probed a handful of times rather than hundreds while the request is held.
-                let sleep_ms = if let Some(stated) = stated_wait {
-                    // A stated recovery names a real window, and sleeping straight to it is the
-                    // whole point: the account is *known* to be free at that instant. But the hold
-                    // ceiling is a promise about when the client hears something, so a stated wait
-                    // longer than the silent budget does not extend the wait — the request surfaces
-                    // at the ceiling as it always did.
-                    stated.min(hold_ceiling_ms).min(remaining)
-                } else {
-                    if unstated_poll_ms == 0 {
-                        unstated_poll_ms = rate_limit_retry.poll_interval_ms.max(1);
-                    }
-                    let wait = unstated_poll_ms.min(rate_limit_retry.max_wait_ms);
-                    unstated_poll_ms = unstated_poll_ms.saturating_mul(2);
-                    remaining.min(wait)
-                };
-                // The ceiling is a promise about when the client hears something, so the sleep has
-                // to respect it too. Without this the loop overshoots by one whole poll: the
-                // ceiling is only checked at the top, so a request with 14.9 s spent could still
-                // sleep a further 10 s before noticing. Measured on the scratch harness
-                // (2026-11-29): a 15 s ceiling surfaced at 20.0 s for exactly this reason.
-                let hold_left =
-                    hold_ceiling_ms.saturating_sub(total_hold_started.elapsed().as_millis() as u64);
-                if hold_left == 0 {
-                    // Nothing left to spend, and the top of the loop is about to say so. Break
-                    // here rather than sleeping zero and dialling once more: that dial would be a
-                    // real upstream request made purely to be thrown away.
-                    break 'patience;
-                }
-                let sleep_ms = sleep_ms.min(hold_left);
-                tracing::debug!(
-                    provider = %step.provider_id,
-                    model = %step.model,
-                    wait_ms = sleep_ms,
-                    "absorbing upstream rate limit; waiting and retrying"
-                );
-                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-                // The wait just spent real time, so the clock the selection reads has to move with
-                // it. `now_ms` is taken once per request, and a cooldown is a comparison against
-                // it: with a frozen clock a park never elapses, however long the loop sleeps, so
-                // the re-probe kept skipping exactly the account whose reset it was waiting for
-                // and the request burned the whole hold ceiling instead of taking the recovery it
-                // had already paid for. Re-read the clock here, where the waiting happened.
-                attempt_ctx.now_ms = mr_core::ids::now_millis().max(0) as u64;
-                // Re-probe with cooldowns ignored: the whole point of the wait is to *test* the
-                // recovery, and a selection that respects the prediction would skip the cooling
-                // account and learn nothing. The polling budget is the bound on how often.
-                attempt = attempt_step_across_accounts(&attempt_ctx, step, is_sticky, true).await;
             }
-        }
-        match attempt {
-            Attempt::Answer(response) => {
-                // A non-hedge step has no replacement, but the body still needs to be buffered to
-                // event boundaries so that a mid-stream death never hands the client half a frame.
-                let wrapped = crate::recovery::wrap(
+            match attempt {
+                Attempt::Answer(response) => {
+                    // A non-hedge step has no replacement, but the body still needs to be buffered to
+                    // event boundaries so that a mid-stream death never hands the client half a frame.
+                    let wrapped = crate::recovery::wrap(
+                        response,
+                        Vec::new(),
+                        crate::recovery::RecoveryConfig {
+                            policy: combo.map(|c| c.midstream_policy).unwrap_or_default(),
+                            mode: mr_core::dialect::WinnerFailMode::PickHighestPassed,
+                            client_dialect,
+                            winner_id: participant_id(step),
+                            announceable: false,
+                            rerun_factory: None,
+                            rerun_max_rounds: 0,
+                        },
+                    );
+                    if let Some(guard) = direct_guard.take() {
+                        return crate::activity::watch(wrapped, guard);
+                    }
+                    return served_combo(&app, activity, participant_id(step), now_ms, wrapped);
+                }
+                Attempt::Failed {
                     response,
-                    Vec::new(),
-                    crate::recovery::RecoveryConfig {
-                        policy: combo.map(|c| c.midstream_policy).unwrap_or_default(),
-                        mode: mr_core::dialect::WinnerFailMode::PickHighestPassed,
-                        client_dialect,
-                        winner_id: participant_id(step),
-                        announceable: false,
-                        rerun_factory: None,
-                        rerun_max_rounds: 0,
-                    },
-                );
-                if let Some(guard) = direct_guard.take() {
-                    return crate::activity::watch(wrapped, guard);
-                }
-                return served_combo(&app, activity, participant_id(step), now_ms, wrapped);
-            }
-            Attempt::Failed {
-                response,
-                sticky_cleared,
-                advance_step,
-                ..
-            } => {
-                if sticky_cleared {
-                    sticky_index = None;
-                }
-                last_failure = response;
-                if !advance_step {
-                    // A rate-limited step does not end the combo when a later step can serve the
-                    // request right now: the throttled provider recovers on its own schedule, and
-                    // the request should be answered by the sibling that is available instead of
-                    // failing or parking. `stop_advancing` only applies when this step is the
-                    // request's only option.
-                    if !later_available {
-                        stop_advancing = true;
+                    sticky_cleared,
+                    advance_step,
+                    ..
+                } => {
+                    if sticky_cleared {
+                        sticky_index = None;
+                    }
+                    last_failure = response;
+                    if !advance_step {
+                        // A rate-limited step does not end the combo when a later step can serve the
+                        // request right now: the throttled provider recovers on its own schedule, and
+                        // the request should be answered by the sibling that is available instead of
+                        // failing or parking. `stop_advancing` only applies when this step is the
+                        // request's only option.
+                        if !later_available {
+                            stop_advancing = true;
+                        }
                     }
                 }
+                Attempt::Skip {
+                    sticky_cleared,
+                    fallback_target: target,
+                    cause,
+                    note,
+                } => {
+                    if sticky_cleared {
+                        sticky_index = None;
+                    }
+                    skip_causes.push(cause);
+                    if let Some(note) = note {
+                        skip_notes.push((cause, note));
+                    }
+                    if target.is_some() {
+                        fallback_target = target;
+                    }
+                }
+                Attempt::Fatal { response } => {
+                    if let Some(guard) = direct_guard.take() {
+                        guard.finish_failed();
+                    }
+                    failed_combo(&app, activity, attempted.as_deref(), now_ms);
+                    return response;
+                }
             }
-            Attempt::Skip {
-                sticky_cleared,
-                fallback_target: target,
-                cause,
-                note,
-            } => {
-                if sticky_cleared {
-                    sticky_index = None;
-                }
-                skip_causes.push(cause);
-                if let Some(note) = note {
-                    skip_notes.push((cause, note));
-                }
-                if target.is_some() {
-                    fallback_target = target;
-                }
-            }
-            Attempt::Fatal { response } => {
-                if let Some(guard) = direct_guard.take() {
-                    guard.finish_failed();
-                }
-                failed_combo(&app, activity, attempted.as_deref(), now_ms);
-                return response;
+            if stop_advancing {
+                break;
             }
         }
-        if stop_advancing {
-            break;
+
+        // The pass ended without serving the request. Retry the whole list when the
+        // operator asked for it and budget remains; the accounts that failed have cooled
+        // down by then, so the next pass sees a different, smaller candidate set.
+        if round >= max_retries {
+            break 'rounds;
         }
+        round += 1;
+        if retry_delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
+        }
+        // The clock moved again; the next pass must judge cooldowns against now.
+        attempt_ctx.now_ms = mr_core::ids::now_millis().max(0) as u64;
     }
 
     // A rate limit held past the silent-retry budget: end the request with the refusal (the
@@ -16240,6 +16266,122 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             second_seen.lock().unwrap().len(),
             1,
             "the step after the throttled one must be dialled"
+        );
+    }
+
+    /// `max_retries` must actually retry the step list.
+    ///
+    /// The field was compiled into the plan, validated, bounded in the panel and documented, but
+    /// the request loop never read it: a combo configured to retry four times behaved exactly like
+    /// one configured to retry never. The first pass here finds every step throttled and the
+    /// second pass -- after the cooldowns the first pass recorded have elapsed -- serves. Only a
+    /// retry can produce that answer.
+    #[tokio::test]
+    async fn max_retries_gives_the_step_list_another_pass() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let app = Router::new().fallback(any(move |_body: Bytes| {
+            let counter = Arc::clone(&counter);
+            async move {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":{"message":"too many requests"}}"#.to_owned(),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#.to_owned(),
+                    )
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}");
+
+        let mut combo = mr_core::model::Combo::new(
+            "failover",
+            mr_core::model::ComboStep::new("only", "shared-model"),
+        );
+        combo.max_retries = 2;
+        // Long enough to outlast the 1 s cooldown the first pass records.
+        combo.retry_delay_ms = 1_100;
+
+        let config = mr_core::config::Config {
+            providers: vec![provider_serving(
+                "only",
+                &url,
+                "shared-model",
+                &[InputModality::Text],
+            )],
+            combos: vec![combo],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            quota: mr_core::config::QuotaConfig {
+                default_cooldown_secs: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the retry pass must turn a throttled first attempt into an answer"
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "exactly one retry: the first refusal and the answer"
         );
     }
     /// A priority combo exhausts the first step's throttle budget before advancing: the request
