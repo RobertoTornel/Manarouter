@@ -3750,7 +3750,10 @@ async fn dispatch_routed(
                 }
             }
             if stop_advancing {
-                break;
+                // Terminal for the request, not merely for this pass: set when no later step
+                // could serve and the hold budget is spent, so re-running the list would ask the
+                // same question of the same accounts and add a whole hold per retry.
+                break 'rounds;
             }
         }
 
@@ -16294,13 +16297,17 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         );
     }
 
-    /// `max_retries` must actually retry the step list.
+    /// max_retries must actually retry the step list.
     ///
     /// The field was compiled into the plan, validated, bounded in the panel and documented, but
     /// the request loop never read it: a combo configured to retry four times behaved exactly like
-    /// one configured to retry never. The first pass here finds every step throttled and the
-    /// second pass -- after the cooldowns the first pass recorded have elapsed -- serves. Only a
-    /// retry can produce that answer.
+    /// one configured to retry never.
+    ///
+    /// The failure is a 500 rather than a 429 on purpose. A rate limit does not advance the combo
+    /// -- the request holds and re-probes the throttled step instead, which is the behaviour
+    /// a_request_that_decided_to_stop_is_not_retried pins -- so a throttle can never be what
+    /// exercises the retry pass. A 500 advances, ends the pass, and leaves the retry as the only
+    /// way the second dial happens.
     #[tokio::test]
     async fn max_retries_gives_the_step_list_another_pass() {
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -16311,9 +16318,9 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
                 let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if n == 0 {
                     (
-                        StatusCode::TOO_MANY_REQUESTS,
+                        StatusCode::INTERNAL_SERVER_ERROR,
                         [(axum::http::header::CONTENT_TYPE, "application/json")],
-                        r#"{"error":{"message":"too many requests"}}"#.to_owned(),
+                        r#"{"error":{"message":"upstream fell over"}}"#.to_owned(),
                     )
                 } else {
                     (
@@ -16401,7 +16408,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert_eq!(
             response.status(),
             StatusCode::OK,
-            "the retry pass must turn a throttled first attempt into an answer"
+            "the retry pass must turn a failed first attempt into an answer"
         );
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -16743,6 +16750,103 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert!(
             credentials.iter().any(|c| c.contains("sk-second")),
             "the healthy sibling must be dialled: {credentials:?}"
+        );
+    }
+
+    /// A request that has decided to stop must not be retried.
+    ///
+    /// `stop_advancing` means the pass established that nothing later can serve and the hold
+    /// budget is spent. Re-running the list asks the same question of the same accounts, so each
+    /// retry adds a whole hold -- on a four-step priority combo that is 15 s per retry for an
+    /// answer already known. The bound is the tell: three retries are configured, and the request
+    /// must still cost one hold.
+    #[tokio::test]
+    async fn a_request_that_decided_to_stop_is_not_retried() {
+        let body = r#"{"error":{"message":"too many requests"}}"#;
+        let (first_url, seen) = refusing_upstream(StatusCode::TOO_MANY_REQUESTS, body).await;
+
+        let mut combo = mr_core::model::Combo::new(
+            "failover",
+            mr_core::model::ComboStep::new("only", "shared-model"),
+        );
+        combo.max_retries = 3;
+        // No delay: the hold is what this measures, not the pause between passes.
+        combo.retry_delay_ms = 0;
+
+        let config = mr_core::config::Config {
+            providers: vec![provider_serving(
+                "only",
+                &first_url,
+                "shared-model",
+                &[InputModality::Text],
+            )],
+            combos: vec![combo],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: true,
+                max_wait_ms: 200,
+                max_stated_wait_ms: 200,
+                poll_interval_ms: 50,
+                max_total_hold_ms: 250,
+            },
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let started = std::time::Instant::now();
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        // One hold, not four. Generous against scheduling noise, strict enough that a second
+        // 250 ms hold would not fit.
+        assert!(
+            elapsed < std::time::Duration::from_millis(400),
+            "a stopped request must not pay another hold: took {elapsed:?}"
+        );
+        // The hold re-probes inside the pass, so a handful of dials is expected. What must not
+        // happen is a second full pass over the list: that would add another hold's worth of
+        // probes, which the elapsed bound above already excludes.
+        assert!(
+            seen.lock().unwrap().len() <= 6,
+            "a second pass would add another hold's probes, saw {}",
+            seen.lock().unwrap().len()
         );
     }
     /// A priority combo exhausts the first step's throttle budget before advancing: the request
