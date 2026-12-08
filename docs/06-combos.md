@@ -84,8 +84,14 @@ change the order.
 
 ### `priority`
 
-Always start at step 0; on failure, fall to step 1, and so on. Deterministic and sticky: the same
-combo asked twice in a row goes to the same place.
+Always start at step 0; on failure, fall to step 1, and so on. Deterministic and sticky: the
+same combo asked twice in a row goes to the same place.
+
+One qualification, because it surprises people reading their own config: a step whose accounts
+are all parked is moved behind the healthy ones for that request. Dialling a provider that has
+no usable key buys a failure the health map already predicted. Among steps that can serve, the
+operator order is absolute; the demoted step returns to its place by itself once the cooldown
+lapses, and it is never removed from the list.
 
 Use it when the order encodes a real preference. This is the default because it is the only strategy
 whose behaviour can be predicted by reading the configuration, and because it pairs naturally with
