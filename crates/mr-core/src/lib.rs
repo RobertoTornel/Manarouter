@@ -157,7 +157,7 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"MROUTES1";
 /// serving a frame the new logic would compile differently.
 /// Version 31 added the per-provider `rental` flag after `cold_start_ttfb_timeout_ms`:
 /// the layout changed, so a v30 frame would misread the next byte of the following field.
-pub const SNAPSHOT_VERSION: u32 = 31;
+pub const SNAPSHOT_VERSION: u32 = 32;
 
 /// Current on-disk database schema version.
 ///

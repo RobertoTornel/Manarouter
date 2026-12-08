@@ -312,6 +312,12 @@ pub struct ComboPlan {
     /// Off-path compression configuration. Carried here so the relay never reads the authored
     /// config to find out whether to run a transform.
     pub compression: CompressionSpec,
+    /// A system message the operator wants prepended to every request on this combo.
+    ///
+    /// Carried on the plan for the same reason as compression: the request path must not read
+    /// the authored config, and the value has to survive into a snapshot the conductor replaced
+    /// mid-flight.
+    pub system_message: Option<String>,
     /// `fnv1a64` over the routing-relevant fields of this plan.
     ///
     /// This is the cheap "did anything I care about change" check. It is computed from the compiled
@@ -1003,6 +1009,7 @@ impl RoutingSnapshot {
                 retry_delay_ms: combo.retry_delay_ms,
                 affinity: combo.affinity,
                 compression: combo.compression.clone(),
+                system_message: combo.system_message.clone(),
                 signature: 0,
             };
             plan.signature = plan_signature(&plan);
@@ -2565,6 +2572,7 @@ fn plan_signature(plan: &ComboPlan) -> u64 {
     hash ^= fnv1a64(&[plan.compression.enabled as u8]);
     hash ^= fnv1a64(&[compression_mode_tag(plan.compression.mode)]);
     hash ^= fnv1a64(&(plan.compression.min_bytes as u64).to_le_bytes());
+    hash ^= fnv1a64(plan.system_message.as_deref().unwrap_or("").as_bytes());
     hash ^= fnv1a64(&[plan.hedge.enabled as u8]);
     hash ^= fnv1a64(&plan.hedge.window_ms.to_le_bytes());
     hash ^= fnv1a64(&plan.hedge.loser_grace_ms.to_le_bytes());
@@ -3018,6 +3026,7 @@ fn encode_combo(encoder: &mut Encoder, combo: &ComboPlan) {
     encoder.put_u64(combo.compression.min_bytes as u64);
     encoder.put_bool(combo.compression.never_grow);
     encoder.put_bool(combo.compression.never_empty);
+    encoder.put_opt_str(combo.system_message.as_deref());
     encoder.put_bool(combo.hedge.enabled);
     encoder.put_u32(combo.sticky_success_window_secs);
     encoder.put_u16(combo.hedge.window_ms);
@@ -3339,6 +3348,7 @@ fn decode_combos(
             never_grow: reader.bool()?,
             never_empty: reader.bool()?,
         };
+        let system_message = reader.opt_string(strings)?;
 
         let hedge_enabled = reader.bool()?;
         let sticky_success_window_secs = reader.u32()?;
@@ -3407,6 +3417,7 @@ fn decode_combos(
             retry_delay_ms,
             affinity,
             compression,
+            system_message,
             signature,
         });
     }
@@ -4920,6 +4931,7 @@ mod tests {
             retry_delay_ms: 0,
             affinity: true,
             compression: CompressionSpec::default(),
+            system_message: None,
             signature: 0,
         });
         let error = snapshot.link_entries().unwrap_err().to_string();
