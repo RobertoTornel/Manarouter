@@ -413,6 +413,22 @@ impl OAuthPlatform for MistralApi {
         Duration::from_secs(300)
     }
 
+    fn credential_expiry(&self, tokens: &TokenSet) -> Millis {
+        // Requests present the ID token, which lives only ~15 minutes — far shorter than the
+        // 3600 s access token `expires_at` tracks. Refresh scheduling must chase the shorter
+        // clock, or every request between the access-token refreshes carries an ID token the
+        // upstream has already expired.
+        match tokens
+            .extra
+            .get(super::mistral_oidc::KEY_ID_TOKEN_EXPIRES_AT)
+            .and_then(|v| v.as_i64())
+            .map(Millis)
+        {
+            Some(id) if id < tokens.expires_at => id,
+            _ => tokens.expires_at,
+        }
+    }
+
     async fn account_identity(&self, tokens: &TokenSet) -> Result<AccountIdentity> {
         // An OIDC credential's identity is already inside the ID token, whose signature the
         // exchange verified. The console endpoints below only accept API keys: sending a user
@@ -476,6 +492,35 @@ mod tests {
             mistral::USER_AGENT,
             "mistral-client-python/Mistral-Vibe/3.2.1"
         );
+    }
+
+    #[test]
+    fn credential_expiry_chases_the_id_token_clock() {
+        // Requests present the ID token, so its ~15-minute expiry — not the access token's
+        // hour — is the clock refresh scheduling must honour.
+        let mut tokens = TokenSet::new("id-presenter");
+        tokens.expires_at = Millis(1_000).plus_secs(3600);
+        tokens.extra.insert(
+            crate::oauth::mistral_oidc::KEY_ID_TOKEN_EXPIRES_AT.into(),
+            json!(Millis(1_000).plus_secs(899).as_millis()),
+        );
+        assert_eq!(
+            MistralApi.credential_expiry(&tokens),
+            Millis(1_000).plus_secs(899)
+        );
+
+        // Without a recorded ID-token expiry (an API-key token set), the access token governs.
+        let mut bare = TokenSet::new("id-presenter");
+        bare.expires_at = Millis(1_000).plus_secs(3600);
+        assert_eq!(MistralApi.credential_expiry(&bare), bare.expires_at);
+
+        // A later ID-token expiry never pushes past the access token's own.
+        let mut late = tokens.clone();
+        late.extra.insert(
+            crate::oauth::mistral_oidc::KEY_ID_TOKEN_EXPIRES_AT.into(),
+            json!(Millis(1_000).plus_secs(7200).as_millis()),
+        );
+        assert_eq!(MistralApi.credential_expiry(&late), late.expires_at);
     }
 
     #[test]
