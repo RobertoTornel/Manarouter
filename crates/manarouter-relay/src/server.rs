@@ -7586,7 +7586,7 @@ fn is_rate_limit_message(message: &str) -> bool {
 fn mentions_a_spent_account(message: &str) -> bool {
     // A quota that comes back on its own is still about the account, but it is not about a balance,
     // so it is parked by the configured default rather than by the hour.
-    const WINDOWS: [&str; 8] = [
+    const WINDOWS: [&str; 10] = [
         "quota exceeded",
         "quota exhausted",
         "exceeded your quota",
@@ -7595,6 +7595,11 @@ fn mentions_a_spent_account(message: &str) -> bool {
         "credit limit",
         "resource has been exhausted",
         "check quota",
+        // A spent *allowance* phrased as a usage limit. amd-cn answers a used-up daily key
+        // point with "Daily usage limit exceeded: at most 1 pt per day (Beijing time) for
+        // this key" — a window that is spent, not a throttle, and it names no quota word.
+        "usage limit exceeded",
+        "daily usage limit",
     ];
     let lower = message.to_ascii_lowercase();
     names_a_spent_balance(message) || WINDOWS.iter().any(|phrase| lower.contains(phrase))
@@ -7715,8 +7720,13 @@ fn stated_wait_ms(text: &str) -> Option<u64> {
 /// validation message must not park an account, so the anchor is required, the year is required
 /// (guessing one turns a typo into a year-long cooldown), and a date in the past, or further away
 /// than ninety days, is left to the default guess.
+/// The positional spellings month_of accepts, indexed by month number, for reading an ISO date.
+const MONTH_WORDS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
 fn reset_instant_ms(text: &str, now: time::OffsetDateTime) -> Option<u64> {
-    const DATE_ANCHORS: [&str; 10] = [
+    const DATE_ANCHORS: [&str; 12] = [
         "comes back on",
         "come back on",
         "starts on",
@@ -7727,6 +7737,12 @@ fn reset_instant_ms(text: &str, now: time::OffsetDateTime) -> Option<u64> {
         "available on",
         "available from",
         "back on",
+        // A reset the provider states as a clock rather than a calendar day. amd-cn parks a
+        // daily key allowance with "It resets at 2026-12-08 16:00 UTC" — the same knowledge as
+        // "resets on 12 dec 2026", and leaving it unread re-probed a spent key every request
+        // until the config default let it back.
+        "resets at",
+        "reset at",
     ];
     let (at, _) = DATE_ANCHORS
         .iter()
@@ -7779,10 +7795,59 @@ fn reset_instant_ms(text: &str, now: time::OffsetDateTime) -> Option<u64> {
         }
         return u64::try_from(millis).ok();
     }
+    // amd-cn states the reset as an ISO date with a clock -- `2026-12-08 16:00 UTC` -- which
+    // has no month name for the loop above to find. Read it directly: the shape is narrow
+    // (four digits, dash, two, dash, two) so a version string or an id cannot pose as a date.
+    if let Some(rest) = text
+        .split("resets at")
+        .nth(1)
+        .or_else(|| text.split("reset at").nth(1))
+    {
+        // The anchor is followed by a space (`resets at 2026-12-08`), so leading whitespace
+        // has to be skipped before the digits start or take_while stops on it and reads nothing.
+        let trimmed = rest.trim_start();
+        let digits: String = trimmed
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        let parts: Vec<&str> = digits.split('-').filter(|s| !s.is_empty()).collect();
+        // The digit widths are what make this a date rather than any three numbers: a version
+        // string or an id that happens to sit after the anchor has no reason to be 4-2-2.
+        if parts.len() == 3 && parts[0].len() == 4 && parts[1].len() == 2 && parts[2].len() == 2 {
+            if let (Ok(year), Ok(month_num), Ok(day)) = (
+                parts[0].parse::<i32>(),
+                parts[1].parse::<u8>(),
+                parts[2].parse::<u8>(),
+            ) {
+                // `month_num - 1` would underflow on 0 and index past the table on 13, so the
+                // range is checked before it is used as an index.
+                if let Some(month) = month_num
+                    .checked_sub(1)
+                    .and_then(|i| usize::from(i).checked_sub(0))
+                    .and_then(|i| MONTH_WORDS.get(i))
+                    .and_then(|word| month_of(word))
+                {
+                    let (hour, minute) =
+                        clock_after(rest.trim_start().get(digits.len()..).unwrap_or(""))
+                            .unwrap_or((0, 0));
+                    if let (Ok(date), true) = (
+                        time::Date::from_calendar_date(year, month, day),
+                        (2020..=2100).contains(&year),
+                    ) {
+                        if let Ok(target) = date.with_hms(hour, minute, 0) {
+                            let millis = (target.assume_utc() - now).whole_milliseconds();
+                            if millis > 0 && millis <= 90 * 86_400_000 {
+                                return u64::try_from(millis).ok();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     None
 }
 
-/// The month a lowercase word names, full or abbreviated.
 fn month_of(word: &str) -> Option<time::Month> {
     use time::Month;
     Some(match word {
@@ -11657,6 +11722,48 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             probe_route(&state, "p/missing"),
             "/v1/chat/completions",
             "an unknown model keeps the chat default so it reports model_not_found, not a route surprise"
+        );
+    }
+
+    /// The two shapes the deepseek combo's real refusals took.
+    ///
+    /// amd-cn parks a daily key point with `Daily usage limit exceeded: at most 1 pt per day`
+    /// and a reset stated as a clock date -- `It resets at 2026-12-08 16:00 UTC`. Neither phrase
+    /// matched the spent-account vocabulary nor the reset anchors, so the body read as nothing:
+    /// the account was neither parked nor failed over, and every request re-paid the round trip.
+    /// amd-global answers a model at capacity with `model_concurrency`, which stays a throttle.
+    #[test]
+    fn a_usage_limit_refusal_with_a_stated_clock_reset_is_read() {
+        let amd_cn = br#"{"error":{"message":"Daily usage limit exceeded: at most 1 pt per day (Beijing time) for this key. It resets at 2026-12-08 16:00 UTC (2026-12-09 00:00 Beijing)"}}"#;
+        let refusal =
+            exhausted_by_body(amd_cn).expect("a spent daily allowance is a quota statement");
+        assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
+        assert!(
+            refusal.wait_ms.is_some(),
+            "the body states the reset; parking without it walks the key back into the refusal"
+        );
+
+        // The vocabulary is what carries a usage-limit refusal that states NO reset. With a
+        // parseable "resets at" above, the wait alone would justify the reading, so this case is
+        // the one that actually exercises the added phrases -- and the one the negative control
+        // has to fail on.
+        let no_reset = br#"{"error":{"message":"Daily usage limit exceeded: at most 1 pt per day (Beijing time) for this key."}}"#;
+        let refusal = exhausted_by_body(no_reset)
+            .expect("a spent daily allowance is a quota statement even without a stated reset");
+        assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
+
+        // A provider that says a *model* is at capacity has said nothing about the account, so the
+        // body offers no reading and the status stands. This is the property narrowing the filter
+        // had to keep: a 429 whose body names no quota must not become a quota park.
+        let amd_global = br#"{"error":{"message":"Model 'DeepSeek-V4.1-Flash' is at capacity; please retry later or use another model","type":"rate_limit_error","code":"model_concurrency"}}"#;
+        assert!(
+            exhausted_by_body(amd_global).is_none(),
+            "a model at capacity is not a spent account"
+        );
+        assert_eq!(
+            classify_status(StatusCode::TOO_MANY_REQUESTS, false),
+            select::CooldownReason::RateLimited,
+            "and the status still makes it a throttle, which is what it is"
         );
     }
 
