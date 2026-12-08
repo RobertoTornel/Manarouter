@@ -11728,15 +11728,27 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     /// The two shapes the deepseek combo's real refusals took.
     ///
     /// amd-cn parks a daily key point with `Daily usage limit exceeded: at most 1 pt per day`
-    /// and a reset stated as a clock date -- `It resets at 2026-12-08 16:00 UTC`. Neither phrase
+    /// and a reset stated as a clock date -- captured live as `It resets at 2026-12-08 16:00
+    /// UTC (2026-12-09 00:00 Beijing)`. Neither phrase
     /// matched the spent-account vocabulary nor the reset anchors, so the body read as nothing:
     /// the account was neither parked nor failed over, and every request re-paid the round trip.
     /// amd-global answers a model at capacity with `model_concurrency`, which stays a throttle.
     #[test]
     fn a_usage_limit_refusal_with_a_stated_clock_reset_is_read() {
-        let amd_cn = br#"{"error":{"message":"Daily usage limit exceeded: at most 1 pt per day (Beijing time) for this key. It resets at 2026-12-08 16:00 UTC (2026-12-09 00:00 Beijing)"}}"#;
-        let refusal =
-            exhausted_by_body(amd_cn).expect("a spent daily allowance is a quota statement");
+        // `exhausted_by_body` reads the wall clock, so the fixture rebuilds the captured
+        // sentence with its reset an hour ahead; the captured date in the comment above is
+        // the provenance, and the fixed-clock test on `reset_instant_ms` below proves the
+        // arithmetic on the captured instant itself.
+        let reset = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let stamp =
+            |t: time::OffsetDateTime| format!("{} {:02}:{:02}", t.date(), t.hour(), t.minute());
+        let amd_cn = format!(
+            "{{\"error\":{{\"message\":\"Daily usage limit exceeded: at most 1 pt per day (Beijing time) for this key. It resets at {} UTC ({} Beijing)\"}}}}",
+            stamp(reset),
+            stamp(reset + time::Duration::hours(8)),
+        );
+        let refusal = exhausted_by_body(amd_cn.as_bytes())
+            .expect("a spent daily allowance is a quota statement");
         assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
         assert!(
             refusal.wait_ms.is_some(),
@@ -12754,7 +12766,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         );
         assert_eq!(
             out.get("user-agent").unwrap(),
-            "mistral-client-python/Mistral-Vibe/3.2.0"
+            "mistral-client-python/Mistral-Vibe/3.2.1"
         );
         // And a bare provider still gets it from the same constant, not from a template.
         let bare = provider_plan();
@@ -14160,6 +14172,24 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         );
         // A year is required; a missing one would turn a typo into a very long cooldown.
         assert_eq!(reset_instant_ms("resets on 12 nov at 15:05 utc", now), None);
+    }
+
+    /// The amd-cn shape: an ISO date with a clock, no month name for the word loop to find.
+    ///
+    /// Captured live as `It resets at 2026-12-08 16:00 UTC (2026-12-09 00:00 Beijing)`. The
+    /// fixed clock is what proves the arithmetic; the body-level test that rebuilds this
+    /// sentence an hour ahead can only prove that the wait exists.
+    #[test]
+    fn a_reset_stated_as_a_clock_date_is_read() {
+        let now = time::macros::datetime!(2026-12-08 15:00:00 UTC);
+        let message = "it resets at 2026-12-08 16:00 utc (2026-12-09 00:00 beijing)";
+        assert_eq!(reset_instant_ms(message, now), Some(3_600_000));
+        // Elapsed and out-of-window instants stay non-waits, as with the worded dates.
+        assert_eq!(
+            reset_instant_ms("it resets at 2026-12-08 14:00 utc", now),
+            None,
+            "an elapsed clock date is the absence of a recovery"
+        );
     }
 
     #[test]
