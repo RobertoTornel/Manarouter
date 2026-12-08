@@ -3100,7 +3100,7 @@ async fn dispatch_routed(
 
     // The inputs every attempt needs. The same context serves the ordinary chain below and the
     // hedged race, so the two cannot drift apart.
-    let attempt_ctx = AttemptContext {
+    let mut attempt_ctx = AttemptContext {
         app: &app,
         table: Arc::clone(&table),
         now_ms,
@@ -3642,6 +3642,13 @@ async fn dispatch_routed(
                     "absorbing upstream rate limit; waiting and retrying"
                 );
                 tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                // The wait just spent real time, so the clock the selection reads has to move with
+                // it. `now_ms` is taken once per request, and a cooldown is a comparison against
+                // it: with a frozen clock a park never elapses, however long the loop sleeps, so
+                // the re-probe kept skipping exactly the account whose reset it was waiting for
+                // and the request burned the whole hold ceiling instead of taking the recovery it
+                // had already paid for. Re-read the clock here, where the waiting happened.
+                attempt_ctx.now_ms = mr_core::ids::now_millis().max(0) as u64;
                 // Re-probe with cooldowns ignored: the whole point of the wait is to *test* the
                 // recovery, and a selection that respects the prediction would skip the cooling
                 // account and learn nothing. The polling budget is the bound on how often.
@@ -15824,6 +15831,212 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         );
     }
 
+    /// A throttle that clears during the hold must be picked up by the re-probe.
+    ///
+    /// `now_ms` is taken once per request and a cooldown is a comparison against it. With the
+    /// clock frozen across `tokio::time::sleep`, a park recorded at the start never elapses *in
+    /// the arithmetic*, however long the loop actually waited: the re-probe kept skipping the
+    /// account whose reset it was waiting for and the request spent the whole hold ceiling
+    /// before failing. Re-reading the clock where the waiting happens is what makes the wait
+    /// able to end in an answer.
+    #[tokio::test]
+    async fn a_recovered_throttle_is_picked_up_by_the_re_probe() {
+        // The upstream answers 429 until the reset it names has passed, then serves.
+        let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&served);
+        let app = Router::new().fallback(any(move |_body: Bytes| {
+            let flag = Arc::clone(&flag);
+            async move {
+                if flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#.to_owned(),
+                    )
+                } else {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":{"message":"too many requests","retry_after_ms":1200}}"#.to_owned(),
+                    )
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}");
+
+        let config = mr_core::config::Config {
+            providers: vec![provider_serving(
+                "only",
+                &url,
+                "shared-model",
+                &[InputModality::Text],
+            )],
+            combos: vec![mr_core::model::Combo::new(
+                "failover",
+                mr_core::model::ComboStep::new("only", "shared-model"),
+            )],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: true,
+                max_wait_ms: 400,
+                max_stated_wait_ms: 1_200,
+                poll_interval_ms: 300,
+                max_total_hold_ms: 15_000,
+            },
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let started = std::time::Instant::now();
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the re-probe must take the recovery it waited for"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the wait must end at the named reset, not at the hold ceiling: took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A step that fails outright must hand the request to the next step.
+    ///
+    /// A malformed request is identical on every provider, so a 400 ends the combo. An upstream
+    /// that is *broken* -- 500, 502, 503 -- says nothing about the request, and the next step may
+    /// well be healthy: failing the client here is the one failure a combo exists to prevent.
+    /// There was no test for this direction at all; every failover test in the crate was about a
+    /// 429 or a quota report.
+    #[tokio::test]
+    async fn a_broken_step_hands_the_request_to_the_next_one() {
+        let (first_url, first_seen) = refusing_upstream(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":{"message":"upstream exploded"}}"#,
+        )
+        .await;
+        let (second_url, second_seen) = fake_upstream().await;
+
+        let mut combo = mr_core::model::Combo::new(
+            "failover",
+            mr_core::model::ComboStep::new("first", "shared-model"),
+        );
+        combo
+            .steps
+            .push(mr_core::model::ComboStep::new("second", "shared-model"));
+
+        let config = mr_core::config::Config {
+            providers: vec![
+                provider_serving("first", &first_url, "shared-model", &[InputModality::Text]),
+                provider_serving(
+                    "second",
+                    &second_url,
+                    "shared-model",
+                    &[InputModality::Text],
+                ),
+            ],
+            combos: vec![combo],
+            ..Default::default()
+        };
+
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a broken step must not fail the request while a healthy step is configured"
+        );
+        assert_eq!(
+            first_seen.lock().unwrap().len(),
+            1,
+            "the broken step is tried once"
+        );
+        assert_eq!(
+            second_seen.lock().unwrap().len(),
+            1,
+            "the healthy step answers"
+        );
+    }
     /// A priority combo exhausts the first step's throttle budget before advancing: the request
     /// holds silently on the throttled step (retrying within its recovery budget), and only then
     /// fails the combo over to the available sibling step.
