@@ -84,6 +84,9 @@ account, model, and upstream credential without asking the user to reveal the cr
   combo steps are used; a combo step is only allowed to fail the request when no later step can
   serve it. Reset windows stated by the provider (including nested ones, in seconds or
   milliseconds) decide when an exhausted account returns to rotation.
+  A refusal that says the quota or plan allowance is spent -- whatever status code carries it,
+  a 429 included -- is not a throttle: no wait on that account will help inside the request, so
+  the step advances at once instead of being re-probed and refused again.
 - **Debugging.** The panel's Diagnostics tab has `Log all messages for debugging`
   (`debugLogMessages`, default off): when enabled, every admitted request payload is written to
   the relay journal with a timestamp, truncated to 4 KiB. Request bodies may contain private
