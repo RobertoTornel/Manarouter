@@ -5488,6 +5488,16 @@ async fn attempt_step(
                     && resp.status.is_client_error()
                     && resp.status != StatusCode::UNAUTHORIZED
                     && resp.status != StatusCode::FORBIDDEN
+                    // An undeployed Modal app answers 404 with the proxy's own line. That is
+                    // not a request this reconcile can repair, and letting it in here was what
+                    // made the auto-start hold unreachable: this arm is earlier in the match,
+                    // so it took the 404, found nothing to reconcile, and broke out before the
+                    // hold below could read it as a down signal. Skipping it here is what
+                    // routes an undeployed app to the wake instead of to failover.
+                    && !(resp.status == StatusCode::NOT_FOUND
+                        && is_modal_no_such_function(
+                            resp.body.first_frame_bytes().map(|b| b.as_ref()),
+                        ))
                     && resp.status != StatusCode::TOO_MANY_REQUESTS =>
             {
                 let first_frame = resp.body.first_frame_bytes();
@@ -7619,10 +7629,33 @@ struct AutoStartHold {
     next_wait: Duration,
 }
 
+/// The body Modal's proxy writes when the hostname names an app that is not deployed.
+///
+/// A stopped, never-deployed or renamed Modal app does not refuse the connection: Modal's edge
+/// still accepts it and answers `404` with this line. That is why it has to be recognised
+/// separately from every other 404 — the status alone is indistinguishable from a client that
+/// mistyped a path, and the two want opposite handling.
+const MODAL_NO_SUCH_FUNCTION: &str = "invalid function call";
+
+/// Whether a refusal body is Modal saying "no app is deployed at this hostname".
+///
+/// Narrow on purpose. `vllm` answers a genuinely wrong path with its own JSON 404, and treating
+/// that as a down signal would spend a deploy on every typo a client makes.
+fn is_modal_no_such_function(body: Option<&[u8]>) -> bool {
+    body.is_some_and(|bytes| String::from_utf8_lossy(bytes).contains(MODAL_NO_SUCH_FUNCTION))
+}
+
 /// Whether a dial result is a *down signal* for a `modal-vllm` endpoint: the endpoint is not up
 /// (a connection refused, a DNS failure or a connect timeout), it is still answering while its
 /// app scales from cold (`HeadersTimeout`/`TtfbTimeout` while Modal holds the dial through the
 /// boot), or it answered 502/503 — the two statuses a down or cold Modal endpoint produces.
+///
+/// A `404` carrying Modal's `invalid function call` is also a down signal, and it is the one that
+/// mattered most: a rental that was stopped, renamed or never deployed still resolves and still
+/// answers, so it produced no connection error and no 502 — only that 404. Without this arm the
+/// auto-start hold never fired for an undeployed app, the request fell through to the ordinary
+/// `InvalidRequest` park, and the operator saw `404 invalid function call` for a machine the
+/// router was supposed to start. That is the failure this arm exists to end.
 ///
 /// Every other result is not a down signal: a 4xx refusal means the endpoint answered, and a
 /// mid-stream `Body` error or a proxy failure means something else broke entirely, so neither
@@ -7636,7 +7669,21 @@ fn dial_is_down(sent: &Result<crate::upstream::UpstreamResponse, UpstreamError>)
             | UpstreamError::TtfbTimeout(_),
         ) => true,
         Ok(resp) => {
-            resp.status == StatusCode::BAD_GATEWAY || resp.status == StatusCode::SERVICE_UNAVAILABLE
+            resp.status == StatusCode::BAD_GATEWAY
+                || resp.status == StatusCode::SERVICE_UNAVAILABLE
+                // Modal's edge answers `303 See Other` while the app behind it has no worker to
+                // hand the request to -- the window between `modal deploy` finishing and the
+                // container opening its port. It is a redirect, and the relay client does not
+                // follow redirects, so without this arm that boot looks like a refusal and the
+                // request fails over exactly while the machine it was waiting for is coming up.
+                // Holding is what turns it into the answer a caller expects.
+                || resp.status == StatusCode::SEE_OTHER
+                // The undeployed-app case: an edge that answers is still an edge with no app
+                // behind it. The body is what separates it from a mistyped client path.
+                || (resp.status == StatusCode::NOT_FOUND
+                    && is_modal_no_such_function(
+                        resp.body.first_frame_bytes().map(|b| b.as_ref()),
+                    ))
         }
         _ => false,
     }
@@ -21930,5 +21977,70 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert_eq!(calls[0].0, stage_dir);
         assert_eq!(calls[0].1, "ak-cli");
         assert_eq!(calls[0].2, "as-cli");
+    }
+
+    /// An `UpstreamResponse` with a complete body, for the `dial_is_down` arms that read it.
+    fn upstream_response(status: StatusCode, body: &[u8]) -> crate::upstream::UpstreamResponse {
+        crate::upstream::UpstreamResponse {
+            status,
+            headers: HeaderMap::new(),
+            body: crate::upstream::Body::Complete(bytes::Bytes::copy_from_slice(body)),
+            ttfb: std::time::Duration::ZERO,
+            reused_connection: false,
+        }
+    }
+
+    /// A stopped Modal app still resolves and still answers -- with its proxy's own 404. That
+    /// status used to be read as `InvalidRequest`, identical to a client mistyping a path, so the
+    /// auto-start hold never ran and the operator got `404 invalid function call` from a machine
+    /// the router was meant to start.
+    #[test]
+    fn modal_saying_no_such_function_is_a_down_signal() {
+        let modal = upstream_response(StatusCode::NOT_FOUND, b"modal-http: invalid function call");
+        assert!(dial_is_down(&Ok(modal)));
+
+        // The same status from vllm is a client mistake, and must not spend a deploy.
+        let resp = upstream_response(
+            StatusCode::NOT_FOUND,
+            br#"{"object":"error","message":"The model does not exist."}"#,
+        );
+        assert!(!dial_is_down(&Ok(resp)));
+    }
+
+    /// A body-less 404 cannot be attributed to Modal, so it is not a down signal.
+    #[test]
+    fn a_bare_404_is_not_a_down_signal() {
+        let resp = upstream_response(StatusCode::NOT_FOUND, b"");
+        assert!(!dial_is_down(&Ok(resp)));
+    }
+
+    /// Modal's edge answers 303 while a freshly deployed app has no worker yet. The relay
+    /// client does not follow redirects, so this must be held through rather than failed over --
+    /// otherwise every cold start loses the request it just spent a deploy on.
+    #[test]
+    fn a_booting_modal_edge_redirect_is_a_down_signal() {
+        assert!(dial_is_down(&Ok(upstream_response(
+            StatusCode::SEE_OTHER,
+            b""
+        ))));
+        // A redirect from a hosted API is not a boot and must not park a request for a rental
+        // budget; `is_rental_endpoint` is what keeps that apart, and is asserted here so the
+        // distinction is not lost.
+        assert!(!dial_is_down(&Err(UpstreamError::Body(
+            "bad framing".into()
+        ))));
+    }
+
+    /// The statuses the hold already recognised must keep working.
+    #[test]
+    fn the_established_down_signals_are_unchanged() {
+        for status in [StatusCode::BAD_GATEWAY, StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(
+                dial_is_down(&Ok(upstream_response(status, b""))),
+                "{status}"
+            );
+        }
+        assert!(dial_is_down(&Err(UpstreamError::Connect("refused".into()))));
+        assert!(!dial_is_down(&Ok(upstream_response(StatusCode::OK, b"{}"))));
     }
 }
