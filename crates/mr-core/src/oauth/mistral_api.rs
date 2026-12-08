@@ -466,7 +466,7 @@ mod tests {
     #[test]
     fn the_fingerprint_is_the_official_vibe_user_agent() {
         // The platform upstream gates on the identity `vibe.utils.http.get_user_agent("mistral")`
-        // builds: `mistral-client-python/` + `Mistral-Vibe/<version>` (3.2.0 captured). Drifting
+        // builds: `mistral-client-python/` + `Mistral-Vibe/<version>`. Drifting
         // this value turns every account into a client Mistral has never seen.
         assert_eq!(
             MistralApi.fingerprint_headers(),
@@ -474,7 +474,7 @@ mod tests {
         );
         assert_eq!(
             mistral::USER_AGENT,
-            "mistral-client-python/Mistral-Vibe/3.2.0"
+            "mistral-client-python/Mistral-Vibe/3.2.1"
         );
     }
 
