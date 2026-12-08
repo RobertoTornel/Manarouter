@@ -98,11 +98,11 @@ fn select_token(minted: &mr_core::oauth::TokenSet, platform: &str, usage: TokenU
         }
     }
     if platform == "mistral-vibe-api" {
-        // An OIDC credential's wire credential is the ID token, for *every* use: the Vibe CLI
-        // presents it (with the tenant headers the account's extra carries) to completions and
-        // billing alike, and it is the shape that draws the subscription's `vibe_budget`. The
-        // OIDC access token is minted only for the token endpoint and is refused by the
-        // platform itself, so it must never be the presented credential. An API-key
+        // An OIDC credential's wire credential is the ID token, for *every* use: it is the only
+        // credential shape the account carries (the OIDC access token is minted only for the
+        // token endpoint and is refused by the platform itself, so it must never be presented).
+        // Whether a request spends `vibe_budget` is decided by the body's metadata block, which
+        // the relay injects — not by this choice of bearer. An API-key
         // credential carries no ID token and falls through to its access token (the key).
         if let Some(id_token) = minted.extra_str(mr_core::oauth::mistral_oidc_key_id_token()) {
             return id_token.to_owned();
@@ -238,9 +238,9 @@ mod tests {
 
     #[test]
     fn a_mistral_oidc_credential_speaks_the_id_token_for_every_use() {
-        // The platform draws the subscription's `vibe_budget` from the ID token and refuses the
-        // OIDC access token on its own surface, so the access token must never be presented —
-        // whether the read is a completion or a quota row.
+        // The ID token is the only wire credential an OIDC-shaped account carries, and the
+        // OIDC access token is refused on its own surface, so the access token must never be
+        // presented — whether the read is a completion or a quota row.
         for usage in [TokenUse::Request, TokenUse::Quota] {
             assert_eq!(
                 select_token(&mistral_oidc_tokens(), "mistral-vibe-api", usage),
