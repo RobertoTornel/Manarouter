@@ -92,3 +92,30 @@ answered `402`. The pin stays because a request indistinguishable from Vibe's ow
 platform is known to accept. When the CLI ships a
 new version, update `mr_core::published::mistral::USER_AGENT` plus the catalogue row together
 (the golden-header test pins the pair).
+
+### Verifying a change against a test relay (procedure used 2026-12-08)
+
+The production relay is never the test subject. Run the change on an isolated config directory and
+a separate port, then compare billing before touching anything else:
+
+1. Build the changed binaries: `cargo build --release -p manarouter-relay -p mr-cli`.
+2. Make a test config: copy the production `config.json` to a scratch directory (the vault stays
+   separate: `mr account add` against the test `--config-dir` writes only into that directory's
+   vault). Point the test provider's `base_url` at the real upstream and disable accounts whose
+   credential you are not testing.
+3. Add the credential under test through the terminal:
+   `mr account add mistral-vibe-api --config-dir <scratch> --secret-stdin` (paste the key, send
+   Ctrl-D; it lands in the scratch vault, never on a command line).
+4. Start the test relay on a port the production stack does not use:
+   `MANAROUTER_CONFIG_DIR=<scratch> target/release/manarouter-relay --port 21900`.
+5. Read the baseline: `GET /v1/billing/budget` with the test credential (`vibe_budget` and
+   `api_budget` usage percentages).
+6. Fire one completion through the test relay with a **plain** client body — no `metadata` field,
+   the shape an ordinary OpenAI client sends — first `"stream": false`, then `"stream": true`.
+   Both must answer `200`.
+7. Read the budget again: `vibe_budget` must have moved by the call's cost and `api_budget` must
+   be unchanged. If `api_budget` moved instead, the metadata injection is not reaching the
+   upstream body — check that the request actually took the chat-completions path for this
+   dialect (the injection is `inject_vibe_metadata` in `crates/manarouter-relay/src/server.rs`,
+   and the strictness strip must spare the field: `normalize_developer_role`'s `keep_metadata`).
+8. Stop the test relay; production is untouched throughout.
