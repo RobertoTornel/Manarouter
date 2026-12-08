@@ -271,8 +271,17 @@ pub(crate) fn endpoint_failure(status: u16, body: &str) -> Option<(FailureClass,
 /// is not yet worth a round trip. Already-expired tokens report a remaining time of zero,
 /// which is always `< lead`, so they are always due.
 pub fn is_due(tokens: &TokenSet, now: Millis, lead: Duration) -> bool {
+    is_due_at(tokens.expires_at, now, lead)
+}
+
+/// [`is_due`](fn.is_due.html) against an explicit expiry instant.
+///
+/// The platform's [`credential_expiry`](OAuthPlatform::credential_expiry) decides which clock
+/// actually governs the credential — for Mistral's Vibe API that is the ID token's expiry, not
+/// the access token's — so the refresher evaluates this, not [`is_due`](fn.is_due.html) directly.
+pub fn is_due_at(expiry: Millis, now: Millis, lead: Duration) -> bool {
     let lead_ms = i64::try_from(lead.as_millis()).unwrap_or(i64::MAX);
-    tokens.expires_at.remaining_ms_until(now) < lead_ms
+    expiry.remaining_ms_until(now) < lead_ms
 }
 
 /// Durable storage for OAuth credentials.
@@ -504,7 +513,11 @@ impl Refresher {
         }
 
         let now = (self.now)();
-        let due = is_due(&tokens, now, self.platform.refresh_lead());
+        // Which clock governs is the platform's call: Mistral's Vibe credential is its ~15-minute
+        // ID token, so scheduling on the access token would present an expired ID token for most
+        // of the hour.
+        let expiry = self.platform.credential_expiry(&tokens);
+        let due = is_due_at(expiry, now, self.platform.refresh_lead());
         if !force && !due {
             return Ok(tokens);
         }
@@ -708,15 +721,27 @@ mod tests {
         refreshes: AtomicUsize,
         delay_ms: AtomicU64,
         lead_secs: AtomicU64,
+        /// When set, the platform's `credential_expiry` reports this instant instead of the
+        /// token set's own expiry — the Mistral ID-token shape.
+        expiry_override: Option<Millis>,
         script: StdMutex<VecDeque<Next>>,
     }
 
     impl FakePlatform {
         fn leaked(lead: Duration, script: Vec<Next>) -> &'static Self {
+            Self::leaked_with_expiry(lead, None, script)
+        }
+
+        fn leaked_with_expiry(
+            lead: Duration,
+            expiry_override: Option<Millis>,
+            script: Vec<Next>,
+        ) -> &'static Self {
             Box::leak(Box::new(Self {
                 refreshes: AtomicUsize::new(0),
                 delay_ms: AtomicU64::new(0),
                 lead_secs: AtomicU64::new(lead.as_secs()),
+                expiry_override,
                 script: StdMutex::new(script.into()),
             }))
         }
@@ -812,6 +837,9 @@ mod tests {
         fn refresh_lead(&self) -> Duration {
             Duration::from_secs(self.lead_secs.load(Ordering::SeqCst))
         }
+        fn credential_expiry(&self, tokens: &TokenSet) -> Millis {
+            self.expiry_override.unwrap_or(tokens.expires_at)
+        }
     }
 
     fn fresh_tokens() -> TokenSet {
@@ -844,6 +872,17 @@ mod tests {
         // Expired, and the "unknown" zero expiry, are always due.
         assert!(is_due(&stored_tokens(now.plus_secs(-1)), now, lead));
         assert!(is_due(&stored_tokens(Millis(0)), now, lead));
+    }
+
+    #[test]
+    fn is_due_at_applies_the_same_strict_rule_to_a_platform_named_expiry() {
+        let lead = Duration::from_secs(300);
+        let now = Millis(T0);
+        assert!(is_due_at(now.plus_secs(299), now, lead));
+        assert!(!is_due_at(now.plus_secs(301), now, lead));
+        assert!(!is_due_at(now.plus_secs(300), now, lead));
+        assert!(is_due_at(now.plus_secs(-1), now, lead));
+        assert!(is_due_at(Millis(0), now, lead));
     }
 
     #[tokio::test]
@@ -889,6 +928,49 @@ mod tests {
             store.get().map(|t| t.access_token),
             Some("new-access".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_platform_expiry_inside_the_lead_refreshes_even_when_the_access_token_is_fresh() {
+        // Mistral's Vibe credential presents the ID token (~15 min) while `expires_at` tracks
+        // the access token (1 h). Scheduling on the access token would send most requests with
+        // a presenter the upstream has already expired — the refresher must ask the platform
+        // which clock governs.
+        set_now(T0);
+        let store = FakeStore::with_tokens(fresh_tokens()); // access token good for 2 h
+        let platform = FakePlatform::leaked_with_expiry(
+            Duration::from_secs(300),
+            Some(Millis(T0).plus_secs(240)), // presenter dies in 4 min: inside the lead
+            vec![Next::Tokens(new_tokens())],
+        );
+        let refresher = Refresher::with_clock(platform, store.clone(), fake_now);
+
+        let tokens = refresher
+            .ensure_fresh(CREDENTIAL, false)
+            .await
+            .expect("refresh");
+        assert_eq!(tokens.access_token, "new-access");
+        assert_eq!(platform.refreshes(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_platform_expiry_outside_the_lead_leaves_fresh_tokens_alone() {
+        set_now(T0);
+        let store = FakeStore::with_tokens(fresh_tokens());
+        // An exhausted script: if this refresh ran, the fake would fail the test loudly.
+        let platform = FakePlatform::leaked_with_expiry(
+            Duration::from_secs(300),
+            Some(Millis(T0).plus_secs(3600)),
+            Vec::new(),
+        );
+        let refresher = Refresher::with_clock(platform, store, fake_now);
+
+        let tokens = refresher
+            .ensure_fresh(CREDENTIAL, false)
+            .await
+            .expect("not due");
+        assert_eq!(tokens.access_token, "old-access");
+        assert_eq!(platform.refreshes(), 0);
     }
 
     #[tokio::test]

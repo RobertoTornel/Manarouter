@@ -757,6 +757,18 @@ pub trait OAuthPlatform: Send + Sync {
     /// we refresh more often than necessary (harmless).
     fn refresh_lead(&self) -> Duration;
 
+    /// The instant after which this platform's presented credential stops working, for refresh
+    /// scheduling.
+    ///
+    /// Defaults to the access token's own [`expires_at`](TokenSet::expires_at). A platform whose
+    /// requests carry something *other* than the access token — Mistral's Vibe API presents the
+    /// short-lived OIDC ID token — overrides this to the earlier of the two clocks, so the
+    /// refresher rotates before that presenter dies rather than on the access token's schedule.
+    /// Returning an earlier instant than `tokens.expires_at` is exactly the point of the hook.
+    fn credential_expiry(&self, tokens: &TokenSet) -> Millis {
+        tokens.expires_at
+    }
+
     /// Begin the device-code flow. Platforms that start with a loopback listener inherit this
     /// error, and vice versa for [`authorization_url`](Self::authorization_url).
     async fn device_start(&self) -> Result<DeviceAuthorization> {
