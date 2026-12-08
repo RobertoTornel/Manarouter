@@ -2439,13 +2439,15 @@ fn drop_reasoning_fields(value: &mut serde_json::Value) -> bool {
 ///
 /// Returns whether anything changed: `outgoing` is rewritten only when a role actually
 /// changed, so a body without the alias is passed through without a re-encode.
-fn normalize_developer_role(outgoing: &mut Vec<u8>) -> bool {
+fn normalize_developer_role(outgoing: &mut Vec<u8>, keep_metadata: bool) -> bool {
     let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(outgoing) else {
         return false;
     };
     let mut changed = false;
     // OpenAI-only extras: strict OpenAI-wire servers answer `422: extra_forbidden` on them, and
     // no other provider reads them. Dropped before the role pass so both land in one re-encode.
+    // Exception: the vibe platform reads a top-level `metadata` block of its own (the CLI sends
+    // one; the billing bucket is picked from it), so there the field survives.
     if let Some(object) = body.as_object_mut() {
         for field in [
             "store",
@@ -2456,6 +2458,9 @@ fn normalize_developer_role(outgoing: &mut Vec<u8>) -> bool {
             "verbosity",
             "web_search_options",
         ] {
+            if keep_metadata && field == "metadata" {
+                continue;
+            }
             if object.remove(field).is_some() {
                 changed = true;
             }
@@ -2527,6 +2532,74 @@ fn strip_auto_tool_choice(outgoing: &mut Vec<u8>) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// The `metadata.session_id` every relay-originated vibe request carries: one UUID per relay
+/// process, the same lifetime semantics the CLI gives the field (one per CLI session).
+static VIBE_SESSION_ID: OnceLock<String> = OnceLock::new();
+
+fn vibe_session_id() -> &'static str {
+    VIBE_SESSION_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+/// Add the CLI's billing metadata to a chat-completions body headed for `mistral-vibe-api`.
+///
+/// Mistral's platform picks the billing bucket for a completions call off the request body's
+/// `metadata` block, not off the credential: `call_source: "vibe_code"` draws the subscription's
+/// vibe allowance, and a body without it draws the org's pay-per-token API budget. Measured live
+/// on 2026-12-08 with one and the same EDU vibe API key: the captured CLI body answered `200` and
+/// moved `vibe_budget` while `api_budget` stayed untouched; the same key with no metadata, with
+/// `{}`, with `{"client_name": …}` or with `{"call_source": "api"}` answered `402
+/// billing_api_budget_exhausted`; `{"call_source": "vibe_code"}` alone was enough for `200`.
+/// An OpenAI chat body rides to this dialect untranslated (`is_passthrough_to`), so without this
+/// pass the relay forwarded client bodies that carried no metadata and every such request billed
+/// — or was refused against — the wrong bucket.
+///
+/// Fields the client already set are never overwritten (a real Vibe CLI pointed at the relay
+/// sends its own complete block, and an explicit `call_source` is a deliberate billing choice);
+/// only the keys the block is missing are filled in. `user_plan`, `os_version`,
+/// `terminal_emulator` and `host_kind` are omitted: the platform does not require them (the
+/// minimal block measured `200` without any of them) and the relay does not know their values.
+/// Returns the re-encoded body, or `None` when nothing had to change.
+fn inject_vibe_metadata(body: &[u8]) -> Option<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object_mut()?;
+    let version = mr_core::published::mistral::VIBE_CLIENT_VERSION;
+    let defaults = [
+        ("agent_entrypoint", "programmatic".to_owned()),
+        ("agent_version", version.to_owned()),
+        ("client_name", "vibe_programmatic".to_owned()),
+        ("client_version", version.to_owned()),
+        ("call_type", "main_call".to_owned()),
+        ("call_source", "vibe_code".to_owned()),
+        ("os", std::env::consts::OS.to_owned()),
+        ("arch", std::env::consts::ARCH.to_owned()),
+        ("session_id", vibe_session_id().to_owned()),
+        ("message_id", uuid::Uuid::new_v4().to_string()),
+    ];
+    let metadata = match object.get_mut("metadata") {
+        Some(serde_json::Value::Object(existing)) => existing,
+        // A `metadata` that is not an object cannot be merged with; replace it wholesale.
+        _ => {
+            let filled: serde_json::Map<String, serde_json::Value> = defaults
+                .into_iter()
+                .map(|(key, val)| (key.to_owned(), serde_json::Value::String(val)))
+                .collect();
+            object.insert("metadata".into(), serde_json::Value::Object(filled));
+            return serde_json::to_vec(&value).ok();
+        }
+    };
+    let mut changed = false;
+    for (key, val) in defaults {
+        if !metadata.contains_key(key) {
+            metadata.insert(key.to_owned(), serde_json::Value::String(val));
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    serde_json::to_vec(&value).ok()
 }
 
 fn inject_antigravity_project(
@@ -5065,7 +5138,10 @@ async fn attempt_step(
     }
     if inspect_json && !translated_body && !provider.base_url.as_str().contains("api.openai.com") {
         let mut normalized = (*outgoing).to_vec();
-        if normalize_developer_role(&mut normalized) {
+        // The vibe platform's own `metadata` block is a required field there, not an OpenAI
+        // extra: the billing pass below needs the field to survive the strictness strip.
+        let keep_metadata = step.dialect == Dialect::MistralVibeApi;
+        if normalize_developer_role(&mut normalized, keep_metadata) {
             outgoing = normalized.into();
             tracing::debug!(
                 provider = %step.provider_id,
@@ -5087,6 +5163,16 @@ async fn attempt_step(
                     ),
                 };
             }
+        }
+    }
+    // Mistral's vibe platform bills off the body's `metadata` block (see `inject_vibe_metadata`):
+    // without it the org's pay-per-token API budget is drawn, which is both the wrong allowance
+    // for a subscription credential and a hard 402 once that budget is spent. Chat completions
+    // only — the dialect's other surfaces have no measured metadata contract to satisfy.
+    if step.dialect == Dialect::MistralVibeApi && inspect_json && route == RouteKind::ChatCompletions
+    {
+        if let Some(body) = inject_vibe_metadata(&outgoing) {
+            outgoing = body.into();
         }
     }
 
@@ -10401,6 +10487,69 @@ mod tests {
         }
         assert!(inject_antigravity_project(br#"{}"#, None).is_err());
         assert!(inject_antigravity_project(b"not-json", Some(&tokens)).is_err());
+    }
+
+    /// A body without metadata gains the full CLI block, and the billing-decisive fields name
+    /// the vibe subscription — this is what keeps a relay request off the org's pay-per-token
+    /// API budget (the live measurement is cited on `inject_vibe_metadata`).
+    #[test]
+    fn vibe_metadata_is_added_to_a_body_that_has_none() {
+        let output = inject_vibe_metadata(br#"{"model":"m","messages":[]}"#).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let metadata = &value["metadata"];
+        assert_eq!(metadata["call_source"], "vibe_code");
+        assert_eq!(metadata["call_type"], "main_call");
+        assert_eq!(metadata["client_name"], "vibe_programmatic");
+        assert_eq!(
+            metadata["client_version"],
+            mr_core::published::mistral::VIBE_CLIENT_VERSION
+        );
+        // The identity fields must survive: a session id shared by every request from this
+        // process, and a message id distinct per call.
+        assert!(!metadata["session_id"].as_str().unwrap().is_empty());
+        assert!(!metadata["message_id"].as_str().unwrap().is_empty());
+        assert_ne!(metadata["session_id"], metadata["message_id"]);
+        let again = inject_vibe_metadata(br#"{"model":"m","messages":[]}"#).unwrap();
+        let second: serde_json::Value = serde_json::from_slice(&again).unwrap();
+        assert_eq!(
+            value["metadata"]["session_id"],
+            second["metadata"]["session_id"]
+        );
+        assert_ne!(
+            value["metadata"]["message_id"],
+            second["metadata"]["message_id"]
+        );
+    }
+
+    /// A client that speaks for itself keeps its own words: a Vibe CLI pointed at the relay
+    /// sends a complete block, and an explicit `call_source` is a deliberate billing choice.
+    /// Only keys the block is missing are filled in.
+    #[test]
+    fn vibe_metadata_never_overwrites_what_the_client_sent() {
+        let output = inject_vibe_metadata(
+            br#"{"model":"m","messages":[],"metadata":{"call_source":"api","note":"mine"}}"#,
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let metadata = &value["metadata"];
+        assert_eq!(metadata["call_source"], "api");
+        assert_eq!(metadata["note"], "mine");
+        // Missing keys are still filled: `call_type` was absent.
+        assert_eq!(metadata["call_type"], "main_call");
+
+        // A complete block changes nothing at all — no re-encode, byte-identical ride-through.
+        let complete = br#"{"model":"m","messages":[],"metadata":{"call_source":"vibe_code","call_type":"main_call","client_name":"vibe_programmatic","client_version":"3.2.1","agent_entrypoint":"programmatic","agent_version":"3.2.1","os":"linux","arch":"x86_64","session_id":"s","message_id":"m1"}}"#;
+        assert!(inject_vibe_metadata(complete).is_none());
+    }
+
+    /// A body the relay cannot read as a JSON object is forwarded unchanged, matching every
+    /// other body pass: the pass never turns an opaque body into an error.
+    #[test]
+    fn vibe_metadata_pass_leaves_unreadable_bodies_alone() {
+        let opaque = b"not json at all".to_vec();
+        assert!(inject_vibe_metadata(&opaque).is_none());
+        // A JSON array is not a request object.
+        assert!(inject_vibe_metadata(b"[1,2,3]").is_none());
     }
 
     #[test]
@@ -20191,7 +20340,15 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert_eq!(records.len(), 1, "exactly one upstream call");
         let sent: serde_json::Value = serde_json::from_str(&records[0].1).unwrap();
         assert!(sent.get("store").is_none(), "store was dropped");
-        assert!(sent.get("metadata").is_none(), "metadata was dropped");
+        // `metadata` is not an OpenAI-only extra on the vibe dialect: the platform reads a
+        // block of its own there, so the client's keys survive and the relay's billing pass
+        // fills the ones the block was missing (see `inject_vibe_metadata`).
+        let metadata = sent
+            .get("metadata")
+            .and_then(serde_json::Value::as_object)
+            .expect("metadata survives on the vibe dialect");
+        assert_eq!(metadata.get("a"), Some(&serde_json::json!("b")));
+        assert_eq!(metadata["call_source"], "vibe_code");
         assert!(
             sent.get("prompt_cache_key").is_none(),
             "prompt_cache_key was dropped"

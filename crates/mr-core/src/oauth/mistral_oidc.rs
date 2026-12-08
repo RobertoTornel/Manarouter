@@ -1,12 +1,16 @@
 //! OIDC sign-in for the Mistral Vibe CLI (3.2.0) — the credential mode the CLI itself uses.
 //!
 //! The desktop-app flow in [`super::mistral_api`] ends in a *platform API key*: Mistral's
-//! console exchanges the finished browser sign-in for a key, and that key spends the
-//! organization's `api_budget`. The CLI instead runs a plain OIDC authorization-code flow
-//! against `auth.mistral.ai` and puts the resulting **ID token** on the wire; Mistral bills
-//! that against the *Vibe allowance* (`vibe_budget`), a separate bucket. Same login page,
-//! different credential shape, different bucket — which is why this module exists rather than
-//! the API-key path growing a flag.
+//! console exchanges the finished browser sign-in for a key. The CLI instead runs a plain OIDC
+//! authorization-code flow against `auth.mistral.ai` and puts the resulting **ID token** on the
+//! wire. Same login page, different credential shape — which is why this module exists rather
+//! than the API-key path growing a flag.
+//!
+//! Which billing bucket a request spends is decided by the request body's `metadata` block, not
+//! by this credential (see [`super::mistral_api`]); and no probe has recorded this ID token
+//! completing a request on the REST surface at all — Mistral answered `401 "Invalid API Key"` to
+//! it in every live attempt (Dec 2026), which is why the conductor defaults this platform's
+//! sign-in to the API-key screen flow and this module stays as the offered alternative.
 //!
 //! The protocol facts come from the 3.2.0 wheel (`vibe/setup/auth/_oidc_client.py` and
 //! siblings); where the wheel is strict, so is this module:

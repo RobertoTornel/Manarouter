@@ -1,13 +1,16 @@
 ## Mistral Vibe API (`mistral-vibe-api`)
 
-**OAuth (recommended).** The panel signs a Mistral account in through the same login the Vibe
-CLI itself performs: the conductor opens the CLI's OIDC sign-in at `auth.mistral.ai`, the
-operator approves on Mistral's page, the loopback callback exchanges the code (public client,
-S256 PKCE), and the signed **ID token** — validated against the issuer's JWKS — is stored
-together with the workspace tenant it picked. That credential is what draws the subscription's
-**`vibe_budget`** allowance, which is why it is the default flow: the alternative flow (the
-console sign-in exchanged for a platform API key) bills the org's separate `api_budget`
-instead. The OIDC grant refreshes normally; if it is revoked, sign in again. An account can
+**OAuth (recommended).** The panel signs a Mistral account in through a login the Vibe CLI itself
+performs, and the default is the **screen** flow: the conductor opens the console sign-in the CLI
+uses (`console.mistral.ai/api/vibe/sign-in`, PKCE S256), the operator approves on Mistral's own
+page, and the conductor polls the sign-in until it can exchange it for a long-lived platform **API
+key**. The alternative loopback flow performs the CLI's OIDC sign-in and stores the **ID token**
+plus the workspace tenant; Mistral's chat surface answered `401 "Invalid API Key"` to that token in
+every live probe (Dec 2026), so it stays offered but is not the default.
+
+Which allowance a request spends is decided by the request **body's `metadata` block**, not by the
+credential (see "The request body's metadata decides the bucket" below) — the relay adds that block
+itself, so either credential draws `vibe_budget` once a request completes at all. An account can
 still be added with an API key via `mr account add mistral-vibe-api --secret-stdin` (the key
 itself goes in through your terminal, never in this chat) — an account with no OAuth grant
 falls back to its vault secret.
@@ -51,30 +54,41 @@ reading (that is the antigravity shape, where named windows do carry per-model d
 
 The CLI itself never gates a request on this number: a failed budget read only costs a footer line.
 
-### The credential decides the bucket, not the model
+### The request body's metadata decides the bucket
 
-Reverse engineering CLI 3.2.0 (`vibe/setup/auth/_auth_mechanism.py`, `_cli_oidc_platform_credentials.py`)
-shows two completion paths over the same `POST /v1/chat/completions`:
+The billing bucket for a completions call is picked off the request body's `metadata` block, not
+off the credential and not off the model. Measured live on 2026-12-08 with one and the same EDU
+vibe API key against `api.mistral.ai/v1/chat/completions`:
 
-* **OIDC mode** (default for a fresh sign-in): the app server authenticates with the OIDC **ID token**
-  plus `x-external-organization-id` / `x-external-workspace-id` tenant headers and draws the
-  **`vibe_budget`** allowance.
-* **API-key mode**: a platform API key — including the one the sign-in exchange returns and the CLI
-  itself stores when a persisted mechanism or rollout flag selects API-key mode — bills the
-  **`api_budget`** pool instead. Verified live (Dec 2026): a stored exchange key calling
-  `mistral-vibe-cli-latest` gets `402 billing_api_budget_exhausted` while `vibe_budget` sits at 0%.
+| request body | answer |
+| --- | --- |
+| the CLI's captured body (full `metadata` block) | `200`, `vibe_budget` moved, `api_budget` untouched |
+| no `metadata` at all | `402 billing_api_budget_exhausted` (code 2303) |
+| `"metadata": {}` | `402` |
+| `{"client_name": "vibe_programmatic"}` | `402` |
+| `{"client_name", "client_version"}` | `402` |
+| `{"call_source": "api"}` | `402` |
+| `{"call_source": "vibe_code"}` alone | `200`, `vibe_budget` moved |
+| `{"call_type": "main_call"}` alone | `200` |
 
-So a stored API key cannot spend the subscription's Vibe allowance no matter which model it names;
-the quota panel and the completion path only agree when the credential itself is the OIDC session.
+So the earlier reading — "the OIDC ID token draws `vibe_budget`, an API key bills `api_budget`" —
+was a correct observation with the wrong cause: the Dec 2026 probes that showed a stored exchange
+key answering `402` sent bodies without metadata, and the OIDC mechanism was never recorded
+answering `200` on the REST surface at all (its ID token answers `401 "Invalid API Key"`; the
+tenant headers change nothing). The relay adds the missing metadata itself on every chat
+completions body (`inject_vibe_metadata` in the relay, keys the client did not set only), so a
+relay request spends the subscription's allowance with either credential.
 
 ### Requests must look like Vibe's own
 
-The upstream gates on the client identity, so the relay pins the `user-agent` every
-`mistral-vibe-api` request carries to the value the official CLI sends
-(`mistral-client-python/Mistral-Vibe/3.2.1`, the shape `get_user_agent("mistral")` builds in
-`vibe/utils/http.py` of the [official source](https://github.com/mistralai/mistral-vibe)). The
+The relay pins the `user-agent` every `mistral-vibe-api` request carries to the value the official
+CLI sends (`mistral-client-python/Mistral-Vibe/3.2.1`, the shape `get_user_agent("mistral")` builds
+in `vibe/utils/http.py` of the [official source](https://github.com/mistralai/mistral-vibe)). The
 header is applied after provider
 headers, so an operator template cannot re-brand the traffic to some other client's
-User-Agent — a request that looks like an unknown agent risks a refusal. When the CLI ships a
+User-Agent. Note the measured billing gate is the body's `metadata` block, not this header: a
+python-urllib `User-Agent` with the metadata answered `200`, and the pinned CLI header without it
+answered `402`. The pin stays because a request indistinguishable from Vibe's own is the shape the
+platform is known to accept. When the CLI ships a
 new version, update `mr_core::published::mistral::USER_AGENT` plus the catalogue row together
 (the golden-header test pins the pair).

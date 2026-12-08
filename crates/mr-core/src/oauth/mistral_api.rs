@@ -18,14 +18,23 @@
 //! # Two credential shapes, one platform
 //!
 //! The CLI 3.2.0 also supports a plain OIDC login (its auth_oidc module) whose
-//! credential is a signed ID token rather than an extracted API key, and Mistral
-//! bills that one against the subscription's Vibe allowance instead of the
-//! organization's api_budget. Both flows live under this platform id because they
-//! are the same provider and the same login page; the difference is which
-//! credential the exchange yields. The OIDC half is
-//! [super::mistral_oidc], which this type delegates to whenever a flow reaches
-//! its loopback redirect. An account is one or the other, decided by what its
-//! stored token set carries, and nothing about the API-key path changes.
+//! credential is a signed ID token rather than an extracted API key. Both flows
+//! live under this platform id because they are the same provider and the same
+//! login page; the difference is which credential the exchange yields. The OIDC
+//! half is [super::mistral_oidc], which this type delegates to whenever a flow
+//! reaches its loopback redirect. An account is one or the other, decided by what
+//! its stored token set carries, and nothing about the API-key path changes.
+//!
+//! Which billing bucket a request spends is decided by the request **body's**
+//! `metadata` block, not by which of the two credentials is presented: the API key
+//! with the CLI's metadata draws `vibe_budget` (measured live 2026-12-08 — a
+//! `200` that moved `vibe_budget` while `api_budget` stayed untouched), and
+//! without that metadata any credential answers `402
+//! billing_api_budget_exhausted` once the org's API credits are spent. The ID
+//! token, meanwhile, has never been recorded completing a request on the REST
+//! surface (`401 "Invalid API Key"` in every probe), which is why the conductor
+//! defaults this platform's sign-in to the screen flow and the relay adds the
+//! metadata itself (`inject_vibe_metadata` in the relay).
 
 use async_trait::async_trait;
 use http::{HeaderName, HeaderValue};
