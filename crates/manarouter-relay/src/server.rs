@@ -16384,6 +16384,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             "exactly one retry: the first refusal and the answer"
         );
     }
+
     /// A priority combo exhausts the first step's throttle budget before advancing: the request
     /// holds silently on the throttled step (retrying within its recovery budget), and only then
     /// fails the combo over to the available sibling step.
