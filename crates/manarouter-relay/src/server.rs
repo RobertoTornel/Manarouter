@@ -4582,7 +4582,12 @@ async fn account_credential(
             // The dead credential is also parked under AuthFailed: it will not recover by
             // retrying, and without the park every subsequent request pays an external refresh
             // dial for an account that cannot serve until repaired.
-            tracing::warn!(platform, class = %failure.class, "OAuth credential refresh failed");
+            tracing::warn!(
+                platform,
+                class = %failure.class,
+                reason = %failure.message,
+                "OAuth credential refresh failed"
+            );
             let scope = mr_core::model::CooldownScope::Account;
             let failures = app.health.failures(
                 scope,
