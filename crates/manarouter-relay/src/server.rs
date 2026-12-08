@@ -2154,6 +2154,91 @@ fn apply_reasoning_level(
         .map_err(|_| "the rewritten request body could not be encoded".to_string())
 }
 
+/// Prepend an operator-configured system message to an outgoing request body.
+///
+/// `docs/00-overview.md` promises that a combo "may prepend a configured `system_message`",
+/// and the field has existed on `Combo` since the beginning -- parsed, validated, carried in the
+/// authored config -- while nothing ever read it. A request sent through a combo that set it went
+/// out unchanged. This is the read.
+///
+/// The injection happens on the *upstream* body, after dialect translation, because the placement
+/// is a property of the wire shape rather than of the request:
+///
+/// * OpenAI-shaped surfaces carry a `messages` array, and a system turn is the first element.
+/// * Anthropic hoists it to a top-level `system`, which may be a string or a list of blocks.
+/// * Gemini and its Google siblings have no system turn at all: it is `systemInstruction`.
+///
+/// The operator's message is *prepended*, never merged: a client that already sent a system
+/// instruction keeps it, and the operator's text sits in front of it. Overwriting the client's
+/// would make one request mean two different things depending on the router's configuration, which
+/// is the same rule `apply_request_overrides` follows for scalars.
+///
+/// `Ok(None)` when there is nothing to prepend or the body is not a JSON object, so an unaffected
+/// request never pays for a parse.
+fn apply_system_message(
+    outgoing: &[u8],
+    dialect: mr_core::dialect::Dialect,
+    message: Option<&str>,
+) -> Option<Vec<u8>> {
+    let message = message.filter(|text| !text.trim().is_empty())?;
+    let mut body: serde_json::Value = serde_json::from_slice(outgoing).ok()?;
+    let object = body.as_object_mut()?;
+    let mut changed = false;
+
+    match dialect {
+        // Gemini and its Google siblings have no system turn; the prompt is hoisted.
+        mr_core::dialect::Dialect::Google
+        | mr_core::dialect::Dialect::GoogleAiStudio
+        | mr_core::dialect::Dialect::Antigravity => {
+            let existing = object
+                .get("systemInstruction")
+                .and_then(|value| value.get("parts"))
+                .and_then(|value| value.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut parts = vec![serde_json::json!({"text": message})];
+            parts.extend(existing);
+            object.insert(
+                "systemInstruction".to_owned(),
+                serde_json::json!({ "parts": parts }),
+            );
+            changed = true;
+        }
+        // Anthropic keeps it beside `messages` rather than inside them.
+        mr_core::dialect::Dialect::Anthropic => {
+            let existing = object.get("system").cloned();
+            let merged = match existing {
+                None => serde_json::json!(message),
+                Some(serde_json::Value::String(text)) => {
+                    serde_json::json!(format!("{message}\n\n{text}"))
+                }
+                Some(serde_json::Value::Array(blocks)) => {
+                    let mut all = vec![serde_json::json!({"type": "text", "text": message})];
+                    all.extend(blocks);
+                    serde_json::Value::Array(all)
+                }
+                // An unexpected shape is left alone rather than replaced: the client's own
+                // instruction is more informative than anything this could put there.
+                Some(other) => other,
+            };
+            object.insert("system".to_owned(), merged);
+            changed = true;
+        }
+        // Everything else speaks a `messages` array.
+        _ => {
+            if let Some(messages) = object.get_mut("messages").and_then(|v| v.as_array_mut()) {
+                messages.insert(0, serde_json::json!({"role": "system", "content": message}));
+                changed = true;
+            }
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    serde_json::to_vec(&body).ok()
+}
+
 /// Merge a model's hand-authored request fields into the body about to go upstream.
 ///
 /// This is the operator's escape hatch for a provider-specific knob this build does not model:
@@ -5057,6 +5142,14 @@ async fn attempt_step(
                         &message,
                     ),
                 };
+            }
+        }
+        // The combo system message is prepended last, so it sits in front of anything the
+        // client or a translation put there. It is skipped entirely when the combo sets none,
+        // which is every combo until an operator writes one.
+        if let Some(message) = combo.and_then(|c| c.system_message.as_deref()) {
+            if let Some(body) = apply_system_message(&outgoing, step.dialect, Some(message)) {
+                outgoing = body.into();
             }
         }
         // Claude Code's adaptive-only models (the v5.5 family) refuse the manual budget the
@@ -10269,6 +10362,7 @@ mod tests {
             retry_delay_ms: 0,
             affinity: false,
             compression: Default::default(),
+            system_message: None,
             signature: 0,
         }
     }
@@ -13124,6 +13218,159 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let out = upstream_headers(&p, &s, None, &HeaderMap::new(), &head, false, None, &[]);
         assert!(out.contains_key("good"));
         assert_eq!(out.len(), 1, "the malformed header must not be forwarded");
+    }
+
+    /// The combo system message is prepended on every wire shape.
+    ///
+    /// `docs/00-overview.md` promises a combo "may prepend a configured `system_message`", and
+    /// the field has been parsed and validated since the beginning while nothing read it: a
+    /// request through a combo that set one went out unchanged. The placement is per dialect -- a
+    /// `messages` turn, Anthropic's top-level `system`, Gemini's `systemInstruction` -- so each
+    /// shape is checked rather than assuming the OpenAI one generalises.
+    /// A request through a combo really does carry the combo's system message upstream.
+    ///
+    /// The unit tests call `apply_system_message` directly, which proves the transform but not
+    /// that the request path ever invokes it: disabling the call site left all three of them
+    /// green. This drives a real request and inspects the body the upstream received.
+    #[tokio::test]
+    async fn a_combo_system_message_reaches_the_upstream() {
+        let (url, seen) = fake_upstream().await;
+
+        let mut provider = keyless_provider();
+        provider.auth = AuthKind::Bearer;
+        provider.base_url = url;
+        let mut combo =
+            mr_core::model::Combo::new("failover", mr_core::model::ComboStep::new("local", "m"));
+        combo.system_message = Some("answer only in haiku".to_owned());
+        let config = mr_core::config::Config {
+            providers: vec![provider],
+            combos: vec![combo],
+            ..Default::default()
+        };
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(failover_body()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let bodies = seen.lock().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        let messages = body["messages"]
+            .as_array()
+            .expect("the upstream got messages");
+        assert_eq!(
+            messages[0]["role"], "system",
+            "the operator's message opens the conversation: {}",
+            bodies[0]
+        );
+        assert_eq!(messages[0]["content"], "answer only in haiku");
+    }
+
+    #[test]
+    fn a_combo_system_message_is_prepended_in_every_wire_shape() {
+        // OpenAI-shaped surfaces: a system turn opens `messages`.
+        let openai = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        let out = apply_system_message(openai, Dialect::OpenAi, Some("be terse")).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], "be terse");
+        assert_eq!(
+            body["messages"][1]["content"], "hi",
+            "the client's own turn keeps its place after the prepended one"
+        );
+
+        // Anthropic hoists it beside `messages` rather than inside them.
+        let anthropic =
+            br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+        let out = apply_system_message(anthropic, Dialect::Anthropic, Some("be terse")).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(body["system"], "be terse");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+
+        // Gemini has no system turn at all.
+        let google = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let out = apply_system_message(google, Dialect::Google, Some("be terse")).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "be terse");
+    }
+
+    /// An operator message sits in front of the client's; it never replaces it.
+    ///
+    /// Overwriting the client's own instruction would make one request mean two different things
+    /// depending on the router's configuration. It is the same rule the request-override merge
+    /// follows for scalars.
+    #[test]
+    fn a_combo_system_message_does_not_replace_the_clients_own() {
+        let body = br#"{"model":"m","messages":[{"role":"system","content":"client rule"},{"role":"user","content":"hi"}]}"#;
+        let out = apply_system_message(body, Dialect::OpenAi, Some("operator rule")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let messages = parsed["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "both instructions survive");
+        assert_eq!(messages[0]["content"], "operator rule");
+        assert_eq!(messages[1]["content"], "client rule");
+
+        // Anthropic's string form is joined rather than dropped.
+        let anthropic = br#"{"model":"m","max_tokens":8,"system":"client rule","messages":[]}"#;
+        let out =
+            apply_system_message(anthropic, Dialect::Anthropic, Some("operator rule")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let system = parsed["system"].as_str().unwrap();
+        assert!(system.starts_with("operator rule"), "{system}");
+        assert!(system.contains("client rule"), "{system}");
+    }
+
+    /// Nothing is injected when the combo sets no message, and a non-JSON body is left alone.
+    #[test]
+    fn no_system_message_means_no_rewrite() {
+        let body = br#"{"model":"m","messages":[]}"#;
+        assert!(
+            apply_system_message(body, Dialect::OpenAi, None).is_none(),
+            "a combo with no message must not pay for a parse-and-re-encode"
+        );
+        assert!(
+            apply_system_message(body, Dialect::OpenAi, Some("   ")).is_none(),
+            "a blank message is not worth prepending"
+        );
+        assert!(
+            apply_system_message(b"not json", Dialect::OpenAi, Some("x")).is_none(),
+            "a body that is not JSON is forwarded untouched"
+        );
     }
 
     #[test]
