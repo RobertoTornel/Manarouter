@@ -19028,6 +19028,47 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             "the backup is raced at most once, never retried"
         );
     }
+
+    /// A failed race must not re-dial the participants in the fallback chain.
+    ///
+    /// `run_hedge` returns `NoWinner` with the participants recorded in `raced`, and the
+    /// sequential chain is supposed to skip them -- they were tried, and a combo that retried
+    /// them would spend the request twice on the same two providers. Nothing tested it: with
+    /// both participants failing, the request must answer from the failure the race produced
+    /// rather than silently re-attempting the same upstreams.
+    #[tokio::test]
+    async fn a_failed_race_does_not_re_dial_its_participants() {
+        let (state, first_seen, second_seen) = race_state(RaceSpec {
+            first_fails: true,
+            second_fails: true,
+            ..Default::default()
+        })
+        .await;
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(race_body()),
+        )
+        .await;
+        assert!(
+            response.status().is_server_error() || response.status().is_client_error(),
+            "both participants failed, so the request must fail: got {}",
+            response.status()
+        );
+        assert_eq!(
+            first_seen.lock().unwrap().len(),
+            1,
+            "the first participant is dialled once by the race, never again by the chain"
+        );
+        assert_eq!(
+            second_seen.lock().unwrap().len(),
+            1,
+            "the second participant is dialled once by the race, never again by the chain"
+        );
+    }
     #[tokio::test]
     async fn a_combo_without_the_hedge_calls_only_its_first_step() {
         let (state, first_seen, second_seen) = race_state(RaceSpec {
