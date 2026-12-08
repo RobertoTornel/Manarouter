@@ -1325,6 +1325,7 @@ mod tests {
             retry_delay_ms: 0,
             affinity: false,
             compression: Default::default(),
+            system_message: None,
             signature: 0,
         }
     }
