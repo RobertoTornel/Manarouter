@@ -1,19 +1,16 @@
 ## Mistral Vibe API (`mistral-vibe-api`)
 
-**OAuth (recommended).** The panel signs a Mistral account in through the same browser sign-in the
-Mistral CLI performs: the conductor creates a sign-in process on Mistral's own console
-(`https://console.mistral.ai/api/vibe/sign-in`), opens that page, polls it, and exchanges the
-completed sign-in for the platform's real API key. Add an account and choose **Sign in**; approve on
-Mistral's page, and the extracted API key lands in the encrypted vault. There is no Ory token and no
-refresh grant: if the key is revoked, sign in again. The provider needs no contact with Mistral's
-consumer website — the wire is the OpenAI-compatible platform API, forwarded byte-for-byte from an
-OpenAI client.
-
-**API key (still supported).** Existing bearer accounts keep working after the flip: an account with
-no OAuth grant falls back to its vault secret (the relay and conductor both fall through to
-`secret_ref` when `oauth_ref` is absent). A new account can still be added with an API key via
-`mr account add mistral-vibe-api --secret-stdin` (the key itself goes in through your terminal, never
-in this chat).
+**OAuth (recommended).** The panel signs a Mistral account in through the same login the Vibe
+CLI itself performs: the conductor opens the CLI's OIDC sign-in at `auth.mistral.ai`, the
+operator approves on Mistral's page, the loopback callback exchanges the code (public client,
+S256 PKCE), and the signed **ID token** — validated against the issuer's JWKS — is stored
+together with the workspace tenant it picked. That credential is what draws the subscription's
+**`vibe_budget`** allowance, which is why it is the default flow: the alternative flow (the
+console sign-in exchanged for a platform API key) bills the org's separate `api_budget`
+instead. The OIDC grant refreshes normally; if it is revoked, sign in again. An account can
+still be added with an API key via `mr account add mistral-vibe-api --secret-stdin` (the key
+itself goes in through your terminal, never in this chat) — an account with no OAuth grant
+falls back to its vault secret.
 
 No provider migration is needed either way — bearer accounts are not affected.
 
@@ -74,9 +71,9 @@ the quota panel and the completion path only agree when the credential itself is
 
 The upstream gates on the client identity, so the relay pins the `user-agent` every
 `mistral-vibe-api` request carries to the value the official CLI sends
-(`mistral-client-python/Mistral-Vibe/3.2.0`, capture from the
-[official source](https://github.com/mistralai/mistral-vibe), function
-`get_user_agent("mistral")` in `vibe/utils/http.py`). The header is applied after provider
+(`mistral-client-python/Mistral-Vibe/3.2.1`, the shape `get_user_agent("mistral")` builds in
+`vibe/utils/http.py` of the [official source](https://github.com/mistralai/mistral-vibe)). The
+header is applied after provider
 headers, so an operator template cannot re-brand the traffic to some other client's
 User-Agent — a request that looks like an unknown agent risks a refusal. When the CLI ships a
 new version, update `mr_core::published::mistral::USER_AGENT` plus the catalogue row together

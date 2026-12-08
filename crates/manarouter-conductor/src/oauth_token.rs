@@ -97,10 +97,13 @@ fn select_token(minted: &mr_core::oauth::TokenSet, platform: &str, usage: TokenU
             return github.to_owned();
         }
     }
-    if usage == TokenUse::Quota && platform == "mistral-vibe-api" {
-        // The Mistral platform's own billing surface accepts the OIDC ID token (with the tenant
-        // headers the account's extra carries) and refuses the short-lived access token, which
-        // the relay mints for chat. Quota is the one read that must speak as the sign-in.
+    if platform == "mistral-vibe-api" {
+        // An OIDC credential's wire credential is the ID token, for *every* use: the Vibe CLI
+        // presents it (with the tenant headers the account's extra carries) to completions and
+        // billing alike, and it is the shape that draws the subscription's `vibe_budget`. The
+        // OIDC access token is minted only for the token endpoint and is refused by the
+        // platform itself, so it must never be the presented credential. An API-key
+        // credential carries no ID token and falls through to its access token (the key).
         if let Some(id_token) = minted.extra_str(mr_core::oauth::mistral_oidc_key_id_token()) {
             return id_token.to_owned();
         }
@@ -220,6 +223,43 @@ mod tests {
             select_token(&copilot_tokens(), "github-copilot", TokenUse::Request),
             "session-token"
         );
+    }
+
+    /// An OIDC credential of the Mistral Vibe platform: the ID token is the wire credential
+    /// (`oidc_id_token`), minted at sign-in and rotated by refresh.
+    fn mistral_oidc_tokens() -> TokenSet {
+        let mut tokens = TokenSet::new("oidc-access-token");
+        tokens.extra.insert(
+            mr_core::oauth::mistral_oidc_key_id_token().to_owned(),
+            serde_json::Value::String("oidc-id-token".into()),
+        );
+        tokens
+    }
+
+    #[test]
+    fn a_mistral_oidc_credential_speaks_the_id_token_for_every_use() {
+        // The platform draws the subscription's `vibe_budget` from the ID token and refuses the
+        // OIDC access token on its own surface, so the access token must never be presented —
+        // whether the read is a completion or a quota row.
+        for usage in [TokenUse::Request, TokenUse::Quota] {
+            assert_eq!(
+                select_token(&mistral_oidc_tokens(), "mistral-vibe-api", usage),
+                "oidc-id-token"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mistral_api_key_credential_keeps_its_access_token() {
+        // An extracted platform API key carries no ID token; the key itself (stored as the
+        // access token) is what its billing surface and chat surface both accept.
+        let tokens = TokenSet::new("mistral-api-key");
+        for usage in [TokenUse::Request, TokenUse::Quota] {
+            assert_eq!(
+                select_token(&tokens, "mistral-vibe-api", usage),
+                "mistral-api-key"
+            );
+        }
     }
 
     #[test]
