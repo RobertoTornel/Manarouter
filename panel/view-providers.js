@@ -587,8 +587,18 @@ export function buildOAuthAccountForm(p, ctx, onConnected, isDrawerOpen = () => 
     let flows;
     if (details) {
       flows = Array.isArray(details.flows) && details.flows.length ? details.flows : [details.flow];
-      if (flows.includes('screen')) return runScreen(platformId);
+      // The server's declared default decides which flow runs. It is not a cosmetic
+      // choice: the Mistral Vibe platform's two flows mint *different* credentials —
+      // the browser (loopback OIDC) sign-in returns the ID token that draws the
+      // subscription's Vibe allowance, while the provider-page sign-in is exchanged
+      // for a platform API key that bills the org's separate API credit pool. Ordering
+      // by availability alone started every Mistral sign-in on the wrong one.
+      const runners = { browser: runBrowser, screen: runScreen, paste: runPaste, device: runDevice };
+      if (details.flow && runners[details.flow] && flows.includes(details.flow)) {
+        return runners[details.flow](platformId);
+      }
       if (flows.includes('browser')) return runBrowser(platformId);
+      if (flows.includes('screen')) return runScreen(platformId);
       if (flows.includes('paste')) return runPaste(platformId);
       if (flows.includes('device')) return runDevice(platformId);
       throw new Error('No OAuth flow available for this platform.');
