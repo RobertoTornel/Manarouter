@@ -1046,6 +1046,12 @@ export async function renderCombos(mount, ctx, selectedId) {
     maxRetries.addEventListener('input', () => markDirty());
     const retryDelay = h('input', { class: 'input', type: 'number', min: '0', 'data-field': 'retry_delay_ms', value: draft.retry_delay_ms ?? 0 });
     retryDelay.addEventListener('input', () => markDirty());
+    // The operator message the relay prepends to every request on this combo. A textarea
+    // rather than an input: a system prompt is a paragraph, and a single-line box makes it
+    // impossible to read what was written.
+    const systemMessage = h('textarea', { class: 'input', rows: '3', 'data-field': 'system_message', placeholder: 'Prepend a system message to every request (optional)' });
+    systemMessage.value = draft.system_message ?? '';
+    systemMessage.addEventListener('input', () => markDirty());
     const affinityToggle = toggle('Merge identical consecutive messages when translating between dialects', { checked: Boolean(draft.affinity) });
     const affinity = affinityToggle.input;
     affinity.addEventListener('change', () => markDirty());
@@ -1110,6 +1116,9 @@ export async function renderCombos(mount, ctx, selectedId) {
         strategy: stratSel.value,
         midstream_policy: midSel.value,
         max_retries: Number(maxRetries.value) || 0,
+        // Omitted rather than sent empty: the relay distinguishes a missing message from a
+        // blank one, and an empty string would be a value the operator cannot clear.
+        system_message: systemMessage.value.trim() || undefined,
         retry_delay_ms: Number(retryDelay.value) || 0,
         affinity: affinity.checked,
         enabled: comboEnabled.checked,
@@ -1202,6 +1211,7 @@ export async function renderCombos(mount, ctx, selectedId) {
         h('div', { class: 'grid-fields' },
           field('Max retries', maxRetries, { hint: 'Retries of a failing step before falling to the next one.' }),
           field('Retry delay (ms)', retryDelay)),
+          field('System message', systemMessage, { hint: 'Prepended to every request on this combo, ahead of anything the client already sent. Left empty, nothing is added.' }),
         affinityToggle.row,
         comboEnabledToggle.row),
       // A draft has nothing to revert or delete yet; disabled controls read as a trap.
@@ -1564,6 +1574,7 @@ export async function renderCombos(mount, ctx, selectedId) {
       midstream_policy: 'restart',
       max_retries: 1,
       retry_delay_ms: 0,
+      system_message: null,
       affinity: true,
       enabled: true,
     };
