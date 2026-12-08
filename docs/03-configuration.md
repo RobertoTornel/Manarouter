@@ -119,7 +119,7 @@ state and restart" is only safe when neither of those matters to you.
     "hedge_window_ms": 400,             // ditto
     "hedge_max_requests": 4,            // ditto
     "snapshot_swap_budget_ms": 50,
-    "upstream_http2": true
+    "upstream_http2": true                // an option the relay ignores for now: see the note below
   },
 
   "sync": {
@@ -589,6 +589,18 @@ home at all yet, because a race is bounded by how many steps a combo has.
 
 That is a deliberate state rather than an oversight: the options exist, they are accepted, they
 change nothing, and the effective behaviour lives in one place.
+
+### upstream_http2 is the same kind of option
+
+`latency.upstream_http2` is accepted, defaulted to `true`, and read by nothing. The upstream
+client negotiates the protocol itself -- it is built with `http2_only(false)`, so a provider that
+advertises h2 over ALPN gets h2 and one that does not gets HTTP/1.1. The flag was meant to force
+the choice and never got wired to it.
+
+Unlike the hedge knobs, this one was not marked in the example above, so a reader could reasonably
+have concluded that setting it to `false` disabled HTTP/2. It does not. Either wire it to the
+client or leave it marked: a configuration key that silently does nothing is worse than a missing
+one, because the operator's intent is recorded and then discarded.
 
 ---
 
