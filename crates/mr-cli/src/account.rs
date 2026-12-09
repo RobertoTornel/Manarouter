@@ -56,6 +56,22 @@ pub enum AccountCmd {
         /// New priority; lower numbers are tried first.
         priority: i32,
     },
+    /// Put the account on one of the provider's named model plans, or clear the plan.
+    ///
+    /// A plan (`mr provider plan`) names the model set a tier serves; an account on a plan may
+    /// serve only that set, and an account with no plan serves every model the provider lists.
+    /// `--clear` returns the account to no plan.
+    SetPlan {
+        /// Provider id.
+        provider: String,
+        /// Account id or label.
+        account: String,
+        /// Plan id as defined with `mr provider plan <provider> <plan> --allow ...`.
+        plan: Option<String>,
+        /// Remove the account's plan; the account serves every model again.
+        #[arg(long, conflicts_with = "plan")]
+        clear: bool,
+    },
     /// Declare the account's remaining credit, in US dollars.
     ///
     /// Fine-tuning only starts a job on an account known to hold more than $15, and most
@@ -139,6 +155,10 @@ pub struct AddArgs {
     /// Blocked patterns always win over allowed patterns.
     #[arg(long = "model-deny", value_name = "MODEL")]
     pub models_deny: Vec<String>,
+    /// Put this account on one of the provider's named model plans (see `mr provider plan`),
+    /// which allows exactly that plan's models.
+    #[arg(long = "plan", value_name = "PLAN")]
+    pub model_plan: Option<String>,
 }
 
 /// Run an account subcommand.
@@ -158,6 +178,12 @@ pub async fn run(cmd: AccountCmd, ctx: &Ctx) -> Result<(), CliError> {
             account,
             priority,
         } => set_priority(ctx, &provider, &account, priority),
+        AccountCmd::SetPlan {
+            provider,
+            account,
+            plan,
+            clear,
+        } => set_plan(ctx, &provider, &account, plan.as_deref(), clear),
         AccountCmd::SetCredit {
             provider,
             account,
@@ -348,7 +374,7 @@ fn find_account_mut<'a>(p: &'a mut Provider, key: &str) -> Result<&'a mut Accoun
 }
 
 /// Normalize repeated `--model-allow` / `--model-deny` values into stored pattern lists.
-fn parse_model_patterns(values: &[String]) -> Vec<String> {
+pub(crate) fn parse_model_patterns(values: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for value in values {
         for raw in value.split([',', '\n']) {
@@ -422,6 +448,16 @@ fn add_with(ctx: &Ctx, args: AddArgs, stdin: impl Read) -> Result<(), CliError> 
     }
     account.models_allow = parse_model_patterns(&args.models_allow);
     account.models_deny = parse_model_patterns(&args.models_deny);
+    // A plan name is a reference; the config validator reports a typo, and refusing to add an
+    // account over one would leave the operator without the account at all.
+    if let Some(plan) = args
+        .model_plan
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        account.model_plan = Some(plan.to_owned());
+    }
     if let Some(usd) = args.credit_usd {
         check_credit_usd(usd)?;
         account.credit_usd = Some(usd);
@@ -464,7 +500,12 @@ fn add_with(ctx: &Ctx, args: AddArgs, stdin: impl Read) -> Result<(), CliError> 
 
 /// One-line summary of an account's model access for the list table.
 fn access_summary(account: &Account) -> String {
-    match (
+    let plan = account
+        .model_plan
+        .as_deref()
+        .map(|plan| format!("plan: {plan}"))
+        .unwrap_or_default();
+    let lists = match (
         account.models_allow.as_slice(),
         account.models_deny.as_slice(),
     ) {
@@ -474,6 +515,12 @@ fn access_summary(account: &Account) -> String {
         (allow, deny) => {
             format!("allow: {} | deny: {}", allow.join(", "), deny.join(", "))
         }
+    };
+    match (plan.is_empty(), lists.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => plan,
+        (true, false) => lists,
+        (false, false) => format!("{plan} | {lists}"),
     }
 }
 
@@ -649,6 +696,73 @@ fn set_priority(
     )
 }
 
+/// Put an account on one of the provider's named model plans, or clear its plan.
+///
+/// The plan id is a reference, so a name the provider does not define is a typo and not a
+/// silent widening: refusing it here points at the plan list instead of leaving the account
+/// ungated without the operator noticing. Clearing names no plan, which is the documented
+/// default - every model the provider lists.
+fn set_plan(
+    ctx: &Ctx,
+    provider_id: &str,
+    account_key: &str,
+    plan: Option<&str>,
+    clear: bool,
+) -> Result<(), CliError> {
+    if plan.is_none() && !clear {
+        return Err(CliError::usage(
+            "set-plan needs a plan id, or --clear to serve every model again".to_owned(),
+        ));
+    }
+    let mut cfg = ctx.load()?;
+    let p = cfg
+        .providers
+        .iter_mut()
+        .find(|p| p.id.as_str() == provider_id)
+        .ok_or_else(|| CliError::not_found(format!("no provider with id `{provider_id}`")))?;
+    let plan_id = plan.map(str::trim).filter(|p| !p.is_empty());
+    if let Some(plan_id) = plan_id {
+        if !p
+            .model_plans
+            .iter()
+            .any(|candidate| candidate.id == plan_id)
+        {
+            let known: Vec<&str> = p.model_plans.iter().map(|c| c.id.as_str()).collect();
+            let mut e = CliError::validation(format!(
+                "provider `{provider_id}` has no model plan `{plan_id}`"
+            ));
+            if known.is_empty() {
+                e = e.with_detail(format!(
+                    "define one with `mr provider plan {provider_id} {plan_id} --allow <models>`"
+                ));
+            } else {
+                e = e.with_detail(format!("known plans: {}", known.join(", ")));
+            }
+            return Err(e);
+        }
+    }
+    let a = find_account_mut(p, account_key)?;
+    let label = a.label.clone().unwrap_or_else(|| a.id.as_str().to_owned());
+    let before = a.model_plan.clone();
+    a.model_plan = plan_id.map(str::to_owned);
+    let after = a.model_plan.clone();
+    let out = ctx.save(&cfg)?;
+    let human = match (&before, &after) {
+        (Some(_), None) => format!(
+            "account `{label}` on `{provider_id}` now serves every model the provider lists"
+        ),
+        (_, Some(plan_id)) => {
+            format!("account `{label}` on `{provider_id}` now serves plan `{plan_id}`")
+        }
+        (None, None) => format!("account `{label}` on `{provider_id}` was already ungated"),
+    };
+    ctx.finish(
+        &out,
+        vec![human],
+        serde_json::json!({ "provider": provider_id, "account": label, "plan": after }),
+    )
+}
+
 /// Refuse a credit figure that is not money, before anything is written.
 fn check_credit_usd(usd: f64) -> Result<(), CliError> {
     if !usd.is_finite() || usd < 0.0 {
@@ -790,6 +904,7 @@ mod tests {
             tags: Vec::new(),
             models_allow: Vec::new(),
             models_deny: Vec::new(),
+            model_plan: None,
         }
     }
 
@@ -926,6 +1041,46 @@ mod tests {
         p.accounts = vec![a];
         cfg.providers.push(p);
         cfg.save_default().unwrap();
+    }
+
+    #[test]
+    fn set_plan_puts_an_account_on_a_plan_and_clears_it() {
+        crate::output::testutil::with_config_dir("account-set-plan", |_| {
+            seed_account();
+            let ctx = Ctx { json: false };
+            let mut cfg = mr_core::config::Config::load_default().unwrap();
+            cfg.providers[0].model_plans = vec![mr_core::model::ModelPlan {
+                id: "free".into(),
+                label: None,
+                models: vec!["gpt-5-mini".into()],
+            }];
+            cfg.save_default().unwrap();
+
+            // Setting a plan the provider defines sticks, and the summary names it.
+            set_plan(&ctx, "alpha", "a1", Some("free"), false).unwrap();
+            let cfg = mr_core::config::Config::load_default().unwrap();
+            assert_eq!(
+                cfg.providers[0].accounts[0].model_plan.as_deref(),
+                Some("free")
+            );
+            assert_eq!(access_summary(&cfg.providers[0].accounts[0]), "plan: free");
+
+            // A plan the provider does not define is a typo, refused with the known list.
+            let err = set_plan(&ctx, "alpha", "a1", Some("pro"), false).unwrap_err();
+            assert_eq!(err.exit, crate::output::Exit::Validation);
+            assert!(err.message.contains("no model plan"), "{}", err.message);
+            assert!(err.details.join("\n").contains("known plans: free"));
+
+            // Clearing returns the account to serving every model.
+            set_plan(&ctx, "alpha", "a1", None, true).unwrap();
+            let cfg = mr_core::config::Config::load_default().unwrap();
+            assert_eq!(cfg.providers[0].accounts[0].model_plan, None);
+            assert_eq!(access_summary(&cfg.providers[0].accounts[0]), "");
+
+            // Neither a plan nor --clear is a usage error, not a validation one.
+            let err = set_plan(&ctx, "alpha", "a1", None, false).unwrap_err();
+            assert_eq!(err.exit, crate::output::Exit::Usage);
+        });
     }
 
     #[test]

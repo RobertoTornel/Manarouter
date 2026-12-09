@@ -555,6 +555,13 @@ pub struct AccountPlan {
     pub models_allow: Vec<String>,
     /// If non-empty, these model ids may not use this account. Always wins over `models_allow`.
     pub models_deny: Vec<String>,
+    /// The resolved model set of the provider plan this account is on, when it names one.
+    ///
+    /// Compiled here rather than looked up per request: the authored config names the plan by
+    /// id, and the snapshot resolves that id to its model list once, so the request path
+    /// compares one list instead of walking the provider's plans. An account naming no plan
+    /// compiles to `None`, which gates nothing - the documented default.
+    pub plan_models: Option<Vec<String>>,
     /// The [`ProxyPlan::id`] this account's traffic must use, or `None` when the operator set no
     /// override here.
     ///
@@ -833,6 +840,7 @@ impl RoutingSnapshot {
                         a,
                         person,
                         provider.effective_windows(a),
+                        &provider.model_plans,
                     )
                 })
                 .collect();
@@ -1797,6 +1805,7 @@ fn account_plan(
     account: &Account,
     person_proxy: Option<&str>,
     windows: &[crate::model::QuotaWindow],
+    provider_plans: &[crate::model::ModelPlan],
 ) -> AccountPlan {
     let secret_ref = match &account.secret_ref {
         Some(explicit) => Some(explicit.clone()),
@@ -1816,6 +1825,16 @@ fn account_plan(
         max_concurrent: account.max_concurrent,
         models_allow: account.models_allow.clone(),
         models_deny: account.models_deny.clone(),
+        // The authored config names a plan by id; resolve it to the plan's model set here,
+        // once, so the relay never walks the provider's plan list on the request path. An
+        // account naming an unknown plan compiles to no gate: the config validator reports
+        // the dangling reference, and refusing to route an entire account over a typo would
+        // turn a warning into an outage.
+        plan_models: account
+            .model_plan
+            .as_deref()
+            .and_then(|plan_id| provider_plans.iter().find(|p| p.id == plan_id))
+            .map(|plan| plan.models.clone()),
         // The account's own choice wins; otherwise the person it is tagged for decides, which is
         // what makes tagging an account enough to send it through that person's machine. A proxy
         // id that is missing or disabled resolves to a direct connection at request time, so a
@@ -2899,6 +2918,54 @@ mod tests {
             },
         ];
         config
+    }
+
+    #[test]
+    fn an_accounts_plan_resolves_into_its_snapshot_model_set() {
+        let mut config = Config::default();
+        let mut alpha = provider("alpha");
+        alpha.model_plans = vec![
+            crate::model::ModelPlan {
+                id: "free".into(),
+                label: None,
+                models: vec!["gpt-5-mini".into(), "o4-mini".into()],
+            },
+            crate::model::ModelPlan {
+                id: "pro".into(),
+                label: Some("Pro catalogue".into()),
+                models: vec!["gpt-5".into(), "gpt-5-pro".into()],
+            },
+        ];
+        let mut free = account("a1", "free-key", 0);
+        free.model_plan = Some("free".into());
+        let mut unlabelled = account("a2", "any-key", 1);
+        alpha.accounts = vec![free, unlabelled];
+        config.providers.push(alpha);
+
+        let snapshot = RoutingSnapshot::compile(&config).unwrap();
+        let accounts = &snapshot.providers[0].accounts;
+        assert_eq!(
+            accounts[0].plan_models,
+            Some(vec!["gpt-5-mini".to_owned(), "o4-mini".to_owned()])
+        );
+        // An account naming no plan compiles to None: the gate that gates nothing.
+        assert_eq!(accounts[1].plan_models, None);
+    }
+
+    #[test]
+    fn a_dangling_plan_reference_compiles_to_no_gate() {
+        // The validator reports the typo; compiling refuses to compound it by widening the
+        // account either way. `None` keeps the account routable - a warning that took a whole
+        // provider offline would turn a typo into an outage.
+        let mut config = Config::default();
+        let mut alpha = provider("alpha");
+        let mut dangling = account("a1", "typo-key", 0);
+        dangling.model_plan = Some("no-such-plan".into());
+        alpha.accounts = vec![dangling];
+        config.providers.push(alpha);
+
+        let snapshot = RoutingSnapshot::compile(&config).unwrap();
+        assert_eq!(snapshot.providers[0].accounts[0].plan_models, None);
     }
 
     #[test]

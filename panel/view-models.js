@@ -600,15 +600,31 @@ export async function renderModels(mount, ctx) {
       if (deny.some((pattern) => pattern === '*' || billingMatches(pattern, m.id))) return false;
       return allow.length === 0 || hits(allow);
     };
+    // The catalogue plan gate: an account naming a provider plan serves only that plan's models,
+    // checked alongside the allow/deny lists. Matching uses the same single-trailing-* glob.
+    const planAllows = (account) => {
+      if (typeof account.model_plan !== 'string' || !account.model_plan) return true;
+      const plan = (Array.isArray(p.model_plans) ? p.model_plans : [])
+        .find((entry) => entry && entry.id === account.model_plan);
+      if (!plan || !Array.isArray(plan.models) || plan.models.length === 0) return false;
+      return plan.models.some((pattern) => billingMatches(String(pattern), m.id));
+    };
     const accountChips = accounts.map((account) => {
       const plan = planFor(account);
       const name = account.label || account.identity || account.id || '';
+      const cataloguePlan = typeof account.model_plan === 'string' && account.model_plan
+        ? account.model_plan : null;
       if (!accessAllows(account)) {
         return chip(txt(name, ' · not eligible'), 'chip-neutral',
           txt(name, ': not eligible for this model'));
       }
-      return chip(txt(name, ' · ', plan), plan === 'paid' ? 'chip-amber' : 'chip-green',
-        txt(name, ': ', plan === 'paid' ? 'paid — tried after every free account' : 'free — tried first'));
+      if (!planAllows(account)) {
+        return chip(txt(name, ' · not eligible', cataloguePlan ? txt(' · plan ', cataloguePlan, ' has no such model') : ''), 'chip-neutral',
+          txt(name, ': its model plan does not include this model'));
+      }
+      return chip(txt(name, ' · ', plan, cataloguePlan ? txt(' · ', cataloguePlan) : ''), plan === 'paid' ? 'chip-amber' : 'chip-green',
+        txt(name, ': ', plan === 'paid' ? 'paid — tried after every free account' : 'free — tried first',
+          cataloguePlan ? txt(' — catalogue plan ', cataloguePlan) : ''));
     });
     const accountsBilling = h('section', { class: 'model-inline-section' },
       h('h3', {}, 'Accounts & billing'),

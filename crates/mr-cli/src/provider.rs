@@ -59,6 +59,30 @@ pub enum ProviderCmd {
         /// Provider id.
         id: String,
     },
+    /// Define or replace a named model plan for this provider: the set of models a tier serves.
+    /// Accounts name the plan with `mr account add --plan` or the panel's plan field; an account
+    /// on a plan serves only that plan's models.
+    Plan {
+        /// Provider id.
+        id: String,
+        /// Plan name, e.g. "free", "pro", "edu". Custom names are the point.
+        plan: String,
+        /// Model ids and single-trailing-`*` patterns the plan allows; repeat for more than one.
+        /// An empty list (with --clear) means the plan serves nothing.
+        #[arg(long = "allow", value_name = "MODEL")]
+        models: Vec<String>,
+        /// Remove the plan entirely (every account on it becomes un-gated).
+        #[arg(long)]
+        clear: bool,
+        /// Human label for the panel.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List a provider's model plans.
+    Plans {
+        /// Provider id.
+        id: String,
+    },
     /// Make one real, minimal authenticated request and report the upstream's actual response.
     Test {
         /// Provider id.
@@ -132,6 +156,14 @@ pub(crate) fn capability_choices() -> Vec<String> {
 pub async fn run(cmd: ProviderCmd, ctx: &Ctx) -> Result<(), CliError> {
     match cmd {
         ProviderCmd::Add(a) => add(ctx, a),
+        ProviderCmd::Plan {
+            id,
+            plan,
+            models,
+            clear,
+            label,
+        } => set_plan(ctx, &id, &plan, models, clear, label),
+        ProviderCmd::Plans { id } => plans(ctx, &id),
         ProviderCmd::List => list(ctx),
         ProviderCmd::Show { id } => show(ctx, &id),
         ProviderCmd::Remove { id, force } => remove(ctx, &id, force),
@@ -454,6 +486,153 @@ fn list(ctx: &Ctx) -> Result<(), CliError> {
     if cfg.providers.is_empty() {
         say("no providers yet; start with `mr provider add openai`");
     }
+    Ok(())
+}
+
+/// Define or replace one named model plan on a provider.
+///
+/// A plan is a named model set: the operator writes `mr provider plan <p> pro --allow 'claude-*'`
+/// once and then tags every Pro account with `mr account add <p> --plan pro`. The plan's set
+/// and the account's own allow/deny lists are independent gates: a model must pass both. A
+/// missing provider or a `--clear` of a plan accounts still name is reported, never guessed at.
+fn set_plan(
+    ctx: &Ctx,
+    id: &str,
+    plan_id: &str,
+    models: Vec<String>,
+    clear: bool,
+    label: Option<String>,
+) -> Result<(), CliError> {
+    let plan_id = plan_id.trim();
+    if plan_id.is_empty() {
+        return Err(CliError::validation("a plan name cannot be empty"));
+    }
+    let mut cfg = ctx.load()?;
+    // The index rather than a borrow: the command both reads the provider and edits it, and
+    // holding the `&Provider` across the edit borrows the whole config immutably.
+    let index = cfg
+        .providers
+        .iter()
+        .position(|p| p.id.as_str() == id)
+        .ok_or_else(|| CliError::not_found(format!("no provider with id `{id}`")))?;
+    let provider_id = cfg.providers[index].id.clone();
+    let model_set = crate::account::parse_model_patterns(&models);
+    if clear {
+        let before = cfg.providers[index].model_plans.len();
+        cfg.providers[index]
+            .model_plans
+            .retain(|plan| plan.id != plan_id);
+        if cfg.providers[index].model_plans.len() == before {
+            return Err(CliError::validation(format!(
+                "provider `{provider_id}` has no plan `{plan_id}` to remove"
+            )));
+        }
+        let orphans: Vec<String> = cfg.providers[index]
+            .accounts
+            .iter()
+            .filter(|a| a.model_plan.as_deref() == Some(plan_id))
+            .map(|a| a.label.clone().unwrap_or_else(|| a.id.as_str().to_owned()))
+            .collect();
+        let human = if orphans.is_empty() {
+            format!("plan `{plan_id}` removed from provider `{provider_id}`")
+        } else {
+            format!(
+                "plan `{plan_id}` removed from provider `{provider_id}`; {} account(s) 
+                 that named it are now un-gated: {}",
+                orphans.len(),
+                orphans.join(", ")
+            )
+        };
+        let doc = serde_json::json!({
+            "provider": provider_id,
+            "plan": plan_id,
+            "cleared": true,
+        });
+        let out = ctx.save(&cfg)?;
+        return ctx.finish(&out, vec![human], doc);
+    }
+    let entry = mr_core::model::ModelPlan {
+        id: plan_id.to_owned(),
+        label,
+        models: model_set,
+    };
+    if let Some(existing) = cfg.providers[index]
+        .model_plans
+        .iter_mut()
+        .find(|plan| plan.id == plan_id)
+    {
+        *existing = entry.clone();
+    } else {
+        cfg.providers[index].model_plans.push(entry.clone());
+    }
+    let on_it: Vec<String> = cfg.providers[index]
+        .accounts
+        .iter()
+        .filter(|a| a.model_plan.as_deref() == Some(plan_id))
+        .map(|a| a.label.clone().unwrap_or_else(|| a.id.as_str().to_owned()))
+        .collect();
+    let models_line = if entry.models.is_empty() {
+        "(nothing)".to_owned()
+    } else {
+        entry.models.join(", ")
+    };
+    let human = if on_it.is_empty() {
+        format!(
+            "plan `{plan_id}` on provider `{provider_id}` now allows: {models_line} 
+             (no account names it yet; `mr account add {provider_id} --plan {plan_id}` does)"
+        )
+    } else {
+        format!(
+            "plan `{plan_id}` on provider `{provider_id}` now allows: {models_line}; accounts on it: {}",
+            on_it.join(", ")
+        )
+    };
+    let doc = serde_json::json!({
+        "provider": provider_id,
+        "plan": entry,
+    });
+    let out = ctx.save(&cfg)?;
+    ctx.finish(&out, vec![human], doc)
+}
+
+/// List a provider's model plans, and which accounts sit on each.
+fn plans(ctx: &Ctx, id: &str) -> Result<(), CliError> {
+    let cfg = ctx.load()?;
+    let p = require_provider(&cfg, id)?;
+    if ctx.json {
+        return crate::output::print_json(&p.model_plans);
+    }
+    if p.model_plans.is_empty() {
+        say(format!(
+            "provider `{}` has no model plans; define one with `mr provider plan {} <name> --allow <models>`",
+            p.id, p.id
+        ));
+        return Ok(());
+    }
+    let mut t = Table::new(["PLAN", "LABEL", "MODELS", "ACCOUNTS"]);
+    for plan in &p.model_plans {
+        let on_it: Vec<String> = p
+            .accounts
+            .iter()
+            .filter(|a| a.model_plan.as_deref() == Some(plan.id.as_str()))
+            .map(|a| a.label.clone().unwrap_or_else(|| a.id.as_str().to_owned()))
+            .collect();
+        t.row(vec![
+            plan.id.clone(),
+            plan.label.clone().unwrap_or_default(),
+            if plan.models.is_empty() {
+                "(nothing)".to_owned()
+            } else {
+                plan.models.join(", ")
+            },
+            if on_it.is_empty() {
+                "-".to_owned()
+            } else {
+                on_it.join(", ")
+            },
+        ]);
+    }
+    t.print();
     Ok(())
 }
 
@@ -1143,6 +1322,64 @@ mod tests {
             }
         );
         assert!(p.headers.contains_key("anthropic-version"));
+    }
+
+    #[test]
+    fn a_plan_is_defined_replaced_and_cleared_on_the_provider() {
+        crate::output::testutil::with_config_dir("provider-plans", |_| {
+            let mut cfg = mr_core::config::Config::default();
+            let p = mr_core::model::Provider::new(
+                "alpha",
+                mr_core::dialect::Dialect::OpenAi,
+                "http://127.0.0.1:9/v1",
+            );
+            cfg.providers.push(p);
+            cfg.save_default().unwrap();
+            let ctx = Ctx { json: false };
+
+            // Define.
+            set_plan(
+                &ctx,
+                "alpha",
+                "free",
+                vec!["gpt-5-mini".into()],
+                false,
+                Some("Free tier".into()),
+            )
+            .unwrap();
+            let cfg = mr_core::config::Config::load_default().unwrap();
+            assert_eq!(cfg.providers[0].model_plans.len(), 1);
+            assert_eq!(cfg.providers[0].model_plans[0].id, "free");
+            assert_eq!(
+                cfg.providers[0].model_plans[0].label.as_deref(),
+                Some("Free tier")
+            );
+
+            // Replace: same id, new set - one plan, not two.
+            set_plan(
+                &ctx,
+                "alpha",
+                "free",
+                vec!["gpt-5-mini".into(), "o4-mini".into()],
+                false,
+                None,
+            )
+            .unwrap();
+            let cfg = mr_core::config::Config::load_default().unwrap();
+            assert_eq!(cfg.providers[0].model_plans.len(), 1);
+            assert_eq!(
+                cfg.providers[0].model_plans[0].models,
+                ["gpt-5-mini", "o4-mini"]
+            );
+            assert_eq!(cfg.providers[0].model_plans[0].label, None);
+
+            // Clear: removing a plan nobody names is fine; removing a missing one is not.
+            set_plan(&ctx, "alpha", "free", Vec::new(), true, None).unwrap();
+            let cfg = mr_core::config::Config::load_default().unwrap();
+            assert!(cfg.providers[0].model_plans.is_empty());
+            let err = set_plan(&ctx, "alpha", "free", Vec::new(), true, None).unwrap_err();
+            assert_eq!(err.exit, crate::output::Exit::Validation);
+        });
     }
 
     #[test]
