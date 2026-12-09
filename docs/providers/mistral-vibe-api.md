@@ -79,6 +79,24 @@ tenant headers change nothing). The relay adds the missing metadata itself on ev
 completions body (`inject_vibe_metadata` in the relay, keys the client did not set only), so a
 relay request spends the subscription's allowance with either credential.
 
+### When the vibe budget is spent, the relay falls back to the api budget
+
+Because the relay itself stamps `call_source: "vibe_code"` on bodies a plain client sent without
+any metadata, a request can be refused with `402 billing_vibe_budget_exhausted` (code 2304) on a
+billing choice the relay — not the client — made, while the same credential still holds unused
+`api_budget` credits. In that one case the relay re-dials the **identical request on the same
+account** once with `metadata.call_source` flipped to `"api"`, and answers from whatever that
+second dial returns. The fallback fires only on the typed 2304 refusal, and only when the relay
+added the `call_source` itself: a client that sent its own `call_source` made a deliberate
+billing choice and is never overridden, and the api bucket's own refusals (`billing_api_budget_exhausted`
+2303, `billing_no_api_budget_configured` 2314) already speak for that bucket, so a fallback
+dial that is refused with either parks the model exactly as before. The fallback is deliberately
+stateless: every fresh request tries the vibe bucket first, so the account returns to its
+subscription credits the moment the budget resets or is topped up, at the price of one extra 402
+round trip per request while the bucket stays spent. Models named `*-vibe-free` are excluded —
+they ride a separate allowance and no measured contract says a 2304 for them may be answered from
+the org's paid budget.
+
 ### Requests must look like Vibe's own
 
 The relay pins the `user-agent` every `mistral-vibe-api` request carries to the value the official
