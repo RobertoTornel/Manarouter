@@ -110,7 +110,7 @@ pub async fn run(ctx: &Ctx, cmd: crate::DoctorCmd) -> Result<(), CliError> {
         Some(model) => {
             let model = model.trim();
             let model = if model.is_empty() { None } else { Some(model) };
-            Some(crate::doctor_live::run(ctx, model).await?)
+            Some(crate::doctor_live::run(ctx, model, cmd.relay_url.as_deref()).await?)
         }
         None => None,
     };

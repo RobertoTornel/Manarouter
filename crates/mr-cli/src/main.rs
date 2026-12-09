@@ -127,6 +127,13 @@ pub struct DoctorCmd {
     /// chat completion, which may incur a provider charge.
     #[arg(long, value_name = "MODEL", num_args = 0..=1, default_missing_value = "")]
     pub live: Option<String>,
+    /// The relay to probe, as a base URL (for example `http://127.0.0.1:21900`).
+    ///
+    /// Defaults to the relay address this configuration itself declares (`relay.host` and
+    /// `relay.port`), so an installation moved off port 20900 needs no flag to check itself.
+    /// The `MANAROUTER_RELAY_URL` environment variable wins over the configuration when set.
+    #[arg(long, value_name = "URL")]
+    pub relay_url: Option<String>,
 }
 
 /// Everything a subcommand needs from the invocation: the output mode. The configuration
