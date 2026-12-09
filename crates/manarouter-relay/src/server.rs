@@ -2718,6 +2718,83 @@ fn inject_vibe_metadata(body: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
+/// Whether the body already carries a billing choice of its own in `metadata.call_source`.
+///
+/// The question the vibe→api fallback asks at refusal time: a `call_source` the *client* wrote is
+/// a deliberate billing choice — `inject_vibe_metadata` never overwrites one — so a refusal of
+/// such a request is the billing answer to keep, not a bucket the relay may second-guess. Only a
+/// `call_source` the relay itself added may be flipped. The check runs on the body as it arrived
+/// at the injection pass, before the relay filled the block's missing keys.
+fn body_names_a_call_source(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|value| {
+            value
+                .get("metadata")
+                .and_then(|metadata| metadata.get("call_source"))
+                .is_some()
+        })
+}
+
+/// Whether a refusal body is the vibe platform saying the **subscription's** allowance is spent.
+///
+/// Mistral's billing refusals are typed (`type` on the error object, with the numeric `code`
+/// alongside), and the type is what is read here — the message text is not, because the same
+/// platform words the api bucket's refusal almost identically ("Vibe budget exhausted." vs
+/// "API budget exhausted.") and only the type separates them.
+/// `billing_api_budget_exhausted` (2303) and `billing_no_api_budget_configured` (2314) are
+/// deliberately absent: those are the api bucket speaking already, and a fallback onto it would
+/// only be refused again.
+fn names_vibe_budget_refusal(body: Option<&[u8]>) -> bool {
+    let Some(body) = body else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let error = value.get("error").unwrap_or(&value);
+    let kind = error
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if kind.eq_ignore_ascii_case("billing_vibe_budget_exhausted") {
+        return true;
+    }
+    // The numeric code the platform pairs with the type; either spelling is the same refusal.
+    error
+        .get("code")
+        .map(|code| {
+            code == &serde_json::Value::String("2304".into()) || code.as_u64() == Some(2304)
+        })
+        .unwrap_or(false)
+}
+
+/// Re-encode a vibe-billed body onto the **api** billing bucket: `metadata.call_source` flips
+/// from `"vibe_code"` to `"api"`, every other field rides unchanged.
+///
+/// The measured contract (cited on `inject_vibe_metadata`) makes `call_source` the only
+/// bucket-selecting field: `"vibe_code"` draws the subscription's vibe allowance, any other value
+/// — or its absence — draws the org's pay-per-token api budget. Nothing else in the block is
+/// rewritten: the platform accepted a block that carried only `call_source`, and the identity
+/// fields the relay injected describe the same client session the first dial described. Returns
+/// `None` when the body does not name `call_source: "vibe_code"`, in which case there is
+/// nothing to flip.
+fn flip_vibe_call_source_to_api(body: &[u8]) -> Option<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let metadata = value
+        .as_object_mut()?
+        .get_mut("metadata")?
+        .as_object_mut()?;
+    if metadata.get("call_source") != Some(&serde_json::Value::String("vibe_code".into())) {
+        return None;
+    }
+    metadata.insert(
+        "call_source".into(),
+        serde_json::Value::String("api".into()),
+    );
+    serde_json::to_vec(&value).ok()
+}
+
 fn inject_antigravity_project(
     outgoing: &[u8],
     tokens: Option<&mr_core::oauth::TokenSet>,
@@ -5399,11 +5476,21 @@ async fn attempt_step(
     // without it the org's pay-per-token API budget is drawn, which is both the wrong allowance
     // for a subscription credential and a hard 402 once that budget is spent. Chat completions
     // only — the dialect's other surfaces have no measured metadata contract to satisfy.
+    //
+    // Whether the billing choice below is the relay's own is remembered for the refusal path: the
+    // vibe→api fallback (see `flip_vibe_call_source_to_api`) may only flip a `call_source` the
+    // relay itself set, never one the client wrote — a client that sent its own block made a
+    // deliberate billing choice, and a refusal of it is the billing answer to keep.
+    let mut relay_chose_vibe_billing = false;
     if step.dialect == Dialect::MistralVibeApi
         && inspect_json
         && route == RouteKind::ChatCompletions
     {
+        // The pre-injection body is what answers "was `call_source` the client's?": after the
+        // pass the field is present either way, and the pass itself reports only what it added.
+        let client_named_a_call_source = body_names_a_call_source(&outgoing);
         if let Some(body) = inject_vibe_metadata(&outgoing) {
+            relay_chose_vibe_billing = !client_named_a_call_source;
             outgoing = body.into();
         }
     }
@@ -5865,6 +5952,10 @@ async fn attempt_step(
     // combo step from failing on every request with a constant body.
     current_body = clamp_generation_caps(current_body, step.max_output_tokens);
     let mut reconciled_once = false;
+    // Whether the vibe→api bucket fallback has already run on this dial. It fires at most once:
+    // a second flip would re-send a request the api bucket already refused, and the refusal
+    // handling below is then exactly what the first refusal of the api bucket should get.
+    let mut vibe_fallback_used = false;
     // The hold of a down auto-started rental endpoint, when the flag is on and this step's last
     // dial met a down signal. `None` (the whole time, when the flag is off) means the loop runs
     // exactly as before: one dial, one decision, no waits.
@@ -5945,6 +6036,60 @@ async fn attempt_step(
 
         match sent {
             Ok(resp) if resp.status.is_success() => break Ok(resp),
+            // The vibe→api bucket fallback. The relay billed this dial to the subscription's
+            // vibe allowance itself (`relay_chose_vibe_billing`: the injection pass added
+            // `call_source`), and the platform answered that the vibe budget is spent. The same
+            // credential still holds the org's pay-per-token `api_budget`, so the identical
+            // request is re-dialled once with the billing flipped to that bucket — no wait, no
+            // park, no sibling: one round trip buys the answer the first dial's bucket could not
+            // give. The account returns to its subscription credits automatically the moment the
+            // vibe bucket resets or is topped up, because every fresh request still tries the
+            // vibe bucket first: the fallback is stateless by design, and the price is one extra
+            // 402 round trip per request while the bucket stays spent.
+            //
+            // Only the relay's own billing choice is flipped. A client that sent its own
+            // `call_source` made a deliberate billing choice (the `inject_vibe_metadata` doc
+            // says exactly this), and a refusal of that request is the billing answer to keep.
+            // The api bucket's own refusals (`billing_api_budget_exhausted` 2303 and
+            // `billing_no_api_budget_configured` 2314) never enter here — they do not name the
+            // vibe budget — so a fallback that is itself refused flows to the ordinary refusal
+            // handling below and parks the model exactly as before (`exhausted_by_body` reads
+            // both codes as `QuotaExhausted` scoped to the model). Any other upstream error
+            // also keeps its ordinary handling; this arm is the one narrow refusal it is named
+            // for.
+            Ok(resp)
+                if !vibe_fallback_used
+                    && relay_chose_vibe_billing
+                    && step.dialect == Dialect::MistralVibeApi
+                    // A `-vibe-free` model is excluded: the dispatch path has no measured
+                    // contract saying what bucket (if any) such a model draws — the only
+                    // distinction the codebase makes for them is the quota-window naming in
+                    // `account_spend`, which suggests they ride a separate bucket entirely.
+                    // If they never draw the vibe budget this guard never matters; if a 2304
+                    // ever did arrive for one, the safe reading is that a fallback onto the
+                    // org's paid api budget is not a decision to make by guesswork.
+                    && !step.model.contains("-vibe-free")
+                    && names_vibe_budget_refusal(resp.body.first_frame_bytes().map(|b| b.as_ref())) =>
+            {
+                vibe_fallback_used = true;
+                match flip_vibe_call_source_to_api(&current_body) {
+                    Some(flipped) => {
+                        tracing::info!(
+                            provider = %step.provider_id,
+                            model = %step.model,
+                            account = %account.id,
+                            "vibe budget exhausted on a relay-injected billing choice; re-dialling once on the api budget"
+                        );
+                        current_body = Bytes::from(flipped);
+                        continue;
+                    }
+                    // The refusal names the vibe budget but the body this dial sent no longer
+                    // carries a vibe `call_source` to flip (an upstream echo rewrite would be
+                    // the only way). Take the refusal as it stands rather than re-dial something
+                    // that cannot bill differently.
+                    None => break Ok(resp),
+                }
+            }
             Ok(resp)
                 if !reconciled_once
                     // The reconcile retry rewrites the upstream body as a *JSON* request, which a
@@ -14617,6 +14762,294 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             "the subscription gates the API surface, not the credential"
         );
         assert_eq!(refusal.wait_ms, Some(SPENT_BALANCE_PARK_MS));
+    }
+
+    // -----------------------------------------------------------------------------------
+    // The vibe → api bucket fallback
+    //
+    // The relay injects `call_source: "vibe_code"` into every chat body headed for the vibe
+    // platform, so when that bucket is spent the platform refuses a request the relay itself
+    // billed to it — while the same credential still holds the org's pay-per-token api budget.
+    // These tests pin the one-dial fallback onto that bucket, and the boundaries that keep it
+    // from ever overruling a client's own billing choice. The dispatch fixtures follow the
+    // `reasoning_test_state` pattern: a canned upstream keyed on the attempt number, a
+    // MistralVibeApi provider, and the exact attempt counts asserted off the recorded bodies.
+    // -----------------------------------------------------------------------------------
+
+    /// The refusal the vibe platform answers a spent subscription allowance with (captured live,
+    /// the same body `a_vibe_budget_exhausted_refusal_parks_only_the_cli_models` pins).
+    const VIBE_BUDGET_REFUSAL: &str = r#"{"object":"error","message":"Vibe budget exhausted.","type":"billing_vibe_budget_exhausted","param":null,"code":"2304","raw_status_code":402}"#;
+    /// The refusal the api bucket's exhaustion answers with (code 2303).
+    const API_BUDGET_REFUSAL: &str = r#"{"object":"error","message":"API budget exhausted.","type":"billing_api_budget_exhausted","param":null,"code":"2303","raw_status_code":402}"#;
+    const VIBE_OK_ANSWER: &str = r#"{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}"#;
+
+    /// A relay whose only provider speaks the vibe dialect, pointed at a canned upstream, with
+    /// the silent rate-limit retry off so the attempt counts stay exact. Returns the state, the
+    /// recorded upstream bodies, and the tempdir the vault lives in (kept alive by the caller).
+    async fn vibe_fallback_test_state<F>(
+        handler: F,
+    ) -> (
+        AppState,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tempfile::TempDir,
+    )
+    where
+        F: Fn(usize, &str) -> (StatusCode, &'static str) + Send + Sync + 'static,
+    {
+        let (url, seen) = mock_upstream_custom(handler).await;
+        let mut provider = provider_serving("p", &url, "m", &[InputModality::Text]);
+        provider.dialect = Dialect::MistralVibeApi;
+        provider.capabilities = vec![Capability::Chat, Capability::Models];
+        let config = mr_core::config::Config {
+            providers: vec![provider],
+            rate_limit_retry: mr_core::config::RateLimitRetryConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+        (state, seen, dir)
+    }
+
+    async fn vibe_fallback_dispatch(state: AppState, body: String) -> axum::response::Response {
+        dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(body),
+        )
+        .await
+    }
+
+    fn call_source_of(sent: &str) -> Option<String> {
+        serde_json::from_str::<serde_json::Value>(sent)
+            .ok()?
+            .get("metadata")?
+            .get("call_source")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// A request the relay itself billed to the vibe bucket, refused with the vibe budget
+    /// exhausted, is re-dialled exactly once — on the same account and step, with
+    /// `call_source` flipped to `"api"` and everything else in the block untouched.
+    #[tokio::test]
+    async fn a_vibe_refusal_on_an_injected_body_retries_once_on_the_api_bucket() {
+        let (state, seen, _dir) = vibe_fallback_test_state(|attempt, _body| {
+            if attempt == 0 {
+                (StatusCode::PAYMENT_REQUIRED, VIBE_BUDGET_REFUSAL)
+            } else {
+                (StatusCode::OK, VIBE_OK_ANSWER)
+            }
+        })
+        .await;
+        let response = vibe_fallback_dispatch(
+            state,
+            r#"{"model":"p/m","messages":[{"role":"user","content":"hello"}]}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 2, "exactly one retry after the vibe refusal");
+        assert_eq!(
+            call_source_of(&sent[0]).as_deref(),
+            Some("vibe_code"),
+            "the first dial carries the relay's injected vibe billing"
+        );
+        assert_eq!(
+            call_source_of(&sent[1]).as_deref(),
+            Some("api"),
+            "the retry is billed to the api bucket"
+        );
+        // The retry is the SAME request: only the billing field moved.
+        let first: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&sent[1]).unwrap();
+        let mut a = first.clone();
+        let mut b = second.clone();
+        a["metadata"].as_object_mut().unwrap().remove("call_source");
+        b["metadata"].as_object_mut().unwrap().remove("call_source");
+        assert_eq!(a, b, "only call_source differs between the two dials");
+        assert_eq!(
+            second["metadata"]["call_type"], "main_call",
+            "the rest of the injected block rides unchanged"
+        );
+    }
+
+    /// The api retry refusing with the api bucket's own code (2303) parks the model exactly as
+    /// today: the fallback has fired and will not fire again, so the ordinary refusal handling
+    /// runs.
+    #[tokio::test]
+    async fn an_api_bucket_refusal_after_the_fallback_parks_the_model() {
+        let (state, seen, _dir) = vibe_fallback_test_state(|attempt, _body| {
+            if attempt == 0 {
+                (StatusCode::PAYMENT_REQUIRED, VIBE_BUDGET_REFUSAL)
+            } else {
+                (StatusCode::PAYMENT_REQUIRED, API_BUDGET_REFUSAL)
+            }
+        })
+        .await;
+        let response = vibe_fallback_dispatch(
+            state.clone(),
+            r#"{"model":"p/m","messages":[{"role":"user","content":"hello"}]}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::PAYMENT_REQUIRED,
+            "both buckets refused; the client sees the api refusal"
+        );
+        let sent = seen.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            2,
+            "the fallback fired once; a third dial would be a loop, not a fallback"
+        );
+        assert_eq!(call_source_of(&sent[1]).as_deref(), Some("api"));
+        // The park is the model-scoped one `exhausted_by_body` gives a spent api budget: the
+        // account keeps serving the models that do not draw on that bucket.
+        let now_ms = mr_core::ids::now_millis().max(0) as u64;
+        let health = state.health.view();
+        let cooldown = health
+            .values()
+            .find(|c| c.reason == select::CooldownReason::QuotaExhausted)
+            .expect("the spent api bucket parks the model");
+        assert!(cooldown.until_ms > now_ms, "the park is in the future");
+        let wait = cooldown.until_ms - now_ms;
+        assert!(
+            wait > 60_000,
+            "a spent balance parks for the hour, not the throttle minute: got {wait} ms"
+        );
+    }
+
+    /// The api retry succeeding answers the client normally: no park of any kind is recorded.
+    #[tokio::test]
+    async fn a_successful_api_retry_answers_and_parks_nothing() {
+        let (state, seen, _dir) = vibe_fallback_test_state(|attempt, _body| {
+            if attempt == 0 {
+                (StatusCode::PAYMENT_REQUIRED, VIBE_BUDGET_REFUSAL)
+            } else {
+                (StatusCode::OK, VIBE_OK_ANSWER)
+            }
+        })
+        .await;
+        let response = vibe_fallback_dispatch(
+            state.clone(),
+            r#"{"model":"p/m","messages":[{"role":"user","content":"hello"}]}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(
+            state.health.view().is_empty(),
+            "a served request records no cooldown"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["choices"][0]["message"]["content"], "ok");
+    }
+
+    /// A client that sent its own `call_source` made a deliberate billing choice: refused or
+    /// not, the relay never re-dials with the billing flipped.
+    #[tokio::test]
+    async fn a_client_supplied_vibe_call_source_is_never_flipped() {
+        let (state, seen, _dir) = vibe_fallback_test_state(|_attempt, body| {
+            // Guard the fixture itself: the client's choice must reach the wire on every dial.
+            assert!(
+                body.contains("\"call_source\":\"vibe_code\""),
+                "the client's own billing choice rides untouched: {body}"
+            );
+            (StatusCode::PAYMENT_REQUIRED, VIBE_BUDGET_REFUSAL)
+        })
+        .await;
+        let response = vibe_fallback_dispatch(
+            state,
+            r#"{"model":"p/m","messages":[{"role":"user","content":"hello"}],"metadata":{"call_source":"vibe_code"}}"#
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::PAYMENT_REQUIRED,
+            "the refusal of a deliberate billing choice is the answer to keep"
+        );
+        let sent = seen.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            1,
+            "a client's own call_source is never overridden with a retry"
+        );
+        assert_eq!(call_source_of(&sent[0]).as_deref(), Some("vibe_code"));
+    }
+
+    /// A client that billed the api bucket itself never gets vibe metadata injected and never
+    /// gets a retry: its refusal flows through the ordinary handling alone.
+    #[tokio::test]
+    async fn a_client_supplied_api_call_source_gets_no_injection_and_no_retry() {
+        let (state, seen, _dir) = vibe_fallback_test_state(|attempt, body| {
+            if attempt == 0 {
+                assert!(
+                    body.contains("\"call_source\":\"api\""),
+                    "the client's api billing choice reaches the wire: {body}"
+                );
+                let metadata: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(
+                    metadata["metadata"]["call_source"], "api",
+                    "the injected billing pass never overwrites the client's choice"
+                );
+                (StatusCode::PAYMENT_REQUIRED, API_BUDGET_REFUSAL)
+            } else {
+                panic!("no second dial may follow a client's own billing choice");
+            }
+        })
+        .await;
+        let response = vibe_fallback_dispatch(
+            state,
+            r#"{"model":"p/m","messages":[{"role":"user","content":"hello"}],"metadata":{"call_source":"api"}}"#
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        let sent = seen.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            1,
+            "an api-billed request is refused once and never re-dialled"
+        );
+        assert_eq!(call_source_of(&sent[0]).as_deref(), Some("api"));
     }
 
     #[test]
