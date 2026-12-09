@@ -536,6 +536,20 @@ clean on touched crates):
   Live relay/conductor untouched throughout (PIDs 1465/1466, started Dec 8 22:10, same
   binaries — verified before and after teardown).
 
+- **2026-12-09 (lead, 02:45):** **RELEASE v0.3.5 — committed, pushed, and the live router
+  switched.** Workspace gate on the release tree: **2798 passed / 0 failed**, clippy clean,
+  fmt clean. Commit `46010a6` pushed to `main` with tag `v0.3.5` (push auth via the
+  RobertoTornel credential passed inline; the store's default match was a different account
+  and was NOT modified — `~/.dsh/**` stays untouched per C2). Binaries installed to
+  `~/.local/bin` (old pair preserved as `.v0.3.3.bak`), both systemd user units restarted:
+  the live relay booted 0.3.5, **refused the on-disk v32 snapshot exactly as designed**
+  ("this binary speaks version 33"), recompiled from the live config
+  (37 keys / 12 combos / 66 providers), wrote a v33 snapshot, and serves — zero errors or
+  panics in the unit log since the switch. Panel `/api/health` reports 0.3.5.
+  Round 3 is complete: §4 closed, §5.1 resolved (5.1.2 blocked on a user decision, options
+  recorded), §5.2.1/§5.2.4 await user go-ahead, §6.2 remains the one open hot-path item,
+  e2e 16/16, release shipped.
+
 ---
 
 ## 9. Subagent task spec template (copy for each spawned task)
