@@ -4,7 +4,7 @@
 // this cell is the only place an operator says what the picker may not guess from the wire. What
 // is pinned here:
 //
-//   * the account table has a Plan column;
+//   * the account table has a Billing column;
 //   * an unlabelled account says "free (unlabelled)" — the reading the picker gives it;
 //   * the account-wide plan and per-model overrides render as text (never markup);
 //   * the inline editor round-trips through PUT /api/providers/{id}/accounts/{account_id} with the
@@ -223,10 +223,10 @@ const billingEdits = (calls) => calls.filter((call) => call.method === 'PUT' && 
 
 // ------------------------------------------------------------------ tests
 
-test('the account table carries a Plan column', async () => {
+test('the account table carries a Billing column', async () => {
   const { body } = await mountBilling();
   const heads = queryAll(body, 'th').map((th) => textOf(th).trim());
-  assert.ok(heads.includes('Plan'), `expected a Plan column, got ${JSON.stringify(heads)}`);
+  assert.ok(heads.includes('Billing'), `expected a Billing column, got ${JSON.stringify(heads)}`);
 });
 
 test('an unlabelled account reads as free, and labels render as text', async () => {

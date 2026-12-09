@@ -47,7 +47,11 @@ All three parts of [accounts, tags and egress](32-accounts-tags-and-egress.md) a
 **Settings → People** declares a person — a tag, a label and the upstream proxy their accounts
 egress through — and shows, live, which accounts currently carry that tag. **Providers** gives every
 account a `Tags` column with a pencil that edits the comma-separated note in place, and the add-account
-form takes the same list. A **combo step** has an *Accounts this step may use* list: one checkbox per
+form takes the same list. An account can also sit on one of the provider's named model plans
+(`model_plan`, see
+[configuration](03-configuration.md#model-plans-model_plans-and-the-accounts-model_plan)): plans are
+managed from the CLI with `mr provider plan` and `mr account set-plan` today, and an account on a plan
+serves only that plan's models. A **combo step** has an *Accounts this step may use* list: one checkbox per
 account of that step's provider, with nothing ticked meaning every account, including any added
 later. The one ordering that matters is that a person can only name a proxy that already exists, so
 save the proxy before the person; with no proxies at all the people card says so instead of offering

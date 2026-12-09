@@ -1716,6 +1716,7 @@ export async function renderProviders(mount, ctx) {
           h('td', {}, a.label ?? a.identity ?? ''),
           buildInlineAccountTags(p, a),
           buildInlineAccountModels(p, a),
+          buildInlineAccountPlan(p, a),
           h('td', {}, chip(s.label, s.cls, `state: ${s.key}`), quotaChip),
           buildInlineAccountNumber(p, a, 'priority', 'priority'),
           buildInlineAccountNumber(p, a, 'weight', 'weight'),
@@ -1775,9 +1776,10 @@ export async function renderProviders(mount, ctx) {
             h('th', { scope: 'col' }, 'ID'), h('th', { scope: 'col' }, 'Label'),
             h('th', { scope: 'col', title: 'Free-text notes. A tag that names a person in Settings sends this account through that person\u2019s proxy.' }, 'Tags'),
             h('th', { scope: 'col', title: 'Model access for this account. Allowed patterns are shown green; blocked patterns are shown red. Blocked patterns win.' }, 'Models'),
+            h('th', { scope: 'col', title: 'The provider plan this account serves. A plan is a named catalogue tier defined in Model plans below; an account on a plan serves only that plan’s models, and a blocked model still wins.' }, 'Plan'),
             h('th', { scope: 'col' }, 'State'), h('th', { scope: 'col' }, 'Pri'),
             h('th', { scope: 'col' }, 'Weight'),
-            h('th', { scope: 'col', title: 'What this account costs. The relay tries free accounts before paid ones for every model several of them can serve; an unlabelled account counts as free.' }, 'Plan'),
+            h('th', { scope: 'col', title: 'What this account costs. The relay tries free accounts before paid ones for every model several of them can serve; an unlabelled account counts as free.' }, 'Billing'),
             h('th', { scope: 'col', title: 'Known credit in US dollars; a fine-tuning job is only started on an account with more than $15' }, 'Credit'),
             h('th', { scope: 'col' }, ''))),
           accTb)));
@@ -2014,6 +2016,7 @@ export async function renderProviders(mount, ctx) {
     ]));
     body.append(
       timeoutSection,
+      buildModelPlansEditor(p),
       buildKvEditor('Headers', p.headers ?? {}, (next) => updateProviderField(p, { headers: next })),
       buildKvEditor('Route overrides', p.route_overrides ?? {}, (next) => updateProviderField(p, { route_overrides: next })),
     );
@@ -2602,6 +2605,27 @@ export async function renderProviders(mount, ctx) {
   /// account id — so this cell is the only place either of those facts is expressed. Chips keep
   /// several tags readable while the table is being scanned; the editor is one comma-separated
   /// field, the same shape `mr account tag` takes.
+  /// The provider's model plans, normalized to [{ id, label, models }].
+  ///
+  /// Server-supplied ids and labels are rendered as text downstream (never markup); malformed
+  /// entries are skipped rather than offered, because the relay matches the id verbatim and a
+  /// blank id cannot be referenced by an account.
+  function providerModelPlans(p) {
+    const raw = Array.isArray(p?.model_plans) ? p.model_plans : [];
+    const out = [];
+    for (const plan of raw) {
+      if (!plan || typeof plan !== 'object') continue;
+      const id = typeof plan.id === 'string' ? plan.id.trim() : '';
+      if (!id || out.some((entry) => entry.id === id)) continue;
+      out.push({
+        id,
+        label: typeof plan.label === 'string' && plan.label.trim() ? plan.label.trim() : null,
+        models: Array.isArray(plan.models) ? plan.models.map(String) : [],
+      });
+    }
+    return out;
+  }
+
   function buildInlineAccountTags(p, account) {
     const slot = `account:${p.id}:${account.id}:tags`;
     const tags = Array.isArray(account.tags) ? account.tags.map(String) : [];
@@ -2743,6 +2767,82 @@ export async function renderProviders(mount, ctx) {
       });
       allowedInput.focus();
       allowedInput.select();
+    }
+
+    if (inlineDrafts.has(slot)) renderEditor(inlineDrafts.get(slot));
+    else renderView();
+    return cell;
+  }
+
+  /// An account's provider plan: which named catalogue tier this credential serves.
+  ///
+  /// A provider's ‘model plans’ are its named catalogue tiers (free/pro/max/ultra…): each one is
+  /// an id, an optional label, and the model ids or single-trailing-* patterns it may serve. An
+  /// account that names a plan serves ONLY that plan's models — the plan composes with the
+  /// allow/deny lists in the neighbouring cell (a deny entry still wins), and an account naming
+  /// no plan keeps the default: every model the provider lists. The id is the reference the
+  /// relay matches verbatim, so the view shows the id even when a label exists; the editor
+  /// offers exactly the provider's plans plus a ‘no plan’ choice, and clearing it saves
+  /// ‘model_plan: null’, not a missing key.
+  function buildInlineAccountPlan(p, account) {
+    const slot = `account:${p.id}:${account.id}:model_plan`;
+    const plan = typeof account.model_plan === 'string' ? account.model_plan : '';
+    const plans = providerModelPlans(p);
+    const cell = h('td', { class: 'plan-cell' });
+    const edit = h('button', {
+      class: 'icon-btn', type: 'button',
+      'aria-label': `Edit model plan for account ${account.id ?? ''}`,
+      title: 'Model plan for this account',
+    }, icon('pencil'));
+    edit.addEventListener('click', () => renderEditor(inlineDrafts.get(slot) ?? plan));
+
+    function renderView() {
+      cell.replaceChildren(h('div', { class: 'plan-view' },
+        plan
+          ? chip(plan, 'chip-neutral', `model plan: ${plan}`)
+          : [h('span', { class: 'hint' }, 'no plan')],
+        edit));
+    }
+
+    function renderEditor(initial) {
+      const options = [h('option', { value: '' }, 'no plan (all models)')];
+      for (const entry of plans) {
+        options.push(h('option', { value: entry.id },
+          entry.label ? `${entry.label} (${entry.id})` : entry.id));
+      }
+      const planSel = h('select', {
+        class: 'input',
+        'aria-label': `Model plan for account ${account.id ?? ''}`,
+      }, ...options);
+      planSel.value = plans.some((entry) => entry.id === initial) ? initial : '';
+      const save = h('button', { class: 'btn btn-sm btn-primary', type: 'button' }, 'Save');
+      const cancel = h('button', { class: 'btn btn-sm', type: 'button' }, 'Cancel');
+      cell.replaceChildren(h('div', { class: 'plan-edit' }, planSel, save, cancel));
+      planSel.addEventListener('input', () => inlineDrafts.set(slot, planSel.value));
+      const restore = () => { inlineDrafts.delete(slot); renderView(); };
+      const persist = async () => {
+        const next = planSel.value || null;
+        save.disabled = true;
+        save.textContent = 'Saving…';
+        try {
+          await api.put(`/api/providers/${encodeURIComponent(p.id)}/accounts/${encodeURIComponent(account.id)}`,
+            { ...account, model_plan: next });
+          inlineDrafts.delete(slot);
+          ctx.toast.success(next ? 'Model plan saved.' : 'Model plan cleared.');
+          await reload(true);
+        } catch (err) {
+          save.disabled = false;
+          save.textContent = 'Save';
+          ctx.toast.error('Could not save the account model plan', err);
+        }
+      };
+      save.addEventListener('click', persist);
+      cancel.addEventListener('click', restore);
+      planSel.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); persist(); }
+        if (e.key === 'Escape') { e.preventDefault(); restore(); }
+      });
+      planSel.focus();
     }
 
     if (inlineDrafts.has(slot)) renderEditor(inlineDrafts.get(slot));
@@ -3203,6 +3303,102 @@ export async function renderProviders(mount, ctx) {
   // Inline-editable key/value section (headers, route overrides).
   // Each entry is a key + value input with a delete button; "Add entry" appends a blank row.
   // Saves the whole map back to the provider via PUT /api/providers/{id}.
+  /// The provider's named catalogue tiers: model_plans, edited in place.
+  ///
+  /// A plan is the id an account's `model_plan` names, an optional label for the panel, and the
+  /// model ids or single-trailing-* patterns the plan may serve. The whole list is saved through
+  /// the same provider PUT every other provider field uses (`updateProviderField`), so one Save
+  /// writes `model_plans` alongside the rest of the provider. An empty id or a duplicate id is
+  /// refused here rather than sent: the backend rejects both, and naming the row keeps the reason
+  /// visible where it was typed. Plans are filters, not exclusive assignments: two plans may
+  /// share a model, and removing a plan does not touch the accounts naming it — the backend
+  /// reports the dangling reference on save.
+  function buildModelPlansEditor(p) {
+    const entries = providerModelPlans(p).map((plan) => ({
+      id: plan.id,
+      label: plan.label ?? '',
+      models: plan.models.join(', '),
+    }));
+    const list = h('div', { class: 'stack' });
+    const status = h('div');
+
+    function draw() {
+      list.replaceChildren();
+      if (!entries.length) {
+        list.append(h('p', { class: 'hint' }, 'none'));
+      }
+      for (const [index, entry] of entries.entries()) {
+        const idIn = h('input', {
+          class: 'input mono', type: 'text', value: entry.id, placeholder: 'free',
+          'aria-label': `Model plan id ${index + 1}`,
+        });
+        const labelIn = h('input', {
+          class: 'input', type: 'text', value: entry.label, placeholder: 'Free tier',
+          'aria-label': `Model plan label ${index + 1}`,
+        });
+        const modelsIn = h('input', {
+          class: 'input mono', type: 'text', value: entry.models, placeholder: 'claude-*, gpt-5-mini',
+          'aria-label': `Models in plan ${index + 1}`,
+        });
+        const remove = h('button', { class: 'btn btn-sm', type: 'button' }, 'Remove');
+        remove.addEventListener('click', () => { entries.splice(index, 1); draw(); });
+        const row = h('div', { class: 'card', style: 'margin:8px 0;padding:10px;' },
+          h('div', { class: 'grid-2' },
+            field('Plan id', idIn),
+            field('Label (optional)', labelIn)),
+          field('Models', modelsIn, { hint: 'Comma-separated model ids or single-trailing-* patterns. Empty means the plan serves nothing.' }),
+          remove);
+        list.append(row);
+      }
+    }
+    draw();
+
+    const add = h('button', { class: 'btn', type: 'button' }, 'Add plan');
+    add.addEventListener('click', () => { entries.push({ id: '', label: '', models: '' }); draw(); });
+
+    const save = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save');
+    save.addEventListener('click', async () => {
+      const next = [];
+      const seen = new Set();
+      for (const row of list.querySelectorAll('.card')) {
+        const [idIn, labelIn, modelsIn] = row.querySelectorAll('input');
+        const id = idIn.value.trim();
+        if (!id) {
+          status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' }, 'Every plan needs a non-empty id.'));
+          return;
+        }
+        if (seen.has(id)) {
+          status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' }, `Duplicate plan id "${id}": plan ids must be unique.`));
+          return;
+        }
+        seen.add(id);
+        next.push({
+          id,
+          label: labelIn.value.trim() || null,
+          models: parseTagList(modelsIn.value),
+        });
+      }
+      save.disabled = true;
+      save.textContent = 'Saving…';
+      const ok = await updateProviderField(p, { model_plans: next }, 'Could not save the model plans');
+      save.disabled = false;
+      save.textContent = 'Save';
+      if (ok) {
+        status.replaceChildren();
+        ctx.toast.success('Model plans saved.');
+      } else {
+        status.replaceChildren();
+      }
+    });
+
+    return h('section', {},
+      h('h3', {}, 'Model plans'),
+      h('p', { class: 'hint' }, 'Named catalogue tiers (free/pro/max…). An account on a plan serves only that plan’s models; an account naming no plan serves every model. Plans are filters: two plans may share a model.'),
+      list,
+      h('div', { class: 'dialog-actions', style: 'margin-top:8px;' }, add, save),
+      status);
+  }
+
   function buildKvEditor(title, currentMap, onSave) {
     const entries = Object.entries(currentMap ?? {});
     const list = h('div', { class: 'stack' });
@@ -3380,6 +3576,21 @@ export async function renderProviders(mount, ctx) {
     const modelsAllow = h('input', { class: 'input mono', type: 'text', 'data-field': 'models_allow', placeholder: 'claude-*, gpt-5' });
     const modelsDeny = h('input', { class: 'input mono', type: 'text', 'data-field': 'models_deny', placeholder: 'claude-opus-4-7' });
     const secret = h('input', { class: 'input mono', type: 'password', 'data-field': 'secret', autocomplete: 'new-password', ...(describedBy ? { 'aria-describedby': describedBy } : {}) });
+    // The provider's model plans, when it has defined any: an account may start life on a plan
+    // rather than being edited onto one after the fact. Hidden (not merely blank) when the
+    // provider has no plans yet, so the form never offers a choice that has no meaning.
+    const providerPlans = providerModelPlans(p);
+    const modelPlan = h('select', { class: 'input', 'data-field': 'model_plan', 'aria-label': 'Model plan' },
+      h('option', { value: '' }, 'no plan (all models)'),
+      ...providerPlans.map((entry) => h('option', { value: entry.id },
+        entry.label ? `${entry.label} (${entry.id})` : entry.id)));
+    const modelPlanBox = field('Model plan (optional)', modelPlan, {
+      hint: providerPlans.length
+        ? 'The account serves only this plan’s models. Deny entries still win over the plan.'
+        : null,
+    });
+    modelPlanBox.hidden = !providerPlans.length;
+
     const revealSecret = h('button', {
       class: 'btn btn-sm', type: 'button',
       'aria-pressed': 'false',
@@ -3429,6 +3640,7 @@ export async function renderProviders(mount, ctx) {
         field('Tags (optional)', tags, { hint: 'Free-text notes, comma separated. A tag that names a person in Settings sends this account through that person\u2019s machine.' }),
         field('Models allowed (optional)', modelsAllow, { hint: 'Comma-separated model ids or prefix patterns such as claude-*. Blank allows every model.' }),
         field('Models blocked (optional)', modelsDeny, { hint: 'Comma-separated model ids or prefix patterns. A blocked model wins over an allowed pattern.' }),
+        modelPlanBox,
         secretBox),
       keylessRow,
       add);
@@ -3459,6 +3671,7 @@ export async function renderProviders(mount, ctx) {
             tags: parseTagList(tags.value),
             models_allow: parseTagList(modelsAllow.value),
             models_deny: parseTagList(modelsDeny.value),
+            model_plan: modelPlan.value || null,
             secret: keyless.checked ? null : key,
           });
         // Clear the plaintext from the DOM immediately — it must not linger on screen.

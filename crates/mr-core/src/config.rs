@@ -2071,10 +2071,18 @@ impl Config {
                 a.enabled.hash(&mut hasher);
                 a.models_allow.hash(&mut hasher);
                 a.models_deny.hash(&mut hasher);
+                // A plan reference gates the account's catalogue as hard as the lists above; a
+                // change here must recompile the snapshot.
+                a.model_plan.hash(&mut hasher);
                 // A tag decides which machine the account egresses from, so it is routing-relevant
                 // even though it reads like a note.
                 a.tags.hash(&mut hasher);
                 a.proxy.hash(&mut hasher);
+            }
+            for plan in &p.model_plans {
+                plan.id.hash(&mut hasher);
+                plan.label.hash(&mut hasher);
+                plan.models.hash(&mut hasher);
             }
             for m in &p.models {
                 m.id.hash(&mut hasher);

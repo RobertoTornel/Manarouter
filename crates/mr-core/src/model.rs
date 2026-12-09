@@ -379,6 +379,16 @@ pub struct Account {
     /// account-wide plan.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_billing: BTreeMap<String, BillingPlan>,
+    /// The provider plan this account is on, by [`ModelPlan::id`], when the operator named one.
+    ///
+    /// A provider's plans are its catalogue tiers: the named plan's [`ModelPlan::models`] is the
+    /// set this account may serve, checked alongside `models_allow`/`models_deny` at request
+    /// time. An account with no plan keeps the documented default - every model the provider
+    /// lists - so a configuration that never mentions plans routes exactly as it always did.
+    /// The plan gate is a *catalogue* statement (what this tier serves); the cost label in
+    /// [`Self::billing_plan`] is orthogonal (what this tier costs the operator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_plan: Option<String>,
     /// Per-account quota windows, when they differ from the provider's.
     ///
     /// `windows` is accepted as an alias: the quota documentation has always shown the field
@@ -456,6 +466,7 @@ impl Account {
             max_concurrent: 0,
             models_allow: Vec::new(),
             models_deny: Vec::new(),
+            model_plan: None,
             quota: Vec::new(),
             tags: Vec::new(),
             proxy: None,
@@ -705,6 +716,32 @@ impl QuotaWindow {
     }
 }
 
+/// A named catalogue tier a provider offers: which models the plan may serve.
+///
+/// This is the operator's translation of the upstream's own plan vocabulary - Mistral Vibe's
+/// "FREE" and "EDU" displays, OpenAdapter's Lite and Pro catalogues. A plan says nothing
+/// about cost: an account on a plan gets the plan's models, and the account's
+/// "BillingPlan" label separately says what it costs. The two are orthogonal because the
+/// upstreams already treat them that way: a free tier is both cheap and narrow, but nothing
+/// stops a provider from offering a wide free tier.
+///
+/// An account names its plan with "Account::model_plan"; a plan with no account naming it is
+/// inert, which is why it lives on the provider rather than the account: several accounts
+/// share one tier, and re-stating its catalogue per account is how the copies drift.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPlan {
+    /// The id accounts refer to. Unique within its provider; matched verbatim (case-sensitive),
+    /// because it is a reference, not prose.
+    pub id: String,
+    /// Human label for the panel, when the id is not enough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The model ids and single-trailing-"*" patterns this plan may serve. An empty list is
+    /// the plan saying "nothing", which is different from an account naming no plan at all.
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
 /// A provider: an upstream that speaks one dialect and holds one or more accounts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Provider {
@@ -735,6 +772,14 @@ pub struct Provider {
     /// Models discovered from `/models`, plus hand-entered ones.
     #[serde(default)]
     pub models: Vec<ModelEntry>,
+
+    /// The provider's named catalogue tiers, when it has any.
+    ///
+    /// An account on a plan (see "Account::model_plan") may serve only the plan's models; an
+    /// account naming no plan serves every model the provider lists. The default - no plans
+    /// defined - leaves every account un gated, so existing configurations route unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_plans: Vec<ModelPlan>,
     /// When the last discovery run completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models_synced_at: Option<Millis>,
@@ -925,6 +970,7 @@ impl Provider {
             key_strategy: KeyStrategy::default(),
             cooldown_scope: CooldownScope::default(),
             models: Vec::new(),
+            model_plans: Vec::new(),
             models_synced_at: None,
             quota: Vec::new(),
             enabled: true,
@@ -1171,6 +1217,36 @@ impl Provider {
                     "account {} declares a credit_usd that is not a finite, non-negative number",
                     a.id
                 ));
+            }
+        }
+        // Plan ids must be unique: a duplicate makes "Account::model_plan" ambiguous, and
+        // resolving it to the wrong plan silently gates an account by the wrong catalogue.
+        let mut plan_ids: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for plan in &self.model_plans {
+            if plan.id.trim().is_empty() {
+                problems.push("a model plan has an empty id".into());
+            }
+            match plan_ids.entry(plan.id.as_str()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(0);
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    problems.push(format!("duplicate model plan id {:?}", plan.id));
+                }
+            }
+        }
+        // Every account's plan reference must resolve. A dangling one is a typo, and the honest
+        // reading is to report it rather than silently widening the account to every model.
+        for a in &self.accounts {
+            if let Some(plan_id) = &a.model_plan {
+                if !self.model_plans.iter().any(|plan| &plan.id == plan_id) {
+                    problems.push(format!(
+                        "account {:?} names model plan {:?}, which this provider does not define",
+                        a.label.as_deref().unwrap_or(a.id.as_str()),
+                        plan_id,
+                    ));
+                }
             }
         }
         if self.ttfb_timeout_ms == 0 && self.total_timeout_ms == 0 {
@@ -2258,6 +2334,71 @@ mod tests {
         assert!(
             problem.contains("overrides the reasoning wire"),
             "{problem}"
+        );
+    }
+
+    #[test]
+    fn plan_validation_reports_duplicates_and_dangling_references() {
+        let mut p = provider_with(1);
+        p.model_plans = vec![
+            ModelPlan {
+                id: "free".into(),
+                label: None,
+                models: vec!["gpt-5-mini".into()],
+            },
+            ModelPlan {
+                id: "free".into(),
+                label: None,
+                models: vec!["gpt-5".into()],
+            },
+        ];
+        // A dangling reference is a typo, and the honest reading is to name it rather than
+        // silently widening the account to every model.
+        p.accounts[0].model_plan = Some("ftee".into());
+        let problems = p.validate();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("duplicate model plan id \"free\"")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("names model plan \"ftee\"")),
+            "{problems:?}"
+        );
+        // The account is addressed by its label in the message, because that is what the
+        // operator knows it by.
+        assert!(problems.iter().any(|p| p.contains("key-0")), "{problems:?}");
+    }
+
+    #[test]
+    fn an_empty_plan_id_is_reported_and_a_resolved_reference_is_clean() {
+        let mut p = provider_with(1);
+        p.model_plans = vec![ModelPlan {
+            id: "   ".into(),
+            label: None,
+            models: vec![],
+        }];
+        let problems = p.validate();
+        assert!(
+            problems.iter().any(|p| p.contains("empty id")),
+            "{problems:?}"
+        );
+
+        // The happy path: a plan that exists and an account that names it validate clean.
+        let mut p = provider_with(1);
+        p.model_plans = vec![ModelPlan {
+            id: "pro".into(),
+            label: Some("Pro catalogue".into()),
+            models: vec!["claude-*".into()],
+        }];
+        p.accounts[0].model_plan = Some("pro".into());
+        let problems = p.validate();
+        assert!(
+            !problems.iter().any(|p| p.contains("model plan")),
+            "{problems:?}"
         );
     }
 

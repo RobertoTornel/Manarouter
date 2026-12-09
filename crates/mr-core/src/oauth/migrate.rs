@@ -1232,6 +1232,7 @@ async fn import_one(
             max_concurrent: 0,
             models_allow: Vec::new(),
             models_deny: Vec::new(),
+            model_plan: None,
             quota: Vec::new(),
             tags: Vec::new(),
             proxy: None,
