@@ -1,5 +1,50 @@
 # Changelog
 
+## v0.3.5
+
+Round 3 of the plan, all of it verified before the switch: correctness closes, a size pass over
+the hot crates, and the first full end-to-end pass against an isolated test relay.
+
+### Fixed
+
+- **The config reloader re-checks keyless-bind safety on every reload, not only at boot.** An edit
+  that would leave a keyless relay exposed now refuses the table swap instead of waiting for the
+  next restart.
+- **Proxy egress is fail-closed, per the standing D4 decision.** A tunnel that fails ends the
+  request with HTTP 502 `proxy_error` — no direct fallback, no reroute to another provider. The
+  old fallback test pinned the wrong behavior; it now pins the contract.
+- **SSE edge cases on the OpenAI surface.** A bare `data:` frame (no space after the colon) and
+  an unterminated final frame both survive translation, and the pending frame is flushed at body
+  end rather than dropped.
+- **The realtime route kinds split.** A key scoped to `realtime.client-secrets` opens the socket
+  but answers 403 `key_scope_refused` on `/v1/realtime/calls` — enforced at the router, with zero
+  upstream dials on the refused path.
+- **A credential rewritten in the vault is live on the next request.** The vault signature is
+  re-checked on reload; no restart is needed to rotate an account credential.
+- **`mr doctor --live` probes the relay the configuration actually names** (`relay.host`/`relay.port`),
+  overridable with `--relay-url` or `MANAROUTER_RELAY_URL`, instead of a hardcoded port 20900.
+- Model-scan escapes, boolean delimiters, and multipart line-ending edge cases; SIGINT/SIGTERM
+  during `mr serve`'s backoff sleep now interrupt the backoff.
+
+### Changed
+
+- **The routing snapshot's body is one serde JSON document** inside the unchanged 32-byte frame
+  (magic, version, digest, checksum all preserved). `SNAPSHOT_VERSION` is 33; a stale snapshot
+  recompiles from config as the normal loader path. Roughly 1,400 lines of hand-rolled codec gone.
+- **Dead `usage_queue` family removed** (−457 lines); the live accounting paths
+  (`record_key_usage` and friends) are untouched and verified end-to-end.
+- **Deduplicated**: Modal-CLI helpers (gpu_api), the relay's local API plumbing (new `local_api`
+  module), base64/percent codecs, and the quota fetchers' `to_number`/`declared_base_url`/
+  `number_keys`. Per-provider error wording is deliberately preserved.
+- **`GET /v1/models/{model}` resolves one row** instead of building the full listing with its
+  learning probes; pinned row-for-row against the listing by an equivalence test.
+
+### Removed
+
+- `panel-lab/` and `tools/panel-lab/` (an untracked, diverged duplicate of `panel/`; the real
+  panel's suite passes standalone), the stale root `HANDOVER.md` (superseded by
+  `docs/HANDOVER-2026-11-30.md`, still in git history), and the round-3 scratch directories.
+
 ## v0.3.0
 
 The release where the router stops lying to clients about time and tokens.
