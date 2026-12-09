@@ -59,11 +59,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The panel suites are separate and use `node --test`:
+The panel suite is separate and uses `node --test`:
 
 ```bash
 cd panel && node --test
-cd panel-lab && node --test
 ```
 
 `node --test` prints `ℹ pass` and `ℹ fail`; grep for those exact prefixes when scripting a check. A

@@ -109,6 +109,39 @@ pub(crate) const PROBE_LABEL: &str = "doctor-live-probe";
 /// Where the relay listens by default. `mr serve` and the shipped units agree on this port.
 const DEFAULT_RELAY_URL: &str = "http://127.0.0.1:20900";
 
+/// The relay address the configuration itself declares.
+///
+/// An empty `relay.host` falls back (the `Listener` default is loopback, but an operator can
+/// clear the field; `http://:port` is not a URL anyone can act on), and so does a port of zero,
+/// which never names a listening relay.
+fn configured_relay_url(cfg: &mr_core::config::Config) -> Option<String> {
+    let host = cfg.relay.host.trim();
+    if host.is_empty() || cfg.relay.port == 0 {
+        return None;
+    }
+    Some(format!("http://{host}:{}", cfg.relay.port))
+}
+
+/// Resolve the relay base URL for the live probe, in one place so the order is testable.
+///
+/// The flag wins, then the environment, then the configuration's own listener, then the shipped
+/// default — so probing a relay that is not on port 20900 needs neither the flag nor the
+/// environment, only the same configuration it runs on. The environment is passed in rather
+/// than read here because process-global state is not testable beside other tests.
+fn resolve_relay_url(
+    flag: Option<&str>,
+    env: Option<String>,
+    cfg: &mr_core::config::Config,
+) -> String {
+    if let Some(flag) = flag.map(str::trim).filter(|s| !s.is_empty()) {
+        return flag.trim_end_matches('/').to_owned();
+    }
+    if let Some(env) = env.map(|v| v.trim().to_owned()).filter(|s| !s.is_empty()) {
+        return env.trim_end_matches('/').to_owned();
+    }
+    configured_relay_url(cfg).unwrap_or_else(|| DEFAULT_RELAY_URL.to_owned())
+}
+
 /// A whole live run: the steps in order, and whether any of them failed.
 #[derive(Debug, Serialize)]
 pub(crate) struct LiveReport {
@@ -130,10 +163,18 @@ impl LiveReport {
 ///
 /// `model` is the optional `provider/model` to send one real chat request to. Without it the run
 /// stops after authentication, which costs nothing upstream.
-pub(crate) async fn run(ctx: &Ctx, model: Option<&str>) -> Result<LiveReport, CliError> {
-    let relay =
-        std::env::var("MANAROUTER_RELAY_URL").unwrap_or_else(|_| DEFAULT_RELAY_URL.to_owned());
+///
+/// `relay_url` is the optional `--relay-url` value. Resolution order: the flag, then
+/// `MANAROUTER_RELAY_URL`, then the relay address the loaded configuration itself declares, then
+/// the shipped default — so probing a relay that is not on port 20900 needs neither the flag nor
+/// the environment, only the same configuration it runs on.
+pub(crate) async fn run(
+    ctx: &Ctx,
+    model: Option<&str>,
+    relay_url: Option<&str>,
+) -> Result<LiveReport, CliError> {
     let mut cfg = ctx.load()?;
+    let relay = resolve_relay_url(relay_url, std::env::var("MANAROUTER_RELAY_URL").ok(), &cfg);
 
     // Built in memory first and pushed onto the config in one step, so a failure while minting the
     // key leaves the configuration untouched. It is enabled on purpose - it has to authenticate -
@@ -468,5 +509,57 @@ mod tests {
         let text = explain(500, &long);
         // A doctor report gets pasted into issues; an unbounded body would swamp it.
         assert!(text.chars().count() < 600, "{} chars", text.chars().count());
+    }
+
+    #[test]
+    fn the_relay_url_flag_wins_then_env_then_config_then_default() {
+        // The resolution order is the contract: flag, environment, the configuration's own
+        // listener, the shipped default. A moved installation therefore needs no flag to check
+        // itself — the gap the e2e pass found when doctor probed 20900 against a test relay.
+        let moved = serde_json::from_str::<mr_core::config::Config>(
+            r#"{"relay":{"host":"127.0.0.1","port":21900}}"#,
+        )
+        .expect("parse moved config");
+        let default = mr_core::config::Config::default();
+
+        // The flag beats the environment and the configuration.
+        assert_eq!(
+            resolve_relay_url(
+                Some("http://10.9.8.7:1/"),
+                Some("http://ignored.env".into()),
+                &moved
+            ),
+            "http://10.9.8.7:1"
+        );
+        // The environment beats the configuration.
+        assert_eq!(
+            resolve_relay_url(None, Some("http://env.example:9/".into()), &moved),
+            "http://env.example:9"
+        );
+        // The configuration names its own relay.
+        assert_eq!(
+            resolve_relay_url(None, None, &moved),
+            "http://127.0.0.1:21900"
+        );
+        // A default configuration — loopback, the shipped port — resolves to the default URL,
+        // which is also what it names, so the fallback and the configuration agree.
+        assert_eq!(resolve_relay_url(None, None, &default), DEFAULT_RELAY_URL);
+        // Whitespace-only or empty inputs are treated as absent, not as URLs.
+        assert_eq!(
+            resolve_relay_url(Some("  "), Some("  ".into()), &moved),
+            "http://127.0.0.1:21900"
+        );
+    }
+
+    #[test]
+    fn a_configuration_without_a_relay_host_falls_back_to_the_default() {
+        // `http://:port` is not a URL an operator can act on, and neither is a zero port; both
+        // resolve to the shipped default rather than a broken probe target.
+        let mut cfg = mr_core::config::Config::default();
+        cfg.relay.host = String::new();
+        assert_eq!(configured_relay_url(&cfg), None);
+        cfg.relay.host = "127.0.0.1".into();
+        cfg.relay.port = 0;
+        assert_eq!(configured_relay_url(&cfg), None);
     }
 }
