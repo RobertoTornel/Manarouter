@@ -1,5 +1,41 @@
 # Changelog
 
+## v0.4.0
+
+Two operator-facing features: named model plans, and the mistral-vibe-api budget fallback.
+
+### Added
+
+- **Named model plans.** A provider can define named plans (`model_plans`, each with an id,
+  optional label and a model list), and an account carries just a plan tag (`model_plan`). The
+  compiled snapshot resolves the tag to a gate: an account on a plan only serves the models the
+  plan names. An account without a plan keeps serving everything its allow/deny lists permit —
+  every pre-existing configuration routes exactly as before.
+  - Plans are filters, not exclusive assignments. Where two plans name the same model, the
+    normal candidate order still decides (priority, strategy order, health, prefer-free-first):
+    the first account in order with quota serves.
+  - The gate composes with allow/deny lists: deny wins, then the plan, then the allow list. A
+    plan is necessary, not sufficient — it narrows what the allow list already permits.
+  - CLI: `mr account add ... --plan <id>`, `mr account set-plan <provider> <account> <plan>`
+    (with `--clear`), `mr provider plan add/list <provider> ...`. Unknown plan ids are refused
+    with the known list printed.
+  - Panel: a Plan column on accounts (inline editing), a plan selector on the add-account form,
+    and a Model plans section per provider. Account model chips show plan-gated models as
+    not eligible with the reason.
+- **mistral-vibe-api falls back from the vibe budget to the api budget.** When the relay itself
+  chose vibe billing for a request (the client did not name a `metadata.call_source`) and the
+  upstream answers 2304 `billing_vibe_budget_exhausted`, the relay flips the billing to
+  `api` and dials again in the same request. One extra round trip while the vibe bucket is
+  spent buys automatic return to subscription credits the moment the bucket resets or is topped
+  up. The api bucket's own refusals (2303/2314) are terminal as before; `-vibe-free` models never
+  fall back; a client-supplied `call_source` is never flipped.
+
+### Changed
+
+- Docs: model plans in the configuration, key-selection and panel guides; the mistral-vibe-api
+  provider guide documents the measured billing buckets and the fallback.
+- One passthrough copy, one honest proxy doc (misc cleanup).
+
 ## v0.3.5
 
 Round 3 of the plan, all of it verified before the switch: correctness closes, a size pass over
