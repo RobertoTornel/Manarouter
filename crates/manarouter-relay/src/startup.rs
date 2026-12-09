@@ -157,12 +157,13 @@ pub fn build_state(
 
     if let Some(message) = degraded.clone() {
         tracing::error!(error = %message, bind = %addr, "starting degraded: serving startup error");
-        return Ok((degraded_state(config, message), addr));
+        return Ok((degraded_state(config, message, addr), addr));
     }
 
     let relay = Arc::new(
         RelayState::load()
-            .map_err(|e| StartupError::new(format!("could not load the routing table: {e}")))?,
+            .map_err(|e| StartupError::new(format!("could not load the routing table: {e}")))?
+            .with_bind_addr(addr),
     );
 
     // Missing keys are permitted only by the explicit config flag (or the bootstrap case where
@@ -204,18 +205,7 @@ pub fn build_state(
         ))
     })?;
     let refresh_store = Arc::new(mr_core::oauth::refresh::VaultStore::new(refresh_vault));
-    let oauth_refreshers = mr_core::oauth::platforms()
-        .iter()
-        .map(|platform| {
-            (
-                platform.id().to_owned(),
-                Arc::new(mr_core::oauth::refresh::Refresher::new(
-                    *platform,
-                    refresh_store.clone(),
-                )),
-            )
-        })
-        .collect();
+    let oauth_refreshers = oauth_refreshers_over(refresh_store);
     let oauth_store = Arc::new(
         mr_core::store::Store::open(&mr_core::config::database_path())
             .map_err(|e| StartupError::new(format!("could not open OAuth metadata store: {e}")))?,
@@ -303,24 +293,48 @@ pub fn build_state(
     Ok((state, addr))
 }
 
+/// One refresher per OAuth platform, over a shared refresh store.
+///
+/// The healthy path and degraded mode build this map identically — the refreshers see the same
+/// vault and the same platforms either way — so the construction lives here rather than twice,
+/// where a future platform list edit could otherwise reach one path and not the other.
+fn oauth_refreshers_over(
+    refresh_store: Arc<mr_core::oauth::refresh::VaultStore>,
+) -> std::collections::HashMap<String, Arc<mr_core::oauth::refresh::Refresher>> {
+    mr_core::oauth::platforms()
+        .iter()
+        .map(|platform| {
+            (
+                platform.id().to_owned(),
+                Arc::new(mr_core::oauth::refresh::Refresher::new(
+                    *platform,
+                    refresh_store.clone(),
+                )),
+            )
+        })
+        .collect()
+}
+
 /// Build the degraded state: an empty routing table, the error message, loopback-safe inputs.
 ///
-/// Deliberately shares no behaviour with the healthy path except the `AppState` shape:
-/// no config reloader, no batch workers, no version refresher. Every routed handler
-/// answers 503 with `message` until the process restarts with a fixed configuration.
-fn degraded_state(config: &Config, message: String) -> AppState {
+/// Shares the `AppState` shape with the healthy path and the 2-second config poll with it: a
+/// degraded relay is waiting for the operator to fix config.json, so it must notice the fix and
+/// heal (`RelayState::reload` clears the startup error and installs the fresh snapshot once the
+/// incoming config passes the reload gate). It deliberately spawns no batch workers or version
+/// refresher: healing reuses the in-memory store and vault fallbacks this state booted with — a
+/// healed degraded relay serves with those handles, and full handle re-resolution still needs a
+/// restart.
+fn degraded_state(config: &Config, message: String, addr: SocketAddr) -> AppState {
     use mr_core::snapshot::RoutingSnapshot;
     let snapshot = RoutingSnapshot::default();
     let upstream = crate::upstream::Upstream::from_latency(&config.latency).unwrap_or_else(|_| {
         crate::upstream::Upstream::from_latency(&mr_core::config::LatencyConfig::default())
             .expect("a default upstream client can always be built")
     });
-    let relay = Arc::new(RelayState::with_startup_error(
-        config,
-        snapshot,
-        upstream,
-        Some(message),
-    ));
+    let relay = Arc::new(
+        RelayState::with_startup_error(config, snapshot, upstream, Some(message))
+            .with_bind_addr(addr),
+    );
     let store = Arc::new(
         mr_core::store::Store::open(&mr_core::config::database_path()).unwrap_or_else(|_| {
             // An ephemeral store keeps degraded mode alive when the real one cannot be opened:
@@ -341,18 +355,7 @@ fn degraded_state(config: &Config, message: String) -> AppState {
     let refresh_vault =
         Vault::open(mr_core::config::config_dir()).unwrap_or_else(|_| Vault::in_memory());
     let refresh_store = Arc::new(mr_core::oauth::refresh::VaultStore::new(refresh_vault));
-    let oauth_refreshers = mr_core::oauth::platforms()
-        .iter()
-        .map(|platform| {
-            (
-                platform.id().to_owned(),
-                Arc::new(mr_core::oauth::refresh::Refresher::new(
-                    *platform,
-                    refresh_store.clone(),
-                )),
-            )
-        })
-        .collect();
+    let oauth_refreshers = oauth_refreshers_over(refresh_store);
     let batch_executor = crate::server::ServerBatchExecutor::default();
     let kv_usage = Arc::new(crate::kv_budget::AdmissionPool::new());
     let batch = crate::batch::BatchLane::open(
@@ -389,6 +392,9 @@ fn degraded_state(config: &Config, message: String) -> AppState {
         rental_cooldown: config.rental_cooldown.clone(),
     };
     batch_executor.install(state.clone());
+    // A degraded relay still watches config.json: the operator's fix is the exit, and without this
+    // loop the 503 answered every route until a restart nobody had a reason to suspect.
+    spawn_config_reloader(Arc::clone(&state.relay));
     state
 }
 

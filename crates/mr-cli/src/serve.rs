@@ -32,10 +32,16 @@
 //!    API while nothing could serve a request, and that reads as a provider outage rather than a dead
 //!    process.
 //!
+//! - The backoff sleep before a restart is raced against the same `SIGINT`/`SIGTERM` channels as
+//!   the main select (see [`backoff_interrupted`]): a signal during the sleep stops the run
+//!   immediately rather than after the sleep, and the shutdown path below does not wait for a
+//!   second signal.
+//!
 //! It does **not** restart a crashed child, back off, or track health. `Restart=on-failure` in the
 //! systemd units the installer writes is the supported way to run this unattended; a second,
 //! half-implemented restart policy here would be worse than none.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -342,7 +348,13 @@ pub async fn run(cmd: ServeCmd, ctx: &Ctx) -> Result<(), CliError> {
             "{name} {detail}; restarting it in {}s (the other service stays up)",
             delay.as_secs()
         ));
-        tokio::time::sleep(delay).await;
+        // The backoff sleep must be as interruptible as the select above: a Ctrl-C arriving during
+        // it used to be buffered until the sleep ended, so the operator watched a dead service sit
+        // unrestarted for up to the full (exponentially growing) delay with Ctrl-C looking ignored
+        // — and then the restart ran anyway before the buffered signal tore everything down.
+        if let Some(signal) = backoff_interrupted(delay, sigint.recv(), sigterm.recv()).await {
+            break Some(signal);
+        }
 
         let spawned = if name == "relay" {
             Child::spawn("relay", relay.path(), &relay_args, &[])
@@ -383,6 +395,34 @@ pub async fn run(cmd: ServeCmd, ctx: &Ctx) -> Result<(), CliError> {
 
     // A signal is how a foreground command is *supposed* to end, so it is a success.
     Ok(())
+}
+
+/// The backoff sleep, raced against the run's stop signals.
+///
+/// Resolves `Some("SIGINT")`/`Some("SIGTERM")` if that signal arrived during the sleep — the caller
+/// breaks the supervision loop exactly as it does for a signal in the main select, so the signal
+/// consumed here is *the* stop signal and the shutdown path must not wait for another one — and
+/// `None` if the full delay elapsed and the restart should proceed.
+///
+/// Generic over the receiver futures (the awaited futures, not the [`tokio::signal::unix::Signal`]
+/// receivers — a `Signal` itself is not a future) so tests can drive it with stubs instead of real
+/// signal channels. Production passes the same `sigint.recv()`/`sigterm.recv()` futures the main
+/// select awaits, and the two selects never run at the same time: this one replaces the plain
+/// sleep between loop iterations, so its futures are dropped before the next select is built.
+async fn backoff_interrupted<S, T>(
+    delay: std::time::Duration,
+    sigint: S,
+    sigterm: T,
+) -> Option<&'static str>
+where
+    S: Future<Output = Option<()>>,
+    T: Future<Output = Option<()>>,
+{
+    tokio::select! {
+        _ = sigint => Some("SIGINT"),
+        _ = sigterm => Some("SIGTERM"),
+        _ = tokio::time::sleep(delay) => None,
+    }
 }
 
 /// Bounded exponential backoff for restarting a supervised service.
@@ -620,5 +660,55 @@ mod tests {
         let port = listener.local_addr().expect("addr").port();
         drop(listener);
         assert!(!a_service_is_listening_on(port));
+    }
+
+    // Stubs shaped exactly like the real `sigint.recv()`/`sigterm.recv()` futures
+    // (`Output = Option<()>`, resolving `Some(())` when the signal arrives): an mpsc receive, so
+    // `backoff_interrupted` can be driven here without real signals or the tokio `test-util`
+    // feature this crate deliberately does not carry.
+
+    #[tokio::test]
+    async fn a_signal_during_the_backoff_sleep_interrupts_it() {
+        // The bug this module's fix exists for: Ctrl-C during the backoff used to be buffered
+        // until the sleep ended, restarting a service the operator had just asked to stop.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        tx.send(()).expect("send");
+        let interrupt = async move { rx.recv().await };
+        let verdict = backoff_interrupted(
+            std::time::Duration::from_secs(30),
+            interrupt,
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(verdict, Some("SIGINT"));
+    }
+
+    #[tokio::test]
+    async fn a_signal_during_the_backoff_sleep_interrupts_it_as_sigterm() {
+        // Same path, other signal: whichever of the two arrives first wins, as in the main select.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        tx.send(()).expect("send");
+        let terminate = async move { rx.recv().await };
+        let verdict = backoff_interrupted(
+            std::time::Duration::from_secs(30),
+            std::future::pending(),
+            terminate,
+        )
+        .await;
+        assert_eq!(verdict, Some("SIGTERM"));
+    }
+
+    #[tokio::test]
+    async fn a_backoff_sleep_without_a_signal_runs_to_completion() {
+        // The restart path must still be reached when the operator does not interrupt: with both
+        // signal stubs pending, the sleep wins (a short real delay; a paused tokio clock would
+        // need the `test-util` feature this crate deliberately does not carry).
+        let verdict = backoff_interrupted(
+            std::time::Duration::from_millis(10),
+            std::future::pending(),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(verdict, None);
     }
 }

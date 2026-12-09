@@ -13,6 +13,7 @@
 //! that a request needs no coordination at all: it loads an `Arc`, walks a slice, and sends bytes.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -487,6 +488,17 @@ pub struct RelayState {
     /// the process restarts. Kept in an `ArcSwap` so a future hot-fix path can clear it
     /// without restarting.
     startup_error: ArcSwap<Option<String>>,
+    /// The address this relay bound, captured at construction.
+    ///
+    /// A reload compiles a *new* configuration, so the keyless-bind rule startup enforced must be
+    /// re-checked against the incoming config before it is installed: a relay legitimately started
+    /// with keys on a remote address must not be reopened by a config that removed every key. The
+    /// address is fixed for the life of the listener, so a plain field is enough.
+    ///
+    /// `None` for in-memory states (tests): the gate treats an unknown bind as loopback-safe and
+    /// refuses nothing, because startup always knows the address it passed to this field and only
+    /// tests build a `RelayState` without one.
+    bind_addr: Option<SocketAddr>,
 }
 
 impl RelayState {
@@ -520,7 +532,17 @@ impl RelayState {
             debug_log_messages: ArcSwap::from_pointee(config.debug_log_messages),
             modality_failures: ModalityFailures::default(),
             startup_error: ArcSwap::from_pointee(startup_error),
+            bind_addr: None,
         }
+    }
+
+    /// Attach the address this relay is bound to.
+    ///
+    /// Called by startup right after construction, so a reload can re-run the keyless-bind rule
+    /// against the same address startup checked. Builder-style so `build_state` keeps its shape.
+    pub fn with_bind_addr(mut self, addr: SocketAddr) -> Self {
+        self.bind_addr = Some(addr);
+        self
     }
 
     /// The startup error, if the relay started degraded (see `with_startup_error`).
@@ -529,6 +551,17 @@ impl RelayState {
     /// 503 with that message until the process restarts with a fixed configuration.
     pub fn startup_error(&self) -> Option<String> {
         (*self.startup_error.load_full()).clone()
+    }
+
+    /// Clear the startup error, healing a degraded relay.
+    ///
+    /// Degraded mode answers 503 with the startup error on every route. The reloader can now fix
+    /// that in place: once a configuration parses, compiles and passes the reload gate, clearing
+    /// this and installing the snapshot hands the same `RelayState` a healthy routing table, and
+    /// the 503 gates (which read exactly this value) stop firing. Without it, a degraded relay
+    /// served the error until the process restarted even after the operator fixed config.json.
+    pub fn clear_startup_error(&self) {
+        self.startup_error.store(Arc::new(None));
     }
 
     /// The configured quota cooldown settings.
@@ -664,13 +697,47 @@ impl RelayState {
                 problems.join("; ")
             )));
         }
+        self.reload_guard(&config)?;
         let snapshot = RoutingSnapshot::compile(&config)?;
         let digest = snapshot.digest();
         if let Err(e) = snapshot.write_to(&mr_core::config::snapshot_path()) {
             tracing::warn!(error = %e, "could not persist the recompiled snapshot");
         }
         self.install_reloaded(&config, snapshot);
+        // A degraded relay heals here: the incoming configuration parsed, compiled and passed the
+        // reload gate, so the 503-everything posture is no longer honest. The error is cleared
+        // after the snapshot is installed, so a request can never observe "healthy" with the old
+        // empty table still in place. A reload that fails above leaves the error untouched.
+        self.clear_startup_error();
         Ok(digest)
+    }
+
+    /// Whether a freshly loaded configuration may be installed, and why not when it may not.
+    ///
+    /// Startup refuses to bind an address without client keys unless the configuration explicitly
+    /// opted in; a reload must not be able to do what startup would have refused. The check runs
+    /// against the *incoming* configuration — `config.client_keys`, not the installed ring —
+    /// because that is what would be installed. Split from [`reload`](Self::reload) only so a test
+    /// can drive it with a configuration it built itself: `reload` reads the real config
+    /// directory, which a unit test must not write.
+    fn reload_guard(&self, config: &Config) -> mr_core::error::Result<()> {
+        let Some(addr) = self.bind_addr else {
+            // In-memory states (tests) have no listener behind them; startup always knows and
+            // records the address it bound.
+            return Ok(());
+        };
+        let keys_configured = !config.client_keys.is_empty();
+        if !crate::startup::keyless_bind_is_allowed(
+            addr,
+            keys_configured,
+            config.no_key_required,
+            config.allow_remote_without_key,
+        ) {
+            return Err(mr_core::error::Error::Config(format!(
+                "refusing to reload a configuration that would leave {addr} serving without client keys"
+            )));
+        }
+        Ok(())
     }
 
     /// Install everything a successfully loaded configuration resolved to.
@@ -685,6 +752,9 @@ impl RelayState {
     /// behind would make that section of config.json silently need a restart (the debug flag was
     /// exactly that: flipped in the panel, no log lines, and the only advised remedy was
     /// restarting the service).
+    ///
+    /// This does **not** clear `startup_error`: a degraded relay heals only through
+    /// [`reload`](Self::reload), after the reload gate has approved the incoming configuration.
     fn install_reloaded(&self, config: &Config, snapshot: RoutingSnapshot) {
         self.keys.store(Arc::new(key_ring(config)));
         self.keys_declared.store(
@@ -883,6 +953,7 @@ mod tests {
             debug_log_messages: ArcSwap::from_pointee(false),
             modality_failures: ModalityFailures::default(),
             startup_error: ArcSwap::from_pointee(None),
+            bind_addr: None,
         }
     }
 
@@ -1114,5 +1185,100 @@ mod tests {
             client.pool_settings(),
             (std::time::Duration::from_secs(42), 7)
         );
+    }
+
+    // ----- the reload gate (keyless-bind re-check) ---------------------------
+
+    /// A keyless configuration that removed every client key must not reopen a relay bound to a
+    /// remote address.
+    ///
+    /// Startup refuses such a bind; the reload gate exists because the background reloader
+    /// installs new configurations without startup looking at them. This is the regression: a
+    /// relay started legitimately with keys that reloads a config with no keys would have kept
+    /// serving unauthenticated traffic forever.
+    #[test]
+    fn a_reload_that_removes_every_key_is_refused_on_a_remote_bind() {
+        let remote = std::net::SocketAddr::from(([192, 168, 1, 10], 20900));
+        let s = state_with(vec![entry("laptop", "mr-abc123")]).with_bind_addr(remote);
+
+        let mut config = Config::default();
+        config.client_keys.clear();
+        let err = s.reload_guard(&config).unwrap_err().to_string();
+        assert!(
+            err.contains(&remote.to_string()),
+            "the refusal must name the address, got: {err}"
+        );
+        // Fail-closed means refused, not half-installed: the previously loaded keys keep serving.
+        assert_eq!(s.key_count(), 1);
+        assert!(s.keys_are_configured());
+    }
+
+    /// The deliberate keyless mode is honoured on reload, exactly as at startup: both explicit
+    /// flags together allow a keyless remote bind.
+    #[test]
+    fn an_explicit_keyless_remote_config_passes_the_reload_gate() {
+        let remote = std::net::SocketAddr::from(([192, 168, 1, 10], 20900));
+        let s = state_with(Vec::new()).with_bind_addr(remote);
+
+        let mut config = Config::default();
+        config.client_keys.clear();
+        config.no_key_required = true;
+        config.allow_remote_without_key = true;
+        s.reload_guard(&config)
+            .expect("the explicit opt-in is honoured");
+    }
+
+    #[test]
+    fn a_keyless_config_on_loopback_passes_the_reload_gate() {
+        let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 20900));
+        let s = state_with(Vec::new()).with_bind_addr(loopback);
+
+        let mut config = Config::default();
+        config.client_keys.clear();
+        s.reload_guard(&config)
+            .expect("loopback is permitted without keys");
+    }
+
+    #[test]
+    fn a_config_that_keeps_keys_passes_the_reload_gate_on_a_remote_bind() {
+        let remote = std::net::SocketAddr::from(([192, 168, 1, 10], 20900));
+        let s = state_with(vec![entry("laptop", "mr-abc123")]).with_bind_addr(remote);
+
+        // A key with a well-formed (and fake) hash; only its shape matters here.
+        let key = client_key("k-kept", "kept", &"a".repeat(64), true);
+        let config = Config {
+            client_keys: vec![key],
+            ..Default::default()
+        };
+        s.reload_guard(&config).expect("keys present, bind is fine");
+    }
+
+    /// A state that never recorded a bind address (tests, in-memory states) cannot describe an
+    /// exposure, so the gate refuses nothing rather than guessing.
+    #[test]
+    fn a_state_with_no_recorded_bind_addr_refuses_nothing() {
+        let s = state_with(Vec::new());
+        let mut config = Config::default();
+        config.client_keys.clear();
+        s.reload_guard(&config)
+            .expect("no known bind, nothing to refuse");
+    }
+
+    /// Clearing the startup error is what lets a degraded relay heal: the 503 gates read exactly
+    /// this value, so once it is `None` (and a fresh snapshot is installed) they stop firing.
+    #[test]
+    fn clearing_the_startup_error_heals_a_degraded_state() {
+        let s = RelayState::with_startup_error(
+            &Config::default(),
+            RoutingSnapshot::default(),
+            Upstream::default_pool().expect("a client can always be built"),
+            Some("the configuration is not valid".to_owned()),
+        );
+        assert_eq!(
+            s.startup_error().as_deref(),
+            Some("the configuration is not valid")
+        );
+        s.clear_startup_error();
+        assert!(s.startup_error().is_none(), "the heal must clear the gate");
     }
 }

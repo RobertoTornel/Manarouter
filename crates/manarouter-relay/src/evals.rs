@@ -62,7 +62,7 @@ use rand::RngCore;
 use serde_json::{json, Value};
 
 use crate::batch::Refusal;
-use crate::server::{authorize_batch_request, dispatch_internal, json_response, AppState};
+use crate::server::{authorize_request, dispatch_internal, json_response, AppState};
 
 /// The largest response body this module will read from an upstream.
 ///
@@ -85,7 +85,7 @@ pub fn routes() -> Router<AppState> {
 // -------------------------------------------------------------------------------------------
 
 async fn create_eval(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Some(denied) = authorize_batch_request(&app, &headers) {
+    if let Err(denied) = authorize_request(&app, &headers) {
         return denied;
     }
     match create_eval_inner(&body).await {
@@ -99,7 +99,7 @@ async fn retrieve_eval(
     headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
 ) -> Response {
-    if let Some(denied) = authorize_batch_request(&app, &headers) {
+    if let Err(denied) = authorize_request(&app, &headers) {
         return denied;
     }
     match load_eval(&id).await {
@@ -114,10 +114,14 @@ async fn create_run(
     RoutePath(id): RoutePath<String>,
     body: Bytes,
 ) -> Response {
-    if let Some(denied) = authorize_batch_request(&app, &headers) {
-        return denied;
-    }
-    match create_run_inner(&app, &id, &body).await {
+    // The run makes one model call per item — and one more per label criterion — as this client.
+    // The key's scopes and quota apply to those calls, so the outcome is kept and handed to the
+    // dispatch path rather than checked and discarded.
+    let auth = match authorize_request(&app, &headers) {
+        Ok(auth) => auth,
+        Err(denied) => return denied,
+    };
+    match create_run_inner(&app, &auth, &id, &body).await {
         Ok(run) => json_response(StatusCode::OK, run),
         Err(refusal) => refusal.into_response(),
     }
@@ -128,7 +132,7 @@ async fn retrieve_run(
     headers: HeaderMap,
     RoutePath((id, run_id)): RoutePath<(String, String)>,
 ) -> Response {
-    if let Some(denied) = authorize_batch_request(&app, &headers) {
+    if let Err(denied) = authorize_request(&app, &headers) {
         return denied;
     }
     match retrieve_run_inner(&id, &run_id).await {
@@ -217,7 +221,12 @@ async fn load_eval(id: &str) -> Result<Value, Refusal> {
 // Runs
 // -------------------------------------------------------------------------------------------
 
-async fn create_run_inner(app: &AppState, eval_id: &str, body: &[u8]) -> Result<Value, Refusal> {
+async fn create_run_inner(
+    app: &AppState,
+    auth: &crate::state::AuthOutcome,
+    eval_id: &str,
+    body: &[u8],
+) -> Result<Value, Refusal> {
     let eval = load_eval(eval_id).await?;
     let request = parse_object(body, "eval run")?;
     validate_run_envelope(&request)?;
@@ -246,7 +255,16 @@ async fn create_run_inner(app: &AppState, eval_id: &str, body: &[u8]) -> Result<
         })?);
     }
 
-    let (counts, results, usage) = execute_run(app, &items, &messages, &models, &criteria).await;
+    let (counts, results, usage) =
+        match execute_run(app, auth, &items, &messages, &models, &criteria).await {
+            Ok(run) => run,
+            // The key itself was refused — its scope or its quota. The run stops with the refusal as
+            // its answer: no storage was written, no counts were faked, and the client learns the
+            // run never happened rather than finding every row "errored".
+            Err((status, code, message)) => {
+                return Err(Refusal::with_status(status, code, message))
+            }
+        };
 
     // The run body carries no model, so the run names the first item's resolved model. Items may
     // name different models; `per_model_usage` is where that shows.
@@ -539,11 +557,12 @@ struct Counts {
 
 async fn execute_run(
     app: &AppState,
+    auth: &crate::state::AuthOutcome,
     items: &[Value],
     messages: &[Value],
     models: &[String],
     criteria: &[Criterion],
-) -> (Counts, Vec<Value>, BTreeMap<String, Usage>) {
+) -> Result<(Counts, Vec<Value>, BTreeMap<String, Usage>), (StatusCode, &'static str, String)> {
     let mut usage = BTreeMap::new();
     let mut results = Vec::with_capacity(items.len());
     let mut passed = 0usize;
@@ -559,6 +578,7 @@ async fn execute_run(
         let body = json!({"model": model, "messages": &messages[index]});
         let response = dispatch_internal(
             app,
+            Some(auth.clone()),
             Method::POST,
             "/v1/chat/completions",
             serde_json::to_vec(&body).unwrap_or_default(),
@@ -579,6 +599,15 @@ async fn execute_run(
                 continue;
             }
         };
+
+        // A scope or quota refusal is a property of the key, not of the item: every later item
+        // would be refused the same way, so the run stops and the refusal is the run's answer
+        // rather than an "errored" row blaming the model for the client's key.
+        if let Some(code) = key_refusal_code(status, &bytes) {
+            let message = error_message(&bytes)
+                .unwrap_or_else(|| format!("the model's upstream answered {status}"));
+            return Err((status, code, message));
+        }
 
         if !status.is_success() {
             let message = error_message(&bytes)
@@ -628,7 +657,7 @@ async fn execute_run(
         let mut criterion_results = Vec::with_capacity(criteria.len());
         let mut all_passed = true;
         for criterion in criteria {
-            let result = grade(app, criterion, &output, item, &mut usage).await;
+            let result = grade(app, auth, criterion, &output, item, &mut usage).await;
             if result.get("passed").and_then(Value::as_bool) != Some(true) {
                 all_passed = false;
             }
@@ -648,7 +677,7 @@ async fn execute_run(
 
     let total = results.len();
     let failed = total.saturating_sub(passed + errored);
-    (
+    Ok((
         Counts {
             total,
             passed,
@@ -657,7 +686,32 @@ async fn execute_run(
         },
         results,
         usage,
-    )
+    ))
+}
+
+/// The error code of a refusal from the internal dispatch that is the *client's key* being
+/// refused, rather than the model or the upstream failing.
+///
+/// Those refusals — the key's scope, the key's spent quota — are the same for every item in the
+/// run, so the run cannot succeed and should not keep calling. Everything else (a provider's own
+/// 429, a 500, a bad request) is per-item and keeps the run going.
+fn key_refusal_code(status: StatusCode, body: &[u8]) -> Option<&'static str> {
+    if status != StatusCode::FORBIDDEN && status != StatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let code = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })?;
+    match code.as_str() {
+        "key_scope_refused" => Some("key_scope_refused"),
+        "rate_limit_error" => Some("rate_limit_error"),
+        _ => None,
+    }
 }
 
 fn errored_entry(
@@ -937,6 +991,7 @@ fn criterion_template(
 
 async fn grade(
     app: &AppState,
+    auth: &crate::state::AuthOutcome,
     criterion: &Criterion,
     sample_output: &str,
     item: &Value,
@@ -952,7 +1007,7 @@ async fn grade(
         }
         Criterion::LabelModel(label) => {
             let rendered = render_template(&label.input, sample_output, item);
-            let passed = label_model_passes(app, label, &rendered, usage).await;
+            let passed = label_model_passes(app, auth, label, &rendered, usage).await;
             criterion_result(&label.name, passed)
         }
     }
@@ -968,6 +1023,7 @@ fn criterion_result(name: &str, passed: bool) -> Value {
 
 async fn label_model_passes(
     app: &AppState,
+    auth: &crate::state::AuthOutcome,
     criterion: &LabelCriterion,
     input: &str,
     usage: &mut BTreeMap<String, Usage>,
@@ -984,6 +1040,7 @@ async fn label_model_passes(
     });
     let response = dispatch_internal(
         app,
+        Some(auth.clone()),
         Method::POST,
         "/v1/chat/completions",
         serde_json::to_vec(&body).unwrap_or_default(),
@@ -1256,6 +1313,9 @@ fn required_str<'a>(object: &'a Value, key: &str, what: &str) -> Result<&'a str,
 ///
 /// This is the security boundary described in the module docs. Ids this router generates are hex,
 /// but a URL id is whatever the caller typed, so it is checked before it reaches a filesystem path.
+/// Unlike [`crate::local_api::valid_id`], a `.` is *not* accepted: eval and run ids are minted
+/// without one, and eval ids name a directory that run ids live under, so the stricter list keeps
+/// `.` and `..` from ever naming a directory here. Existing stored ids all satisfy both checks.
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -1322,7 +1382,10 @@ async fn write_json_async(path: PathBuf, value: Value) -> Result<(), String> {
 ///
 /// The rename is what makes a stored eval or run whole. A reader either sees the previous record or
 /// the new one, never a partially written file, and a crash leaves at most a `.tmp` file that the
-/// next successful write does not depend on.
+/// next successful write does not depend on. This copy is deliberately not
+/// [`crate::local_api::write_json_atomic`]: it fsyncs the temporary file before the rename, so a
+/// completed run survives a power cut with its results, and it reports failures with this store's
+/// own wording, which the run-retry logic matches on.
 fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| format!("could not encode the eval record: {error}"))?;
@@ -1350,6 +1413,11 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Read a stored eval record, off the async runtime's worker threads.
+///
+/// `Ok(None)` is "no such record", which a caller answers with a 404; every other failure is an
+/// `Err`, which is a 500. This copy is deliberately not a shared one: it reports failures with this
+/// store's own wording ("could not read the eval store: …"), which no other surface repeats.
 async fn read_json_async(path: PathBuf) -> Result<Option<Value>, String> {
     let read = tokio::task::spawn_blocking(move || std::fs::read(&path))
         .await
@@ -1579,6 +1647,9 @@ mod tests {
             providers: vec![provider(base_url)],
             ..Default::default()
         };
+        // The historical behaviour: `require_key` decides whether a key exists at all, and with
+        // none configured the relay is open. The tests that present no key run against an open
+        // relay, exactly as they did before the scoped-key harness existed.
         if require_key {
             config.client_keys.push(mr_core::model::ClientKey {
                 id: mr_core::ids::ClientKeyId::from_raw("test-key"),
@@ -1594,6 +1665,46 @@ mod tests {
                 note: None,
             });
         }
+        build_app(config, !require_key)
+    }
+
+    /// The same relay, with a working client key whose scopes are whatever the test needs.
+    ///
+    /// The key's hash is computed from the presented value the test will send (`mr-scoped-key`),
+    /// so authentication succeeds and the scopes are the only thing that can refuse the request.
+    fn app_with_key(
+        base_url: &str,
+        allow_models: Vec<String>,
+        allow_routes: Vec<String>,
+    ) -> AppState {
+        let mut config = mr_core::config::Config {
+            providers: vec![provider(base_url)],
+            ..Default::default()
+        };
+        let presented = "mr-scoped-key";
+        let key_hash: String = crate::state::RelayState::hash_presented(presented)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        config.client_keys.push(mr_core::model::ClientKey {
+            id: mr_core::ids::ClientKeyId::from_raw("scoped-key"),
+            label: "scoped".to_owned(),
+            key_hash,
+            prefix: None,
+            enabled: true,
+            allow_models,
+            allow_routes,
+            allow_combos: Vec::new(),
+            limit_requests: 0,
+            limits: mr_core::model::KeyLimits::default(),
+            note: None,
+        });
+        build_app(config, false)
+    }
+
+    /// The state both harnesses build: a snapshot, a vault with the test credential, and the
+    /// usual in-memory lanes.
+    fn build_app(config: mr_core::config::Config, no_key_required: bool) -> AppState {
         let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).expect("a snapshot");
         let relay = Arc::new(crate::state::RelayState::new(
             &config,
@@ -1612,7 +1723,7 @@ mod tests {
         let store = Arc::new(mr_core::store::Store::open_in_memory().expect("a ledger"));
         AppState {
             relay,
-            no_key_required: !require_key,
+            no_key_required,
             health: Arc::new(crate::select::Health::new()),
             vault,
             oauth_refreshers: Arc::new(std::collections::HashMap::new()),
@@ -1638,16 +1749,29 @@ mod tests {
         uri: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
+        call_as(app, method, uri, body, None).await
+    }
+
+    /// The same call, presenting a client key.
+    async fn call_as(
+        app: &AppState,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+        presented: Option<&str>,
+    ) -> (StatusCode, Value) {
         let payload = match body {
             Some(body) => serde_json::to_vec(&body).expect("a JSON body"),
             None => Vec::new(),
         };
-        let request = Request::builder()
+        let mut builder = Request::builder()
             .method(method)
             .uri(uri)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(payload))
-            .expect("a request");
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(key) = presented {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let request = builder.body(Body::from(payload)).expect("a request");
         let response = routes()
             .with_state(app.clone())
             .oneshot(request)
@@ -1662,7 +1786,17 @@ mod tests {
     }
 
     async fn create_eval(app: &AppState, criteria: Value, metadata: Value) -> (StatusCode, Value) {
-        call(
+        create_eval_as(app, criteria, metadata, None).await
+    }
+
+    /// The same eval definition, presented under a client key.
+    async fn create_eval_as(
+        app: &AppState,
+        criteria: Value,
+        metadata: Value,
+        presented: Option<&str>,
+    ) -> (StatusCode, Value) {
+        call_as(
             app,
             Method::POST,
             "/v1/evals",
@@ -1672,12 +1806,23 @@ mod tests {
                 "testing_criteria": criteria,
                 "metadata": metadata,
             })),
+            presented,
         )
         .await
     }
 
     async fn start_run(app: &AppState, eval_id: &str, source: Value) -> (StatusCode, Value) {
-        call(
+        start_run_as(app, eval_id, source, None).await
+    }
+
+    /// The same run request, presenting a client key — the key the run's model calls are made as.
+    async fn start_run_as(
+        app: &AppState,
+        eval_id: &str,
+        source: Value,
+        presented: Option<&str>,
+    ) -> (StatusCode, Value) {
+        call_as(
             app,
             Method::POST,
             &format!("/v1/evals/{eval_id}/runs"),
@@ -1686,6 +1831,7 @@ mod tests {
                 "data_source": {"type": "jsonl", "source": source},
                 "metadata": {},
             })),
+            presented,
         )
         .await
     }
@@ -2159,5 +2305,111 @@ mod tests {
             .await
             .expect("the router answered");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A run's model calls are made as the client that started it.
+    ///
+    /// This is the regression for the key-scope bypass: the run handler authenticated the client
+    /// and discarded the outcome, and the internal dispatch ran `pre_authorized`, so a key scoped
+    /// to one model could grade an eval against any model in the configuration. The fix carries
+    /// the outcome into the dispatch path, which enforces the scopes a socket request would.
+    #[tokio::test]
+    async fn a_run_by_a_key_scoped_away_from_the_model_is_refused() {
+        let (url, seen) = fake_upstream(|_body| (StatusCode::OK, completion("yes", 1, 1))).await;
+        // The key may call the grader but not the model the items name.
+        let app = app_with_key(&url, vec!["test/grader-model".to_owned()], Vec::new());
+        let (status, eval) = create_eval_as(
+            &app,
+            exact_yes(),
+            json!({"model": "test/test-model"}),
+            Some("mr-scoped-key"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{eval}");
+        let eval_id = eval["id"].as_str().expect("an eval id");
+
+        let (status, refusal) = start_run_as(
+            &app,
+            eval_id,
+            file_content(json!([{"input": "first"}])),
+            Some("mr-scoped-key"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a key scoped to test/grader-model must not grade a run over test/test-model: {refusal}"
+        );
+        assert_eq!(refusal["error"]["code"], "key_scope_refused");
+        assert!(
+            seen.lock().expect("the recorder").is_empty(),
+            "the out-of-scope model must not have been called"
+        );
+    }
+
+    /// The scopes are enforced, not merely present: a key allowed the model the items name runs
+    /// the eval and the model is called exactly once per item.
+    #[tokio::test]
+    async fn a_run_by_a_key_scoped_to_the_model_is_served() {
+        let (url, seen) = fake_upstream(|_body| (StatusCode::OK, completion("yes", 1, 1))).await;
+        let app = app_with_key(&url, vec!["test/test-model".to_owned()], Vec::new());
+        let (status, eval) = create_eval_as(
+            &app,
+            exact_yes(),
+            json!({"model": "test/test-model"}),
+            Some("mr-scoped-key"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{eval}");
+        let eval_id = eval["id"].as_str().expect("an eval id");
+
+        let (status, run) = start_run_as(
+            &app,
+            eval_id,
+            file_content(json!([{"input": "first"}])),
+            Some("mr-scoped-key"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        assert_eq!(
+            run["result_counts"],
+            json!({"total": 1, "passed": 1, "failed": 0, "errored": 0})
+        );
+        assert_eq!(seen.lock().expect("the recorder").len(), 1);
+    }
+
+    /// A route-scoped key is refused on a run whose model calls go to chat completions.
+    ///
+    /// The route scope was the other half of the bypass: `--allow-routes embeddings` names the
+    /// surfaces the key may use, and an eval run makes chat-completion calls, so the key must be
+    /// refused even when its model scope would allow the model.
+    #[tokio::test]
+    async fn a_run_by_a_key_scoped_to_another_route_is_refused() {
+        let (url, seen) = fake_upstream(|_body| (StatusCode::OK, completion("yes", 1, 1))).await;
+        let app = app_with_key(&url, Vec::new(), vec!["embeddings".to_owned()]);
+        let (status, eval) = create_eval_as(
+            &app,
+            exact_yes(),
+            json!({"model": "test/test-model"}),
+            Some("mr-scoped-key"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{eval}");
+        let eval_id = eval["id"].as_str().expect("an eval id");
+
+        let (status, refusal) = start_run_as(
+            &app,
+            eval_id,
+            file_content(json!([{"input": "first"}])),
+            Some("mr-scoped-key"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a key scoped to embeddings must not start a chat-completion run: {refusal}"
+        );
+        assert_eq!(refusal["error"]["code"], "key_scope_refused");
+        assert!(seen.lock().expect("the recorder").is_empty());
     }
 }

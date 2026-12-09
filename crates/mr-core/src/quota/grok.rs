@@ -41,7 +41,7 @@ use serde_json::Value;
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::quota::http::QuotaRequest;
+use crate::quota::http::{to_number, QuotaRequest};
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::{UsageQuota, WindowFamily};
 
@@ -68,15 +68,6 @@ impl Grok {
     /// A fetcher with no configuration of its own.
     pub fn new() -> Self {
         Self
-    }
-}
-
-/// Coerce a JSON number or numeric string to `f64`.
-fn to_number(value: Option<&Value>) -> Option<f64> {
-    match value? {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
     }
 }
 

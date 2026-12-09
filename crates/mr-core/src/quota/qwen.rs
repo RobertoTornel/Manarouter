@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::quota::http::{QuotaRequest, QuotaResponse};
+use crate::quota::http::{to_number, QuotaRequest, QuotaResponse};
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::{QuotaDetail, UsageQuota};
 
@@ -247,7 +247,7 @@ pub fn parse_usage_windows(payload: &Value) -> Vec<(String, UsageQuota)> {
     ]
     .into_iter()
     .filter_map(|(percentage, reset, label)| {
-        let used_percent = numeric(payload.get(percentage))?;
+        let used_percent = to_number(payload.get(percentage))?;
         let used_percent = used_percent.clamp(0.0, 1.0);
         let reset_at = payload
             .get(reset)
@@ -257,18 +257,6 @@ pub fn parse_usage_windows(payload: &Value) -> Vec<(String, UsageQuota)> {
         Some((label.to_owned(), quota))
     })
     .collect()
-}
-
-fn numeric(value: Option<&Value>) -> Option<f64> {
-    match value? {
-        Value::Number(value) => value.as_f64().filter(|value| value.is_finite()),
-        Value::String(value) => value
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

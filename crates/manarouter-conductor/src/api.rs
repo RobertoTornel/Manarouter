@@ -602,7 +602,7 @@ where
 // ---------------------------------------------------------------------------
 
 /// The body must be a JSON object — every endpoint here takes one.
-fn object_body(body: Value, what: &str) -> ApiResult<Map<String, Value>> {
+pub(crate) fn object_body(body: Value, what: &str) -> ApiResult<Map<String, Value>> {
     match body {
         Value::Object(map) => Ok(map),
         _ => Err(ApiError::bad(
@@ -612,7 +612,7 @@ fn object_body(body: Value, what: &str) -> ApiResult<Map<String, Value>> {
     }
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }

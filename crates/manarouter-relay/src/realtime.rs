@@ -54,6 +54,13 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::select;
 use crate::server::{self, AppState};
+// The URL-version and no-credential rules are shared with the HTTP surfaces rather than copied:
+// a socket that versioned its base URL differently from every other route, or worded a
+// missing-credential refusal differently, would be the same feature drifting in two places.
+use crate::server::{
+    base_version_segment, is_pure_version_segment, is_version_segment, no_credential_message,
+};
+use mr_core::dialect::RouteKind;
 
 /// The upstream socket, at whichever transport the base URL selected.
 type UpstreamSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -93,12 +100,14 @@ async fn realtime(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     // The client key is checked exactly as the HTTP surfaces check it, by the same function: a
-    // WebSocket has no body to read, and `authorize_batch_request` reads only headers and the
-    // relay's key table, so it is the whole of the authentication step. `None` means the presented
-    // key — or, under `no_key_required`, its absence — is acceptable.
-    if let Some(response) = server::authorize_batch_request(&app, &headers) {
-        return response;
-    }
+    // WebSocket has no body to read, and the auth check reads only headers and the relay's key
+    // table, so it is the whole of the authentication step. The *outcome* is kept rather than
+    // discarded: the socket's model was chosen by this client, so a key scoped away from that
+    // model — or from this route — must be refused here, before the upgrade.
+    let auth = match server::authorize_request(&app, &headers) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
 
     let query = uri.query().unwrap_or_default();
     let (requested, passthrough) = split_query(query);
@@ -111,6 +120,37 @@ async fn realtime(
              \"/v1/realtime?model=provider/model\"",
         );
     };
+
+    // The same scope rule the HTTP model routes apply at their gate. A socket is not exempt: the
+    // model it dials is the client's choice, so a key scoped away from that model — or from the
+    // realtime family of routes — is refused here, before the upgrade. The socket is the Realtime
+    // capability's entry point and has no `RouteKind` of its own (it carries no JSON body), so
+    // permission for either of the family's two route kinds counts as permission for it, and the
+    // check itself is `permits` — the same predicate, glob rules and `*` semantics as everywhere
+    // else. Combo scopes refuse a realtime dial outright, since the route is a direct
+    // provider/model address rather than a combo.
+    if let crate::state::AuthOutcome::Ok(key) = &auth {
+        let route_ok = key.permits(&requested, RouteKind::RealtimeClientSecrets)
+            || key.permits(&requested, RouteKind::RealtimeCalls);
+        if !key.allow_combos.is_empty() || !route_ok {
+            let message = if !key.allow_combos.is_empty() {
+                format!(
+                    "this client key is scoped to the combos: {}",
+                    key.allow_combos.join(", ")
+                )
+            } else if !route_ok {
+                format!("this client key is not permitted to call {requested} on this route")
+            } else {
+                unreachable!("the refusal above names one of these two conditions")
+            };
+            return server::error_response(
+                StatusCode::FORBIDDEN,
+                Dialect::OpenAi,
+                "key_scope_refused",
+                &message,
+            );
+        }
+    }
 
     // One view of the table and one of the cooldown map, so the selection and the credential loop
     // below cannot see two different generations. The cooldown map is copied rather than held as a
@@ -561,35 +601,6 @@ fn build_realtime_url(
     Some(url)
 }
 
-/// The base URL's version segment, if it has one — the same reading [`server::build_url`] uses.
-fn base_version_segment(base_path: &str) -> Option<&str> {
-    base_path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .rfind(|segment| is_version_segment(segment))
-}
-
-/// Whether a path segment looks like an API version: a `v` followed by a digit.
-///
-/// A prefix test, as in `server::is_version_segment`: `v1`, `v1beta`, `v4` and
-/// `v1internal:generateContent` all qualify.
-fn is_version_segment(segment: &str) -> bool {
-    let mut chars = segment.chars();
-    matches!(chars.next(), Some('v')) && chars.next().is_some_and(|c| c.is_ascii_digit())
-}
-
-/// Whether a path segment is a version and nothing else: `^v\d[a-z0-9]*$`.
-///
-/// As in `server::is_pure_version_segment`: only a segment that is *only* a version can be dropped
-/// in favour of the base URL's version, because a segment that carries an action too is the
-/// endpoint's own spelling.
-fn is_pure_version_segment(segment: &str) -> bool {
-    let mut chars = segment.chars();
-    matches!(chars.next(), Some('v'))
-        && chars.next().is_some_and(|c| c.is_ascii_digit())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-}
-
 /// Split the client's query string into the model it names and everything else, verbatim.
 ///
 /// The passthrough is kept byte-for-byte, not re-encoded: an unknown parameter is the upstream's to
@@ -618,53 +629,18 @@ fn split_query(query: &str) -> (Option<String>, String) {
     (model, passthrough)
 }
 
-/// Percent-decode one query-string component, treating `+` as a space.
+/// Percent-decode one query-string component — [`mr_core::oauth::flow::url_decode`], which this
+/// module used to carry a byte-for-byte copy of. Both decode `%XX`, read `+` as a space, and
+/// leave invalid escapes verbatim; sharing one implementation keeps the socket's query parsing
+/// from drifting against the OAuth surfaces' form parsing.
 fn decode_query_value(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'%' if index + 2 < bytes.len()
-                && bytes[index + 1].is_ascii_hexdigit()
-                && bytes[index + 2].is_ascii_hexdigit() =>
-            {
-                match u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                    Ok(byte) => {
-                        out.push(byte);
-                        index += 3;
-                    }
-                    Err(_) => {
-                        out.push(bytes[index]);
-                        index += 1;
-                    }
-                }
-            }
-            b'+' => {
-                out.push(b' ');
-                index += 1;
-            }
-            byte => {
-                out.push(byte);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    mr_core::oauth::flow::url_decode(value)
 }
 
-/// Percent-encode one query-string value, leaving only RFC 3986's unreserved set bare.
+/// Percent-encode one query-string value — [`mr_core::oauth::flow::url_encode`], which this
+/// module used to carry a byte-for-byte copy of. Both leave only RFC 3986's unreserved set bare.
 fn encode_query_value(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
+    mr_core::oauth::flow::url_encode(value)
 }
 
 /// The provider's configured headers, as the handshake's starting set.
@@ -823,12 +799,11 @@ enum StoredCredential {
     Miss,
 }
 
-/// Look up one account's static credential, giving a miss a second look at the file.
+/// Look up one account's static credential in the vault.
 ///
-/// The relay's vault is a snapshot taken at startup while `mr` and the panel write to the same
-/// vault at any moment, so "nothing under this reference" can simply mean "nothing there when we
-/// started". Re-reading once turns a permanent-looking failure into a credential that works as soon
-/// as it is added. Mirrors `server::stored_credential`.
+/// The vault self-refreshes: `Vault::get` re-reads the file when another process has written it,
+/// so a credential added or rotated after the relay started is visible on the first lookup —
+/// there is no second-chance re-open to mirror any more. Mirrors `server::stored_credential`.
 fn stored_credential(
     app: &AppState,
     account: &AccountPlan,
@@ -838,49 +813,8 @@ fn stored_credential(
     };
     match app.vault.get(reference)? {
         Some(secret) => Ok(StoredCredential::Found(secret)),
-        None => {
-            let fresh = app.vault.refreshed()?;
-            match fresh.get(reference)? {
-                Some(secret) => {
-                    tracing::info!("credential was stored after the relay started; using it");
-                    Ok(StoredCredential::Found(secret))
-                }
-                None => Ok(StoredCredential::Miss),
-            }
-        }
+        None => Ok(StoredCredential::Miss),
     }
-}
-
-/// The client-facing reason a step had candidate accounts but no usable credential among them.
-///
-/// Mirrors `server::no_credential_message`, which is private to that module: the two surfaces must
-/// give the operator the same instruction, because it is the same problem.
-fn no_credential_message(
-    provider: &ProviderPlan,
-    model: &str,
-    missing: usize,
-    unusable: usize,
-) -> String {
-    let mut causes = Vec::with_capacity(2);
-    if missing == 1 {
-        causes.push("1 account has no credential in the vault".to_owned());
-    } else if missing > 1 {
-        causes.push(format!(
-            "{missing} accounts have no credential in the vault"
-        ));
-    }
-    if unusable == 1 {
-        causes.push("1 account's credential cannot be used".to_owned());
-    } else if unusable > 1 {
-        causes.push(format!("{unusable} accounts' credentials cannot be used"));
-    }
-    format!(
-        "no account for model \"{model}\" on `{}` has a usable credential: {}; attach one with \
-         `mr account add {} --secret-stdin`",
-        provider.id,
-        causes.join(", "),
-        provider.id
-    )
 }
 
 /// Attach a credential to the handshake headers, returning whether anything was attached.
@@ -1622,5 +1556,206 @@ mod tests {
             }
             other => panic!("expected an HTTP answer, got {other:?}"),
         }
+    }
+
+    // ----- the realtime route-kind split, end to end ---------------------------
+
+    /// A client key whose `allow_routes` names realtime route kinds, for the scope tests.
+    ///
+    /// The hash is computed by the same function the relay's key ring uses, so the presented key
+    /// below actually authenticates; the value itself is a throwaway that decrypts nothing.
+    fn scoped_key(allow_routes: &[&str]) -> mr_core::model::ClientKey {
+        // The config stores the key's hash as lowercase hex, which `KeyEntry::from_config`
+        // decodes back to bytes before the constant-time compare. Hex-encoding here, rather than
+        // calling `hash_presented` directly, keeps the fixture on the config side of that
+        // boundary — the same shape `mr key create` writes.
+        let digest = crate::state::RelayState::hash_presented("mr-scoped-test-key");
+        let mut key_hash = String::with_capacity(64);
+        for byte in digest {
+            key_hash.push_str(&format!("{byte:02x}"));
+        }
+        mr_core::model::ClientKey {
+            id: mr_core::ids::ClientKeyId::from_raw("scoped"),
+            label: "scoped".to_owned(),
+            key_hash,
+            prefix: None,
+            enabled: true,
+            allow_models: Vec::new(),
+            allow_routes: allow_routes.iter().map(|r| r.to_string()).collect(),
+            allow_combos: Vec::new(),
+            limit_requests: 0,
+            limits: Default::default(),
+            note: None,
+        }
+    }
+
+    /// The state, plus the temporary config directory it reads from, with client-key auth on.
+    ///
+    /// Same shape as [`state_at_with`] but with `no_key_required: false` and one client key
+    /// compiled in, because the scope rules only mean anything when a key is being enforced.
+    fn state_at_with_key(
+        base_url: &str,
+        key: mr_core::model::ClientKey,
+    ) -> (AppState, tempfile::TempDir) {
+        let provider = provider("p", base_url, vec![Capability::Chat, Capability::Realtime]);
+        let mut config = mr_core::config::Config {
+            providers: vec![provider],
+            ..Default::default()
+        };
+        config.client_keys = vec![key];
+        let snapshot = RoutingSnapshot::compile(&config).expect("the fixture must compile");
+        let relay = std::sync::Arc::new(crate::state::RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).expect("a transport"),
+        ));
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let mut vault = mr_core::secret::Vault::open(dir.path()).expect("a vault");
+        vault
+            .put("test-credential", "sk-not-a-real-key")
+            .expect("a stored credential");
+        let store = std::sync::Arc::new(mr_core::store::Store::open_in_memory().expect("a store"));
+        let state = AppState {
+            relay,
+            no_key_required: false,
+            health: std::sync::Arc::new(select::Health::new()),
+            vault: std::sync::Arc::new(vault),
+            oauth_refreshers: std::sync::Arc::new(HashMap::new()),
+            quota: std::sync::Arc::new(crate::quota::QuotaManager::new(std::sync::Arc::clone(
+                &store,
+            ))),
+            oauth_store: std::sync::Arc::clone(&store),
+            quota_store: std::sync::Arc::clone(&store),
+            sticky_success: std::sync::Arc::new(crate::sticky::StickySuccess::default()),
+            activity: std::sync::Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: std::sync::Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: std::sync::Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: std::sync::Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: std::sync::Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: std::sync::Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+        (state, dir)
+    }
+
+    /// A key scoped to `realtime.client-secrets` alone: the socket opens (either route kind of
+    /// the family counts for it, because the socket carries no JSON body and no `RouteKind` of
+    /// its own), while the HTTP `realtime/calls` route — which has its own kind — is refused.
+    ///
+    /// This is the split §1.4 promised and its regression test: if the socket's either-kind rule
+    /// or the HTTP routes' per-kind gate drifts toward the other's semantics, one of the two
+    /// halves of this test fires.
+    #[tokio::test]
+    async fn a_client_secrets_scoped_key_opens_the_socket_but_not_the_calls_route() {
+        // The socket half, against a real echoing upstream: the gate passed, the dial happened.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("an upstream listener");
+        let upstream_addr = listener.local_addr().expect("an address");
+        let upstream = tokio::spawn(async move {
+            use futures_util::StreamExt;
+            if let Ok((stream, _)) = listener.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    if let Some(Ok(UpstreamMessage::Text(text))) = ws.next().await {
+                        let _ = ws
+                            .send(UpstreamMessage::Text(format!("echo:{text}").into()))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let key = scoped_key(&["realtime.client-secrets"]);
+        let (state, _dir) = state_at_with_key(&format!("http://{upstream_addr}"), key);
+        let app = Router::new().merge(routes()).with_state(state);
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a relay listener");
+        let relay_addr = relay.local_addr().expect("a relay address");
+        tokio::spawn(async move { axum::serve(relay, app).await.expect("the relay serves") });
+
+        // The handshake must present the scoped key, exactly as a client would: the socket's
+        // auth gate runs before the upgrade, and a request without it answers 401.
+        let mut request = format!("ws://{relay_addr}/v1/realtime?model=p/m")
+            .into_client_request()
+            .expect("a well-formed socket request");
+        request.headers_mut().insert(
+            "authorization",
+            axum::http::HeaderValue::from_str("Bearer mr-scoped-test-key")
+                .expect("a bearer header"),
+        );
+        let (mut client, response) = connect_async(request)
+            .await
+            .expect("a key scoped to the realtime family must open the socket");
+        assert_eq!(response.status(), 101, "the upgrade must be accepted");
+        client
+            .send(UpstreamMessage::Text("hello".into()))
+            .await
+            .expect("a sent frame");
+        let echoed = match client.next().await.expect("a frame").expect("a good frame") {
+            UpstreamMessage::Text(text) => text.as_str().to_owned(),
+            other => panic!("the relay forwarded an unexpected frame: {other:?}"),
+        };
+        assert_eq!(echoed, "echo:hello");
+        client.close(None).await.expect("a close");
+        upstream.abort();
+
+        // The calls half: the same scope, refused before the dial. A second state, because the
+        // first app was moved into its serve task; a fresh upstream whose only job is to count
+        // dials, so a refusal that still dialled is observable as a non-zero count.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a second upstream listener");
+        let upstream_addr2 = listener2.local_addr().expect("an address");
+        let dials = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dials_task = {
+            let dials = std::sync::Arc::clone(&dials);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener2.accept().await {
+                    dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(stream);
+                }
+            })
+        };
+
+        let key = scoped_key(&["realtime.client-secrets"]);
+        let (state, _dir) = state_at_with_key(&format!("http://{upstream_addr2}"), key);
+        // The full server router: the HTTP `realtime/calls` route lives there, not in this
+        // module's socket-only `routes()`. Driving it in-process with `oneshot` keeps the
+        // request observable without a second listener.
+        let app2 = crate::server::router(state);
+        let request = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(axum::http::Uri::from_static("/v1/realtime/calls"))
+            .header("authorization", "Bearer mr-scoped-test-key")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({"session": {"model": "p/m"}}).to_string(),
+            ))
+            .expect("a request");
+        let response = tower::ServiceExt::oneshot(app2, request)
+            .await
+            .expect("the router answers");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::FORBIDDEN,
+            "a client-secrets-scoped key must not make calls"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the refusal body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON refusal");
+        assert_eq!(
+            body["error"]["code"], "key_scope_refused",
+            "the refusal must be the scope gate, not a parser error: {body}"
+        );
+        assert_eq!(
+            dials.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the refusal must happen before the provider is dialled"
+        );
+        dials_task.abort();
     }
 }

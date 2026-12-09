@@ -45,7 +45,7 @@ use serde_json::Value;
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::quota::http::QuotaRequest;
+use crate::quota::http::{to_number, QuotaRequest};
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::{QuotaDetail, UsageQuota};
 use crate::quota::window::WindowFamily;
@@ -275,7 +275,7 @@ fn extra_str(account: &QuotaAccount, key: &str) -> Option<String> {
 fn check_envelope(body: &Value) -> Result<()> {
     // `toNumber(json.code, 200) === 401`. This is the single most important line in the
     // file: the HTTP status was 200 and only the body knows the key is bad.
-    if opt_number(body.get("code")).map(|code| code as i64) == Some(401) {
+    if to_number(body.get("code")).map(|code| code as i64) == Some(401) {
         return Err(Error::Config(
             "GLM quota API reported an invalid API key (code 401 in an HTTP 200 body)".to_owned(),
         ));
@@ -318,8 +318,8 @@ fn parse_limits(body: &Value) -> Result<Vec<(String, UsageQuota)>> {
         let reset_at = reset_at_millis(limit);
         match kind.as_str() {
             "TOKENS_LIMIT" | "CREDIT_LIMIT" => {
-                let unit = opt_number(limit.get("unit")).unwrap_or(0.0);
-                let number = opt_number(limit.get("number")).unwrap_or(0.0);
+                let unit = to_number(limit.get("unit")).unwrap_or(0.0);
+                let number = to_number(limit.get("number")).unwrap_or(0.0);
                 let key = window_key(unit, number, &seen);
                 seen.insert(key);
                 windows.push((
@@ -370,13 +370,13 @@ fn window_key(unit: f64, number: f64, seen: &BTreeSet<&'static str>) -> &'static
 /// figure upstream reads from `remaining` when the two agree.
 fn count_quota(limit: &Value, reset_at: Option<i64>) -> UsageQuota {
     let percent = percent(limit);
-    let window_total = opt_number(limit.get("usage")).unwrap_or(0.0);
+    let window_total = to_number(limit.get("usage")).unwrap_or(0.0);
     let (used, total) = if window_total > 0.0 {
         // CREDIT_LIMIT (and absolute TOKENS_LIMIT) rows: prefer the real credits so the
         // card renders "24659 / 28000" instead of a percent-only scale.
         // A missing currentValue must not put a 0..=100 percentage on a credit scale;
         // scale it the way monthly_quota does so "used" stays in the total's unit.
-        let used = opt_number(limit.get("currentValue"))
+        let used = to_number(limit.get("currentValue"))
             .unwrap_or_else(|| (window_total * percent / 100.0).clamp(0.0, window_total));
         (used, window_total)
     } else {
@@ -392,18 +392,18 @@ fn count_quota(limit: &Value, reset_at: Option<i64>) -> UsageQuota {
 /// misleading `0/0` upstream fixed in #3580.
 fn monthly_quota(limit: &Value, reset_at: Option<i64>) -> UsageQuota {
     let percent = percent(limit);
-    let total = opt_number(limit.get("usage"))
-        .or_else(|| opt_number(limit.get("total")))
+    let total = to_number(limit.get("usage"))
+        .or_else(|| to_number(limit.get("total")))
         .unwrap_or(0.0);
     let quota = if total > 0.0 {
-        let used = opt_number(limit.get("currentValue"))
+        let used = to_number(limit.get("currentValue"))
             .or_else(|| {
-                opt_number(limit.get("remaining")).map(|remaining| (total - remaining).max(0.0))
+                to_number(limit.get("remaining")).map(|remaining| (total - remaining).max(0.0))
             })
             .unwrap_or_else(|| (total * percent / 100.0).clamp(0.0, total));
         UsageQuota::from_counts(used, total, reset_at)
     } else {
-        let remaining_percent = opt_number(limit.get("remaining"))
+        let remaining_percent = to_number(limit.get("remaining"))
             .map(|remaining| remaining.clamp(0.0, 100.0))
             .unwrap_or_else(|| (100.0 - percent).max(0.0));
         UsageQuota::from_counts(100.0 - remaining_percent, 100.0, reset_at)
@@ -422,7 +422,7 @@ fn attach_details(mut quota: UsageQuota, limit: &Value) -> UsageQuota {
             }
             quota = quota.with_detail(QuotaDetail {
                 name,
-                used: opt_number(model.get("percentage")).unwrap_or(0.0),
+                used: to_number(model.get("percentage")).unwrap_or(0.0),
             });
         }
     }
@@ -443,7 +443,7 @@ fn attach_details(mut quota: UsageQuota, limit: &Value) -> UsageQuota {
             };
             quota = quota.with_detail(QuotaDetail {
                 name,
-                used: opt_number(item.get("usage")).unwrap_or(0.0),
+                used: to_number(item.get("usage")).unwrap_or(0.0),
             });
         }
     }
@@ -517,7 +517,7 @@ fn reset_at_millis(limit: &Value) -> Option<i64> {
 
 /// `toPercentage`: clamped `0..=100`, absent -> `0`.
 fn percent(limit: &Value) -> f64 {
-    opt_number(limit.get("percentage"))
+    to_number(limit.get("percentage"))
         .unwrap_or(0.0)
         .clamp(0.0, 100.0)
 }
@@ -528,19 +528,6 @@ fn text(value: Option<&Value>) -> String {
         .map(str::trim)
         .unwrap_or("")
         .to_owned()
-}
-
-/// `toNumber`: a finite number or a numeric string; anything else is `None`.
-fn opt_number(value: Option<&Value>) -> Option<f64> {
-    match value? {
-        Value::Number(number) => number.as_f64().filter(|number| number.is_finite()),
-        Value::String(text) => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|number| number.is_finite()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

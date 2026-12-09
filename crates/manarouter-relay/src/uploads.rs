@@ -93,6 +93,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
 use crate::batch::{Refusal, MAX_FILE_BYTES};
+use crate::local_api::valid_id;
 use crate::server::{authorize_batch_request, json_response, AppState};
 
 /// The largest upload this surface will store, in bytes.
@@ -242,28 +243,6 @@ fn record_path(id: &str) -> PathBuf {
 /// The path of one part. The name is derived from the sequence number, never from client input.
 fn part_path(id: &str, sequence: u64) -> PathBuf {
     upload_dir(id).join(format!("part-{sequence:012}.bin"))
-}
-
-/// Whether an id taken from a URL may be used as a path component.
-///
-/// This is a security boundary, not a formatting preference. The id is joined into the state
-/// directory, so a value such as `../x` would otherwise let a request address files outside its own
-/// upload directory. The rule is deliberately a positive list — ASCII alphanumerics and `-_.`, one
-/// to 128 characters — rather than a list of things to strip: a path separator, a NUL or a Windows
-/// drive prefix all fail it, and `.` and `..` are rejected by name because they are made only of
-/// allowed characters but name a directory rather than a child of one.
-///
-/// A malformed id is answered with the same 404 as an id that does not exist: it can never name a
-/// real upload (this module only ever mints `upload_<uuid>`), and saying "your id contains the wrong
-/// character" would describe the path layout to a caller who has no business knowing it.
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id != "."
-        && id != ".."
-        && id.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
-        })
 }
 
 // --- Failure helpers ------------------------------------------------------------------------

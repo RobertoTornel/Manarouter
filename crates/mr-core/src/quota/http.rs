@@ -5,7 +5,10 @@
 //! * **Transport vs interpretation.** [`QuotaHttp`] knows how to send one request and hand back the
 //!   status, the headers and the body — nothing about quota shapes, provider dialects or JSON
 //!   paths. A fetcher (Phase C) builds a [`QuotaRequest`], awaits the [`QuotaResponse`], and does
-//!   all the interpreting itself.
+//!   all the interpreting itself. (The *shared fetcher interpretation helpers* at the bottom of
+//!   this file are the fetchers' own pure JSON utilities, gathered here so all ten fetchers share
+//!   one tested copy; they touch no socket and do not make [`QuotaHttp`] know anything about quota
+//!   shapes.)
 //! * **Real vs fake.** The registry holds an `Arc<dyn QuotaHttp>`, so a unit test injects a fake
 //!   that replays captured upstream JSON and touches no socket. The real implementation
 //!   ([`HyperQuotaHttp`]) is the only thing in this module that can reach the network.
@@ -37,8 +40,10 @@ use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client as LegacyClient;
 use hyper_util::rt::TokioExecutor;
+use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::quota::registry::QuotaAccount;
 
 /// Bound on one quota request unless a fetcher asks for something else. Matches OmniRoute's
 /// `QUOTA_ENDPOINT_TIMEOUT_MS`, so one unreachable upstream cannot hang a whole panel refresh.
@@ -366,6 +371,54 @@ fn collect_headers(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Shared fetcher interpretation helpers
+//
+// These are the fetchers' own pure JSON-reading utilities, not transport: they
+// touch no socket and know nothing about [`QuotaHttp`]. They live here so the
+// ten quota fetchers share one tested copy instead of a private duplicate each.
+// ---------------------------------------------------------------------------
+
+/// Coerce a JSON number or numeric string to a finite `f64`, else `None`.
+///
+/// The finite check is deliberate: a JSON `1e999` parses to `inf` through
+/// `as_f64`, and an infinite balance would poison every downstream ratio. A
+/// string is trimmed first, so a captured `" 12 "` works; an empty or
+/// non-numeric string is `None`.
+pub(crate) fn to_number(value: Option<&Value>) -> Option<f64> {
+    let parsed = match value? {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) if !text.trim().is_empty() => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    parsed.is_finite().then_some(parsed)
+}
+
+/// The declared base URL on an account, when the operator put one there.
+///
+/// Fetchers walk both spellings (`baseUrl`, `base_url`) because captures disagree;
+/// the value must be a non-empty trimmed string to count.
+pub(crate) fn declared_base_url(account: &QuotaAccount) -> Option<&str> {
+    for key in ["baseUrl", "base_url"] {
+        let Some(Value::String(url)) = account.extra.get(key) else {
+            continue;
+        };
+        if !url.trim().is_empty() {
+            return Some(url.as_str());
+        }
+    }
+    None
+}
+
+/// [`to_number`] against the first key of `keys` present in `map`, in order.
+///
+/// Cursor's dashboard objects carry the same figure under several spellings
+/// (`numRequests`/`used`); the first key that yields a number wins, so key order
+/// is part of the contract.
+pub(crate) fn number_keys(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|key| to_number(map.get(*key)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +586,41 @@ mod tests {
             .await
             .expect_err("rejected");
         assert!(matches!(bad_value, Error::Config(_)), "got {bad_value:?}");
+    }
+
+    #[test]
+    fn to_number_accepts_numbers_and_numeric_strings_and_rejects_the_rest() {
+        use serde_json::json;
+
+        assert_eq!(to_number(Some(&json!(12))), Some(12.0));
+        assert_eq!(to_number(Some(&json!(-3.5))), Some(-3.5));
+        assert_eq!(to_number(Some(&json!(" 12 "))), Some(12.0));
+        // An overflowing literal like `1e999` parses to `inf`; the finite check refuses it.
+        assert_eq!(to_number(Some(&json!("1e999"))), None);
+        assert_eq!(to_number(Some(&json!(""))), None);
+        assert_eq!(to_number(Some(&json!("   "))), None);
+        assert_eq!(to_number(Some(&json!("not a number"))), None);
+        assert_eq!(to_number(Some(&json!(true))), None);
+        assert_eq!(to_number(Some(&json!(null))), None);
+        assert_eq!(to_number(None), None);
+    }
+
+    #[test]
+    fn declared_base_url_walks_both_key_spellings_and_ignores_blanks() {
+        use serde_json::json;
+
+        let camel = QuotaAccount::new().with_extra("baseUrl", json!(" https://api.example.test "));
+        assert_eq!(
+            declared_base_url(&camel),
+            Some(" https://api.example.test ")
+        );
+
+        let snake = QuotaAccount::new().with_extra("base_url", json!("https://api.example.test"));
+        assert_eq!(declared_base_url(&snake), Some("https://api.example.test"));
+
+        // `baseUrl` wins even when blank; an empty extra map declares nothing.
+        let blank = QuotaAccount::new().with_extra("baseUrl", json!("   "));
+        assert_eq!(declared_base_url(&blank), None);
+        assert_eq!(declared_base_url(&QuotaAccount::new()), None);
     }
 }

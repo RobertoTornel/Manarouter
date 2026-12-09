@@ -911,6 +911,46 @@ sentence in it, instead of Google's raw 403. Also fixed: `login/complete` passed
 where the session id belongs, so every successful sign-in 500'd *after* storing the grant.
 
 
+## 6.9. v0.3.5 (2026-12-09): correctness closes, a size pass over the hot crates, and a live e2e
+
+Round 3 of the plan, in three movements — correctness fixes, a size/dedup program, and the first
+full e2e pass against an isolated relay — all verified before the switch.
+
+**Correctness (each with tests):** the §4 items closed in order — (1) the config reloader's
+security gate re-checks `keyless_bind_is_allowed` on *every* reload, not only at boot, so a config
+edit that would leave a keyless relay exposed now refuses the table swap; (2) the proxy egress is
+fail-closed per the standing D4 decision: a tunnel that fails ends the request 502
+`proxy_error` — no direct fallback, no reroute — and the old fallback test pins the new contract;
+(3) SSE edge cases on the OpenAI surface: a bare `data:` frame (no space) and an unterminated final
+frame both survive translation, with the pending frame flushed at body end; (4) the realtime route
+kinds split: a key scoped to `realtime.client-secrets` opens the socket but answers 403
+`key_scope_refused` on `/v1/realtime/calls`, enforced at the router with zero upstream dials.
+Late-credential rotation: a credential rewritten in the vault is picked up on the *next* request
+after a reload, signature-checked, with no restart.
+
+**Size program (§5, net ≈ −1,900 lines with zero behavior change):** the snapshot codec's body is
+now one serde JSON document inside the unchanged 32-byte frame — magic, version, digest and
+checksum all preserved; `SNAPSHOT_VERSION` is 33 and a stale snapshot recompiles from config as
+the normal loader path (proven live: a v33 frame written by a real relay, a corrupted frame
+refused by checksum and rebuilt). `usage_queue` (dead since the SQLite writer replaced it) removed
+with the live accounting paths kept — e2e shows `key_usage` rows still landing. Modal-CLI helpers,
+local API plumbing, base64/percent codecs and the quota fetchers' `to_number`/`declared_base_url`
+all deduplicated into their owning modules; the fetcher error wordings deliberately stay
+per-provider. Two rejections are recorded with reasons: the merged OpenAI-normalization pass
+(would skip the role rewrite when the tool-choice strip fires) and the lazy credential
+resolution (changes which failure surfaces first). `GET /v1/models/{model}` and its delete sibling
+now resolve one row (`listed_model_row`) instead of building the full listing with its learning
+probes, pinned row-for-row by an equivalence test.
+
+**E2E, live (16 checks, isolated dirs, no modal, zero cost):** cold-start recompile, chat and
+Anthropic-message round trips with the vault credential verified by signature match (values never
+printed), hostile-framing SSE, snapshot write/refuse/rebuild, rotation without restart, the dead
+proxy 502, the realtime scope split, panel API health with no secrets in output, parallel load
+with failover behaving as designed. One tooling gap recorded, not blocking: `mr doctor --live`
+probes port 20900 hardcoded and cannot target a non-default relay; its throwaway key was
+correctly refused by the live relay and cleaned up.
+
+
 ## 7. Why this file is in the repository
 
 A reader deciding whether to use this project needs to know which of its sentences are backed by

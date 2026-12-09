@@ -150,6 +150,8 @@ fn parse_balances(body: &Value) -> Result<Vec<BalanceInfo>> {
 
 /// One decimal-string money field. A missing `granted_balance`/`topped_up_balance` is fine
 /// (the caller defaults it); a *present but unparsable* one is not.
+// Not the shared `http::to_number`: DeepSeek must *fail* on a present-but-unparsable balance
+// field, not silently treat it as absent, and absent fields default to `0.0` here.
 fn money(entry: &Value, field: &str, currency: &str) -> Result<f64> {
     match entry.get(field) {
         None | Some(Value::Null) => Ok(0.0),
