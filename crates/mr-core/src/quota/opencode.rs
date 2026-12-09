@@ -91,6 +91,8 @@ pub fn parse_windows(body: &Value) -> Vec<(&'static str, UsageQuota)> {
         if !percent.is_finite() {
             continue;
         }
+        // Not the shared `http::to_number`: opencode's wire contract is a bare JSON number only —
+        // `as_f64` here (not a string parse) is deliberate, so a `"3.5"` string must not count.
         let reset = window.get("resetsAt").cloned().unwrap_or(Value::Null);
         windows.push((
             key,

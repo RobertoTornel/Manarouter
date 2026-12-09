@@ -108,6 +108,21 @@ pub struct Entry {
 ///
 /// Cheap to clone the *values* out of, but not `Clone` itself: the key is held in one place and
 /// zeroed on drop, and copying it around would defeat that.
+///
+/// # Visibility of other processes' writes
+///
+/// A handle is not frozen at open time. [`Vault::get`] is bounded by at most one `stat` of the
+/// vault file: when the file's `(mtime, length)` signature has changed since this handle last
+/// read or wrote it — because the panel, the CLI or the conductor stored, rotated or deleted a
+/// credential — the handle transparently re-reads the file before answering. A rotation by
+/// another process is therefore visible on the next `get`, without restarting the relay or
+/// opening a second handle, and the re-read preserves the flush-merge machinery: a handle with
+/// unflushed changes of its own keeps serving its staged values and never reloads over them.
+///
+/// The read-side helpers that serve listings rather than credentials (`contains`, `ids`,
+/// `fingerprint_of`, `updated_at`, `len`) still answer from the snapshot this handle last loaded
+/// or wrote; they exist so the panel can render a list cheaply and are refreshed by the same
+/// write-path reloads as before.
 pub struct Vault {
     cipher: Aes256Gcm,
     path: PathBuf,
@@ -121,6 +136,22 @@ pub struct Vault {
     /// The vault file's text as of this handle's last load or write. `flush` compares against
     /// this to detect another process's write before publishing its own view.
     observed_file: String,
+    /// The `(mtime, length)` of the vault file as of the last load or write, so a read can tell
+    /// — for one `stat` — whether another process has written since.
+    ///
+    /// `None` when the file did not exist at the last load (fresh install, in-memory vault).
+    /// Updated only by the `&mut` paths (`open`, `reload_from_disk`, `flush`), which own the
+    /// file's content; the read path consults it and caches what it finds in `rotated_view`.
+    observed_sig: Option<(std::time::SystemTime, u64)>,
+    /// Content read fresh from disk after a signature change, cached against the signature it
+    /// was read at: `(mtime, length, file)`.
+    ///
+    /// Interior mutability is what lets [`Vault::get`] stay `&self` while still serving the
+    /// current on-disk value. This is deliberately *beside* `file`, not a replacement for it:
+    /// `fingerprint_of` hands out a borrow into `file`, which interior mutability on `file`
+    /// itself could not honour. `Some` only ever holds content at least as fresh as `file`;
+    /// the write paths clear it so the next read re-derives it.
+    rotated_view: std::sync::Mutex<Option<(std::time::SystemTime, u64, VaultFile)>>,
 }
 
 impl Vault {
@@ -269,11 +300,13 @@ impl Vault {
         }
         Ok(Self {
             cipher,
-            path,
+            path: path.clone(),
             file,
             dirty,
             staged: BTreeMap::new(),
+            observed_sig: current_sig(&path),
             observed_file,
+            rotated_view: std::sync::Mutex::new(None),
         })
     }
 
@@ -299,7 +332,9 @@ impl Vault {
             },
             dirty: false,
             staged: BTreeMap::new(),
+            observed_sig: None,
             observed_file: String::new(),
+            rotated_view: std::sync::Mutex::new(None),
         }
     }
 
@@ -401,8 +436,18 @@ impl Vault {
     /// has configured but not yet authenticated. A *decryption* failure is an error rather than a
     /// `None`, because it means the vault key or the file is wrong — a condition that must be
     /// reported rather than silently treated as "no credential here".
+    ///
+    /// The lookup is served against the *current* on-disk vault, not the snapshot this handle
+    /// opened with: one `stat` per call detects a file another process has written (a credential
+    /// added, rotated or deleted by the panel, the CLI or the conductor) and transparently
+    /// re-reads before answering, so a rotation is visible on the next `get` without opening a
+    /// second handle or restarting. A missing file, or one whose signature still matches, is
+    /// served from memory without touching the disk beyond that single `stat`. A handle with
+    /// unflushed changes of its own keeps serving them — the reload never replaces staged
+    /// entries.
     pub fn get(&self, id: &str) -> Result<Option<String>> {
-        let Some(entry) = self.file.entries.get(id) else {
+        let file = self.current_file()?;
+        let Some(entry) = file.entries.get(id) else {
             return Ok(None);
         };
         let nonce_bytes = B64
@@ -436,6 +481,71 @@ impl Vault {
         String::from_utf8(plain)
             .map(Some)
             .map_err(|e| Error::Secret(format!("entry {id} is not valid UTF-8: {e}")))
+    }
+
+    /// The freshest view of the vault this handle can produce without mutating itself.
+    ///
+    /// Order of authority, cheapest first:
+    ///
+    /// 1. **A cached fresh view.** A previous `get` that already re-read the disk after a
+    ///    signature change stashed what it found here; when the signature still matches, that
+    ///    view is served again without a second parse.
+    /// 2. **The handle's own state.** A matching signature, or a `dirty` handle (whose staged
+    ///    entries must not be clobbered), or a vanished file: serve `file`.
+    /// 3. **A fresh read.** The signature changed, so another process wrote; read and parse the
+    ///    file, remember it under its signature, and serve it. A read or parse failure propagates
+    ///    — `get` reports vault problems rather than silently serving a stale credential — and a
+    ///    failed read leaves the previous view cached, so the next call retries the disk.
+    fn current_file(&self) -> Result<VaultFile> {
+        let current = current_sig(&self.path);
+        if !self.dirty {
+            let mut view = self
+                .rotated_view
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((mtime, len, fresh)) = view.as_ref() {
+                if Some((*mtime, *len)) == current {
+                    return Ok(fresh.clone());
+                }
+            }
+            if current != self.observed_sig {
+                let fresh = self.read_file_from_disk()?;
+                if let Some((mtime, len)) = current {
+                    *view = Some((mtime, len, fresh.clone()));
+                }
+                return Ok(fresh);
+            }
+            *view = None;
+        }
+        Ok(self.file.clone())
+    }
+
+    /// Read and parse the on-disk vault, without mutating this handle.
+    ///
+    /// The pure half of [`Vault::reload_from_disk`]: same read, same parse, same version gate,
+    /// same empty-file handling — just no assignment into `self`, so `&self` callers can use it.
+    fn read_file_from_disk(&self) -> Result<VaultFile> {
+        let file: VaultFile = if self.path.exists() {
+            let text = std::fs::read_to_string(&self.path)
+                .map_err(|e| Error::Secret(format!("cannot read {}: {e}", self.path.display())))?;
+            serde_json::from_str(&text)
+                .map_err(|e| Error::Secret(format!("cannot parse {}: {e}", self.path.display())))?
+        } else {
+            // The version `open` writes: `VaultFile::default()` is version 0, and treating an
+            // absent file as empty matches `reload_from_disk`.
+            VaultFile {
+                version: 1,
+                entries: BTreeMap::new(),
+            }
+        };
+        if file.version > 1 {
+            return Err(Error::Secret(format!(
+                "vault at {} has container version {}, newer than this build reads (1)",
+                self.path.display(),
+                file.version
+            )));
+        }
+        Ok(file)
     }
 
     /// Remove a secret. Returns whether anything was removed.
@@ -480,6 +590,12 @@ impl Vault {
         }
         self.file = file;
         self.observed_file = std::fs::read_to_string(&self.path).unwrap_or_default();
+        self.observed_sig = current_sig(&self.path);
+        // The rotation view is defined against `observed_sig`; a fresh reload makes it redundant.
+        *self
+            .rotated_view
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.staged.clear();
         Ok(())
     }
@@ -582,6 +698,13 @@ impl Vault {
         std::fs::rename(&tmp, &self.path)
             .map_err(|e| Error::Secret(format!("cannot replace vault: {e}")))?;
         self.observed_file = text;
+        self.observed_sig = current_sig(&self.path);
+        // The rotation view predates this write; dropping it makes the next `get` serve `self.file`
+        // (which now carries the staged change) until someone else writes.
+        *self
+            .rotated_view
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.dirty = false;
         self.staged.clear();
         Ok(())
@@ -713,6 +836,12 @@ impl Vault {
         let _ = std::fs::remove_file(&bak_path);
         self.cipher = new_cipher;
         self.file = new_file;
+        self.observed_sig = current_sig(&self.path);
+        // The old view decrypts under a key this handle no longer holds; drop it.
+        *self
+            .rotated_view
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.dirty = false;
         Ok(())
     }
@@ -744,6 +873,17 @@ impl Drop for Vault {
         // deliberately discarded changes is rare enough that durability is the better default.
         let _ = self.flush();
     }
+}
+
+/// The `(mtime, length)` of a file, or `None` when it does not exist or cannot be stat'ed.
+///
+/// The rotation-detection signature shared by [`Vault::get`] and the write paths. A missing file
+/// maps to `None` — a fresh install has no vault yet, and "absent" is a stable state, not an
+/// error — while any other `stat` failure also reads as `None`, which degrades to "serve the
+/// cache" rather than failing reads on a filesystem that will not report timestamps.
+fn current_sig(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 /// Atomically create `vault.key` with `O_CREAT | O_EXCL` (`0600`) when absent, returning
@@ -1074,12 +1214,76 @@ mod tests {
         writer.put("late", "sk-late").unwrap();
         writer.flush().unwrap();
 
-        assert!(
-            stale.get("late").unwrap().is_none(),
-            "the held snapshot must not see a write made after it was opened"
-        );
         let fresh = stale.refreshed().unwrap();
         assert_eq!(fresh.get("late").unwrap().as_deref(), Some("sk-late"));
+    }
+
+    /// A rotation by another process is visible on the held handle's next `get`, without a new
+    /// handle or a restart.
+    ///
+    /// This is the relay's live problem: the conductor (or the panel) overwrites a credential
+    /// while the relay runs, and the relay kept decrypting with the *old* value until the process
+    /// restarted, because `get` only refreshed on a miss. A rotated secret must win on the next
+    /// read.
+    #[test]
+    fn a_rotation_by_another_handle_is_visible_on_the_next_get() {
+        let (dir, reader) = vault();
+        let mut writer = Vault::open(dir.path()).unwrap();
+        writer.put("a", "version-one").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(reader.get("a").unwrap().as_deref(), Some("version-one"));
+
+        // Rotate the credential through a second handle, as the conductor would.
+        writer.put("a", "version-two").unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(
+            reader.get("a").unwrap().as_deref(),
+            Some("version-two"),
+            "the held handle must serve the current on-disk value, not the one it opened with"
+        );
+    }
+
+    /// A credential another handle deleted disappears from the held handle's next `get`.
+    #[test]
+    fn a_deletion_by_another_handle_is_visible_on_the_next_get() {
+        let (dir, reader) = vault();
+        let mut writer = Vault::open(dir.path()).unwrap();
+        writer.put("a", "value").unwrap();
+        writer.flush().unwrap();
+        assert!(reader.get("a").unwrap().is_some());
+
+        writer.delete("a");
+        writer.flush().unwrap();
+
+        assert!(
+            reader.get("a").unwrap().is_none(),
+            "a revoked credential must stop authenticating without a restart"
+        );
+    }
+
+    /// A dirty handle still serves its own staged values, and `get` does not reload over them.
+    ///
+    /// The rotation check must respect the flush-merge machinery: unflushed changes here are
+    /// authoritative until `flush` publishes them, exactly as `reload_from_disk` has always
+    /// refused to clobber them.
+    #[test]
+    fn a_dirty_handle_serves_its_staged_values_through_get() {
+        let (dir, mut v) = vault();
+        let mut writer = Vault::open(dir.path()).unwrap();
+        writer.put("a", "on-disk").unwrap();
+        writer.flush().unwrap();
+
+        v.put("a", "staged-here").unwrap();
+        // Another process rotates the same slot while this handle is dirty.
+        writer.put("a", "rotated-elsewhere").unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(
+            v.get("a").unwrap().as_deref(),
+            Some("staged-here"),
+            "an unflushed change must not be silently replaced by another handle's write"
+        );
     }
 
     #[test]

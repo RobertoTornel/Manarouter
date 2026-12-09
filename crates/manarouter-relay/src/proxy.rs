@@ -1535,29 +1535,12 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Base64 (RFC 4648, standard alphabet, padded), for `Proxy-Authorization: Basic`.
 ///
-/// Fifteen lines rather than a dependency: this is an *encoder* only, with no padding edge cases to
-/// get wrong on the decode side, and the vector test below pins it to the RFC. A base64 crate is a
-/// reasonable thing to add to the relay the day something else needs to decode it.
+/// The workspace's `base64` crate behind its standard engine; the vector test below keeps the
+/// relay's use pinned to the RFC the way the hand-rolled encoder it replaced used to.
 pub fn base64(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map(u32::from);
-        let b2 = chunk.get(2).copied().map(u32::from);
-        let triple = (b0 << 16) | (b1.unwrap_or(0) << 8) | b2.unwrap_or(0);
-        out.push(ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(match b1 {
-            Some(_) => ALPHABET[((triple >> 6) & 0x3F) as usize] as char,
-            None => '=',
-        });
-        out.push(match b2 {
-            Some(_) => ALPHABET[(triple & 0x3F) as usize] as char,
-            None => '=',
-        });
-    }
-    out
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    STANDARD.encode(input)
 }
 
 /// What the selector needs to know about a proxy.

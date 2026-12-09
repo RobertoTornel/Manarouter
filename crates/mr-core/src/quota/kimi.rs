@@ -43,7 +43,7 @@ use serde_json::Value;
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::quota::http::QuotaRequest;
+use crate::quota::http::{declared_base_url, to_number, QuotaRequest};
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::UsageQuota;
 
@@ -104,29 +104,6 @@ pub fn is_kimi_coding_base_url(base_url: Option<&str>) -> bool {
     path == "/coding" || path.starts_with("/coding/")
 }
 
-/// The declared base URL on an account, when the operator put one there.
-fn declared_base_url(account: &QuotaAccount) -> Option<&str> {
-    for key in ["baseUrl", "base_url"] {
-        let Some(Value::String(url)) = account.extra.get(key) else {
-            continue;
-        };
-        if !url.trim().is_empty() {
-            return Some(url.as_str());
-        }
-    }
-    None
-}
-
-/// Coerce a JSON number or numeric string, upstream's `optionalNumber`.
-fn optional_number(value: Option<&Value>) -> Option<f64> {
-    let parsed = match value? {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) if !text.trim().is_empty() => text.trim().parse::<f64>().ok(),
-        _ => None,
-    }?;
-    parsed.is_finite().then_some(parsed)
-}
-
 /// `obj[key]` for the first key present, in the order given.
 fn get<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     keys.iter().find_map(|key| obj.get(*key))
@@ -140,12 +117,12 @@ fn reset_value(obj: &Value, keys: &[&str]) -> Value {
 /// A count quota: `limit > 0` is required, and `used = used ?? (limit - remaining)`.
 pub fn count_quota(value: Option<&Value>) -> Option<UsageQuota> {
     let detail = value?;
-    let limit = optional_number(get(detail, &["limit", "Limit"]))?;
+    let limit = to_number(get(detail, &["limit", "Limit"]))?;
     if limit <= 0.0 {
         return None;
     }
-    let reported_used = optional_number(get(detail, &["used", "Used"]));
-    let reported_remaining = optional_number(get(detail, &["remaining", "Remaining"]));
+    let reported_used = to_number(get(detail, &["used", "Used"]));
+    let reported_remaining = to_number(get(detail, &["remaining", "Remaining"]));
     let used = reported_used
         .unwrap_or_else(|| reported_remaining.map_or(0.0, |remaining| limit - remaining));
     let reset = reset_value(detail, &["resetTime", "reset_at", "resetAt"]);
@@ -155,7 +132,7 @@ pub fn count_quota(value: Option<&Value>) -> Option<UsageQuota> {
 /// A membership ratio: `used_ratio` is 0..1, reported as a four-decimal used percentage of 100.
 pub fn ratio_quota(value: Option<&Value>) -> Option<UsageQuota> {
     let detail = value?;
-    let ratio = optional_number(get(detail, &["used_ratio", "usedRatio"]))?;
+    let ratio = to_number(get(detail, &["used_ratio", "usedRatio"]))?;
     if ratio < 0.0 {
         return None;
     }
@@ -168,7 +145,7 @@ pub fn ratio_quota(value: Option<&Value>) -> Option<UsageQuota> {
 
 /// A Claude-shaped `utilization` window: `utilization` is the *remaining* percentage.
 pub fn utilization_quota(value: &Value) -> Option<UsageQuota> {
-    let remaining = optional_number(value.get("utilization"))?.clamp(0.0, 100.0);
+    let remaining = to_number(value.get("utilization"))?.clamp(0.0, 100.0);
     let reset = reset_value(value, &["resets_at", "resetsAt"]);
     Some(UsageQuota::from_usage(100.0 - remaining, 100.0, &reset))
 }
@@ -184,7 +161,7 @@ fn format_duration(duration: f64) -> String {
 
 /// `normalizeKimiWindow`: derive the `code_<key>` fragment and display name for a `limits[]` row.
 pub fn normalize_window(window: Option<&Value>, fallback_index: usize) -> (String, String) {
-    let duration = window.and_then(|window| optional_number(window.get("duration")));
+    let duration = window.and_then(|window| to_number(window.get("duration")));
     let time_unit = window
         .and_then(|window| window.get("timeUnit"))
         .and_then(Value::as_str)

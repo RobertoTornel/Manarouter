@@ -47,6 +47,7 @@
 //! route differently from how the request is executed.
 
 use memchr::{memchr, memchr2};
+use std::borrow::Cow;
 
 /// The key the relay routes on.
 pub const MODEL_KEY: &str = "model";
@@ -75,10 +76,17 @@ impl Range {
 }
 
 /// The result of scanning a body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RequestHead {
     /// The `model` value's byte range, if present.
     pub model: Option<Range>,
+    /// The `model` value decoded from escape sequences, and only then.
+    ///
+    /// `Some` only when the model string contained JSON escape sequences and was successfully
+    /// decoded; in that case [`RequestHead::model`] stays `None`, because no range in the body
+    /// holds the decoded form. A value with no escapes never lands here, so the hot path stays
+    /// allocation-free.
+    pub model_decoded: Option<String>,
     /// The `stream` flag, if present.
     pub stream: Option<bool>,
     /// The `n` field, when present, because a request for multiple completions changes how the
@@ -96,6 +104,28 @@ impl RequestHead {
     pub fn model_str<'a>(&self, body: &'a [u8]) -> Option<&'a str> {
         self.model
             .and_then(|r| std::str::from_utf8(r.slice(body)).ok())
+    }
+
+    /// The model as a string, borrowing from the body when possible.
+    ///
+    /// The zero-copy form of [`RequestHead::model_str`] is preferred; an escaped value — which has
+    /// no byte range to borrow — is served from [`RequestHead::model_decoded`] as an owned string.
+    /// Callers that must not lose a model name to a `\/` in the middle of it use this; the borrow
+    /// of the common case costs nothing over [`RequestHead::model_str`].
+    ///
+    /// The head and the body carry separate lifetimes: the borrowed half comes from the body
+    /// while the decoded half comes from the head, and forcing them to one lifetime would make
+    /// the returned borrow live only as long as the shorter of the two.
+    #[inline]
+    pub fn model_str_decoded<'b>(&self, body: &'b [u8]) -> Option<Cow<'b, str>> {
+        if let Some(s) = self.model_str(body) {
+            return Some(Cow::Borrowed(s));
+        }
+        // The decoded half is an owned string on the head; cloning it into an owned `Cow` keeps
+        // the return tied to `body`'s lifetime alone, which is the one the callers plan around.
+        self.model_decoded
+            .as_deref()
+            .map(|s| Cow::Owned(s.to_owned()))
     }
 
     /// Whether the client asked for a streamed response.
@@ -126,10 +156,17 @@ pub fn scan_request_head(body: &[u8]) -> RequestHead {
         // length check and a short byte compare rather than any parsing at all.
         match key {
             b"model" => {
-                if out.model.is_none() {
+                if out.model.is_none() && out.model_decoded.is_none() {
                     // Only the first occurrence is recorded, matching `serde_json` and therefore
-                    // matching how the upstream will interpret the same body.
-                    out.model = scanner.skip_value_and_get_string_range();
+                    // matching how the upstream will interpret the same body. An unescaped value
+                    // stays a borrowed range; an escaped one — which has no range in the body that
+                    // reads as itself — is decoded into `model_decoded` instead of being reported
+                    // as absent, so a `\/` inside a provider-qualified id does not lose the route.
+                    match scanner.read_string_value() {
+                        StringValue::Range(range) => out.model = Some(range),
+                        StringValue::Decoded(s) => out.model_decoded = Some(s),
+                        StringValue::Other => {}
+                    }
                 } else {
                     scanner.skip_value();
                 }
@@ -204,9 +241,16 @@ pub fn scan_multipart_model(body: &[u8], boundary: &str) -> Option<Range> {
     let mut delimiter = Vec::with_capacity(boundary.len() + 2);
     delimiter.extend_from_slice(b"--");
     delimiter.extend_from_slice(boundary.as_bytes());
-    let mut content_marker = Vec::with_capacity(delimiter.len() + 2);
-    content_marker.extend_from_slice(b"\r\n");
-    content_marker.extend_from_slice(&delimiter);
+    // Two content-end markers, because a client (or a normalising proxy) may frame the body with
+    // bare LF instead of CRLF. Searching for either and taking the earlier keeps the value correct
+    // for both framings; the CRLF marker can only match two bytes later than the LF marker at the
+    // same spot, so "earliest" is always the right boundary for the framing actually used.
+    let mut content_marker_crlf = Vec::with_capacity(delimiter.len() + 2);
+    content_marker_crlf.extend_from_slice(b"\r\n");
+    content_marker_crlf.extend_from_slice(&delimiter);
+    let mut content_marker_lf = Vec::with_capacity(delimiter.len() + 1);
+    content_marker_lf.push(b'\n');
+    content_marker_lf.extend_from_slice(&delimiter);
 
     let mut pos = 0;
     while let Some(found) = memmem::find(&body[pos..], &delimiter) {
@@ -236,16 +280,34 @@ pub fn scan_multipart_model(body: &[u8], boundary: &str) -> Option<Range> {
         }
 
         // `cursor` is now the first header byte. The blank line ends the header block; a part
-        // with no headers at all starts with that blank line.
-        let headers_end = memmem::find(&body[cursor..], b"\r\n\r\n").map(|i| cursor + i);
-        let headers_end = headers_end?;
+        // with no headers at all starts with that blank line. The end may be CRLF-CRLF or LF-LF
+        // (an LF-only body carries no CR at all, so `\n\n` is unambiguous there); whichever
+        // appears first is the one this part was framed with.
+        let crlf_end = memmem::find(&body[cursor..], b"\r\n\r\n").map(|i| cursor + i);
+        let lf_end = memmem::find(&body[cursor..], b"\n\n").map(|i| cursor + i);
+        let (headers_end, marker_len) = match (crlf_end, lf_end) {
+            (Some(a), Some(b)) if a <= b => (a, 4),
+            (Some(_), Some(b)) => (b, 2),
+            (Some(a), None) => (a, 4),
+            (None, Some(b)) => (b, 2),
+            (None, None) => return None,
+        };
         let headers = &body[cursor..headers_end];
-        let content_start = headers_end + 4;
-        // The part's content ends at the CRLF that precedes the next delimiter. Searching for
-        // that exact sequence rather than a bare CRLF keeps the value correct even when the
-        // payload itself contains line breaks (a JSON or text attachment, for instance).
-        let content_end =
-            memmem::find(&body[content_start..], &content_marker).map(|i| content_start + i);
+        let content_start = headers_end + marker_len;
+        // The part's content ends at the line break that precedes the next delimiter — CRLF or
+        // bare LF, whichever this body uses. Searching for that exact sequence rather than a bare
+        // line break keeps the value correct even when the payload itself contains line breaks (a
+        // JSON or text attachment, for instance).
+        let crlf_end =
+            memmem::find(&body[content_start..], &content_marker_crlf).map(|i| content_start + i);
+        let lf_end =
+            memmem::find(&body[content_start..], &content_marker_lf).map(|i| content_start + i);
+        let content_end = match (crlf_end, lf_end) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => return None,
+        };
         let content_end = content_end?;
 
         if headers_carry_model_field(headers) {
@@ -396,6 +458,20 @@ enum ScanError {
     Unexpected,
 }
 
+/// What [`Scanner::read_string_value`] found at the cursor.
+///
+/// A string with no escapes stays a borrowed range; an escaped string is decoded once into an
+/// owned `String`; anything else — a number, a literal, malformed bytes — is not a string at all.
+/// Every variant leaves the cursor after the value, exactly as the skip paths do.
+enum StringValue {
+    /// A string whose bytes in the body already read as the value.
+    Range(Range),
+    /// A string containing escapes, decoded into its real bytes.
+    Decoded(String),
+    /// Not a string (or an unreadable one): reported as absent.
+    Other,
+}
+
 impl<'a> Scanner<'a> {
     #[inline]
     fn new(body: &'a [u8]) -> Self {
@@ -543,18 +619,76 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// Read the value after a key as a string, decoding escapes when they are present.
+    ///
+    /// The raw-range fast path of [`Scanner::skip_value_and_get_string_range`] is kept: a value
+    /// with no escapes never allocates. Only when `read_raw_string` reports escapes does the
+    /// cursor's freshly-read range get decoded, by the same routine
+    /// [`Scanner::read_value_into_string`] uses — so the two paths cannot disagree about what an
+    /// escape sequence means.
+    fn read_string_value(&mut self) -> StringValue {
+        self.skip_ws();
+        if self.peek() != Some(b'"') {
+            self.skip_value();
+            return StringValue::Other;
+        }
+        let (range, had_escapes) = match self.read_raw_string() {
+            Ok(v) => v,
+            Err(_) => return StringValue::Other,
+        };
+        if !had_escapes {
+            return StringValue::Range(range);
+        }
+        match self.decode_value(range) {
+            Some(s) => StringValue::Decoded(s),
+            // A value whose escapes cannot be decoded (a lone surrogate, an unknown escape) is
+            // reported absent rather than partially decoded, matching `read_value_into_string`.
+            None => StringValue::Other,
+        }
+    }
+
+    /// Decode the escapes in an already-read string range into a `String`.
+    ///
+    /// `read_raw_string` has already left the cursor after the closing quote, so this is pure
+    /// decoding: no cursor movement, `None` when the escapes are malformed or the decoded bytes are
+    /// not valid UTF-8.
+    fn decode_value(&self, range: Range) -> Option<String> {
+        let raw = &self.body[range.start..range.end];
+        let mut buf = Vec::with_capacity(raw.len());
+        decode_escapes(raw, &mut buf).ok()?;
+        String::from_utf8(buf).ok()
+    }
+
     /// Read the value after a key, returning it only if it is a boolean.
     fn skip_value_and_get_bool(&mut self) -> Option<bool> {
         self.skip_ws();
-        if self.body[self.pos..].starts_with(b"true") {
-            self.pos += 4;
-            Some(true)
+        let (literal_len, value) = if self.body[self.pos..].starts_with(b"true") {
+            (4, true)
         } else if self.body[self.pos..].starts_with(b"false") {
-            self.pos += 5;
-            Some(false)
+            (5, false)
         } else {
             self.skip_value();
-            None
+            return None;
+        };
+        self.pos += literal_len;
+        match self.peek() {
+            // A complete literal: end of input, a JSON delimiter, or whitespace before one.
+            None | Some(b',' | b'}' | b']') => Some(value),
+            Some(b) if b.is_ascii_whitespace() => Some(value),
+            // The literal was a prefix of a longer malformed token (`truex`). Advancing past the
+            // matched four bytes alone would strand the scanner mid-token and lose every field
+            // after it, so the whole token is consumed as opaque bytes up to the next delimiter
+            // and the boolean is reported absent — the same resynchronisation
+            // [`Scanner::skip_value_and_get_u64`] performs for a trailing `.` or `e`.
+            Some(_) => {
+                while let Some(b) = self.peek() {
+                    if matches!(b, b',' | b'}' | b']') || b.is_ascii_whitespace() {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                None
+            }
         }
     }
 
@@ -607,16 +741,12 @@ impl<'a> Scanner<'a> {
                 Err(_) => false,
             };
         }
-        let mut buf = Vec::with_capacity(raw.len());
-        if decode_escapes(raw, &mut buf).is_err() {
-            return false;
-        }
-        match String::from_utf8(buf) {
-            Ok(s) => {
+        match self.decode_value(range) {
+            Some(s) => {
                 out.push_str(&s);
                 true
             }
-            Err(_) => false,
+            None => false,
         }
     }
 
@@ -905,6 +1035,101 @@ mod tests {
     }
 
     #[test]
+    fn an_escaped_model_value_is_recorded_decoded_in_the_head() {
+        // The raw-range fast path cannot represent an escaped value, but the scan must not report
+        // the model as absent: a `\/` in the middle of a provider-qualified id is ordinary JSON.
+        let body = br#"{"model":"a\/b","stream":false}"#;
+        let head = scan_request_head(body);
+        assert!(
+            head.model.is_none(),
+            "no raw range exists for an escaped value"
+        );
+        assert_eq!(head.model_decoded.as_deref(), Some("a/b"));
+        assert_eq!(head.model_str_decoded(body).as_deref(), Some("a/b"));
+    }
+
+    #[test]
+    fn an_unescaped_model_keeps_the_zero_copy_fast_path() {
+        // The common case must not allocate: the range is set and nothing is decoded.
+        let body = br#"{"model":"plain","stream":true}"#;
+        let head = scan_request_head(body);
+        assert_eq!(head.model.map(|r| r.slice(body)), Some(&b"plain"[..]));
+        assert!(head.model_decoded.is_none());
+        assert_eq!(
+            head.model_str_decoded(body),
+            Some(std::borrow::Cow::Borrowed("plain"))
+        );
+        // And `model_str`, the borrowed-only accessor existing callers use, is unchanged.
+        assert_eq!(head.model_str(body), Some("plain"));
+    }
+
+    #[test]
+    fn a_unicode_escape_in_the_model_is_decoded() {
+        let body = br#"{"model":"uni\u00e9x"}"#;
+        let head = scan_request_head(body);
+        assert!(head.model.is_none());
+        assert_eq!(head.model_decoded.as_deref(), Some("uniéx"));
+        assert_eq!(head.model_str_decoded(body).as_deref(), Some("uniéx"));
+    }
+
+    #[test]
+    fn a_non_string_model_stays_absent_in_both_representations() {
+        let body = br#"{"model":123,"stream":false}"#;
+        let head = scan_request_head(body);
+        assert!(head.model.is_none());
+        assert!(head.model_decoded.is_none());
+        assert_eq!(head.model_str_decoded(body), None);
+    }
+
+    #[test]
+    fn an_escaped_model_after_other_fields_is_still_found() {
+        let body = br#"{"messages":[{"role":"user","content":"hi\nthere"}],"model":"prov\/m-1"}"#;
+        let head = scan_request_head(body);
+        assert!(head.model.is_none());
+        assert_eq!(head.model_decoded.as_deref(), Some("prov/m-1"));
+        assert_eq!(head.model_str_decoded(body).as_deref(), Some("prov/m-1"));
+    }
+
+    #[test]
+    fn a_broken_escaped_model_is_not_reported_decoded() {
+        // A lone surrogate or an unknown escape is rejected rather than replaced, exactly as
+        // `find_string_unescaped` behaves: absent in both representations.
+        let body = br#"{"model":"a\ud83db"}"#;
+        let head = scan_request_head(body);
+        assert!(head.model.is_none());
+        assert!(head.model_decoded.is_none());
+        assert_eq!(head.model_str_decoded(body), None);
+
+        let body = br#"{"model":"a\qb"}"#;
+        let head = scan_request_head(body);
+        assert!(head.model_decoded.is_none());
+    }
+
+    #[test]
+    fn invalid_utf8_in_an_unescaped_model_stays_absent_when_decoding_is_attempted() {
+        // `model_str_decoded` prefers the borrowed range and validates UTF-8 the same way
+        // `model_str` does, so a non-UTF-8 body is absent through either accessor.
+        let body = b"{\"model\":\"\xff\xfe\"}";
+        let head = scan_request_head(body);
+        assert_eq!(head.model_str_decoded(body), None);
+    }
+
+    #[test]
+    fn the_first_occurrence_wins_for_escaped_models_too() {
+        let body = br#"{"model":"esc\/aped","model":"second"}"#;
+        let head = scan_request_head(body);
+        assert_eq!(head.model_decoded.as_deref(), Some("esc/aped"));
+        assert!(head.model.is_none());
+
+        // The reverse order: an unescaped first occurrence must not be overwritten by a later
+        // escaped one.
+        let body = br#"{"model":"first","model":"esc\/aped"}"#;
+        let head = scan_request_head(body);
+        assert_eq!(head.model.map(|r| r.slice(body)), Some(&b"first"[..]));
+        assert!(head.model_decoded.is_none());
+    }
+
+    #[test]
     fn escapes_in_other_fields_do_not_derail_the_scan() {
         // A long escaped tool result before the model field must not break string tracking.
         let body =
@@ -968,6 +1193,70 @@ mod tests {
         assert!(scan_request_head(br#"{"stream":true}"#).wants_stream());
         assert!(!scan_request_head(br#"{"stream":false}"#).wants_stream());
         assert!(!scan_request_head(br#"{"stream":null}"#).wants_stream());
+    }
+
+    #[test]
+    fn a_bool_literal_followed_by_a_delimiter_is_read() {
+        // The well-formed cases the delimiter check must keep accepting.
+        let body = br#"{"stream":true,"model":"m"}"#;
+        let head = scan_request_head(body);
+        assert_eq!(head.stream, Some(true));
+        assert_eq!(head.model_str(body), Some("m"));
+
+        let body = br#"{"stream":false,"model":"m"}"#;
+        assert_eq!(scan_request_head(body).stream, Some(false));
+        assert_eq!(scan_request_head(body).model_str(body), Some("m"));
+
+        // A literal at the very end of the object has no following byte: end of input is a valid
+        // delimiter, exactly as it is for a number.
+        let head = scan_request_head(br#"{"stream":true,"n":2}"#);
+        assert_eq!(head.stream, Some(true));
+        assert_eq!(head.n, Some(2));
+        let head = scan_request_head(br#"{"n":2,"stream":true}"#);
+        assert_eq!(head.stream, Some(true));
+    }
+
+    #[test]
+    fn a_bool_literal_with_a_trailing_garbage_byte_is_not_a_bool_and_does_not_detrain_the_scan() {
+        // `truex` matched as `true` today, leaving `x` to be read as the next token — the scan
+        // desynchronised and the later `model` field was lost. A literal not followed by a JSON
+        // delimiter is not a boolean: it is reported absent and skipped as an opaque value so the
+        // scan resynchronises at the next comma.
+        let body = br#"{"stream":truex,"model":"m"}"#;
+        let head = scan_request_head(body);
+        assert_eq!(head.stream, None, "truex is not true");
+        assert_eq!(
+            head.model_str(body),
+            Some("m"),
+            "the scan must resynchronise"
+        );
+
+        let body = br#"{"stream":trueX,"model":"m"}"#;
+        let head = scan_request_head(body);
+        assert_eq!(head.stream, None, "trueX is not true");
+        assert_eq!(head.model_str(body), Some("m"));
+
+        // The malformed literal immediately before the closing brace must not strand the scan
+        // either.
+        let body = br#"{"model":"m","stream":truex}"#;
+        let head = scan_request_head(body);
+        assert_eq!(head.model_str(body), Some("m"));
+        assert_eq!(head.stream, None);
+    }
+
+    #[test]
+    fn a_bool_literal_before_whitespace_still_reads() {
+        // Whitespace of every kind JSON permits is a delimiter. (These are ordinary string
+        // literals, not raw ones: a raw string would carry the backslash itself, which is *not* a
+        // delimiter and is tested separately.)
+        let body = "{\"stream\":true ,\"model\":\"m\"}";
+        assert_eq!(scan_request_head(body.as_bytes()).stream, Some(true));
+        let body = "{\"stream\":true\n,\"model\":\"m\"}";
+        assert_eq!(scan_request_head(body.as_bytes()).stream, Some(true));
+        let body = "{\"stream\":false\t,\"model\":\"m\"}";
+        assert_eq!(scan_request_head(body.as_bytes()).stream, Some(false));
+        let body = "{\"stream\":true\r,\"model\":\"m\"}";
+        assert_eq!(scan_request_head(body.as_bytes()).stream, Some(true));
     }
 
     #[test]
@@ -1261,6 +1550,61 @@ mod tests {
         const BOUNDARY: &str = "x";
         let body = format!(
             "--{BOUNDARY}\r\ncontent-disposition: form-data; name=model\r\n\r\np/whisper\r\n--{BOUNDARY}--\r\n"
+        )
+        .into_bytes();
+        let range = scan_multipart_model(&body, BOUNDARY).expect("the model part");
+        assert_eq!(&body[range.start..range.end], b"p/whisper");
+    }
+
+    #[test]
+    fn an_lf_only_multipart_body_still_finds_the_model() {
+        // Some clients and proxies normalise line endings to bare LF. The framing already accepted
+        // them; the headers end and the content end must be found the same way, or the model reads
+        // as absent from a body the scanner otherwise understood.
+        const BOUNDARY: &str = "x";
+        let body = format!(
+            "--{BOUNDARY}\nContent-Disposition: form-data; name=\"model\"\n\np/whisper\n--{BOUNDARY}--\n"
+        )
+        .into_bytes();
+        let range = scan_multipart_model(&body, BOUNDARY).expect("the model part");
+        assert_eq!(&body[range.start..range.end], b"p/whisper");
+    }
+
+    #[test]
+    fn an_lf_only_multipart_body_with_a_file_part_first_still_finds_the_model() {
+        // The model part after an LF-framed file part: the search for the next delimiter must not
+        // stop at the value's own trailing LF.
+        const BOUNDARY: &str = "x";
+        let body = format!(
+            "--{BOUNDARY}\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\n\naudio-bytes\n--{BOUNDARY}\nContent-Disposition: form-data; name=\"model\"\n\np/whisper\n--{BOUNDARY}--\n"
+        )
+        .into_bytes();
+        let range = scan_multipart_model(&body, BOUNDARY).expect("the model part");
+        assert_eq!(&body[range.start..range.end], b"p/whisper");
+    }
+
+    #[test]
+    fn an_lf_only_multipart_body_with_no_model_part_has_no_model() {
+        const BOUNDARY: &str = "x";
+        let body = format!(
+            "--{BOUNDARY}\nContent-Disposition: form-data; name=\"file\"\n\ndata\n--{BOUNDARY}--\n"
+        )
+        .into_bytes();
+        assert_eq!(scan_multipart_model(&body, BOUNDARY), None);
+        // An empty `model` value in an LF-only body is not a route either.
+        let body = format!(
+            "--{BOUNDARY}\nContent-Disposition: form-data; name=\"model\"\n\n\n--{BOUNDARY}--\n"
+        )
+        .into_bytes();
+        assert_eq!(scan_multipart_model(&body, BOUNDARY), None);
+    }
+
+    #[test]
+    fn a_mixed_lf_and_crlf_multipart_body_finds_the_model() {
+        // A client may use CRLF for one part and LF for another; either framing must scan.
+        const BOUNDARY: &str = "x";
+        let body = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ndata\n--{BOUNDARY}\nContent-Disposition: form-data; name=\"model\"\n\np/whisper\n--{BOUNDARY}--\r\n"
         )
         .into_bytes();
         let range = scan_multipart_model(&body, BOUNDARY).expect("the model part");

@@ -151,6 +151,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use crate::kv_budget::{AdmissionPool, GpuBilling, KvBudgetDenial, KvBudgetLease, KvBudgetLimits};
+use crate::local_api::{page as list_page, write_atomic, write_atomic_async};
 use crate::server::AppState;
 
 /// The largest input file the lane will accept.
@@ -1285,14 +1286,13 @@ impl BatchLane {
                 .cmp(&a.created_at)
                 .then_with(|| b.id.cmp(&a.id))
         });
-        let has_more = all.len() > limit;
-        all.truncate(limit);
+        let page = list_page(&all, 0, limit);
         json!({
             "object": "list",
-            "data": all.iter().map(FileMeta::view).collect::<Vec<_>>(),
-            "first_id": all.first().map(|meta| meta.id.clone()),
-            "last_id": all.last().map(|meta| meta.id.clone()),
-            "has_more": has_more,
+            "data": page.items.iter().map(|meta| meta.view()).collect::<Vec<_>>(),
+            "first_id": page.items.first().map(|meta| meta.id.clone()),
+            "last_id": page.items.last().map(|meta| meta.id.clone()),
+            "has_more": page.has_more,
         })
     }
 
@@ -1314,7 +1314,11 @@ impl BatchLane {
     // --- Submitting ------------------------------------------------------------------------
 
     /// `POST /v1/batches`: validate, persist and queue. Returns immediately.
-    async fn submit(&self, spec: BatchSpec) -> Result<Value, Refusal> {
+    async fn submit(
+        &self,
+        spec: BatchSpec,
+        auth: &crate::state::AuthOutcome,
+    ) -> Result<Value, Refusal> {
         if spec.endpoint != CHAT_COMPLETIONS_PATH {
             return Err(Refusal::bad_request(
                 "unsupported_endpoint",
@@ -1353,6 +1357,46 @@ impl BatchLane {
         // Every line is validated before the batch is accepted, so that the client learns about a
         // malformed line inside the `POST` it made rather than by polling a batch that fails later.
         let items = parse_input(&bytes)?;
+
+        // The items run detached from the request that uploaded them, so the client key's scopes
+        // are enforced here — at the only moment the key is in hand — and against every item, so
+        // one file cannot smuggle a few out-of-scope models past a thousand in-scope ones. A
+        // combo-scoped key is refused outright: every item is a direct chat completion, which is
+        // outside every combo scope.
+        if let crate::state::AuthOutcome::Ok(key) = auth {
+            if !key.allow_combos.is_empty() {
+                return Err(Refusal::with_status(
+                    StatusCode::FORBIDDEN,
+                    "key_scope_refused",
+                    format!(
+                        "this client key is scoped to the combos: {}",
+                        key.allow_combos.join(", ")
+                    ),
+                ));
+            }
+            for (number, item) in items.iter().enumerate() {
+                // The item bodies are JSON (parse_input checked), and the scanner finds the
+                // `model` field without a full parse of a potentially large body. The decoded
+                // form is used so an escaped model string (`"a\/b"`) is still checked against
+                // the key's scopes rather than silently reading as absent — an absent model on
+                // a scoped key is refused either way, but with the wrong reason.
+                let model = crate::model_scan::scan_request_head(item.body.as_ref())
+                    .model_str_decoded(item.body.as_ref())
+                    .map(|model| model.into_owned())
+                    .unwrap_or_default();
+                if !key.permits(&model, mr_core::dialect::RouteKind::ChatCompletions) {
+                    return Err(Refusal::with_status(
+                        StatusCode::FORBIDDEN,
+                        "key_scope_refused",
+                        format!(
+                            "line {} asks for model \"{model}\", which this client key is not \
+                             permitted to call",
+                            number + 1
+                        ),
+                    ));
+                }
+            }
+        }
 
         let now = now_seconds();
         let id = format!("batch_{}", mr_core::ids::new_id());
@@ -1436,19 +1480,19 @@ impl BatchLane {
                 .cmp(&a.created_at)
                 .then_with(|| b.id.cmp(&a.id))
         });
-        if let Some(after) = after {
-            if let Some(position) = all.iter().position(|meta| meta.id == after) {
-                all.drain(..=position);
-            }
-        }
-        let has_more = all.len() > limit;
-        all.truncate(limit);
+        // An `after` this lane does not know simply starts from the top: batch ids are minted here
+        // and the list is short, so a stale cursor is not worth a refusal the client did not expect.
+        let start = after
+            .and_then(|after| all.iter().position(|meta| meta.id == after))
+            .map(|position| position + 1)
+            .unwrap_or(0);
+        let page = list_page(&all, start, limit);
         json!({
             "object": "list",
-            "data": all.iter().map(JobMeta::view).collect::<Vec<_>>(),
-            "first_id": all.first().map(|meta| meta.id.clone()),
-            "last_id": all.last().map(|meta| meta.id.clone()),
-            "has_more": has_more,
+            "data": page.items.iter().map(|meta| meta.view()).collect::<Vec<_>>(),
+            "first_id": page.items.first().map(|meta| meta.id.clone()),
+            "last_id": page.items.last().map(|meta| meta.id.clone()),
+            "has_more": page.has_more,
         })
     }
 
@@ -2565,9 +2609,13 @@ pub async fn create_batch(
     headers: HeaderMap,
     body: AxumBody,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
+    // The outcome is kept, not checked and discarded: the batch's items run later, detached from
+    // this request, so the only moment the client's key can be held to its scopes is now, at
+    // upload. A key scoped away from a model must not be able to queue ten thousand calls to it.
+    let auth = match crate::server::authorize_request(&app, &headers) {
+        Ok(auth) => auth,
+        Err(denied) => return denied,
+    };
     let bytes = match crate::server::read_body(body, MAX_FILE_BYTES).await {
         Ok(bytes) => bytes,
         Err(error) => return error.into_response(),
@@ -2607,7 +2655,7 @@ pub async fn create_batch(
             Err(refusal) => return refusal.into_response(),
         },
     };
-    match app.batch.submit(spec).await {
+    match app.batch.submit(spec, &auth).await {
         Ok(view) => crate::server::json_response(StatusCode::OK, view),
         Err(refusal) => refusal.into_response(),
     }
@@ -2763,40 +2811,8 @@ fn json_bytes<T: Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec())
 }
 
-/// Write a file atomically: a temporary file in the same directory, then a rename.
-///
-/// The rename is what makes an item file the truth: a reader either sees the whole record or no record,
-/// never half of one. The temporary name is per-write so that two workers writing different items of
-/// the same batch cannot collide.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let temporary = parent.join(format!(".{}.tmp", mr_core::ids::new_id()));
-    std::fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
-    match std::fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            // Leaving the temporary file behind would accumulate junk; failing to remove it is not
-            // worth reporting twice, so it is ignored.
-            let _ = std::fs::remove_file(&temporary);
-            Err(error.to_string())
-        }
-    }
-}
-
-/// [`write_atomic`], off the async runtime's worker threads.
-///
-/// Batch files can be tens of megabytes; writing one inside an async task would block a thread that the
-/// interactive request path shares. `spawn_blocking` moves it to the blocking pool, which is what that
-/// pool exists for.
-async fn write_atomic_async(path: PathBuf, bytes: Vec<u8>) -> Result<(), String> {
-    match tokio::task::spawn_blocking(move || write_atomic(&path, &bytes)).await {
-        Ok(result) => result,
-        Err(error) => Err(format!("the write task failed: {error}")),
-    }
-}
+// The atomic-write helpers are the shared ones in `local_api`; `write_atomic` arrives through the
+// import at the top of the file and is used by the recovery path below as well as the tests.
 
 /// Read a file, off the async runtime's worker threads.
 async fn read_async(path: PathBuf) -> Result<Vec<u8>, String> {
@@ -3071,13 +3087,16 @@ mod tests {
             .expect("a stored file has an id")
             .to_owned();
         let view = lane
-            .submit(BatchSpec {
-                max_cost_usd: None,
-                input_file_id,
-                endpoint: CHAT_COMPLETIONS_PATH.to_owned(),
-                completion_window: "24h".to_owned(),
-                metadata: None,
-            })
+            .submit(
+                BatchSpec {
+                    max_cost_usd: None,
+                    input_file_id,
+                    endpoint: CHAT_COMPLETIONS_PATH.to_owned(),
+                    completion_window: "24h".to_owned(),
+                    metadata: None,
+                },
+                &crate::state::AuthOutcome::Open,
+            )
             .await
             .expect("the batch is accepted");
         assert_eq!(view["object"], "batch");
@@ -4099,21 +4118,32 @@ mod tests {
             metadata: None,
         };
 
-        let unsupported =
-            refusal_of_submit(lane.submit(spec(&second_id, "/v1/embeddings", "24h")).await);
+        let unsupported = refusal_of_submit(
+            lane.submit(
+                spec(&second_id, "/v1/embeddings", "24h"),
+                &crate::state::AuthOutcome::Open,
+            )
+            .await,
+        );
         assert_eq!(unsupported.status, StatusCode::BAD_REQUEST);
         assert_eq!(unsupported.code, "unsupported_endpoint");
 
         let window = refusal_of_submit(
-            lane.submit(spec(&second_id, CHAT_COMPLETIONS_PATH, "1h"))
-                .await,
+            lane.submit(
+                spec(&second_id, CHAT_COMPLETIONS_PATH, "1h"),
+                &crate::state::AuthOutcome::Open,
+            )
+            .await,
         );
         assert_eq!(window.status, StatusCode::BAD_REQUEST);
         assert!(window.message.contains("24h"), "{}", window.message);
 
         let unknown = refusal_of_submit(
-            lane.submit(spec("file_nope", CHAT_COMPLETIONS_PATH, "24h"))
-                .await,
+            lane.submit(
+                spec("file_nope", CHAT_COMPLETIONS_PATH, "24h"),
+                &crate::state::AuthOutcome::Open,
+            )
+            .await,
         );
         assert_eq!(unknown.status, StatusCode::NOT_FOUND);
         assert!(unknown.message.contains("file_nope"), "{}", unknown.message);
@@ -4125,8 +4155,11 @@ mod tests {
             .expect("the upload is accepted");
         let duplicate_id = duplicate["id"].as_str().expect("an id").to_owned();
         let repeated = refusal_of_submit(
-            lane.submit(spec(&duplicate_id, CHAT_COMPLETIONS_PATH, "24h"))
-                .await,
+            lane.submit(
+                spec(&duplicate_id, CHAT_COMPLETIONS_PATH, "24h"),
+                &crate::state::AuthOutcome::Open,
+            )
+            .await,
         );
         assert_eq!(repeated.status, StatusCode::BAD_REQUEST);
         assert!(
@@ -4138,7 +4171,10 @@ mod tests {
         // A valid submission is accepted, stored and queued — and with no workers running, nothing is
         // dispatched. That is the difference between a queue and a pass-through.
         let view = lane
-            .submit(spec(&second_id, CHAT_COMPLETIONS_PATH, "24h"))
+            .submit(
+                spec(&second_id, CHAT_COMPLETIONS_PATH, "24h"),
+                &crate::state::AuthOutcome::Open,
+            )
             .await
             .expect("the batch is accepted");
         let id = view["id"].as_str().expect("an id").to_owned();
@@ -4166,6 +4202,117 @@ mod tests {
         let list = lane.batches_view(10, None);
         assert_eq!(list["object"], "list");
         assert_eq!(list["data"][0]["id"], id.as_str());
+    }
+
+    /// A key scoped away from an item's model cannot queue a batch containing it.
+    ///
+    /// This is the regression for the key-scope bypass: the batch handler authenticated the
+    /// client and discarded the outcome, and the items later ran `pre_authorized` with no key at
+    /// all, so any accepted key could queue unlimited calls to any model. The fix enforces the
+    /// key's scopes at submit — the only moment the key is in hand — against every item.
+    #[tokio::test]
+    async fn a_key_scoped_away_from_an_items_model_cannot_submit_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(AdmissionPool::new());
+        let stub = Arc::new(Stub::new(
+            following(50, UNLIMITED, None),
+            Arc::new(|model: &str, _nth: usize, _request: &ItemRequest| {
+                Answer::Now(ok_reply(model, 1, 1))
+            }),
+        ));
+        let lane = stub_lane(dir.path(), Arc::clone(&pool), &stub, 0);
+        let file = lane
+            .put_file(
+                input_body(&[("a", "local/allowed"), ("b", "local/forbidden")]),
+                Some("input.jsonl".to_owned()),
+                None,
+            )
+            .await
+            .expect("the input file is accepted");
+        let input_file_id = file["id"].as_str().expect("an id").to_owned();
+
+        // The key may call `local/allowed` but not `local/forbidden`; the second line is the
+        // smuggled call the scope must catch.
+        let refusal = refusal_of_submit(
+            lane.submit(
+                BatchSpec {
+                    max_cost_usd: None,
+                    input_file_id,
+                    endpoint: CHAT_COMPLETIONS_PATH.to_owned(),
+                    completion_window: "24h".to_owned(),
+                    metadata: None,
+                },
+                &crate::state::AuthOutcome::Ok(crate::state::KeyEntry {
+                    id: "scoped".to_owned(),
+                    label: "scoped".to_owned(),
+                    hash: [0; 32],
+                    allow_models: vec!["local/allowed".to_owned()],
+                    allow_routes: Vec::new(),
+                    allow_combos: Vec::new(),
+                    limit_requests: 0,
+                    limits: Arc::new(mr_core::model::KeyLimits::default()),
+                }),
+            )
+            .await,
+        );
+        assert_eq!(refusal.status, StatusCode::FORBIDDEN);
+        assert_eq!(refusal.code, "key_scope_refused");
+        assert!(
+            refusal.message.contains("local/forbidden"),
+            "the refusal names the smuggled model: {}",
+            refusal.message
+        );
+        assert_eq!(lane.queued(), 0, "nothing was queued");
+        assert_eq!(stub.calls(), 0, "no item was dispatched");
+    }
+
+    /// A combo-scoped key cannot submit a batch: every item is a direct chat completion.
+    #[tokio::test]
+    async fn a_combo_scoped_key_cannot_submit_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(AdmissionPool::new());
+        let stub = Arc::new(Stub::new(
+            following(50, UNLIMITED, None),
+            Arc::new(|model: &str, _nth: usize, _request: &ItemRequest| {
+                Answer::Now(ok_reply(model, 1, 1))
+            }),
+        ));
+        let lane = stub_lane(dir.path(), Arc::clone(&pool), &stub, 0);
+        let file = lane
+            .put_file(
+                input_body(&[("a", "local/allowed")]),
+                Some("input.jsonl".to_owned()),
+                None,
+            )
+            .await
+            .expect("the input file is accepted");
+        let input_file_id = file["id"].as_str().expect("an id").to_owned();
+
+        let refusal = refusal_of_submit(
+            lane.submit(
+                BatchSpec {
+                    max_cost_usd: None,
+                    input_file_id,
+                    endpoint: CHAT_COMPLETIONS_PATH.to_owned(),
+                    completion_window: "24h".to_owned(),
+                    metadata: None,
+                },
+                &crate::state::AuthOutcome::Ok(crate::state::KeyEntry {
+                    id: "combo-scoped".to_owned(),
+                    label: "combo".to_owned(),
+                    hash: [0; 32],
+                    allow_models: Vec::new(),
+                    allow_routes: Vec::new(),
+                    allow_combos: vec!["coding".to_owned()],
+                    limit_requests: 0,
+                    limits: Arc::new(mr_core::model::KeyLimits::default()),
+                }),
+            )
+            .await,
+        );
+        assert_eq!(refusal.status, StatusCode::FORBIDDEN);
+        assert_eq!(refusal.code, "key_scope_refused");
+        assert_eq!(lane.queued(), 0);
     }
 
     // --- Uploading a file --------------------------------------------------------------------
@@ -4242,13 +4389,16 @@ mod tests {
             .expect("a stored file has an id")
             .to_owned();
         let view = lane
-            .submit(BatchSpec {
-                input_file_id,
-                endpoint: CHAT_COMPLETIONS_PATH.to_owned(),
-                completion_window: "24h".to_owned(),
-                metadata: None,
-                max_cost_usd: Some(cap),
-            })
+            .submit(
+                BatchSpec {
+                    input_file_id,
+                    endpoint: CHAT_COMPLETIONS_PATH.to_owned(),
+                    completion_window: "24h".to_owned(),
+                    metadata: None,
+                    max_cost_usd: Some(cap),
+                },
+                &crate::state::AuthOutcome::Open,
+            )
             .await
             .expect("the batch is accepted");
         // The cap is echoed from the first response, not only once it has been spent.

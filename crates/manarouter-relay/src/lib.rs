@@ -59,6 +59,7 @@ pub mod evals;
 pub mod jobs;
 pub mod kaggle_wake;
 pub mod kv_budget;
+pub mod local_api;
 pub mod modal_wake;
 pub mod model_scan;
 pub mod proxy;

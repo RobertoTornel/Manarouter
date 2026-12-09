@@ -499,6 +499,7 @@ async fn control_probe(
             headers,
             body: AxumBody::from(bytes),
             pre_authorized: true,
+            auth: None,
             pre_admitted: None,
             ticket: None,
         },
@@ -832,6 +833,106 @@ fn ends_in_level_word(name: &str) -> bool {
     })
 }
 
+/// The one listing row for `name`, without enumerating the whole table.
+///
+/// Answers the same question [`model_listing_with_learning`] answers for every name at once, so
+/// `GET /v1/models/{model}` and its delete sibling do not build the full listing — with learning
+/// probes — to find a single row. The shapes are byte-identical to the listing's, built from the
+/// same helpers (`combo_listed_levels`, `listed_levels`, `listed_modalities`), so a row served
+/// here cannot disagree with the same row in `GET /v1/models`.
+///
+/// A name that appears in the listing under more than one source resolves exactly as the listing
+/// order dictates: combos first, then providers — and within a provider, the first step whose id
+/// matches, mirroring iteration order. (In practice a collision needs a combo named like a
+/// `provider/model`, which the config's own validation discourages; preserving the order is what
+/// makes the two surfaces agree anyway.)
+fn listed_model_row(
+    snapshot: &mr_core::snapshot::RoutingSnapshot,
+    relay: Option<&RelayState>,
+    name: &str,
+) -> Option<serde_json::Value> {
+    // A combo, exactly.
+    for combo in snapshot.combos() {
+        if combo.name == name {
+            return Some(serde_json::json!({
+                "id": combo.name,
+                "object": "model",
+                "created": 0,
+                "owned_by": "manarouter",
+                "manarouter": {
+                    "kind": "combo",
+                    "strategy": combo.strategy.as_str(),
+                    "steps": combo.steps.len(),
+                },
+            }));
+        }
+        // A combo pinned to a level: the suffix must be one this combo advertises, which is the
+        // same `combo_listed_levels` set the listing draws from.
+        for level in combo_listed_levels(combo) {
+            if format!("{}-{}", combo.name, level.as_str()) == name {
+                return Some(serde_json::json!({
+                    "id": name,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "manarouter",
+                    "manarouter": {
+                        "kind": "combo",
+                        "strategy": combo.strategy.as_str(),
+                        "steps": combo.steps.len(),
+                        "reasoning_level": level.as_str(),
+                    },
+                }));
+            }
+        }
+    }
+
+    for provider in snapshot.providers() {
+        for step in &provider.steps {
+            let base = format!("{}/{}", provider.id, step.model);
+            if base == name {
+                return Some(serde_json::json!({
+                    "id": base,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": provider.id.as_str(),
+                    "manarouter": {
+                        "kind": "provider",
+                        "dialect": provider.dialect.as_str(),
+                        "default_reasoning_level": ReasoningLevel::from_u8(step.default_level)
+                            .map(|l| l.as_str())
+                            .unwrap_or("none"),
+                        "reasoning_levels": step
+                            .levels()
+                            .iter()
+                            .map(|l| l.as_str())
+                            .collect::<Vec<_>>(),
+                        "input_modalities": match relay {
+                            Some(relay) => listed_modalities_live(step, relay),
+                            None => listed_modalities(step),
+                        },
+                    },
+                }));
+            }
+            for level in listed_levels(step) {
+                if format!("{base}-{}", level.as_str()) == name {
+                    return Some(serde_json::json!({
+                        "id": name,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": provider.id.as_str(),
+                        "manarouter": {
+                            "kind": "provider",
+                            "dialect": provider.dialect.as_str(),
+                            "reasoning_level": level.as_str(),
+                        },
+                    }));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The input modalities a step accepts, for the listing's metadata.
 fn listed_modalities(step: &StepPlan) -> Vec<&'static str> {
     InputModality::ALL
@@ -972,10 +1073,7 @@ async fn retrieve_model(
             &format!("the model \"{model}\" is not in this key's scope"),
         );
     }
-    match model_listing_with_learning(&table.snapshot, Some(&app.relay))
-        .into_iter()
-        .find(|row| row.get("id").and_then(|id| id.as_str()) == Some(model))
-    {
+    match listed_model_row(&table.snapshot, Some(&app.relay), model) {
         Some(row) => json_response(StatusCode::OK, row),
         None => error_response(
             StatusCode::NOT_FOUND,
@@ -1015,10 +1113,7 @@ async fn delete_model(
     let model = model.strip_prefix('/').unwrap_or(&model);
     // An unknown name is a 404, the same as the read route: saying "this model is not a fine-tune"
     // about a model that does not exist would be a second, less useful error.
-    if !model_listing_with_learning(&table.snapshot, Some(&app.relay))
-        .iter()
-        .any(|row| row.get("id").and_then(|id| id.as_str()) == Some(model))
-    {
+    if listed_model_row(&table.snapshot, Some(&app.relay), model).is_none() {
         return error_response(
             StatusCode::NOT_FOUND,
             Dialect::OpenAi,
@@ -1210,6 +1305,7 @@ async fn upload_training_file(
     );
     let head = RequestHead {
         model: None,
+        model_decoded: None,
         stream: None,
         n: None,
     };
@@ -1475,8 +1571,8 @@ async fn forward_to_capability(
                 ),
             );
         }
-        let model_name = requested_model(&head, &bytes).unwrap_or("");
-        if !key.permits(model_name, route) {
+        let model_name = requested_model(&head, &bytes).unwrap_or_default();
+        if !key.permits(&model_name, route) {
             return error_response(
                 StatusCode::FORBIDDEN,
                 Dialect::OpenAi,
@@ -1692,18 +1788,37 @@ async fn forward_with_bytes(
             // The client's own path, treated as a dialect path so `build_url` performs the same
             // version reconciliation it performs for every other route: a base URL ending in
             // `/v1` does not produce `/v1/v1/...`, and a base without one gets it added.
-            let Some(built_url) = build_url(step, UpstreamPath::Dialect(uri.path())) else {
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    Dialect::OpenAi,
-                    "upstream_error",
-                    &format!("provider {:?} has no usable base URL", provider.id.as_str()),
-                );
+            //
+            // A provider whose address or placeholders cannot produce a URL is one broken
+            // target among possibly many: the failure is recorded and the *next* provider is
+            // tried, exactly as a refused account is. Returning here would let one
+            // misconfigured provider take the whole capability route offline while its
+            // siblings could have served the request.
+            let built_url = match build_url(step, UpstreamPath::Dialect(uri.path())) {
+                Some(built_url) => built_url,
+                None => {
+                    tracing::warn!(
+                        provider = %provider.id,
+                        "the capability-addressed request skipped a provider with no usable base URL"
+                    );
+                    last_failure = Some(error_response(
+                        StatusCode::BAD_GATEWAY,
+                        Dialect::OpenAi,
+                        "upstream_error",
+                        &format!("provider {:?} has no usable base URL", provider.id.as_str()),
+                    ));
+                    continue;
+                }
             };
             let url = match mr_core::placeholders::substitute(&built_url, &account.placeholders) {
                 Ok(url) => url,
                 Err(problem) => {
-                    return error_response(
+                    tracing::warn!(
+                        provider = %provider.id,
+                        account = account.label.as_deref().unwrap_or(account.id.as_str()),
+                        "the capability-addressed request skipped an account with an unfilled placeholder"
+                    );
+                    last_failure = Some(error_response(
                         StatusCode::BAD_GATEWAY,
                         Dialect::OpenAi,
                         "account_placeholder_unfilled",
@@ -1713,7 +1828,8 @@ async fn forward_with_bytes(
                             account.label.as_deref().unwrap_or(account.id.as_str()),
                             problem.message()
                         ),
-                    );
+                    ));
+                    continue;
                 }
             };
             let proxy = resolve_proxy(&app, &table.snapshot, provider, account);
@@ -2649,6 +2765,21 @@ struct DispatchRequest {
     /// did not arrive over the loopback interface. It is not a bypass of the *routing* rules: the
     /// request goes through the same resolution, dialects, accounts and fallbacks a client would.
     pre_authorized: bool,
+    /// An authentication outcome computed by the caller, to be enforced by the dispatch path.
+    ///
+    /// The handlers of the OpenAI-shaped side surfaces (evals, vector stores, the realtime
+    /// socket, the batch lane) authenticate the *client* with `authorize_request` before they do
+    /// anything else — including when the work they then perform is one or more model calls
+    /// through [`dispatch_internal`]. Those calls are the client's requests in every sense that
+    /// matters: the client chose the model, the client's quota pays for it, and a key scoped to
+    /// certain models has no business grading an eval against a model outside its scope.
+    ///
+    /// Passing the outcome here — instead of letting it be discarded at the handler's door —
+    /// reuses the dispatch path's own enforcement unchanged: model, route and combo scopes are
+    /// checked against the resolved route, and metered keys take quota admission exactly as a
+    /// socket request would. `None` keeps the historical behaviour for the relay's own requests,
+    /// which have no client behind them.
+    auth: Option<crate::state::AuthOutcome>,
     /// The provider whose KV-token budget **already** covers this request, when it is not the request
     /// path that reserved it.
     ///
@@ -2665,15 +2796,27 @@ struct DispatchRequest {
 /// Run a request through the ordinary dispatch path from inside this process.
 ///
 /// A few of the router's own features need a model answer they are not themselves: a vector store
-/// embeds a query, and an eval asks a model a question. Those are the relay's own requests, not a
-/// client's, so they arrive already authorised — there is no client key to present and nothing to
-/// meter — and they take the same provider selection, retries and translation as any other call.
+/// embeds a query, and an eval asks a model a question. Those calls take the same provider
+/// selection, retries and translation as any other call, and — when the caller holds an
+/// authenticated client key — they take its scopes and quota too.
+///
+/// `auth` decides what the request is *billed and scoped as*:
+///
+/// * `Some(outcome)` — a client key stands behind this call. The side-surface handler that
+///   authenticated it (an eval run, a vector-store attach, a search) passes the outcome through,
+///   and the dispatch path enforces its model/route/combo scopes and admits it against the key's
+///   quota exactly as the equivalent socket request would. The key that is not allowed to call a
+///   model cannot make the relay call it on its behalf.
+/// * `None` — the relay's own request. Nothing is metered and no scope applies, which is the
+///   historical behaviour of this lane: an internal probe or a self-embedding has no client
+///   behind it.
 ///
 /// The caller supplies the JSON body; the path decides the dialect pivot exactly as it does for a
 /// socket request. Errors come back as the response they would have been, so a caller can pass an
 /// upstream failure straight through instead of inventing a second error shape.
 pub(crate) async fn dispatch_internal(
     app: &AppState,
+    auth: Option<crate::state::AuthOutcome>,
     method: Method,
     path: &str,
     body: Vec<u8>,
@@ -2702,7 +2845,10 @@ pub(crate) async fn dispatch_internal(
             uri,
             headers,
             body: AxumBody::from(body),
-            pre_authorized: true,
+            // The auth outcome, when there is one, is enforced by `dispatch_routed`; this flag
+            // only covers the case where nobody is behind the call at all.
+            pre_authorized: auth.is_none(),
+            auth,
             pre_admitted: None,
             ticket: None,
         },
@@ -2729,6 +2875,7 @@ async fn dispatch(
             headers,
             body,
             pre_authorized: false,
+            auth: None,
             pre_admitted: None,
             ticket: None,
         },
@@ -2862,6 +3009,7 @@ async fn dispatch_routed(
         headers,
         body,
         pre_authorized,
+        auth: precomputed_auth,
         pre_admitted,
         ticket: inherited_ticket,
     } = request;
@@ -2872,8 +3020,17 @@ async fn dispatch_routed(
     // The control-plane probe has already been authenticated by its own handler, which refuses
     // every caller that is not on the loopback interface. Representing that as the `Open` outcome
     // is exact: no client key was presented, nothing is metered, and the request is admitted.
+    //
+    // A side-surface handler that authenticated its client and passed the outcome along is the
+    // other case: the outcome is *enforced*, not re-derived — re-reading the key from the headers
+    // would find nothing, because the internal dispatch builds its own header set.
     let presented = presented_key(&headers);
-    let auth = if pre_authorized {
+    let auth = if let Some(outcome) = precomputed_auth {
+        if !outcome.is_allowed() {
+            return auth_error(&outcome, client_dialect);
+        }
+        outcome
+    } else if pre_authorized {
         AuthOutcome::Open
     } else {
         authenticate_request(&app.relay, app.no_key_required, presented.as_deref())
@@ -2962,7 +3119,10 @@ async fn dispatch_routed(
     // cannot be registered and silently fall through to Chat Completions.
     let route = route_kind_for(uri.path());
 
-    let Some(model_name) = requested_model(&head, &bytes) else {
+    // The borrowed-or-decoded model name. An escaped one (`"a\/b"`) is decoded by the scanner
+    // into an owned `Cow` half; everything downstream — scopes, resolution, activity, logging —
+    // reads it through the single `&str` binding so neither half is special-cased.
+    let Some(model) = requested_model(&head, &bytes) else {
         // Three routes make `model` optional, and a client that omits it is asking for the
         // provider's documented default rather than making an unanswerable request. Those are
         // forwarded by capability, with the bytes already read and the admission already taken, so
@@ -2988,6 +3148,7 @@ async fn dispatch_routed(
             "the request body has no readable \"model\" field",
         );
     };
+    let model_name: &str = &model;
 
     // --- Routing lookup. ---
     //
@@ -3082,7 +3243,12 @@ async fn dispatch_routed(
     }
 
     let health = app.health.view();
-    let now_ms = mr_core::ids::now_millis().max(0) as u64;
+    // The request's clock. Refreshed wherever the request sleeps (the rate-limit hold, the
+    // inter-round delay), because a cooldown is a comparison against *now*: a pinned clock makes
+    // every post-sleep comparison judge the instant the client connected, inflating stated waits
+    // by exactly the time the hold spent and telling the client to wait for a reset that has
+    // already happened. `attempt_ctx.now_ms` below is the same clock, refreshed in lockstep.
+    let mut now_ms = mr_core::ids::now_millis().max(0) as u64;
 
     // For a direct provider/model request the combo recording helpers do not run, but the request
     // must still be visible in the panel's Recent Request Activity while it is in flight — and a
@@ -3266,7 +3432,10 @@ async fn dispatch_routed(
         client_dialect,
         method: &method,
         headers: &headers,
-        head,
+        // Cloned rather than moved: `RequestHead` stopped being `Copy` when it gained the
+        // decoded-model field, and the context outlives this construction — the attempt loop
+        // reads `head.wants_stream()` after the context is built.
+        head: head.clone(),
         bytes: &bytes,
         model_name,
         route,
@@ -3382,10 +3551,19 @@ async fn dispatch_routed(
             // same view the attempts use — cooldowns and the declared-quota ledger. When true, a
             // rate-limited or parked step must not end the request or hold it: the loop continues to
             // the step that can answer.
-            let later_available = steps
-                .iter()
-                .skip(step_index + 1)
-                .any(|next| step_can_serve(&app, &table, next, live_now_ms()));
+            //
+            // This is recomputed on every visit inside the hold loop below, against the live clock:
+            // a sibling step's cooldown can expire *while this step is parked* (a 429 absorbed for
+            // eleven seconds is eleven seconds in which a sibling's per-minute window may have turned
+            // over), and a `later_available` frozen at arrival would keep the request parked on this
+            // provider for the whole hold budget while the sibling that could answer sits unused.
+            // The closure is closed over `step_index`, so each step judges only the steps after it.
+            let later_available = |now_ms: u64| {
+                steps
+                    .iter()
+                    .skip(step_index + 1)
+                    .any(|next| step_can_serve(&app, &table, next, now_ms))
+            };
             let is_sticky = sticky_step_is(combo, sticky_index, step);
             if activity.is_some() {
                 attempted = Some(participant_id(step));
@@ -3445,7 +3623,7 @@ async fn dispatch_routed(
                     // the upstream refused to parse. A priority combo skips this escape: it
                     // exhausts the current step's quota first and only advances after its hold
                     // budget is spent (see priority_exhausts_step).
-                    if later_available && !priority_exhausts_step {
+                    if later_available(live_now_ms()) && !priority_exhausts_step {
                         match &attempt {
                             Attempt::Failed {
                                 resource_exhausted: true,
@@ -3506,7 +3684,7 @@ async fn dispatch_routed(
                             provider = %step.provider_id,
                             model = %step.model,
                             hold_ms = hold_ceiling_ms,
-                            sibling_available = later_available,
+                            sibling_available = later_available(live_now_ms()),
                             "rate limit hold ceiling reached; stopping silent retry"
                         );
                         break 'patience;
@@ -3524,6 +3702,11 @@ async fn dispatch_routed(
                     // throttle: waiting cannot restore a balance or a window, so a request must
                     // fail over to the next step rather than hold silently. Only RateLimited holds.
                     {
+                        // A skip's verdict, computed against this step's own accounts (the
+                        // scoped test below) and reused by the log classification, so the two
+                        // never disagree. A `None` means the attempt was not a skip, and the
+                        // classification falls back to the response's own status.
+                        let mut skip_quota_exhausted: Option<bool> = None;
                         let quota_exhausted = match &attempt {
                             Attempt::Failed {
                                 response: Some(resp),
@@ -3590,9 +3773,11 @@ async fn dispatch_routed(
                                 };
                                 // A step is exhausted only when it has no unparked account left.
                                 // An empty account list can serve nothing, so it counts as parked.
-                                provider_parked
+                                let exhausted = provider_parked
                                     || (!accounts.is_empty()
-                                        && accounts.iter().all(|a| parked(a.id.as_str())))
+                                        && accounts.iter().all(|a| parked(a.id.as_str())));
+                                skip_quota_exhausted = Some(exhausted);
+                                exhausted
                             }
                             _ => false,
                         };
@@ -3612,6 +3797,13 @@ async fn dispatch_routed(
                             // transport — not a balance matter: the next combo step may accept
                             // exactly what this one refused. Log the two cases honestly; both
                             // fail over.
+                            //
+                            // The skip case reuses the step-scoped verdict computed above. A
+                            // second, global scan of the health map was wrong in exactly the way
+                            // the scoped test's comment describes: one unrelated spent account
+                            // anywhere in the map turned this log line into "quota exhausted"
+                            // for a step whose own accounts were merely throttled, so the
+                            // journal named a spend that never happened.
                             let quota = match &attempt {
                                 Attempt::Failed {
                                     response: Some(resp),
@@ -3620,10 +3812,7 @@ async fn dispatch_routed(
                                 Attempt::Skip {
                                     cause: SkipCause::NoUsableAccount,
                                     ..
-                                } => app.health.view().values().any(|c| {
-                                    c.reason == select::CooldownReason::QuotaExhausted
-                                        && c.until_ms > now_ms
-                                }),
+                                } => skip_quota_exhausted.unwrap_or(false),
                                 _ => false,
                             };
                             if quota {
@@ -3822,8 +4011,12 @@ async fn dispatch_routed(
                     // it: with a frozen clock a park never elapses, however long the loop sleeps, so
                     // the re-probe kept skipping exactly the account whose reset it was waiting for
                     // and the request burned the whole hold ceiling instead of taking the recovery it
-                    // had already paid for. Re-read the clock here, where the waiting happened.
-                    attempt_ctx.now_ms = mr_core::ids::now_millis().max(0) as u64;
+                    // had already paid for. Re-read the clock here, where the waiting happened. The
+                    // request-scoped `now_ms` moves with it, so every later comparison — the
+                    // terminal wait_secs, the Retry-After header, the last-resort reset test —
+                    // judges the same instant instead of the moment the client connected.
+                    now_ms = mr_core::ids::now_millis().max(0) as u64;
+                    attempt_ctx.now_ms = now_ms;
                     // Re-probe with cooldowns ignored: the whole point of the wait is to *test* the
                     // recovery, and a selection that respects the prediction would skip the cooling
                     // account and learn nothing. The polling budget is the bound on how often.
@@ -3835,6 +4028,10 @@ async fn dispatch_routed(
                 Attempt::Answer(response) => {
                     // A non-hedge step has no replacement, but the body still needs to be buffered to
                     // event boundaries so that a mid-stream death never hands the client half a frame.
+                    // `announceable` names the *client's* streaming intent: when the upstream's SSE
+                    // response omits Content-Type, this is the only thing that tells recovery the body
+                    // can carry a boundary — without it, blank-line buffering and a `restart` splice
+                    // were both disabled for a client that was streaming all along.
                     let wrapped = crate::recovery::wrap(
                         response,
                         Vec::new(),
@@ -3843,9 +4040,12 @@ async fn dispatch_routed(
                             mode: mr_core::dialect::WinnerFailMode::PickHighestPassed,
                             client_dialect,
                             winner_id: participant_id(step),
-                            announceable: false,
+                            announceable: head.wants_stream(),
                             rerun_factory: None,
                             rerun_max_rounds: 0,
+                            failed_sources: std::sync::Arc::new(std::sync::Mutex::new(
+                                std::collections::HashSet::new(),
+                            )),
                         },
                     );
                     if let Some(guard) = direct_guard.take() {
@@ -3877,7 +4077,7 @@ async fn dispatch_routed(
                             .iter()
                             .skip(step_index + 1)
                             .any(|next| step_can_serve(&app, &table, next, live_now_ms()));
-                        if !later_available && !sibling_free_now {
+                        if !later_available(live_now_ms()) && !sibling_free_now {
                             stop_advancing = true;
                         }
                     }
@@ -3925,8 +4125,10 @@ async fn dispatch_routed(
         if retry_delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
         }
-        // The clock moved again; the next pass must judge cooldowns against now.
-        attempt_ctx.now_ms = mr_core::ids::now_millis().max(0) as u64;
+        // The clock moved again; the next pass must judge cooldowns against now. The
+        // request-scoped `now_ms` moves with it for the same reason as the hold loop's refresh.
+        now_ms = mr_core::ids::now_millis().max(0) as u64;
+        attempt_ctx.now_ms = now_ms;
     }
 
     // A rate limit held past the silent-retry budget: end the request with the refusal (the
@@ -4004,8 +4206,11 @@ async fn dispatch_routed(
                         headers,
                         body: AxumBody::from(retry_body),
                         // The re-entry is the same request, so it keeps whatever authorization
-                        // the original carried — including the control-plane probe's.
+                        // the original carried: the control-plane probe's, and — more
+                        // importantly — a side-surface client key, whose scopes and quota
+                        // must survive the reroute exactly as they would on the direct path.
                         pre_authorized,
+                        auth: Some(auth.clone()),
                         // And the same KV-token reservation, which the batch lane made for this item
                         // before dispatching it in the first place. Cloned because the request that
                         // is still in hand owns the original value.
@@ -4103,9 +4308,12 @@ async fn dispatch_routed(
                                 mode: mr_core::dialect::WinnerFailMode::PickHighestPassed,
                                 client_dialect,
                                 winner_id: participant_id(step),
-                                announceable: false,
+                                announceable: head.wants_stream(),
                                 rerun_factory: None,
                                 rerun_max_rounds: 0,
+                                failed_sources: std::sync::Arc::new(std::sync::Mutex::new(
+                                    std::collections::HashSet::new(),
+                                )),
                             },
                         );
                         if let Some(guard) = direct_guard.take() {
@@ -4693,8 +4901,10 @@ async fn account_credential(
 /// The client-facing reason a step had candidate accounts but no usable credential among them.
 ///
 /// Both causes are reported rather than only the first, because one step can mix them and naming a
-/// single one would describe a different problem from the one that exists.
-fn no_credential_message(
+/// single one would describe a different problem from the one that exists. Shared with the
+/// realtime socket's credential loop — the two surfaces must give the operator the same
+/// instruction, because it is the same problem.
+pub(crate) fn no_credential_message(
     provider: &mr_core::snapshot::ProviderPlan,
     model: &str,
     missing: usize,
@@ -4821,7 +5031,9 @@ async fn attempt_step(
     let client_dialect = actx.client_dialect;
     let method = actx.method;
     let headers = actx.headers;
-    let head = actx.head;
+    // Cloned, not moved: the context is used again after this attempt (reroute/fallback paths
+    // re-enter with the same head), and it stopped being `Copy` with the decoded-model field.
+    let head = actx.head.clone();
     let bytes = actx.bytes;
     let model_name = actx.model_name;
     let route = actx.route;
@@ -5138,6 +5350,13 @@ async fn attempt_step(
     }
     if inspect_json && !translated_body && !provider.base_url.as_str().contains("api.openai.com") {
         let mut normalized = (*outgoing).to_vec();
+        // OpenAI's `developer` role, written as `system` for wire-compatible upstreams that
+        // predate the rename (Mistral's platform answers `422: Input tag 'developer' … does
+        // not match any of the expected tags` and never sees the request at all). Only a
+        // passthrough body is touched — a translated body's dialect already mapped the role
+        // on the way in — and only a real OpenAI upstream is spared, because there the role
+        // is meaningful and accepted as sent. The rewrite happens only when a role actually
+        // changes, so a body without the alias is passed through without a re-encode.
         // The vibe platform's own `metadata` block is a required field there, not an OpenAI
         // extra: the billing pass below needs the field to survive the strictness strip.
         let keep_metadata = step.dialect == Dialect::MistralVibeApi;
@@ -5169,7 +5388,9 @@ async fn attempt_step(
     // without it the org's pay-per-token API budget is drawn, which is both the wrong allowance
     // for a subscription credential and a hard 402 once that budget is spent. Chat completions
     // only — the dialect's other surfaces have no measured metadata contract to satisfy.
-    if step.dialect == Dialect::MistralVibeApi && inspect_json && route == RouteKind::ChatCompletions
+    if step.dialect == Dialect::MistralVibeApi
+        && inspect_json
+        && route == RouteKind::ChatCompletions
     {
         if let Some(body) = inject_vibe_metadata(&outgoing) {
             outgoing = body.into();
@@ -6568,6 +6789,158 @@ fn passed_replacements(
     passed
 }
 
+/// Commit a hedge's winner: build its fallback chain and wrap its body for recovery.
+///
+/// This is the one place a hedge winner is turned into a response, used by every path that can
+/// commit — the settled loop, the window-expired decision, and the waiting-fallback decision.
+/// Before it existed, the two timeout paths returned the winner's raw response, so a body that
+/// died mid-stream reached the client with no fallback, no boundary and no rerun: the operator's
+/// `on_winner_fail` configuration silently did not apply to a race whose window expired, which
+/// is the one race a hedge most often runs.
+fn commit_hedge_winner(
+    actx: &AttemptContext<'_>,
+    hedge: &mr_core::snapshot::HedgePlan,
+    outcomes: &mut [Option<Attempt>],
+    states: &[select::Participant],
+    participants: &[&StepPlan],
+    winner: usize,
+    response: Response,
+) -> Response {
+    let exclude_provider = match &hedge.on_winner_fail {
+        mr_core::dialect::WinnerFailMode::PickHighestPassedDifferentProvider => {
+            Some(participants[winner].provider_id.clone())
+        }
+        _ => None,
+    };
+    let replacements = passed_replacements(
+        outcomes,
+        states,
+        winner,
+        u64::from(hedge.window_ms),
+        participants,
+        exclude_provider,
+    );
+
+    let mode = hedge.on_winner_fail.clone();
+    let rerun_max_rounds = match mode {
+        mr_core::dialect::WinnerFailMode::RerunExcluding { max_rounds } => max_rounds,
+        // `stable-fallback` nominates exactly one step, so a single round is all it can
+        // ever need.
+        mr_core::dialect::WinnerFailMode::StableFallback { .. } => 1,
+        _ => 0,
+    };
+    // The step `stable-fallback` names, if the operator chose that mode. Ignoring it would
+    // silently turn the mode into a one-round `rerun-excluding`, i.e. a different promise
+    // than the documented "the same deterministic fallback every time".
+    let stable_step = match mode {
+        mr_core::dialect::WinnerFailMode::StableFallback { step } => Some(step),
+        _ => None,
+    };
+    // The participant ids whose bodies have died during recovery — the winner, and any
+    // replacement that failed in its turn. The rerun factory consults it on every round, so a
+    // replacement that died mid-stream is never re-dialled on the next round. Before this was
+    // shared, the factory's candidate list was fixed at commit time: round two re-dispatched the
+    // exact replacement that had just failed, because an answer that already returned HTTP 200
+    // had cooled its account down as a success and nothing told the factory it had since died.
+    let failed_sources: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let rerun_factory = if rerun_max_rounds > 0 {
+        // `rerun-excluding` and `stable-fallback` need new upstream dispatches. Build the
+        // factory now so the recovery body can spawn it when the winner fails. The exclusion is
+        // the documented one for `rerun-excluding`: every model that has already failed is
+        // excluded ("excluding every model that has already failed", docs/07 §`rerun-excluding`),
+        // checked below against this round's outcomes. A provider-wide exclusion belongs only
+        // to `pick-highest-passed-different-provider`, whose replacements are pre-built above
+        // — wiring its provider filter into this factory was dead code, because that mode never
+        // re-dispatches.
+        let owned = owned_from_actx(actx);
+        let failed_in_factory = std::sync::Arc::clone(&failed_sources);
+        let remaining: Vec<StepPlan> = participants
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != winner)
+            .filter(|(i, _step)| {
+                // Exclude models that definitively failed in this round; pending ones were
+                // dropped when the winner committed and are re-dispatched here.
+                !matches!(outcomes[*i], Some(Attempt::Failed { .. }))
+            })
+            // `stable-fallback` names one step, and only that step is the fallback. Without
+            // this it silently degrades into a one-round `rerun-excluding`, which promises
+            // "something that passed", not "the same deterministic fallback every time".
+            .filter(|(i, _)| match stable_step {
+                Some(nominated) => actx
+                    .combo
+                    .map(|combo| combo.hedge.participants.get(*i).copied() == Some(nominated))
+                    .unwrap_or(false),
+                None => true,
+            })
+            .map(|(_, s)| (*s).clone())
+            .collect();
+        let factory: RerunFactory = Box::new(move || {
+            let owned = owned.clone();
+            let remaining = remaining.clone();
+            let failed_in_factory = std::sync::Arc::clone(&failed_in_factory);
+            Box::pin(async move {
+                // A replacement that died mid-stream in an earlier round is not a candidate
+                // again: its 200 was recorded as a success, so nothing else would cool it down,
+                // and re-dialling it spends a round of the budget on a known-dead source. The
+                // lock is taken and released inside this block, before any await: a guard held
+                // across an await is not `Send`, and this future must be.
+                let remaining: Vec<StepPlan> = {
+                    let dead = failed_in_factory.lock().unwrap_or_else(|e| e.into_inner());
+                    remaining
+                        .into_iter()
+                        .filter(|step| !dead.contains(&participant_id(step)))
+                        .collect()
+                };
+                let mut found: Vec<crate::recovery::Replacement> = Vec::new();
+                for step in remaining {
+                    let is_sticky = sticky_step_is(owned.combo.as_ref(), owned.sticky_index, &step);
+                    let attempt = attempt_from_owned(&owned, &step, is_sticky).await;
+                    if let Attempt::Answer(response) = attempt {
+                        found.push(crate::recovery::Replacement {
+                            id: participant_id(&step),
+                            body: response.into_body(),
+                        });
+                        break; // highest-priority one wins
+                    }
+                }
+                Ok::<Vec<crate::recovery::Replacement>, axum::Error>(found)
+            })
+                as Pin<
+                    Box<
+                        dyn Future<Output = Result<Vec<crate::recovery::Replacement>, axum::Error>>
+                            + Send,
+                    >,
+                >
+        });
+        Some(factory)
+    } else {
+        None
+    };
+
+    let policy = actx
+        .combo
+        .map(|combo| combo.midstream_policy)
+        .unwrap_or_default();
+    // The winner's body is wrapped so that the relay owns the stream: a failure after the
+    // response arrived can then be recovered instead of ending the client's answer.
+    crate::recovery::wrap(
+        response,
+        replacements,
+        crate::recovery::RecoveryConfig {
+            policy,
+            mode,
+            client_dialect: actx.client_dialect,
+            winner_id: participant_id(participants[winner]),
+            announceable: actx.head.wants_stream(),
+            rerun_factory,
+            rerun_max_rounds,
+            failed_sources,
+        },
+    )
+}
+
 /// An owned snapshot of everything `attempt_step` needs, so that a fallback task spawned for
 /// `rerun-excluding` or `stable-fallback` can run without borrowing the live request's context.
 ///
@@ -6609,7 +6982,7 @@ fn owned_from_actx(actx: &AttemptContext<'_>) -> OwnedAttempt {
         client_dialect: actx.client_dialect,
         method: actx.method.clone(),
         headers: actx.headers.clone(),
-        head: actx.head,
+        head: actx.head.clone(),
         bytes: actx.bytes.clone(),
         model_name: actx.model_name.to_owned(),
         route: actx.route,
@@ -6637,7 +7010,9 @@ async fn attempt_from_owned(owned: &OwnedAttempt, step: &StepPlan, is_sticky: bo
         client_dialect: owned.client_dialect,
         method: &owned.method,
         headers: &owned.headers,
-        head: owned.head,
+        // The context borrows from `owned`, which `attempt_from_owned` uses again after the
+        // attempt (the fallback loop), so the head is cloned out rather than moved.
+        head: owned.head.clone(),
         bytes: &owned.bytes,
         model_name: &owned.model_name,
         route: owned.route,
@@ -6706,14 +7081,20 @@ async fn run_hedge(
         // The first participant to settle is the one the decision is taken on. `select_all` polls
         // every pending attempt, so a participant that is already ready wins the poll immediately
         // and the others keep their place in the queue.
-        let now_ms = started.elapsed().as_millis() as u64;
+        //
+        // This clock reading is *only* for the timeout budget below, which is spent across the
+        // `.await`. Everything recorded after the await — the participant's arrival time and the
+        // decision's elapsed clock — must be re-read: a participant that took 49 ms to answer was
+        // being recorded with the previous iteration's timestamp (potentially 0), which moved the
+        // eligibility verdicts off by however long the previous settle took.
+        let loop_now_ms = started.elapsed().as_millis() as u64;
         // Wait for a participant to settle *or* for the window to expire, whichever comes first.
         // Awaiting settlement alone made the window inert: with a 50 ms window and a 400 ms
         // preferred participant, nothing wakes the loop between them, so the decision is only
         // ever taken once the slow participant has already replied. The race then pays for two
         // upstream calls and still waits for the slower one, which is strictly worse than not
         // hedging.
-        let remaining_ms = window_ms.saturating_sub(now_ms);
+        let remaining_ms = window_ms.saturating_sub(loop_now_ms);
         let settled = match tokio::time::timeout(
             std::time::Duration::from_millis(remaining_ms),
             futures_util::future::select_all(pending.drain(..)),
@@ -6744,9 +7125,24 @@ async fn run_hedge(
                     select::HedgeDecision::Resolved(winner) => {
                         match outcomes[winner].take() {
                             Some(Attempt::Answer(response)) => {
+                                // The window expired, but an answer is an answer, and it is
+                                // committed through the same helper as the in-window winner: the
+                                // fallback chain, the rerun factory and the recovery wrap are what
+                                // make `on_winner_fail` mean anything, and a window that ran out is
+                                // precisely the race most likely to need them.
+                                let winner_id = participant_id(participants[winner]);
+                                let response = commit_hedge_winner(
+                                    actx,
+                                    hedge,
+                                    &mut outcomes,
+                                    &states,
+                                    participants,
+                                    winner,
+                                    response,
+                                );
                                 return HedgeOutcome::Won {
                                     response,
-                                    winner: participant_id(participants[winner]),
+                                    winner: winner_id,
                                 };
                             }
                             other => {
@@ -6761,6 +7157,36 @@ async fn run_hedge(
                     // The window has not elapsed after all: sleep the remainder and ask again,
                     // since there is no future left to drive the loop.
                     select::HedgeDecision::Waiting => {
+                        // The timeout cleared `pending`, so the loop cannot drive anything any
+                        // more, and `continue` would exit through the empty-queue condition with
+                        // every arrived answer still parked in `outcomes` -- discarded. A Waiting
+                        // verdict here can only mean a higher-priority participant is still
+                        // unresolved, so it can never win: fall back to the best answer the race
+                        // actually holds.
+                        if let Some(index) = outcomes
+                            .iter()
+                            .position(|o| matches!(o, Some(Attempt::Answer(_))))
+                        {
+                            if let Some(Attempt::Answer(response)) = outcomes[index].take() {
+                                // Same helper, same reason as the Resolved arm above: whatever
+                                // answer the race holds when the driving stops is committed with
+                                // its fallback chain intact, not handed over raw.
+                                let winner_id = participant_id(participants[index]);
+                                let response = commit_hedge_winner(
+                                    actx,
+                                    hedge,
+                                    &mut outcomes,
+                                    &states,
+                                    participants,
+                                    index,
+                                    response,
+                                );
+                                return HedgeOutcome::Won {
+                                    response,
+                                    winner: winner_id,
+                                };
+                            }
+                        }
                         let wait = window_ms.saturating_sub(elapsed_now).max(1);
                         tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                         continue;
@@ -6770,6 +7196,10 @@ async fn run_hedge(
         };
 
         // A participant that answered is "arrived"; one that failed is settled and can never win.
+        // The clock is re-read here, after the await: this is when the participant actually
+        // settled, and recording it against the loop's pre-await reading stamped it with the
+        // previous iteration's time.
+        let now_ms = started.elapsed().as_millis() as u64;
         states[participant] = match &attempt {
             Attempt::Answer(_) => select::Participant::arrived(now_ms),
             _ => select::Participant::FAILED,
@@ -6823,141 +7253,23 @@ async fn run_hedge(
                 }
             };
 
-            // The participants that passed the race are kept: their answers are the fallback for a
-            // winner that dies while its body streams. The participants that are still pending are
-            // dropped with the race, exactly as before — their upstream connections are closed,
-            // which is the documented cost of a hedge and does not change.
-            let exclude_provider = match &hedge.on_winner_fail {
-                mr_core::dialect::WinnerFailMode::PickHighestPassedDifferentProvider => {
-                    Some(participants[winner].provider_id.clone())
-                }
-                _ => None,
-            };
-            let replacements = passed_replacements(
+            // The participants that passed the race are kept (inside the commit helper): their
+            // answers are the fallback for a winner that dies while its body streams, the rerun
+            // factory is built for the modes that re-dispatch, and the winner's body is wrapped
+            // for recovery. Every path that commits a winner goes through the same helper, so the
+            // operator's `on_winner_fail` configuration applies to the race however it ended.
+            let winner_id = participant_id(participants[winner]);
+            let response = commit_hedge_winner(
+                actx,
+                hedge,
                 &mut outcomes,
                 &states,
-                winner,
-                window_ms,
                 participants,
-                exclude_provider,
-            );
-
-            // What happens when the committed winner dies after this point. Only
-            // `pick-highest-passed` costs zero extra upstream work — its replacements are already
-            // in hand. The other two implemented modes re-dispatch new upstream requests, which is
-            // deliberately more expensive and only runs when the winner actually fails.
-            let mode = hedge.on_winner_fail.clone();
-            let rerun_max_rounds = match mode {
-                mr_core::dialect::WinnerFailMode::RerunExcluding { max_rounds } => max_rounds,
-                // `stable-fallback` nominates exactly one step, so a single round is all it can
-                // ever need.
-                mr_core::dialect::WinnerFailMode::StableFallback { .. } => 1,
-                _ => 0,
-            };
-            // The step `stable-fallback` names, if the operator chose that mode. Ignoring it would
-            // silently turn the mode into a one-round `rerun-excluding`, i.e. a different promise
-            // than the documented "the same deterministic fallback every time".
-            let stable_step = match mode {
-                mr_core::dialect::WinnerFailMode::StableFallback { step } => Some(step),
-                _ => None,
-            };
-            let rerun_factory = if rerun_max_rounds > 0
-                && !matches!(
-                    mode,
-                    mr_core::dialect::WinnerFailMode::PickHighestPassedDifferentProvider
-                ) {
-                // `rerun-excluding` and `stable-fallback` need new upstream dispatches. Build the
-                // factory now so the recovery body can spawn it when the winner fails. A different
-                // provider is also excluded there: a whole-provider outage is exactly what this
-                // mode exists to survive.
-                let rerun_provider = match mode {
-                    mr_core::dialect::WinnerFailMode::PickHighestPassedDifferentProvider => {
-                        Some(participants[winner].provider_id.clone())
-                    }
-                    _ => None,
-                };
-                let owned = owned_from_actx(actx);
-                let remaining: Vec<StepPlan> = participants
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != winner)
-                    .filter(|(i, _step)| {
-                        // Exclude models that definitively failed in this round; pending ones were
-                        // dropped when the winner committed and are re-dispatched here.
-                        !matches!(outcomes[*i], Some(Attempt::Failed { .. }))
-                    })
-                    .filter(|(_, step)| rerun_provider.as_ref() != Some(&step.provider_id))
-                    // `stable-fallback` names one step, and only that step is the fallback. Without
-                    // this it silently degrades into a one-round `rerun-excluding`, which promises
-                    // "something that passed", not "the same deterministic fallback every time".
-                    .filter(|(i, _)| match stable_step {
-                        Some(nominated) => actx
-                            .combo
-                            .map(|combo| {
-                                combo.hedge.participants.get(*i).copied() == Some(nominated)
-                            })
-                            .unwrap_or(false),
-                        None => true,
-                    })
-                    .map(|(_, s)| (*s).clone())
-                    .collect();
-                let factory: RerunFactory = Box::new(move || {
-                    let owned = owned.clone();
-                    let remaining = remaining.clone();
-                    Box::pin(async move {
-                        let mut found: Vec<crate::recovery::Replacement> = Vec::new();
-                        for step in remaining {
-                            let is_sticky =
-                                sticky_step_is(owned.combo.as_ref(), owned.sticky_index, &step);
-                            let attempt = attempt_from_owned(&owned, &step, is_sticky).await;
-                            if let Attempt::Answer(response) = attempt {
-                                found.push(crate::recovery::Replacement {
-                                    id: participant_id(&step),
-                                    body: response.into_body(),
-                                });
-                                break; // highest-priority one wins
-                            }
-                        }
-                        Ok::<Vec<crate::recovery::Replacement>, axum::Error>(found)
-                    })
-                        as Pin<
-                            Box<
-                                dyn Future<
-                                        Output = Result<
-                                            Vec<crate::recovery::Replacement>,
-                                            axum::Error,
-                                        >,
-                                    > + Send,
-                            >,
-                        >
-                });
-                Some(factory)
-            } else {
-                None
-            };
-
-            let policy = actx
-                .combo
-                .map(|combo| combo.midstream_policy)
-                .unwrap_or_default();
-            let winner_id = participant_id(participants[winner]);
-            // The winner's body is wrapped so that the relay owns the stream: a failure after the
-            // response arrived can then be recovered instead of ending the client's answer.
-            let wrapped = crate::recovery::wrap(
+                winner,
                 response,
-                replacements,
-                crate::recovery::RecoveryConfig {
-                    policy,
-                    mode,
-                    client_dialect: actx.client_dialect,
-                    winner_id: winner_id.clone(),
-                    announceable: false,
-                    rerun_factory,
-                    rerun_max_rounds,
-                },
             );
             return HedgeOutcome::Won {
-                response: wrapped,
+                response,
                 winner: winner_id,
             };
         }
@@ -7150,8 +7462,14 @@ pub(crate) async fn read_body(mut body: AxumBody, max: usize) -> Result<Bytes, B
 }
 
 /// The model name from a scanned head.
-fn requested_model<'a>(head: &RequestHead, body: &'a [u8]) -> Option<&'a str> {
-    head.model_str(body)
+/// The model name from a scanned head, with escapes decoded when the model string carried them.
+///
+/// The scanner's raw range only covers an unescaped string; an escaped one (`"a\/b"`) lands in
+/// the head's decoded field instead. Both are the client's model name as far as every consumer
+/// here is concerned — key scopes, routing lookup, logging — so the borrowed fast path and the
+/// owned fallback meet in one `Cow`.
+fn requested_model<'a>(head: &RequestHead, body: &'a [u8]) -> Option<std::borrow::Cow<'a, str>> {
+    head.model_str_decoded(body)
 }
 
 /// A client key from either header form.
@@ -8479,7 +8797,12 @@ fn dialect_version(dialect: Dialect) -> Option<&'static str> {
 /// "v1", "v2", "v1beta" and "v4" qualify. The test is a prefix test, so
 /// "v1internal:generateContent" — where the version and the action share one segment — qualifies
 /// too, and that is what stops Antigravity's path from being given a second version.
-fn is_version_segment(segment: &str) -> bool {
+/// Whether a path segment looks like an API version: a `v` followed by a digit.
+///
+/// A prefix test, not a full match: `v1`, `v1beta`, `v4` and `v1internal:generateContent` all
+/// qualify. Shared with the realtime socket's URL builder, which applies the same rule to the
+/// path it was handed.
+pub(crate) fn is_version_segment(segment: &str) -> bool {
     let mut chars = segment.chars();
     matches!(chars.next(), Some('v')) && chars.next().is_some_and(|c| c.is_ascii_digit())
 }
@@ -8490,7 +8813,7 @@ fn is_version_segment(segment: &str) -> bool {
 /// means the segment carries the action as well as the version — and that segment is the one
 /// Antigravity's path needs. A pure version segment is a version that can be replaced by
 /// another: the base URL's version takes its place, so that the URL carries exactly one.
-fn is_pure_version_segment(segment: &str) -> bool {
+pub(crate) fn is_pure_version_segment(segment: &str) -> bool {
     let mut chars = segment.chars();
     matches!(chars.next(), Some('v'))
         && chars.next().is_some_and(|c| c.is_ascii_digit())
@@ -8507,7 +8830,7 @@ fn is_pure_version_segment(segment: &str) -> bool {
 ///
 /// The host is not a path segment: for "https://api.openai.com/v1" the path is "v1", and for
 /// "https://api.deepseek.com" there is no path at all.
-fn base_version_segment(base: &str) -> Option<&str> {
+pub(crate) fn base_version_segment(base: &str) -> Option<&str> {
     // A query string is not part of the path.
     let base = base.split('?').next().unwrap_or(base);
     // The path begins after the authority, which begins after the scheme.
@@ -9008,6 +9331,37 @@ fn apply_auth(headers: &mut HeaderMap, auth: &AuthKind, credential: Option<&str>
 ///
 /// The body is streamed through as it arrives. Buffering would defeat streaming entirely, and
 /// re-encoding would risk altering bytes the provider chose deliberately.
+/// Wrap an upstream body in the usage taps that are present, if any.
+///
+/// The quota tap reads the bytes the client is about to receive and changes none of them; it only
+/// notices what the upstream said it spent, which is what the key's window is charged. The spend
+/// ticket does the same for the account's balance. Both are optional and independent, so the
+/// wrapping is a four-way match — and it appeared four times, identically, before this helper
+/// collected it: a fifth site that wrapped in a different order would have spent one tap's
+/// observation on the other's copy.
+fn wrap_usage_taps(
+    body: crate::upstream::Body,
+    ticket: Option<&std::sync::Arc<crate::quota::QuotaTicket>>,
+    spend: Option<&std::sync::Arc<crate::account_spend::AccountSpendTicket>>,
+) -> http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error> {
+    use http_body_util::combinators::UnsyncBoxBody;
+    match (ticket, spend) {
+        (Some(ticket), Some(spend)) => UnsyncBoxBody::new(crate::account_spend::SpendBody::new(
+            crate::quota::TapBody::new(body, std::sync::Arc::clone(ticket)),
+            std::sync::Arc::clone(spend),
+        )),
+        (Some(ticket), None) => UnsyncBoxBody::new(crate::quota::TapBody::new(
+            body,
+            std::sync::Arc::clone(ticket),
+        )),
+        (None, Some(spend)) => UnsyncBoxBody::new(crate::account_spend::SpendBody::new(
+            body,
+            std::sync::Arc::clone(spend),
+        )),
+        (None, None) => UnsyncBoxBody::new(body),
+    }
+}
+
 /// Build the client-facing response, translating the body back when the request was translated.
 ///
 /// `translated` is whether `translate_request` produced a body. It is the response half's only
@@ -9057,21 +9411,11 @@ async fn build_client_response(
         let client_streaming = ctx.client_streaming;
         let model = ctx.upstream_model.to_owned();
 
-        let frames = BodyStream::new(match (&ticket, &spend_ticket) {
-            (Some(ticket), Some(spend)) => http_body_util::combinators::UnsyncBoxBody::new(
-                crate::account_spend::SpendBody::new(
-                    crate::quota::TapBody::new(upstream.body, std::sync::Arc::clone(ticket)),
-                    std::sync::Arc::clone(spend),
-                ),
-            ),
-            (Some(ticket), None) => http_body_util::combinators::UnsyncBoxBody::new(
-                crate::quota::TapBody::new(upstream.body, std::sync::Arc::clone(ticket)),
-            ),
-            (None, Some(spend)) => http_body_util::combinators::UnsyncBoxBody::new(
-                crate::account_spend::SpendBody::new(upstream.body, std::sync::Arc::clone(spend)),
-            ),
-            (None, None) => http_body_util::combinators::UnsyncBoxBody::new(upstream.body),
-        });
+        let frames = BodyStream::new(wrap_usage_taps(
+            upstream.body,
+            ticket.as_ref(),
+            spend_ticket.as_ref(),
+        ));
         // The buffer is carried across frames because a `data:` line has no obligation to arrive in
         // one piece; translating a half-line would corrupt the stream in a way that looks like an
         // upstream fault. `scan` is what makes the carry-over expressible without a mutex.
@@ -9151,27 +9495,8 @@ async fn build_client_response(
     } else {
         // The non-streaming answer still passes through the taps: tokens the upstream reported are
         // the spend the account is charged for, whether the client asked for a stream or not.
-        let collected = match (&ticket, &spend_ticket) {
-            (Some(ticket), Some(spend)) => {
-                crate::account_spend::SpendBody::new(
-                    crate::quota::TapBody::new(upstream.body, std::sync::Arc::clone(ticket)),
-                    std::sync::Arc::clone(spend),
-                )
-                .collect()
-                .await
-            }
-            (Some(ticket), None) => {
-                crate::quota::TapBody::new(upstream.body, std::sync::Arc::clone(ticket))
-                    .collect()
-                    .await
-            }
-            (None, Some(spend)) => {
-                crate::account_spend::SpendBody::new(upstream.body, std::sync::Arc::clone(spend))
-                    .collect()
-                    .await
-            }
-            (None, None) => upstream.body.collect().await,
-        };
+        let tapped = wrap_usage_taps(upstream.body, ticket.as_ref(), spend_ticket.as_ref());
+        let collected = tapped.collect().await;
         match collected {
             Ok(collected) => {
                 let raw = collected.to_bytes();
@@ -9204,24 +9529,13 @@ async fn build_client_response(
     } else {
         "application/json; charset=utf-8"
     };
-    for (name, value) in headers.iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str()) {
-            continue;
-        }
-        response.headers_mut().append(name.clone(), value.clone());
-    }
+    copy_non_hop_headers(&mut response, &headers);
     if let Ok(value) = HeaderValue::from_str(translated_content_type) {
         response.headers_mut().insert("content-type", value);
     }
     Ok(response)
 }
 
-/// Translate one upstream chunk, carrying any partial trailing line into the next call.
-///
-/// Returns one result per output frame. A chunk that contains no complete line yields nothing, and
-/// its bytes stay in `pending` — an event stream is line-oriented, so a chunk boundary in the middle
-/// of a `data:` line is normal rather than exceptional.
 /// Per-stream translation state for the dialects that used to keep it in a `thread_local!`.
 ///
 /// The relay runs a multi-threaded runtime, so a thread-local cannot separate two answers in
@@ -9232,6 +9546,12 @@ async fn build_client_response(
 struct StreamState {
     state: mr_dialects::StreamState,
 }
+
+/// Translate one upstream chunk, carrying any partial trailing line into the next call.
+///
+/// Returns one result per output frame. A chunk that contains no complete line yields nothing, and
+/// its bytes stay in `pending` — an event stream is line-oriented, so a chunk boundary in the middle
+/// of a `data:` line is normal rather than exceptional.
 fn translate_stream_chunk(
     ctx: &TranslateCtx<'_>,
     commandcode: &mut mr_dialects::commandcode::Translator,
@@ -9268,13 +9588,21 @@ fn translate_stream_chunk(
             }
             continue;
         }
-        let data = trimmed.strip_prefix("data: ").or_else(|| {
-            // The live Command Code endpoint emits newline-delimited JSON event objects rather than
-            // standard SSE `data:` records. Treat each JSON line as one event; metadata events are
-            // ignored by the dialect translator, while text/tool/finish events become OpenAI SSE.
-            (ctx.upstream_dialect == Dialect::CommandCodeGo && trimmed.starts_with('{'))
-                .then_some(trimmed)
-        });
+        let data = trimmed
+            .strip_prefix("data: ")
+            // The SSE grammar allows the space after the colon to be omitted (`data:{"..."}` is a
+            // legal record), and several upstreams write it that way. Stripping only the spaced
+            // form made those records look like non-data lines and they were dropped for every
+            // translated dialect.
+            .or_else(|| trimmed.strip_prefix("data:"))
+            .or_else(|| {
+                // The live Command Code endpoint emits newline-delimited JSON event objects rather
+                // than standard SSE `data:` records. Treat each JSON line as one event; metadata
+                // events are ignored by the dialect translator, while text/tool/finish events
+                // become OpenAI SSE.
+                (ctx.upstream_dialect == Dialect::CommandCodeGo && trimmed.starts_with('{'))
+                    .then_some(trimmed)
+            });
         match data {
             Some(data) => match if ctx.upstream_dialect == Dialect::CommandCodeGo {
                 mr_dialects::commandcode::translate(commandcode, ctx, data)
@@ -9409,6 +9737,23 @@ const HOP_BY_HOP: &[&str] = &[
     "content-length",
 ];
 
+/// Copy the upstream's headers onto the client's response, minus the hop-by-hop set.
+///
+/// Hop-by-hop headers describe the connection between the relay and the provider; forwarding them
+/// would tell the client something false about its own connection. `content-length` is dropped
+/// because every response body here is streamed from a source whose length is not known at this
+/// point. The three call sites are the direct pass-through, the translated path, and the
+/// content-normalization wrapper — the identical loop lived in each before this collected it.
+fn copy_non_hop_headers(response: &mut Response, headers: &HeaderMap) {
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if HOP_BY_HOP.contains(&lower.as_str()) {
+            continue;
+        }
+        response.headers_mut().append(name.clone(), value.clone());
+    }
+}
+
 /// Whether a step still has an account that has not been cooled down.
 ///
 /// Used after a failed attempt to decide whether retrying the *same* step can reach a different
@@ -9485,21 +9830,7 @@ async fn build_response_with_content_normalization(
     spend_ticket: Option<std::sync::Arc<crate::account_spend::AccountSpendTicket>>,
 ) -> Result<Response, String> {
     let status = upstream.status;
-    let tapped = match (&ticket, &spend_ticket) {
-        (Some(ticket), Some(spend)) => {
-            http_body_util::combinators::UnsyncBoxBody::new(crate::account_spend::SpendBody::new(
-                crate::quota::TapBody::new(upstream.body, std::sync::Arc::clone(ticket)),
-                std::sync::Arc::clone(spend),
-            ))
-        }
-        (Some(ticket), None) => http_body_util::combinators::UnsyncBoxBody::new(
-            crate::quota::TapBody::new(upstream.body, std::sync::Arc::clone(ticket)),
-        ),
-        (None, Some(spend)) => http_body_util::combinators::UnsyncBoxBody::new(
-            crate::account_spend::SpendBody::new(upstream.body, std::sync::Arc::clone(spend)),
-        ),
-        (None, None) => http_body_util::combinators::UnsyncBoxBody::new(upstream.body),
-    };
+    let tapped = wrap_usage_taps(upstream.body, ticket.as_ref(), spend_ticket.as_ref());
 
     let body = if !ctx.client_streaming {
         // One JSON document: normalize its content arrays, or forward the body untouched when
@@ -9521,28 +9852,75 @@ async fn build_response_with_content_normalization(
         // body and needs to see a death as a death, not as a clean end-of-stream, or it will
         // never splice the replacement in. `futures`' scan ends the stream when the callback's
         // future resolves to `None`; the callback never does, because only the upstream's own end
-        // may end this stream — a line that never got its newline is not a frame and never can
-        // be, and the half-line is dropped when the stream state drops.
+        // may end this stream.
+        //
+        // That end still owes the client whatever the last frame left behind: an upstream that
+        // closes without a trailing newline (common for the final `data: [DONE]`) has its last
+        // line sitting in the buffer, and the final chunk of an answer — the one carrying
+        // `finish_reason` and `usage` — must not vanish with it. The buffer and the error flag
+        // are shared so the flush closure can drain the one and read the other once the frames
+        // end; an upstream **error** is different, and a broken body's partial line is dropped
+        // rather than forwarded as a whole frame.
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let saw_error = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let frames = BodyStream::new(tapped);
+        let saw_error_in_scan = std::sync::Arc::clone(&saw_error);
         let stream = frames.scan(
-            Vec::<u8>::new(),
-            |pending, frame: Result<http_body::Frame<Bytes>, hyper::Error>| {
-                let out: Option<Vec<Result<Bytes, hyper::Error>>> = Some(match frame {
+            Arc::clone(&pending),
+            move |pending, frame: Result<http_body::Frame<Bytes>, hyper::Error>| {
+                let out: Vec<Result<Bytes, hyper::Error>> = match frame {
                     Ok(frame) => match frame.into_data() {
-                        Ok(data) => normalize_stream_chunk(pending, &data)
-                            .into_iter()
-                            .map(Ok)
-                            .collect(),
+                        Ok(data) => match pending.lock() {
+                            Ok(mut pending) => normalize_stream_chunk(&mut pending, &data)
+                                .into_iter()
+                                .map(Ok)
+                                .collect(),
+                            // A poisoned lock means the flush task died mid-stream; forwarding
+                            // nothing keeps the client's stream alive until the frames end.
+                            Err(_) => Vec::new(),
+                        },
                         // A trailers-only frame carries no payload lines and keeps the
                         // stream alive.
                         Err(_) => Vec::new(),
                     },
-                    Err(err) => vec![Err(err)],
-                });
-                async move { out }
+                    Err(err) => {
+                        saw_error_in_scan.store(true, std::sync::atomic::Ordering::Release);
+                        vec![Err(err)]
+                    }
+                };
+                async move { Some(out) }
             },
         );
-        let stream = stream.flat_map(|chunks| {
+        // `scan` over a shared buffer cannot hand the buffer back at end-of-stream, so the tail
+        // flush is a chained stream that runs once the frames have ended and drains whatever the
+        // upstream left unfinished. Only a clean end flushes: the error arm above forwards the
+        // death downstream and the flush must not turn a broken body into a well-formed frame.
+        let tail = futures_util::stream::once({
+            let pending = Arc::clone(&pending);
+            let saw_error = Arc::clone(&saw_error);
+            async move {
+                // A broken body's half-line is not a frame and must not be dressed up as one:
+                // forwarding it would hand the recovery layer a well-formed chunk after the death
+                // it already saw, hiding the break. Only the upstream's own clean end owes the
+                // client its unfinished line.
+                if saw_error.load(std::sync::atomic::Ordering::Acquire) {
+                    return Vec::<Result<Bytes, hyper::Error>>::new();
+                }
+                let drained = match pending.lock() {
+                    Ok(mut pending) => std::mem::take(&mut *pending),
+                    Err(_) => Vec::new(),
+                };
+                if drained.is_empty() {
+                    Vec::<Result<Bytes, hyper::Error>>::new()
+                } else {
+                    normalize_stream_chunk(&mut Vec::new(), &drained)
+                        .into_iter()
+                        .map(Ok)
+                        .collect()
+                }
+            }
+        });
+        let stream = stream.chain(tail).flat_map(|chunks| {
             futures_util::stream::iter(chunks.into_iter().map(|c| c.map(http_body::Frame::data)))
         });
         AxumBody::new(StreamBody::new(stream))
@@ -9555,13 +9933,7 @@ async fn build_response_with_content_normalization(
     } else {
         "application/json; charset=utf-8"
     };
-    for (name, value) in upstream.headers.iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str()) {
-            continue;
-        }
-        response.headers_mut().append(name.clone(), value.clone());
-    }
+    copy_non_hop_headers(&mut response, &upstream.headers);
     if let Ok(value) = HeaderValue::from_str(content_type) {
         response.headers_mut().insert("content-type", value);
     }
@@ -9601,35 +9973,16 @@ fn build_response_with_spend(
     spend_ticket: Option<std::sync::Arc<crate::account_spend::AccountSpendTicket>>,
 ) -> Response {
     let status = upstream.status;
-    let mut response = Response::new(AxumBody::new(match (&ticket, &spend_ticket) {
-        // The tap reads the bytes the client is about to receive and changes none of them; it only
-        // notices what the upstream said it spent.
-        (Some(ticket), Some(spend)) => {
-            http_body_util::combinators::UnsyncBoxBody::new(crate::account_spend::SpendBody::new(
-                crate::quota::TapBody::new(upstream.body, std::sync::Arc::clone(ticket)),
-                std::sync::Arc::clone(spend),
-            ))
-        }
-        (Some(ticket), None) => http_body_util::combinators::UnsyncBoxBody::new(
-            crate::quota::TapBody::new(upstream.body, std::sync::Arc::clone(ticket)),
-        ),
-        (None, Some(spend)) => http_body_util::combinators::UnsyncBoxBody::new(
-            crate::account_spend::SpendBody::new(upstream.body, std::sync::Arc::clone(spend)),
-        ),
-        (None, None) => http_body_util::combinators::UnsyncBoxBody::new(upstream.body),
-    }));
+    // The tap reads the bytes the client is about to receive and changes none of them; it only
+    // notices what the upstream said it spent.
+    let mut response = Response::new(AxumBody::new(wrap_usage_taps(
+        upstream.body,
+        ticket.as_ref(),
+        spend_ticket.as_ref(),
+    )));
     *response.status_mut() = status;
 
-    // Hop-by-hop headers describe the connection between the relay and the provider. Forwarding them
-    // would tell the client something false about its own connection. `content-length` is dropped
-    // because the body is streamed from a source whose length is not known here.
-    for (name, value) in upstream.headers.iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str()) {
-            continue;
-        }
-        response.headers_mut().append(name.clone(), value.clone());
-    }
+    copy_non_hop_headers(&mut response, &upstream.headers);
 
     response
 }
@@ -9686,7 +10039,10 @@ fn clamp_generation_caps(body: Bytes, ceiling: Option<u32>) -> Bytes {
     if !changed {
         return body;
     }
-    Bytes::from(serde_json::to_vec(&value).unwrap_or_default())
+    // A `Value` that was parsed from JSON always serializes back; the `unwrap_or_default` that
+    // lived here would have answered a serialization failure with an empty 200 body, spending the
+    // client's request to say nothing. The original bytes are the honest fallback.
+    serde_json::to_vec(&value).map(Bytes::from).unwrap_or(body)
 }
 
 /// Walk a JSON object down a path of keys, returning the object at the end.
@@ -10097,6 +10453,7 @@ pub(crate) async fn dispatch_batch_item(
             headers: HeaderMap::new(),
             body: AxumBody::from(body),
             pre_authorized: true,
+            auth: None,
             pre_admitted,
             ticket: None,
         },
@@ -10110,6 +10467,11 @@ pub(crate) async fn dispatch_batch_item(
 ///
 /// The batch surface is OpenAI-shaped, so its refusals are too — including the shape of a 401, which
 /// is what a client that has the wrong key needs to see rather than a routing error.
+///
+/// Most callers only need the refusal. The ones whose work *is* model calls — an eval run, a
+/// vector-store attach, a realtime socket — should call [`authorize_request`] instead and keep the
+/// outcome: the key's scopes and its quota must apply to the model calls made on the client's
+/// behalf, and an outcome discarded at the handler's door is the bypass.
 pub(crate) fn authorize_batch_request(app: &AppState, headers: &HeaderMap) -> Option<Response> {
     let presented = presented_key(headers);
     let outcome = authenticate_request(&app.relay, app.no_key_required, presented.as_deref());
@@ -10117,6 +10479,29 @@ pub(crate) fn authorize_batch_request(app: &AppState, headers: &HeaderMap) -> Op
         None
     } else {
         Some(auth_error(&outcome, Dialect::OpenAi))
+    }
+}
+
+/// Authenticate a side-surface request and hand back the outcome, not just the refusal.
+///
+/// Same key check as [`authorize_batch_request`]; the difference is what the caller can do with an
+/// accepted key. The handlers that then make model calls on the client's behalf pass the outcome
+/// into [`dispatch_internal`], where its scopes and quota are enforced. A `Missing`/`Rejected`/
+/// `Open` outcome is allowed through as `Ok`, matching every other surface: `Open` is the
+/// no-key-required instance, and the internal dispatch treats it as unmetered.
+///
+/// The refusal, when there is one, is shaped for the OpenAI-like surfaces these handlers serve.
+#[allow(clippy::result_large_err)] // the Err is the Response the caller returns untouched
+pub(crate) fn authorize_request(
+    app: &AppState,
+    headers: &HeaderMap,
+) -> Result<crate::state::AuthOutcome, Response> {
+    let presented = presented_key(headers);
+    let outcome = authenticate_request(&app.relay, app.no_key_required, presented.as_deref());
+    if outcome.is_allowed() {
+        Ok(outcome)
+    } else {
+        Err(auth_error(&outcome, Dialect::OpenAi))
     }
 }
 
@@ -11052,6 +11437,41 @@ mod tests {
     }
 
     #[test]
+    fn the_single_model_lookup_agrees_with_the_listing_row_for_row() {
+        // `listed_model_row` is the one-name form of `model_listing_with_learning`; this test is
+        // the pin that keeps the two from drifting apart. The comparison uses the *first* row a
+        // name maps to, because that is what the full-listing consumers served before the
+        // single-name lookup existed (`.find` in `retrieve_model`) and after it — a duplicate id
+        // (a combo named like a `provider/model`) lists twice, and both surfaces answer with the
+        // combo, in listing order.
+        let snapshot = snapshot_with(
+            Dialect::OpenAi,
+            "m1",
+            &[ReasoningLevel::Low, ReasoningLevel::High],
+            &[InputModality::Text],
+            &[("p1/m1", "p1/m1")],
+        );
+        let listing = model_listing_with_learning(&snapshot, None);
+        assert!(!listing.is_empty(), "fixture should list something");
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for row in listing {
+            let id = row["id"].as_str().unwrap().to_owned();
+            if !seen.insert(id.clone()) {
+                continue; // a later duplicate is not what either surface serves
+            }
+            let single = listed_model_row(&snapshot, None, &id)
+                .unwrap_or_else(|| panic!("{id} is listed but does not resolve singly"));
+            assert_eq!(single, row, "{id}: single lookup and listing disagree");
+        }
+        for absent in ["p1/m1-medium", "no-such-combo", "p1/no-such-model", ""] {
+            assert!(
+                listed_model_row(&snapshot, None, absent).is_none(),
+                "{absent} must not resolve"
+            );
+        }
+    }
+
+    #[test]
     fn the_model_listing_advertises_only_the_levels_a_model_really_offers() {
         // The listing is a client's contract: a name it finds here must work verbatim, and a
         // `-<level>` it does NOT find must be recognisable as unsupported rather than a typo.
@@ -11501,6 +11921,75 @@ mod tests {
             .collect::<String>();
         assert!(text.contains("finish_reason"), "{text:?}");
         assert!(text.contains("[DONE]"), "{text:?}");
+    }
+
+    /// The SSE grammar allows the space after `data:` to be omitted, and some upstreams write it
+    /// that way. Only the spaced form was stripped, so `data:{"..."}` records looked like
+    /// non-data lines and were dropped for every translated dialect: the client's stream simply
+    /// never saw those tokens.
+    #[test]
+    fn an_unspaced_data_line_is_still_a_data_line() {
+        let ctx = TranslateCtx {
+            route: RouteKind::ChatCompletions,
+            client_dialect: Dialect::OpenAi,
+            upstream_dialect: Dialect::Anthropic,
+            upstream_model: "claude",
+            client_streaming: true,
+            session_id: None,
+        };
+        mr_dialects::reset_stream_state();
+        let mut commandcode = mr_dialects::commandcode::Translator::new();
+        let mut responses = mr_dialects::responses::Translator::new();
+        let mut pending = Vec::new();
+        let mut stream = StreamState::default();
+        let chunk = Bytes::from_static(
+            b"event: content_block_delta\ndata:{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+        );
+        let out = translate_stream_chunk(
+            &ctx,
+            &mut commandcode,
+            &mut responses,
+            &mut stream,
+            &mut pending,
+            &chunk,
+        );
+        let text = out
+            .into_iter()
+            .map(Result::unwrap)
+            .map(|b| String::from_utf8(b.to_vec()).unwrap())
+            .collect::<String>();
+        assert!(
+            text.contains("chat.completion.chunk"),
+            "the unspaced data record must be translated: {text:?}"
+        );
+        assert!(
+            text.contains("\"Hi\""),
+            "the token from the unspaced record must reach the client: {text:?}"
+        );
+    }
+
+    /// An upstream that ends its body without a trailing newline still owes the client its last
+    /// line — very often the final `data: [DONE]`, and with it the chunk that carries
+    /// `finish_reason` and `usage`. The end-of-body flush normalizes exactly that leftover, so
+    /// the contract here is the one the tail relies on: a complete record without its newline is
+    /// returned as a frame, not swallowed with the buffer.
+    #[test]
+    fn a_final_frame_without_its_newline_is_still_returned() {
+        let final_frame =
+            b"data: {\"id\":\"x\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n";
+        // The tail flush hands `normalize_stream_chunk` a fresh buffer with the drained bytes.
+        let out = normalize_stream_chunk(&mut Vec::new(), final_frame);
+        assert_eq!(out.len(), 1, "the leftover frame must be returned: {out:?}");
+        let text = String::from_utf8(out[0].to_vec()).unwrap();
+        assert!(
+            text.starts_with("data: ") && text.contains("finish_reason"),
+            "the final frame must survive the flush intact: {text:?}"
+        );
+        // And a partial line — a broken body's half-record — stays buffered, unforwarded.
+        let mut pending = Vec::new();
+        let out = normalize_stream_chunk(&mut pending, b"data: {\"id\":\"x\",\"choi");
+        assert!(out.is_empty(), "an unterminated line is not yet a frame");
+        assert!(!pending.is_empty(), "the partial line stays in the buffer");
     }
 
     /// A Responses upstream's frame markers must not reach a chat client's stream.
@@ -14625,7 +15114,18 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let head = scan_request_head(br#"{"model":"coding","messages":[]}"#);
         assert_eq!(
             requested_model(&head, br#"{"model":"coding","messages":[]}"#),
-            Some("coding")
+            Some(std::borrow::Cow::Borrowed("coding"))
+        );
+    }
+
+    #[test]
+    fn model_extraction_reads_an_escaped_name() {
+        // The escaped form has no byte range to borrow, so the scanner decodes it; the consumer
+        // must see the decoded value, not "no model".
+        let head = scan_request_head(br#"{"model":"a\/b","messages":[]}"#);
+        assert_eq!(
+            requested_model(&head, br#"{"model":"a\/b","messages":[]}"#),
+            Some(std::borrow::Cow::Owned("a/b".to_owned()))
         );
     }
 
@@ -15493,11 +15993,13 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         );
     }
 
-    /// A proxy that refuses the tunnel is a proxy that is not working, and the account still has to
-    /// serve: the request goes direct. Nothing was written to the provider through the tunnel, so
-    /// this is not a double spend.
+    /// A proxy that refuses the tunnel fails the request. Per the decision record (D4) the relay
+    /// is fail-closed: this request was pinned to that egress, and neither a direct fallback nor
+    /// a reroute to another provider is attempted, because the next provider might egress
+    /// directly. The operator pinned the proxy precisely so the request could not leave any
+    /// other way.
     #[tokio::test]
-    async fn a_proxy_that_refuses_the_tunnel_falls_back_to_a_direct_connection() {
+    async fn a_proxy_that_refuses_the_tunnel_fails_closed() {
         let (proxy_url, proxy_seen) = fake_connect_proxy(true).await;
         let (state, upstream_seen) = proxy_state(&proxy_url, Some("edge"), true).await;
         let response = dispatch(
@@ -15516,16 +16018,25 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         )
         .await;
 
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = match axum::body::to_bytes(response.into_body(), MAX_BODY_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(e) => panic!("the proxy error body could not be read: {e}"),
+        };
+        let error: serde_json::Value =
+            serde_json::from_slice(&body).expect("the error body must be JSON");
+        assert_eq!(
+            error["error"]["code"], "proxy_error",
+            "a refused tunnel must fail closed with proxy_error, not fall back: {error}"
+        );
         assert_eq!(
             proxy_seen.lock().unwrap().len(),
             1,
-            "the proxy was not tried at all"
+            "the proxy was not asked for the tunnel"
         );
-        assert_eq!(
-            upstream_seen.lock().unwrap().len(),
-            1,
-            "the request did not fall back to a direct connection"
+        assert!(
+            upstream_seen.lock().unwrap().is_empty(),
+            "the request reached the provider despite the refused tunnel: it egressed directly"
         );
     }
 
@@ -20926,6 +21437,11 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         /// A clean end is how a provider that simply stops writing looks, and it is the case no
         /// failover can recover: there is no error to react to, only a truncated tail on the wire.
         winner_ends_cleanly: bool,
+        /// The hedge's eligibility window. The fixture's default (2 s) lets the winner commit
+        /// inside the window; a value smaller than `winner_delay_ms` makes the race commit
+        /// through the window-expired path instead, which is the path that must apply the same
+        /// winner-fail configuration.
+        window_ms: u16,
     }
 
     impl Default for RecoverySpec {
@@ -20942,6 +21458,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
                 policy: MidstreamPolicy::Restart,
                 on_winner_fail: WinnerFailMode::PickHighestPassed,
                 winner_ends_cleanly: false,
+                window_ms: 2_000,
             }
         }
     }
@@ -20972,7 +21489,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         combo.hedge = mr_core::model::HedgeSpec {
             enabled: true,
             participants: vec![0, 1],
-            window_ms: 2_000,
+            window_ms: spec.window_ms,
             on_winner_fail: spec.on_winner_fail,
             ..Default::default()
         };
@@ -21098,6 +21615,163 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert!(
             !text.contains("manarouter.retry"),
             "the switch was announced, but nothing had reached the client yet: {text}"
+        );
+    }
+
+    /// A winner committed after the window expired is committed with its fallback chain.
+    ///
+    /// The race's timeout path used to return the winner's raw response: no recovery wrap, no
+    /// passed replacements, no rerun factory. A winner that then died mid-stream ended the
+    /// client's answer even though a participant that passed stood ready — and a window that
+    /// ran out is the race most likely to have a slow, fragile winner. The window here
+    /// (`50 ms`) expires before the winner answers (`120 ms`), so the commit runs through the
+    /// window-expired path; the replacement answered inside it, so it passed and must be the
+    /// fallback.
+    #[tokio::test]
+    async fn a_winner_committed_after_the_window_still_recovers_mid_stream() {
+        let spec = RecoverySpec {
+            window_ms: 50,
+            ..RecoverySpec::default()
+        };
+        let (state, _seen) = recovery_state(spec).await;
+
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(streaming_body()),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let (text, error) = drain(response).await;
+        assert_eq!(error, None, "the stream ended in an error: {text}");
+        assert!(
+            text.contains("second"),
+            "the window-expired winner died mid-stream and the replacement that passed was not \
+             used: {text}"
+        );
+    }
+
+    /// The same window-expired commit, for a race with a real fallback available: two
+    /// participants arrived (one whose body dies mid-stream, one that passed cleanly) and the
+    /// window expired while the top-priority participant was still pending.
+    ///
+    /// The `None`-arm `Resolved` commit names the first participant that arrived at all, which
+    /// here is the dying one. Before the fix, that commit returned the raw response: no
+    /// recovery wrap, so the mid-stream death ended the client's answer even though a
+    /// participant that passed the race stood ready. With the fix, the wrap switches to it.
+    #[tokio::test]
+    async fn a_window_expired_commit_recovers_to_the_participant_that_passed() {
+        // The dying participant answers first (30 ms), the clean one second (35 ms), and the
+        // top-priority participant would answer at 300 ms — well past the 100 ms window. Both
+        // arrivals are recorded before the window expires, so the race commits through the
+        // window-expired path with a real fallback in the result set.
+        let (dying_url, _dying_seen) = dying_upstream(
+            30,
+            "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":\
+             [{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"dy\"}}]}\n"
+                .to_owned(),
+        )
+        .await;
+        let (clean_url, _clean_seen) = sse_upstream(35, "third").await;
+        let (slow_url, _slow_seen) = delayed_upstream(300, "first", false).await;
+
+        let mut combo = mr_core::model::Combo::new(
+            "race",
+            mr_core::model::ComboStep::new("first", "race-model"),
+        );
+        combo
+            .steps
+            .push(mr_core::model::ComboStep::new("second", "race-model"));
+        combo
+            .steps
+            .push(mr_core::model::ComboStep::new("third", "race-model"));
+        combo.hedge = mr_core::model::HedgeSpec {
+            enabled: true,
+            participants: vec![0, 1, 2],
+            window_ms: 100,
+            ..Default::default()
+        };
+        combo.midstream_policy = MidstreamPolicy::Restart;
+
+        let config = mr_core::config::Config {
+            providers: vec![
+                provider_speaking(
+                    "first",
+                    Dialect::OpenAi,
+                    &slow_url,
+                    "race-model",
+                    &[InputModality::Text],
+                ),
+                provider_speaking(
+                    "second",
+                    Dialect::OpenAi,
+                    &dying_url,
+                    "race-model",
+                    &[InputModality::Text],
+                ),
+                provider_speaking(
+                    "third",
+                    Dialect::OpenAi,
+                    &clean_url,
+                    "race-model",
+                    &[InputModality::Text],
+                ),
+            ],
+            combos: vec![combo],
+            ..Default::default()
+        };
+        let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
+        let relay = Arc::new(RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::from_latency(&config.latency).unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut opened = mr_core::secret::Vault::open(dir.path()).unwrap();
+        opened.put("test-credential", "sk-not-a-real-key").unwrap();
+        let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
+        let state = AppState {
+            relay,
+            no_key_required: true,
+            health: Arc::new(crate::select::Health::new()),
+            vault: Arc::new(opened),
+            oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+            quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
+            oauth_store: Arc::clone(&store),
+            quota_store: Arc::clone(&store),
+            sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            account_inflight: Arc::new(crate::state::AccountInflight::default()),
+            kv_usage: Arc::new(crate::kv_budget::AdmissionPool::new()),
+            batch: crate::batch::BatchLane::inert(),
+            jobs: Arc::new(crate::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            rental_cooldown: Default::default(),
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(std::env::temp_dir())),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        };
+
+        let response = dispatch(
+            state,
+            Dialect::OpenAi,
+            Method::POST,
+            Uri::from_static("/v1/chat/completions"),
+            headers(&[]),
+            AxumBody::from(streaming_body()),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let (text, error) = drain(response).await;
+        assert_eq!(error, None, "the stream ended in an error: {text}");
+        assert!(
+            text.contains("third"),
+            "the window-expired winner died mid-stream and the participant that passed the \
+             race was not used as its fallback: {text}"
         );
     }
 
@@ -21619,24 +22293,29 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     /// A credential stored while the relay is running must be usable without a restart.
     ///
     /// This is the shape the panel produces: the relay starts, the operator adds a provider, then
-    /// pastes its key. The relay's vault is a snapshot from startup, so the account reported "no
-    /// credential in the vault" — accurately, about a file it had not looked at again — until the
-    /// process was restarted. The miss path re-reads it now, which is what this proves: the state's
-    /// own vault does not hold the secret, the file does, and the request goes through.
+    /// pastes its key. The vault self-refreshes now — `Vault::get` notices, with one `stat`, that
+    /// another process wrote the file and re-reads it — so the relay never served from a frozen
+    /// startup snapshot. What this proves end to end is the part the operator feels: the account
+    /// that had no credential at startup answers with the late one on the very next request, no
+    /// restart, no second-chance miss path.
     #[tokio::test]
     async fn a_credential_stored_after_startup_is_used_without_a_restart() {
         let (state, seen, dir) = two_account_state(&[]).await;
 
         // Standing in for `mr account add` in another process: a second handle writes the secret
-        // and the relay's own snapshot never saw it.
+        // after the relay's handle was opened, so the write is invisible until `get` re-reads.
         {
             let mut writer = mr_core::secret::Vault::open(dir.path()).unwrap();
             writer.put("second-credential", "sk-late").unwrap();
             writer.flush().unwrap();
         }
-        assert!(
-            state.vault.get("second-credential").unwrap().is_none(),
-            "the relay's snapshot must not contain the late credential, or this proves nothing"
+        // The relay's handle must already see the late credential: rotation visibility is the
+        // property this build ships, and asserting a stale snapshot here would pin the old,
+        // wrong contract.
+        assert_eq!(
+            state.vault.get("second-credential").unwrap().as_deref(),
+            Some("sk-late"),
+            "the vault handle must serve the current on-disk value, not its startup snapshot"
         );
 
         let response = dispatch(

@@ -43,7 +43,7 @@ use serde_json::Value;
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::quota::http::QuotaRequest;
+use crate::quota::http::{to_number, QuotaRequest};
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::{parse_reset_time, QuotaWindow, UsageQuota, WindowFamily};
 
@@ -83,18 +83,6 @@ pub fn usage_urls(provider_id: &str) -> Option<&'static [&'static str]> {
     match provider_id {
         "minimax" => Some(&MINIMAX_USAGE_URLS),
         "minimax-cn" => Some(&MINIMAX_CN_USAGE_URLS),
-        _ => None,
-    }
-}
-
-fn to_number(value: Option<&Value>) -> Option<f64> {
-    match value? {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) if !text.trim().is_empty() => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|number| number.is_finite()),
         _ => None,
     }
 }

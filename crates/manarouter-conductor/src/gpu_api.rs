@@ -91,9 +91,8 @@ use mr_core::rental::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
-use crate::api::{ApiError, ApiResult, JsonBody};
+use crate::api::{object_body, sha256_hex, ApiError, ApiResult, JsonBody};
 use crate::state::AppState;
 
 /// Vault id of an account's platform credential.
@@ -2852,17 +2851,8 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     })?;
     check_quant_and_dtype(gpu, &deployment.weight_quant, &deployment.kv_cache_dtype)?;
 
-    let review = deployment.problems();
-    if !review.is_empty() {
-        let details: Vec<Value> = review
-            .iter()
-            .map(|(field, message)| json!({"field": field, "message": message}))
-            .collect();
-        return Err(ApiError::bad(
-            "invalid_body",
-            "the deployment is not consistent with the catalog",
-        )
-        .with_details(details));
+    if let Some(error) = catalog_problems_error(&deployment) {
+        return Err(error);
     }
 
     let bundle = deployment_bundle(provider.id.as_str(), &deployment, gpu)?;
@@ -3099,74 +3089,16 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         .unwrap_or(5)
         .min(60);
 
-    let config = state.current_config().await;
-    let provider = config
-        .providers
-        .iter()
-        .find(|p| p.id.as_ref() == provider_id)
-        .ok_or_else(|| {
-            ApiError::not_found(format!("there is no provider with id `{provider_id}`"))
-        })?;
-    let deployment = parse_deployment(provider.id.as_ref(), &provider.extra)
-        .map_err(|e| ApiError::internal(format!("the deployment record could not be read: {e}")))?
-        .ok_or_else(|| {
-            ApiError::bad(
-                "not_a_rental_deployment",
-                format!("provider `{provider_id}` is not a rental deployment"),
-            )
-        })?;
-
-    let account_ids = accounts_in_preference_order(&config, &deployment);
-    if account_ids.is_empty() {
-        return Err(ApiError::bad(
-            "invalid_body",
-            "the deployment has no enabled accounts to bring online",
-        ));
-    }
-
-    // The Modal CLI must exist; deploying is an explicit operator action, so failure is loud.
-    let modal_cli = "modal";
-    let check = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(modal_cli)
-            .arg("--version")
-            .output()
-            .map(|out| out.status.success())
+    let RentalTarget {
+        provider_id: _,
+        config,
+        deployment,
+        account_ids,
+        staging_root,
+    } = rental_target(state, map, |_verb| {
+        "the deployment needs a `provider_id` naming the provider to deploy".to_owned()
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("could not probe the modal CLI: {e}")))?;
-    match check {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(ApiError::bad(
-                "modal_cli_unavailable",
-                "the `modal` CLI exists but `modal --version` failed; log in with `modal login` \
-                 first",
-            ))
-        }
-        Err(e) => {
-            return Err(ApiError::bad(
-                "modal_cli_unavailable",
-                format!(
-                    "the `modal` CLI is not installed on the control plane host (needed to deploy \
-                     these accounts): {e}. Install it and `modal login`, then retry"
-                ),
-            ))
-        }
-    }
-
-    // Stage bundles next to the configuration (the config directory is the one durable, writable
-    // location this process is guaranteed to own).
-    let staging_root = state
-        .config_path
-        .parent()
-        .map(|dir| dir.join("gpu-deploys").join(&provider_id))
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/gpu-deploys").join(&provider_id));
-    std::fs::create_dir_all(&staging_root).map_err(|e| {
-        ApiError::internal(format!(
-            "could not create the deploy staging directory {}: {e}",
-            staging_root.display()
-        ))
-    })?;
+    .await?;
 
     let gpu = gpu_by_id(&deployment.gpu).ok_or_else(|| {
         ApiError::bad("invalid_body", "the deployment's GPU is not in the catalog")
@@ -3181,66 +3113,12 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         let mut per_account = deployment.clone();
         per_account.account = account_id.clone();
 
-        // Run this account's deploy under *its* credential: split the vault's combined
-        // `wk-<id>.ws-<secret>` into MODAL_TOKEN_ID / MODAL_TOKEN_SECRET so `modal deploy`
-        // authenticates as this account and publishes under this account's workspace.
-        let account = rental_accounts(&config)
-            .iter()
-            .find(|a| a.id == *account_id)
-            .ok_or_else(|| {
-                ApiError::not_found(format!("there is no rental account with id `{account_id}`"))
-            })?;
-        // The CLI/SDK authenticates with the API token pair, not the proxy pair. Use the API
-        // credential when the account carries one; fall back to the legacy proxy-pair flow for
-        // accounts created before API tokens existed.
-        let credential_id = account
-            .api_secret_ref
-            .clone()
-            .or_else(|| account.secret_ref.clone())
-            .unwrap_or_else(|| rental_credential_id(account_id));
-        let credential = state
-            .vault
-            .lock()
-            .await
-            .get(&credential_id)
-            .map_err(|e| ApiError::internal(format!("could not read the vault: {e}")))?
-            .ok_or_else(|| {
-                ApiError::bad(
-                    "missing_credential",
-                    format!(
-                        "rental account `{account_id}` has no credential at `{credential_id}` in                          the vault; add the Modal token to the account before deploying"
-                    ),
-                )
-            })?;
-        let (token_id, token_secret) = modal_credential_split(&credential).ok_or_else(|| {
-            ApiError::bad(
-                "invalid_credential",
-                format!(
-                    "the credential for account `{account_id}` at `{credential_id}` is not a                      `wk-<id>.ws-<secret>` pair and cannot be split into MODAL_TOKEN_ID /                      MODAL_TOKEN_SECRET"
-                ),
-            )
-        })?;
-        let env = modal_api_env(token_id, token_secret);
-
-        // Decide which workspace this account's app publishes under. Trust a recorded workspace;
-        // when the account has none (outlook), ask Modal directly under this account's
-        // credential — `modal token info` prints `Workspace: <name>` and starts nothing. If that
-        // fails, refuse this account honestly rather than deploying into someone else's workspace.
-        let workspace = match account.workspace.as_deref() {
-            Some(workspace) if !workspace.trim().is_empty() => workspace.trim().to_owned(),
-            _ => match modal_workspace_from_credential_env(&env).await {
-                Ok(workspace) => workspace,
+        // Run this account's deploy under *its* credential, and decide which workspace the app
+        // publishes under, exactly as `control_deployment` does for its verbs.
+        let (_account, env, workspace) =
+            match rental_account_target(state, &config, account_id).await {
+                Ok(resolved) => resolved,
                 Err(reason) => {
-                    let error_tail = |text: &str| -> String {
-                        let text = text.trim();
-                        if text.len() > 1500 {
-                            let mut out = text[text.len() - 1500..].to_string();
-                            out.insert(0, '…');
-                            out
-                        } else {
-                            text.to_string()
-                        }
-                    };
                     results.push(json!({
                         "account": account_id,
                         "workspace": Value::Null,
@@ -3250,12 +3128,11 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
                         "bundle_id": Value::Null,
                         "bundle_file": Value::Null,
                         "output_tail": Value::Null,
-                        "error_tail": error_tail(&reason),
+                        "error_tail": output_tail(&reason),
                     }));
                     continue;
                 }
-            },
-        };
+            };
 
         let bundle = match deployment_bundle(&provider_id, &per_account, gpu) {
             Ok(bundle) => bundle,
@@ -3292,44 +3169,16 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         })?;
 
         let started = std::time::Instant::now();
-        let deploy_dir = dir.clone();
-        let deploy_cmd = bundle.command.clone();
-        let status = tokio::task::spawn_blocking(move || {
-            let output = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&deploy_cmd)
-                .current_dir(&deploy_dir)
-                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-                .env_remove("MODAL_PROFILE")
-                .output();
-            match output {
-                Ok(out) => Ok((out.status, out.stdout, out.stderr)),
-                Err(e) => Err(e),
-            }
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("the deploy task failed: {e}")))?;
-
-        let (ok, stdout, stderr) = match status {
-            Ok(status) => status,
-            Err(e) => {
-                return Err(ApiError::internal(format!(
-                    "could not run `modal deploy` in {}: {e}",
-                    dir.display()
-                )))
-            }
-        };
-        let tail = |bytes: &[u8]| -> String {
-            let text = String::from_utf8_lossy(bytes);
-            let text = text.trim();
-            if text.len() > 1500 {
-                let mut out = text[text.len() - 1500..].to_string();
-                out.insert(0, '…');
-                out
-            } else {
-                text.to_string()
-            }
-        };
+        let (ok, stdout, stderr) =
+            match run_modal_cli(bundle.command.clone(), dir.clone(), &env).await {
+                Ok(run) => run,
+                Err(e) => {
+                    return Err(ApiError::internal(format!(
+                        "could not run `modal deploy` in {}: {e}",
+                        dir.display()
+                    )))
+                }
+            };
         let printed_url = printed_modal_url(&stdout);
         if ok.success() {
             if let Some(url) = printed_url.as_deref() {
@@ -3345,8 +3194,8 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             "bundle_id": bundle.id,
             "bundle_file": format!("{}/{}", dir.display(), bundle.filename),
             "base_url": printed_url,
-            "output_tail": tail(&stdout),
-            "error_tail": tail(&stderr),
+            "output_tail": output_tail(&String::from_utf8_lossy(&stdout)),
+            "error_tail": output_tail(&String::from_utf8_lossy(&stderr)),
         }));
 
         // Wait a bit before starting the next account, so the previous cold start settles.
@@ -3533,6 +3382,157 @@ fn deployed_app_name(deployment: &RentalDeployment, recorded: Option<&str>) -> S
     }
 }
 
+/// What [`rental_target`] resolves for a Modal-CLI action.
+struct RentalTarget {
+    /// The request's `provider_id`, named by every error and response that follows.
+    provider_id: String,
+    /// The configuration the target was resolved against. Deploy also writes back to it.
+    config: Config,
+    /// The parsed rental-deployment record for `provider_id`.
+    deployment: RentalDeployment,
+    /// The deployment's enabled accounts, in the deployment's own preference order.
+    account_ids: Vec<String>,
+    /// The per-account staging directory this file runs the CLI inside of.
+    staging_root: std::path::PathBuf,
+}
+
+/// Resolve the shared preamble of the Modal-CLI handlers.
+///
+/// `deploy_deployment` and `control_deployment` must agree on every step here, because the panel
+/// renders their answers with one renderer and an operator comparing a deploy failure with a stop
+/// failure is comparing the same facts. The order is deliberate: a deployment that does not exist
+/// must answer `not_found` / `not_a_rental_deployment` without depending on the modal CLI being
+/// installed, on a credential being present, or on the deployment having an enabled account.
+///
+/// `verb` renders the action into the message that names it when the request carries no
+/// `provider_id` (`deploy` for [`deploy_deployment`], the `Lifecycle` verb otherwise).
+async fn rental_target(
+    state: &AppState,
+    map: &Map<String, Value>,
+    verb: impl Fn(&str) -> String,
+) -> ApiResult<RentalTarget> {
+    let provider_id = match string_field(map, "provider_id") {
+        Some(id) => id,
+        None => return Err(ApiError::bad("invalid_body", verb(""))),
+    };
+
+    let config = state.current_config().await;
+    let provider = config
+        .providers
+        .iter()
+        .find(|p| p.id.as_ref() == provider_id)
+        .ok_or_else(|| {
+            ApiError::not_found(format!("there is no provider with id `{provider_id}`"))
+        })?;
+    let deployment = parse_deployment(provider.id.as_ref(), &provider.extra)
+        .map_err(|e| ApiError::internal(format!("the deployment record could not be read: {e}")))?
+        .ok_or_else(|| {
+            ApiError::bad(
+                "not_a_rental_deployment",
+                format!("provider `{provider_id}` is not a rental deployment"),
+            )
+        })?;
+
+    let account_ids = accounts_in_preference_order(&config, &deployment);
+    if account_ids.is_empty() {
+        return Err(ApiError::bad(
+            "invalid_body",
+            "the deployment has no enabled accounts to take action on",
+        ));
+    }
+
+    // Stage next to the configuration (the config directory is the one durable, writable location
+    // this process is guaranteed to own). The per-account CLI runs under `sh -c` inside it.
+    let staging_root = state
+        .config_path
+        .parent()
+        .map(|dir| dir.join("gpu-deploys").join(&provider_id))
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/gpu-deploys").join(&provider_id));
+
+    Ok(RentalTarget {
+        provider_id,
+        config,
+        deployment,
+        account_ids,
+        staging_root,
+    })
+}
+
+/// One Modal CLI run through `sh -c` under this account's credential, in its staging directory.
+///
+/// `sh -c` (rather than exec'ing the pieces) is what both the deploy and the lifecycle verbs
+/// already did: the bundle's command is a shell command line, and `modal app` is built as one so
+/// the app name cannot break out of it (it is `[a-z0-9-]`). A hung CLI must not pin a runtime
+/// worker thread, so the process runs on the blocking pool.
+async fn run_modal_cli(
+    command: String,
+    dir: std::path::PathBuf,
+    env: &BTreeMap<String, String>,
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    let env_owned = env.clone();
+    tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(&dir)
+            .envs(env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .env_remove("MODAL_PROFILE")
+            .output()?;
+        Ok((output.status, output.stdout, output.stderr))
+    })
+    .await
+    .map_err(|e| std::io::Error::other(format!("the modal task failed: {e}")))?
+}
+
+/// Resolve one account of a deployment for a Modal-CLI run: the account record, the credential
+/// environment the CLI authenticates with, and the workspace the run publishes under.
+///
+/// The API pair authenticates the CLI; the legacy proxy pair is the fallback for accounts written
+/// before API tokens existed. A recorded workspace is trusted; otherwise Modal is asked directly
+/// under this account's credential — `modal token info` prints `Workspace: <name>` and starts
+/// nothing. `Err` is the honest per-account reason: the caller turns it into that account's row
+/// and keeps the other accounts running, rather than deploying into someone else's workspace.
+async fn rental_account_target(
+    state: &AppState,
+    config: &Config,
+    account_id: &str,
+) -> Result<(RentalAccount, BTreeMap<String, String>, String), String> {
+    let account = rental_accounts(config)
+        .iter()
+        .find(|a| a.id == account_id)
+        .cloned()
+        .ok_or_else(|| format!("there is no rental account with id `{account_id}`"))?;
+    let credential_id = account
+        .api_secret_ref
+        .clone()
+        .or_else(|| account.secret_ref.clone())
+        .unwrap_or_else(|| rental_credential_id(account_id));
+    let credential = state
+        .vault
+        .lock()
+        .await
+        .get(&credential_id)
+        .map_err(|e| format!("could not read the vault: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "rental account `{account_id}` has no credential at `{credential_id}` in the vault"
+            )
+        })?;
+    let (token_id, token_secret) = modal_credential_split(&credential).ok_or_else(|| {
+        format!(
+            "the credential for account `{account_id}` at `{credential_id}` is not a `wk-<id>.ws-<secret>` pair and cannot be split into MODAL_TOKEN_ID / MODAL_TOKEN_SECRET"
+        )
+    })?;
+    let env = modal_api_env(token_id, token_secret);
+    let workspace = match account.workspace.as_deref() {
+        Some(workspace) if !workspace.trim().is_empty() => workspace.trim().to_owned(),
+        _ => modal_workspace_from_credential_env(&env)
+            .await
+            .map_err(|reason| output_tail(&reason))?,
+    };
+    Ok((account, env, workspace))
+}
+
 /// The last `limit` characters of `text`, prefixed with an ellipsis when it was truncated.
 fn output_tail(text: &str) -> String {
     let text = text.trim();
@@ -3561,84 +3561,19 @@ async fn control_deployment(
     map: &Map<String, Value>,
     lifecycle: Lifecycle,
 ) -> ApiResult<Value> {
-    let provider_id = match string_field(map, "provider_id") {
-        Some(id) => id,
-        None => {
-            return Err(ApiError::bad(
-                "invalid_body",
-                format!(
-                    "the deployment needs a `provider_id` naming the provider to {}",
-                    lifecycle.verb()
-                ),
-            ))
-        }
-    };
-
-    // Resolved before anything is staged or any CLI is run: a deployment that does not exist must
-    // answer `not_found` / `not_a_rental_deployment` without depending on the modal CLI being
-    // installed, on a credential being present, or on the deployment having an enabled account.
-    let config = state.current_config().await;
-    let provider = config
-        .providers
-        .iter()
-        .find(|p| p.id.as_ref() == provider_id)
-        .ok_or_else(|| {
-            ApiError::not_found(format!("there is no provider with id `{provider_id}`"))
-        })?;
-    let deployment = parse_deployment(provider.id.as_ref(), &provider.extra)
-        .map_err(|e| ApiError::internal(format!("the deployment record could not be read: {e}")))?
-        .ok_or_else(|| {
-            ApiError::bad(
-                "not_a_rental_deployment",
-                format!("provider `{provider_id}` is not a rental deployment"),
-            )
-        })?;
-
-    let account_ids = accounts_in_preference_order(&config, &deployment);
-    if account_ids.is_empty() {
-        return Err(ApiError::bad(
-            "invalid_body",
-            "the deployment has no enabled accounts to take action on",
-        ));
-    }
-
-    // The Modal CLI must exist; this is an explicit operator action, so failure is loud.
-    let check = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("modal")
-            .arg("--version")
-            .output()
-            .map(|out| out.status.success())
+    let RentalTarget {
+        provider_id,
+        config,
+        deployment,
+        account_ids,
+        staging_root,
+    } = rental_target(state, map, |verb| {
+        format!(
+            "the deployment needs a `provider_id` naming the provider to {}",
+            verb
+        )
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("could not probe the modal CLI: {e}")))?;
-    match check {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(ApiError::bad(
-                "modal_cli_unavailable",
-                "the `modal` CLI exists but `modal --version` failed; log in with `modal login` \
-                 first",
-            ))
-        }
-        Err(e) => {
-            return Err(ApiError::bad(
-                "modal_cli_unavailable",
-                format!(
-                    "the `modal` CLI is not installed on the control plane host (needed to {} \
-                     these accounts): {e}. Install it and `modal login`, then retry",
-                    lifecycle.verb()
-                ),
-            ))
-        }
-    }
-
-    // The same staging root `deploy_deployment` and `modal_wake` use: the config directory is the
-    // one durable, writable location this process is guaranteed to own.
-    let staging_root = state
-        .config_path
-        .parent()
-        .map(|dir| dir.join("gpu-deploys").join(&provider_id))
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/gpu-deploys").join(&provider_id));
+    .await?;
 
     let mut results: Vec<Value> = Vec::with_capacity(account_ids.len());
     for account_id in &account_ids {
@@ -3654,52 +3589,9 @@ async fn control_deployment(
             .and_then(|a| a.app_name.as_deref());
         let app = deployed_app_name(&per_account, recorded);
 
-        let account = rental_accounts(&config)
-            .iter()
-            .find(|a| a.id == *account_id)
-            .ok_or_else(|| {
-                ApiError::not_found(format!("there is no rental account with id `{account_id}`"))
-            })?;
-        // The API pair authenticates the CLI; fall back to the legacy proxy pair for accounts
-        // written before API tokens existed, exactly as `deploy_deployment` does.
-        let credential_id = account
-            .api_secret_ref
-            .clone()
-            .or_else(|| account.secret_ref.clone())
-            .unwrap_or_else(|| rental_credential_id(account_id));
-        let credential = state
-            .vault
-            .lock()
-            .await
-            .get(&credential_id)
-            .map_err(|e| ApiError::internal(format!("could not read the vault: {e}")))?
-            .ok_or_else(|| {
-                ApiError::bad(
-                    "missing_credential",
-                    format!(
-                        "rental account `{account_id}` has no credential at `{credential_id}` in \
-                         the vault; add the Modal token to the account first"
-                    ),
-                )
-            })?;
-        let (token_id, token_secret) = modal_credential_split(&credential).ok_or_else(|| {
-            ApiError::bad(
-                "invalid_credential",
-                format!(
-                    "the credential for account `{account_id}` at `{credential_id}` is not a \
-                     `wk-<id>.ws-<secret>` pair and cannot be split into MODAL_TOKEN_ID / \
-                     MODAL_TOKEN_SECRET"
-                ),
-            )
-        })?;
-        let env = modal_api_env(token_id, token_secret);
-
-        // A recorded workspace is trusted; otherwise ask Modal under this account's credential. A
-        // failure here is this account's row, not the whole call, so the other accounts still run.
-        let workspace = match account.workspace.as_deref() {
-            Some(workspace) if !workspace.trim().is_empty() => workspace.trim().to_owned(),
-            _ => match modal_workspace_from_credential_env(&env).await {
-                Ok(workspace) => workspace,
+        let (_account, env, workspace) =
+            match rental_account_target(state, &config, account_id).await {
+                Ok(resolved) => resolved,
                 Err(reason) => {
                     results.push(json!({
                         "account": account_id,
@@ -3713,8 +3605,7 @@ async fn control_deployment(
                     }));
                     continue;
                 }
-            },
-        };
+            };
 
         // `modal app <verb> <app> [args]`, run through `sh -c` like the deploy command, in the
         // account's own staging directory with the account's own credential in the environment.
@@ -3745,20 +3636,8 @@ async fn control_deployment(
             continue;
         }
         let started = std::time::Instant::now();
-        let task_dir = run_dir.clone();
-        let status = tokio::task::spawn_blocking(move || {
-            std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&command)
-                .current_dir(&task_dir)
-                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-                .env_remove("MODAL_PROFILE")
-                .output()
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("the modal task failed: {e}")))?;
-        let output = match status {
-            Ok(output) => output,
+        let (status, stdout, stderr) = match run_modal_cli(command, run_dir.clone(), &env).await {
+            Ok(run) => run,
             Err(e) => {
                 return Err(ApiError::internal(format!(
                     "could not run `modal app {}` in {}: {e}",
@@ -3767,15 +3646,15 @@ async fn control_deployment(
                 )))
             }
         };
-        let stdout_text = String::from_utf8_lossy(&output.stdout);
-        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        let ok = status.success();
+        let stdout_text = String::from_utf8_lossy(&stdout);
+        let stderr_text = String::from_utf8_lossy(&stderr);
         // `modal app logs` for an app that does not exist is not always an error: in a
         // workspace with no such app it exits 0 and prints nothing, so a bare exit-status check
         // reports "ok" for a read that returned no evidence at all. That is worse than useless
         // to an operator asking why a model is failing, so an empty read is its own outcome.
-        let empty_read = matches!(lifecycle, Lifecycle::Logs { .. })
-            && output.status.success()
-            && stdout_text.trim().is_empty();
+        let empty_read =
+            matches!(lifecycle, Lifecycle::Logs { .. }) && ok && stdout_text.trim().is_empty();
         let error_tail = if empty_read {
             Some(format!("the app `{app}` produced no log lines; it may never have been deployed in workspace `{workspace}`, or it has been stopped long enough that its logs have aged out"))
         } else {
@@ -3785,9 +3664,9 @@ async fn control_deployment(
             "account": account_id,
             "workspace": workspace,
             "app": app,
-            "ok": output.status.success() && !empty_read,
+            "ok": ok && !empty_read,
             "empty": empty_read,
-            "exit": output.status.code(),
+            "exit": status.code(),
             "duration_ms": started.elapsed().as_millis(),
             "output_tail": output_tail(&stdout_text),
             "error_tail": error_tail,
@@ -3958,6 +3837,28 @@ fn check_quant_and_dtype(gpu: &GpuSpec, weight_quant: &str, kv_cache_dtype: &str
         }
     }
     Ok(())
+}
+
+/// Refuse a deployment whose own record is inconsistent with the catalog.
+///
+/// The gate both `create_deployment` and `update_deployment` run after every field is applied:
+/// each problem becomes one detail row, which the panel maps back onto the input it names.
+fn catalog_problems_error(deployment: &RentalDeployment) -> Option<ApiError> {
+    let review = deployment.problems();
+    if review.is_empty() {
+        return None;
+    }
+    let details: Vec<Value> = review
+        .iter()
+        .map(|(field, message)| json!({"field": field, "message": message}))
+        .collect();
+    Some(
+        ApiError::bad(
+            "invalid_body",
+            "the deployment is not consistent with the catalog",
+        )
+        .with_details(details),
+    )
 }
 
 /// Parse the `accounts` payload into ordered account references with per-model toggles.
@@ -4739,17 +4640,8 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let review = deployment.problems();
-    if !review.is_empty() {
-        let details: Vec<Value> = review
-            .iter()
-            .map(|(field, message)| json!({"field": field, "message": message}))
-            .collect();
-        return Err(ApiError::bad(
-            "invalid_body",
-            "the deployment is not consistent with the catalog",
-        )
-        .with_details(details));
+    if let Some(error) = catalog_problems_error(&deployment) {
+        return Err(error);
     }
 
     let bundle = deployment_bundle(&provider_id, &deployment, gpu)?;
@@ -5462,16 +5354,6 @@ fn py_str(value: &str) -> String {
     out
 }
 
-fn sha256_hex(text: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 /// Whether a change only takes effect when a process rebinds.
 ///
 /// A listener's address is read once, at bind time, so changing it is the one edit in this module
@@ -5618,22 +5500,11 @@ pub fn scrub_secret(value: &mut Value, secret: Option<&str>) {
     }
 }
 
-/// A JSON object body, or `400` in the standard envelope.
-fn object_body(body: Value, what: &str) -> ApiResult<Map<String, Value>> {
-    match body {
-        Value::Object(map) => Ok(map),
-        Value::Null if what == "probe" => Err(ApiError::bad(
-            "invalid_body",
-            "the probe body must be a JSON object",
-        )),
-        _ => Err(ApiError::bad(
-            "invalid_body",
-            format!("the {what} body must be a JSON object"),
-        )),
-    }
-}
-
 /// A non-empty trimmed string field.
+///
+/// This module's form reads every field through this one filter, so a field the panel always
+/// sends — the edit window posts every input it holds — is treated the same way everywhere:
+/// blank means absent.
 fn string_field(map: &Map<String, Value>, key: &str) -> Option<String> {
     map.get(key)
         .and_then(Value::as_str)

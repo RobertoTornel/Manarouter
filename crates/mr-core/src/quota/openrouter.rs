@@ -36,7 +36,7 @@ use serde_json::Value;
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::quota::http::{QuotaRequest, QuotaResponse};
+use crate::quota::http::{to_number, QuotaRequest, QuotaResponse};
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::{QuotaDetail, UsageQuota};
 
@@ -183,15 +183,15 @@ fn parse_key_response(body: &Value) -> Option<KeyFields> {
         return None;
     }
     Some(KeyFields {
-        limit: opt_number(inner.get("limit")),
-        limit_remaining: opt_number(inner.get("limit_remaining")),
+        limit: to_number(inner.get("limit")),
+        limit_remaining: to_number(inner.get("limit_remaining")),
         limit_reset: inner.get("limit_reset").cloned().unwrap_or(Value::Null),
-        usage: opt_number(inner.get("usage")).unwrap_or(0.0),
-        usage_daily: opt_number(inner.get("usage_daily")).unwrap_or(0.0),
-        usage_weekly: opt_number(inner.get("usage_weekly")).unwrap_or(0.0),
-        usage_monthly: opt_number(inner.get("usage_monthly")).unwrap_or(0.0),
+        usage: to_number(inner.get("usage")).unwrap_or(0.0),
+        usage_daily: to_number(inner.get("usage_daily")).unwrap_or(0.0),
+        usage_weekly: to_number(inner.get("usage_weekly")).unwrap_or(0.0),
+        usage_monthly: to_number(inner.get("usage_monthly")).unwrap_or(0.0),
         is_free_tier: inner.get("is_free_tier") == Some(&Value::Bool(true)),
-        byok_usage: opt_number(inner.get("byok_usage")),
+        byok_usage: to_number(inner.get("byok_usage")),
         include_byok_in_limit: inner.get("include_byok_in_limit") == Some(&Value::Bool(true)),
     })
 }
@@ -201,8 +201,8 @@ fn parse_key_response(body: &Value) -> Option<KeyFields> {
 fn parse_credits_response(body: &Value) -> Option<CreditsFields> {
     let inner = body.get("data").unwrap_or(body);
     Some(CreditsFields {
-        total_credits: opt_number(inner.get("total_credits"))?,
-        total_usage: opt_number(inner.get("total_usage"))?,
+        total_credits: to_number(inner.get("total_credits"))?,
+        total_usage: to_number(inner.get("total_usage"))?,
     })
 }
 
@@ -291,19 +291,6 @@ fn auth_rejected(provider: &str, response: &QuotaResponse) -> Error {
         "{provider} rejected the account credential (HTTP {})",
         response.status
     ))
-}
-
-/// `toNullableNumber`: a finite number, or a numeric string; anything else is `None`.
-fn opt_number(value: Option<&Value>) -> Option<f64> {
-    match value? {
-        Value::Number(number) => number.as_f64().filter(|number| number.is_finite()),
-        Value::String(text) => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|number| number.is_finite()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

@@ -32,7 +32,7 @@ use serde_json::Value;
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::quota::http::QuotaRequest;
+use crate::quota::http::{declared_base_url, to_number, QuotaRequest};
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::UsageQuota;
 
@@ -89,28 +89,6 @@ pub fn parse_origin(base_url: Option<&str>) -> Option<String> {
     match port {
         Some(port) => Some(format!("{scheme}://{host}:{port}")),
         None => Some(format!("{scheme}://{host}")),
-    }
-}
-
-/// The declared base URL on an account, when the operator put one there.
-fn declared_base_url(account: &QuotaAccount) -> Option<&str> {
-    for key in ["baseUrl", "base_url"] {
-        let Some(Value::String(url)) = account.extra.get(key) else {
-            continue;
-        };
-        if !url.trim().is_empty() {
-            return Some(url.as_str());
-        }
-    }
-    None
-}
-
-/// Coerce a JSON number or numeric string to `f64`.
-fn to_number(value: Option<&Value>) -> Option<f64> {
-    match value? {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
     }
 }
 
