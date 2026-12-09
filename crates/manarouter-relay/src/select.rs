@@ -900,13 +900,39 @@ pub fn pick_account<'a>(
         .next()
 }
 
-/// Whether an account's allow/deny lists permit a model.
+/// Whether an account may serve `model`: its allow/deny lists, then the plan it is on.
 ///
 /// Deny wins over allow. An operator who adds a model to both lists has made a contradiction, and the
 /// safe reading of a contradiction about spending money is the restrictive one.
+///
+/// The provider plan is the second gate. An account on a named catalogue tier may serve only that
+/// tier's models - the case the field exists for is the free-tier key that answers a paid model with
+/// `403 tier_not_allowed`, which the relay would otherwise park as an exhausted account for an hour.
+/// The gate runs after the deny check and before the allow list, and the plan's set is matched with
+/// the same tolerance the allow list has: literal ids, and a single trailing `*` for a family. An
+/// account naming no plan passes through to the allow list untouched, which is every pre-existing
+/// configuration.
 pub fn account_allows_model(account: &AccountPlan, model: &str) -> bool {
     if account.models_deny.iter().any(|m| eq_model(m, model)) {
         return false;
+    }
+    if let Some(plan_models) = &account.plan_models {
+        // An empty plan set is the plan saying "this tier serves nothing", not a missing gate.
+        // The entries are the same shapes `models_allow` accepts - literal ids, a bare `*` for
+        // everything, a single trailing `*` for a family - so an operator can move a tier's
+        // catalogue between the plan and an account's own list without learning a second syntax.
+        // `billing_pattern_matches` is that matcher under its billing name; reuse keeps the two
+        // gates from drifting apart the way a second glob implementation always does.
+        //
+        // The plan is necessary, not sufficient: a model outside the plan is refused here, and a
+        // model inside it still has to pass the account's own allow list below. The plan is a
+        // catalogue statement about the tier, not an override of the operator's explicit lists.
+        if !plan_models
+            .iter()
+            .any(|m| m == "*" || billing_pattern_matches(m, model))
+        {
+            return false;
+        }
     }
     if account.models_allow.is_empty() {
         return true;
@@ -1238,6 +1264,7 @@ mod tests {
             max_concurrent: 1,
             models_allow: Vec::new(),
             models_deny: Vec::new(),
+            plan_models: None,
             proxy: None,
             placeholders: Default::default(),
             credit_cents: None,
@@ -2373,6 +2400,101 @@ mod tests {
         let chosen =
             pick_account(&p, KeyStrategy::Priority, 0, &healthy(), 0, "other-model").unwrap();
         assert_eq!(chosen.id.as_str(), "open");
+    }
+
+    #[test]
+    fn a_plan_member_serves_the_plans_models_and_only_those() {
+        let mut a = account("a");
+        a.plan_models = Some(vec!["gpt-5-mini".into(), "o4-*".into()]);
+        // A member of the plan serves the plan's models - both the literal and the glob -
+        // and nothing else, with no allow list needed to spell the restriction out.
+        assert!(account_allows_model(&a, "gpt-5-mini"));
+        assert!(account_allows_model(&a, "o4-mini"));
+        assert!(!account_allows_model(&a, "gpt-5"));
+        assert!(!account_allows_model(&a, "claude-opus-4-1"));
+    }
+
+    #[test]
+    fn a_plan_globs_on_the_provider_suffix_like_the_allow_lists_do() {
+        // `claude-*` should label `anthropic/claude-opus` without the operator spelling the
+        // prefix - the same tolerance the billing patterns and the allow lists already have,
+        // so a tier's catalogue can move between the plan and a list without changing meaning.
+        let mut a = account("a");
+        a.plan_models = Some(vec!["claude-*".into()]);
+        assert!(account_allows_model(&a, "anthropic/claude-opus-4-1"));
+        assert!(account_allows_model(&a, "claude-haiku-4-5"));
+        assert!(!account_allows_model(&a, "gpt-5"));
+    }
+
+    #[test]
+    fn a_deny_entry_still_beats_the_plan() {
+        // The gate order is deny, then plan, then allow. An operator who carves an exception
+        // out of a plan with the deny list keeps that exception no matter what the plan says:
+        // a contradiction about spending money is read restrictively, as it is for the lists.
+        let mut a = account("a");
+        a.plan_models = Some(vec!["gpt-5*".into()]);
+        a.models_deny = vec!["gpt-5-pro".into()];
+        assert!(account_allows_model(&a, "gpt-5"));
+        assert!(!account_allows_model(&a, "gpt-5-pro"));
+    }
+
+    #[test]
+    fn a_plan_and_an_allow_list_both_gate() {
+        // The plan is a second gate, not a replacement for the account's own lists: a model
+        // must pass both. That is what makes a plan a catalogue statement about the tier, not
+        // a shortcut that silently drops an operator's explicit allow list.
+        let mut a = account("a");
+        a.plan_models = Some(vec!["gpt-5".into(), "gpt-5-mini".into()]);
+        a.models_allow = vec!["gpt-5".into()];
+        assert!(account_allows_model(&a, "gpt-5"));
+        assert!(!account_allows_model(&a, "gpt-5-mini"));
+    }
+
+    #[test]
+    fn an_empty_plan_serves_nothing() {
+        // An empty plan set is the plan saying "this tier serves nothing", which is a
+        // different statement from naming no plan at all.
+        let mut a = account("a");
+        a.plan_models = Some(Vec::new());
+        assert!(!account_allows_model(&a, "gpt-5"));
+        assert!(!account_allows_model(&a, "anything"));
+    }
+
+    #[test]
+    fn an_account_on_no_plan_stays_ungated() {
+        // `None` is every pre-existing configuration: no plan was named, so nothing gates.
+        let a = account("a");
+        assert!(account_allows_model(&a, "gpt-5"));
+        assert!(account_allows_model(&a, "claude-opus-4-1"));
+    }
+
+    #[test]
+    fn a_bare_star_plan_serves_everything() {
+        let mut a = account("a");
+        a.plan_models = Some(vec!["*".into()]);
+        assert!(account_allows_model(&a, "gpt-5"));
+        assert!(account_allows_model(&a, "anthropic/claude-opus-4-1"));
+    }
+
+    #[test]
+    fn two_plans_sharing_a_model_both_stay_candidates_in_order() {
+        // Plans are filters, not exclusive assignments: a model in two plans leaves both
+        // accounts as candidates, and the strategy's own order decides between them. The
+        // first account in the order with quota serves - the plan gate never reorders.
+        let mut on_free = account("free-key");
+        on_free.plan_models = Some(vec!["gpt-5-mini".into(), "shared".into()]);
+        let mut on_pro = account("pro-key");
+        on_pro.plan_models = Some(vec!["shared".into(), "gpt-5".into()]);
+        let p = provider("p", vec![on_free, on_pro]);
+        // A model only the plan members share: both stay candidates, in the given order.
+        let candidates = account_candidates(&p, KeyStrategy::Priority, 0, &healthy(), 0, "shared");
+        assert_eq!(candidate_ids(&candidates), vec!["free-key", "pro-key"]);
+        // A model one plan excludes: only the member stays.
+        let candidates = account_candidates(&p, KeyStrategy::Priority, 0, &healthy(), 0, "gpt-5");
+        assert_eq!(candidate_ids(&candidates), vec!["pro-key"]);
+        let candidates =
+            account_candidates(&p, KeyStrategy::Priority, 0, &healthy(), 0, "gpt-5-mini");
+        assert_eq!(candidate_ids(&candidates), vec!["free-key"]);
     }
 
     #[test]

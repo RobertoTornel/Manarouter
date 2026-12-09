@@ -335,6 +335,7 @@ panel edits the same section, so the file is not the only way in.
   "accounts": [ /* one per credential; see "Egress" below for `tags` and `proxy` */ ],
 
   "models": [ /* discovered from /models, or entered by hand */ ],
+  "model_plans": [ /* named catalogue tiers; see "Model plans" below */ ],
   "models_synced_at": null,
 
   "headers": { "openai-beta": "assistants=v2" },
@@ -371,6 +372,42 @@ the panel or `mr account add … --credit-usd`, changed with `mr account set-cre
 not follow spend — see
 [key selection](05-key-selection.md#the-declared-balance-and-the-one-route-ranked-by-it). An account
 with no such field and no fresh cached USD balance is unknown and cannot start a job.
+
+### Model plans: `model_plans` and the account's `model_plan`
+
+A provider can name its catalogue tiers: custom ids ("free", "pro", "edu", "ultra" - the names are
+yours), each with the model set that tier serves. An account names one with `model_plan`, and from then
+on it serves *only* that set. An account naming no plan serves every model the provider lists, which is
+every configuration that has never heard of plans - the field is additive.
+
+```jsonc
+"model_plans": [
+  { "id": "free", "label": "Free tier", "models": ["gpt-5-mini", "o4-*"] },
+  { "id": "pro", "models": ["gpt-5", "gpt-5-pro"] }
+]
+
+// on the account:
+"model_plan": "free"
+```
+
+The set accepts what `models_allow` accepts: literal ids, a bare `*` for everything, a single trailing `*`
+for a family. An empty `models` list is the plan saying "this tier serves nothing" - a different statement
+from an account naming no plan, which serves everything.
+
+Plans are filters, not exclusive assignments. Two plans may share a model; both accounts are then
+candidates and the strategy's own order decides - the first account in the order with quota serves. The
+gate runs with the account's own lists, in the order `models_deny` first, then the plan, then
+`models_allow`: a deny entry still wins, and a model must pass *both* the plan and the allow list.
+
+A plan says nothing about cost. The cost label is the account's `billing_plan` and per-model
+`model_billing` - orthogonal, because upstreams treat them that way: a free tier is usually both cheap and
+narrow, but a wide free tier is not a contradiction.
+
+Validation reports a duplicate plan id (it would make an account's reference ambiguous) and a dangling
+account reference (a typo, not a silent widening). The CLI manages both sides:
+`mr provider plan <provider> <name> --allow <models>` defines or replaces one, `mr provider plans <provider>`
+lists them with the accounts on each, and `mr account set-plan <provider> <account> <plan>` (or `--clear`)
+moves an account on or off a tier.
 
 ### `key_strategy`
 

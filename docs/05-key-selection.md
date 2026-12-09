@@ -290,6 +290,45 @@ table, or the *Models allowed / Models blocked* fields on the add-account form) 
 result). An empty allow list and an empty deny list are the same thing — the account serves any
 model.
 
+
+
+### The plan gate, and how the three checks compose
+
+A provider's named model plans (see [configuration](03-configuration.md#model-plans-model_plans-and-the-
+accounts-model_plan)) add a third per-model check between the deny list and the allow list. An account
+naming a plan may serve only that plan's models; an account naming no plan passes the gate untouched,
+which is every account that existed before plans did.
+
+```text
+deny entry matches?           → refused, whatever the plan or the allow list say
+plan named and model outside it? → refused
+allow list non-empty and model outside it? → refused
+otherwise                     → allowed
+```
+
+The order is deliberate. Deny first, because it is the operator's exception-carving tool and must survive
+any other statement: `allow = ["*"], deny = ["gpt-5-mini"]` keeps working on a plan that includes
+`gpt-5-mini`. The plan before the allow list, because both must pass - the plan is a catalogue statement
+about the tier, not an override of the account's own lists. A model shared by the plan and denied by the
+allow list is refused, and so is a model the allow list permits but the plan does not carry.
+
+An empty plan - `"models": []` - is the plan saying "this tier serves nothing", which is a different
+statement from naming no plan at all. That distinction is the whole reason the field is optional rather
+than an empty-by-default list: an empty-by-default list would silently starve every account that never
+mentioned plans.
+
+The case the field exists for is the free-tier key that answers a paid model with `403 tier_not_allowed`.
+Without the gate, the relay parks that account as quota-exhausted for an hour - treating a *catalogue*
+refusal as a *capacity* one, which is both the wrong diagnosis and a needless outage: the account serves
+its own tier perfectly the whole time.
+
+Plans are filters, not exclusive assignments, and this is where that pays off. Two plans may share a
+model - a provider's "free" and "edu" tiers both carrying `gpt-5-mini`, say. Both accounts stay
+candidates for that model, in the order the strategy already chose, and **the first account in the order
+with quota serves**. The plan gate never reorders, never load-balances, and never breaks a tie; it only
+removes accounts that could not have answered anyway. An operator who wants a preference among the two
+expresses it the way they always have: `priority`, or the free-first billing label.
+
 ---
 
 ## 6. Health is per account, never per provider
