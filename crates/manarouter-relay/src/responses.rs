@@ -37,7 +37,7 @@
 //! holds the upstream request — so a finished response is refused with a 400 and an unfinished one
 //! is returned untouched rather than reported as cancelled.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::pin::Pin;
@@ -54,10 +54,8 @@ use futures_util::Stream;
 use mr_core::dialect::Dialect;
 use serde_json::Value;
 
+use crate::local_api::{valid_id, write_atomic_async};
 use crate::server::AppState;
-
-/// The longest id this module will turn into a file name.
-const MAX_ID_BYTES: usize = 128;
 
 /// The largest upstream response this module will record, in bytes.
 ///
@@ -440,20 +438,6 @@ fn record_path(id: &str) -> PathBuf {
     storage_root().join(format!("{id}.json"))
 }
 
-/// Whether an id may become a file name.
-///
-/// **This is a security boundary.** An id arrives inside an upstream response body, and this module
-/// joins it to the state directory. Only ASCII alphanumerics and `-`, `_`, `.` are accepted, and the
-/// length is bounded, so no id can contain a separator, a parent reference, a drive letter or an
-/// escape. `.` and `..` are harmless here because the file name always ends in `.json`.
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_ID_BYTES
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-}
-
 /// Build the envelope without re-serialising the upstream object.
 ///
 /// Copying the response's bytes is the point: the stored object is the provider's JSON, not a value
@@ -611,43 +595,9 @@ fn raw_json_response(status: StatusCode, bytes: &[u8]) -> Response {
 
 // --- File I/O --------------------------------------------------------------------------------
 //
-// These three helpers have the same properties as the private ones in `batch.rs`, and are written
-// here rather than shared because `batch.rs` belongs to another surface: reaching into its
-// internals would couple the responses store to a module this one does not own.
-
-/// Write a file atomically: a temporary file in the same directory, then a rename.
-///
-/// A reader either sees the whole record or no record, never half of one. The temporary name is
-/// per-write, so two writes of the same id cannot collide on it.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let temporary = parent.join(format!(".{}.tmp", mr_core::ids::new_id()));
-    std::fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
-    match std::fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            // Leaving the temporary file behind would accumulate junk; failing to remove it is not
-            // worth reporting twice, so it is ignored.
-            let _ = std::fs::remove_file(&temporary);
-            Err(error.to_string())
-        }
-    }
-}
-
-/// [`write_atomic`], off the async runtime's worker threads.
-///
-/// A stored response can be megabytes; writing one inside an async task would block a thread the
-/// interactive request path shares. `spawn_blocking` moves it to the blocking pool, which is what
-/// that pool exists for.
-async fn write_atomic_async(path: PathBuf, bytes: Vec<u8>) -> Result<(), String> {
-    match tokio::task::spawn_blocking(move || write_atomic(&path, &bytes)).await {
-        Ok(result) => result,
-        Err(error) => Err(format!("the write task failed: {error}")),
-    }
-}
+// The atomic-write helpers are the shared ones in `local_api`; only this module's own
+// read-and-delete wrappers are defined here, because their `Ok(None)`/`Ok(false)` distinctions are
+// the 404 contract of *this* surface.
 
 /// Read a record, off the async runtime's worker threads.
 ///
@@ -678,6 +628,7 @@ async fn remove_record(id: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_api::write_atomic;
     use std::sync::Arc;
 
     use axum::body::Body;

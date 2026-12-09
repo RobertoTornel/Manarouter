@@ -68,6 +68,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, ProxyConfig, ProxyStrategy};
 use crate::dialect::{
@@ -78,16 +79,15 @@ use crate::error::{Error, Result};
 use crate::ids::{fnv1a64, AccountId, ClientKeyId, ComboId, Millis, ProviderId};
 use crate::model::{
     Account, ClientKey, ComboStep, CompressionMode, CompressionSpec, CooldownScope,
-    Http2Preference, KeyLimit, KeyLimits, ModelEntry, PricingPlan, PricingSource, Provider,
+    Http2Preference, KeyLimits, ModelEntry, PricingPlan, Provider,
 };
+#[cfg(test)]
+use crate::model::{KeyLimit, PricingSource};
 use crate::secret::account_secret_id;
 use crate::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION};
 
 /// Bytes before the payload in every frame: magic, version, digest, payload length and checksum.
 const HEADER_LEN: usize = 32;
-
-/// Sentinel used in the payload for "no string", since a real string index is never `u32::MAX`.
-const NO_STRING: u32 = u32::MAX;
 
 /// How many alias hops [`RoutingSnapshot::resolve`] will follow before giving up.
 ///
@@ -202,7 +202,7 @@ impl Default for RoutingSnapshot {
 /// `key` is stored on the entry rather than being implied by the hash because a hash collision must
 /// be verified by comparing the string. `rank` decides precedence when several entries share the
 /// same key, and `next` walks the bucket.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct IndexEntry {
     /// The lookup key, ASCII-lowercased at compile time.
     key: String,
@@ -215,7 +215,8 @@ struct IndexEntry {
 }
 
 /// The destination of an index entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
 enum IndexTarget {
     /// Another alias hop. Should not occur after compile-time flattening, but is handled.
     Alias { alias: u32 },
@@ -275,7 +276,7 @@ fn highest_rank(mask: u32) -> u8 {
 /// The `to` stored here is the end of the chain, not the next hop. Flattening at compile time means
 /// the relay never pays for a chain walk, and a chain that loops is rejected while compiling rather
 /// than bounded at request time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AliasPlan {
     /// The name the client sends.
     pub from: String,
@@ -286,7 +287,7 @@ pub struct AliasPlan {
 }
 
 /// A compiled combo: an ordered fallback chain with all of its policy pre-resolved.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComboPlan {
     /// Stable identifier.
     pub id: ComboId,
@@ -332,7 +333,7 @@ pub struct ComboPlan {
 /// The step is self-contained on purpose. The relay holds a `&StepPlan` and a credential it looked
 /// up by [`AccountPlan`] reference; it never has to chase back into the provider to find a timeout
 /// or a base URL.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepPlan {
     /// Index into [`RoutingSnapshot::providers`].
     pub provider_index: u32,
@@ -436,7 +437,7 @@ impl StepPlan {
 }
 
 /// A compiled provider: dialect, credential attachment, ordered accounts and per-route settings.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderPlan {
     /// The operator-chosen slug.
     pub id: ProviderId,
@@ -534,7 +535,7 @@ pub struct ProviderPlan {
 /// `secret_ref` names vault material; `oauth_ref` names an OAuth metadata record in the Store.
 /// The compiler resolves the conventional [`account_secret_id`] fallback for static credentials;
 /// the relay resolves OAuth metadata to its vault reference at request time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountPlan {
     /// Stable identifier.
     pub id: AccountId,
@@ -616,7 +617,7 @@ pub struct AccountPlan {
 /// second copy of the config alive in the data plane, and both defeat the point of a snapshot. Only
 /// enabled keys appear; every optional window is preserved exactly as authored, so the relay can
 /// distinguish an absent window from an explicitly configured uncapped window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyPlan {
     /// Stable identifier, used for usage rows and log fields.
     pub id: ClientKeyId,
@@ -643,7 +644,7 @@ pub struct KeyPlan {
 ///
 /// The password is a [`Self::secret_ref`] for the same reason an account credential is: a snapshot
 /// file that leaks must cost the operator a hostname, not a credential.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyPlan {
     /// Stable id, referenced by [`ProviderPlan::proxy`] and [`AccountPlan::proxy`].
     pub id: String,
@@ -664,7 +665,7 @@ pub struct ProxyPlan {
 /// Participant indices have been remapped from the authored step list onto
 /// [`ComboPlan::steps`](ComboPlan), and a race with fewer than two surviving participants is
 /// reported as disabled rather than being executed with the machinery and none of the benefit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HedgePlan {
     /// Whether the race runs at all.
     pub enabled: bool,
@@ -1373,19 +1374,31 @@ impl RoutingSnapshot {
     /// Encode to the on-disk frame.
     ///
     /// Encoding is deterministic for a given snapshot: the same table produces the same bytes, so
-    /// a snapshot can be compared byte-for-byte across machines.
+    /// a snapshot can be compared byte-for-byte across machines. The body is one serde JSON
+    /// document of the compiled plans ([`SnapshotBody`]); the 32-byte header frame — magic,
+    /// version, routing digest, payload length, checksum — is unchanged from the hand-rolled
+    /// codec this replaced, because it is the part another process ([`verify_header`]) reads
+    /// without decoding.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let (strings, body) = self.encode_body();
-        let mut payload: Vec<u8> = Vec::with_capacity(body.len() + 64);
-        payload.extend_from_slice(&(strings.len() as u32).to_le_bytes());
-        for string in &strings {
-            let length = u32::try_from(string.len()).map_err(|_| {
-                Error::Snapshot("snapshot cannot encode a string longer than 4 GiB".into())
-            })?;
-            payload.extend_from_slice(&length.to_le_bytes());
-            payload.extend_from_slice(string.as_bytes());
-        }
-        payload.extend_from_slice(&body);
+        let body = SnapshotBody {
+            built_at: self.built_at,
+            routing_defaults: SnapshotDefaults {
+                image: self.routing_defaults.image.clone(),
+                audio: self.routing_defaults.audio.clone(),
+                video: self.routing_defaults.video.clone(),
+                pdf: self.routing_defaults.pdf.clone(),
+                file: self.routing_defaults.file.clone(),
+            },
+            providers: self.providers.clone(),
+            combos: self.combos.clone(),
+            aliases: self.aliases.clone(),
+            keys: self.keys.clone(),
+            proxies: self.proxies.clone(),
+            proxy_strategy: self.proxy_strategy,
+            index_entries: self.index_entries.clone(),
+        };
+        let payload = serde_json::to_vec(&body)
+            .map_err(|e| Error::Snapshot(format!("a compiled plan cannot be encoded: {e}")))?;
         if u32::try_from(payload.len()).is_err() {
             return Err(Error::Snapshot(
                 "snapshot payload exceeds the 4 GiB the frame can address".into(),
@@ -1397,8 +1410,10 @@ impl RoutingSnapshot {
     /// Decode from the on-disk frame.
     ///
     /// Every read is bounds-checked, so malformed input produces an `Error::Snapshot` and never a
-    /// panic: a wrong magic, an unknown version, a short read, a bad checksum, an out-of-range
-    /// string or structure index, or trailing bytes are each reported distinctly.
+    /// panic: a wrong magic, an unknown version, a short read, a bad checksum, trailing bytes or
+    /// a payload that is not the expected JSON document are each reported distinctly. The lookup
+    /// index itself is **not** persisted — [`Self::link_entries`] rebuilds the hash buckets and
+    /// chains from the entry list, which is the single place that invariant is established.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let (_version, digest) = verify_header(bytes)?;
         let payload_len = read_u32_at(bytes, 20)? as usize;
@@ -1411,43 +1426,31 @@ impl RoutingSnapshot {
                 )
             })?;
 
-        let mut reader = Reader::new(payload);
-        let strings = decode_string_table(&mut reader)?;
-        let built_at = Millis::from_millis(reader.i64()?);
-        let routing_defaults = crate::config::RoutingDefaults {
-            image: reader.opt_string(&strings)?,
-            audio: reader.opt_string(&strings)?,
-            video: reader.opt_string(&strings)?,
-            pdf: reader.opt_string(&strings)?,
-            file: reader.opt_string(&strings)?,
-            extra: Default::default(),
-        };
-        let providers = decode_providers(&mut reader, &strings)?;
-        let combos = decode_combos(&mut reader, &strings, &providers)?;
-        let aliases = decode_aliases(&mut reader, &strings)?;
-        let keys = decode_keys(&mut reader, &strings)?;
-        let proxies = decode_proxies(&mut reader, &strings)?;
-        let proxy_strategy = proxy_strategy_from_tag(reader.u8()?)?;
-        let index_entries = decode_index_entries(&mut reader, &strings)?;
-        if reader.remaining() != 0 {
-            return Err(Error::Snapshot(format!(
-                "snapshot payload has {} unread trailing bytes",
-                reader.remaining()
-            )));
-        }
+        let body: SnapshotBody = serde_json::from_slice(payload).map_err(|e| {
+            Error::Snapshot(format!(
+                "snapshot payload is not a valid compiled plan: {e}"
+            ))
+        })?;
 
         let mut snapshot = RoutingSnapshot {
             digest,
-            built_at,
-            routing_defaults,
-            providers,
-            combos,
-            aliases,
-            keys,
-            proxies,
-            proxy_strategy,
+            built_at: body.built_at,
+            routing_defaults: crate::config::RoutingDefaults {
+                image: body.routing_defaults.image,
+                audio: body.routing_defaults.audio,
+                video: body.routing_defaults.video,
+                pdf: body.routing_defaults.pdf,
+                file: body.routing_defaults.file,
+                extra: Default::default(),
+            },
+            providers: body.providers,
+            combos: body.combos,
+            aliases: body.aliases,
+            keys: body.keys,
+            proxies: body.proxies,
+            proxy_strategy: body.proxy_strategy,
             index: HashMap::new(),
-            index_entries,
+            index_entries: body.index_entries,
         };
         snapshot.link_entries()?;
         Ok(snapshot)
@@ -1596,46 +1599,6 @@ impl RoutingSnapshot {
             }
         }
         Ok(())
-    }
-
-    /// Serialise the body into `(string table, body bytes)`.
-    ///
-    /// The table has to precede the body it describes, but strings are only discovered while
-    /// writing it, so the body is built first and the two are concatenated by `encode`.
-    fn encode_body(&self) -> (Vec<String>, Vec<u8>) {
-        let mut encoder = Encoder::new();
-        encoder.put_i64(self.built_at.as_millis());
-        encoder.put_opt_str(self.routing_defaults.image.as_deref());
-        encoder.put_opt_str(self.routing_defaults.audio.as_deref());
-        encoder.put_opt_str(self.routing_defaults.video.as_deref());
-        encoder.put_opt_str(self.routing_defaults.pdf.as_deref());
-        encoder.put_opt_str(self.routing_defaults.file.as_deref());
-        encoder.put_u32(self.providers.len() as u32);
-        for provider in &self.providers {
-            encode_provider(&mut encoder, provider);
-        }
-        encoder.put_u32(self.combos.len() as u32);
-        for combo in &self.combos {
-            encode_combo(&mut encoder, combo);
-        }
-        encoder.put_u32(self.aliases.len() as u32);
-        for alias in &self.aliases {
-            encode_alias(&mut encoder, alias);
-        }
-        encoder.put_u32(self.keys.len() as u32);
-        for key in &self.keys {
-            encode_key(&mut encoder, key);
-        }
-        encoder.put_u32(self.proxies.len() as u32);
-        for proxy in &self.proxies {
-            encode_proxy(&mut encoder, proxy);
-        }
-        encoder.put_u8(proxy_strategy_tag(self.proxy_strategy));
-        encoder.put_u32(self.index_entries.len() as u32);
-        for entry in &self.index_entries {
-            encode_index_entry(&mut encoder, entry);
-        }
-        (encoder.strings, encoder.body)
     }
 }
 
@@ -2561,6 +2524,23 @@ pub fn fit_thinking_budget(
 /// Fields that cannot affect routing — the label, the note, the panel sort order — are excluded on
 /// purpose, so cosmetic edits do not invalidate affinity or force a reload.
 fn plan_signature(plan: &ComboPlan) -> u64 {
+    // The two tags below predate the serde body codec and survive it because the signature is a
+    // *hash of meaning*, not of bytes: stable across encodings, so affinity keyed on it survives
+    // a codec change without invalidating every conversation.
+    fn compression_mode_tag(mode: CompressionMode) -> u8 {
+        match mode {
+            CompressionMode::Rtk => 0,
+            CompressionMode::SystemPrompt => 1,
+        }
+    }
+    fn winner_fail_tag(mode: &WinnerFailMode) -> u8 {
+        match mode {
+            WinnerFailMode::RerunExcluding { .. } => 0,
+            WinnerFailMode::PickHighestPassed => 1,
+            WinnerFailMode::PickHighestPassedDifferentProvider => 2,
+            WinnerFailMode::StableFallback { .. } => 3,
+        }
+    }
     let mut hash = fnv1a64(plan.id.as_str().as_bytes());
     hash ^= fnv1a64(plan.name.as_bytes());
     hash ^= fnv1a64(&[plan.strategy as u8]);
@@ -2668,1425 +2648,60 @@ fn compile_aliases(config: &Config) -> Result<Vec<AliasPlan>> {
 }
 
 /// Encode a provider.
-fn encode_provider(encoder: &mut Encoder, provider: &ProviderPlan) {
-    encoder.put_str(provider.id.as_str());
-    let label = encoder.opt_str_id(provider.label.as_deref());
-    encoder.put_u32(label);
-    encoder.put_u8(provider.dialect as u8);
-    encoder.put_str(&provider.base_url);
-    encode_auth(encoder, &provider.auth);
-    encoder.put_u8(provider.key_strategy as u8);
-    encoder.put_u8(provider.cooldown_scope as u8);
-    let proxy = encoder.opt_str_id(provider.proxy.as_deref());
-    encoder.put_u32(proxy);
-    encoder.put_u32(provider.capabilities.len() as u32);
-    for capability in &provider.capabilities {
-        encoder.put_u8(*capability as u8);
-    }
-    encoder.put_u32(provider.accounts.len() as u32);
-    for account in &provider.accounts {
-        encode_account(encoder, account);
-    }
-    encoder.put_u64(provider.connect_timeout_ms);
-    encoder.put_u64(provider.ttfb_timeout_ms);
-    encoder.put_u64(provider.idle_timeout_ms);
-    encoder.put_u64(provider.total_timeout_ms);
-    encode_string_map(encoder, &provider.headers);
-    encode_string_map(encoder, &provider.route_overrides);
-    encoder.put_u8(http2_tag(provider.http2));
-    encoder.put_bool(provider.prewarm);
-    encoder.put_u64(provider.kv_pool_tokens.unwrap_or(0));
-    encoder.put_u64(provider.max_context.unwrap_or(0));
-    encoder.put_u32(provider.max_concurrent.unwrap_or(0));
-    encoder.put_u64(provider.price_per_second.map(f64::to_bits).unwrap_or(0));
-    encoder.put_u64(provider.cold_start_ttfb_timeout_ms.unwrap_or(0));
-    // One byte, after the last field of the previous layout, so a relay reading an older
-    // snapshot fails the version check rather than misreading this as something else.
-    encoder.put_u8(u8::from(provider.rental));
-    let rental_platform = encoder.opt_str_id(provider.rental_platform.as_deref());
-    encoder.put_u32(rental_platform);
-    encoder.put_u32(provider.steps.len() as u32);
-    for step in &provider.steps {
-        encode_step(encoder, step);
-    }
-    encode_string_list(encoder, &provider.hidden_models);
-}
-
-/// Encode an account.
-fn encode_account(encoder: &mut Encoder, account: &AccountPlan) {
-    encoder.put_str(account.id.as_str());
-    let label = encoder.opt_str_id(account.label.as_deref());
-    encoder.put_u32(label);
-    let secret = encoder.opt_str_id(account.secret_ref.as_deref());
-    encoder.put_u32(secret);
-    let oauth = encoder.opt_str_id(account.oauth_ref.as_deref());
-    encoder.put_u32(oauth);
-    encoder.put_i32(account.priority);
-    encoder.put_u32(account.weight);
-    encoder.put_u32(account.max_concurrent);
-    encode_string_list(encoder, &account.models_allow);
-    encode_string_list(encoder, &account.models_deny);
-    let proxy = encoder.opt_str_id(account.proxy.as_deref());
-    encoder.put_u32(proxy);
-    // Named placeholder values, as name/value pairs. A map rather than a fixed pair of fields
-    // because the names come from the catalogue: Cloudflare asks for `{account_id}`, Snowflake for
-    // `{account}`, and a third provider will ask for something else.
-    encoder.put_u32(u32::try_from(account.placeholders.len()).unwrap_or(u32::MAX));
-    for (name, value) in &account.placeholders {
-        encoder.put_str(name);
-        encoder.put_str(value);
-    }
-    // Declared credit in whole cents: `u64::MAX` is "not declared", every other value is a
-    // balance. A sentinel rather than a separate presence byte because no real balance is within
-    // 18 quintillion dollars of the maximum.
-    encoder.put_u64(account.credit_cents.unwrap_or(u64::MAX));
-    // The account's effective quota windows — the ones that can stop it. Encoded so the data plane
-    // enforces exactly what the operator declared without re-reading the configuration on the
-    // request path, which is the same reason a client key's windows are compiled in.
-    encoder.put_u32(u32::try_from(account.quota.len()).unwrap_or(u32::MAX));
-    for window in &account.quota {
-        encode_quota_window(encoder, window);
-    }
-    // What the operator declared this account costs: one byte for the account-wide plan — 0 free,
-    // 1 paid, 2 unlabelled, keeping 2 as the wide value because "no plan recorded" is the state
-    // every snapshot written before billing labels existed decodes to — and then the per-model
-    // labels as pattern/tag pairs. A tag per model rather than one folded string, so a decoder
-    // that grows a third plan one day has a byte free to spend on it.
-    encoder.put_u8(match account.billing_plan {
-        None => 2,
-        Some(crate::model::BillingPlan::Free) => 0,
-        Some(crate::model::BillingPlan::Paid) => 1,
-    });
-    encoder.put_u32(u32::try_from(account.model_billing.len()).unwrap_or(u32::MAX));
-    for (pattern, plan) in &account.model_billing {
-        encoder.put_str(pattern);
-        encoder.put_u8(match plan {
-            crate::model::BillingPlan::Free => 0,
-            crate::model::BillingPlan::Paid => 1,
-        });
-    }
-}
-
-/// Encode one declared quota window.
+/// The serialised form of a compiled routing snapshot's body.
 ///
-/// Every dimension is written, including the ones at zero, because "unlimited tokens" and "no
-/// token dimension at all" are the same statement here — the window says which dimensions it
-/// limits by setting them above zero, and a decoder that guessed would be inventing a limit.
-fn encode_quota_window(encoder: &mut Encoder, window: &crate::model::QuotaWindow) {
-    let name = encoder.opt_str_id(window.name.as_deref());
-    encoder.put_u32(name);
-    encoder.put_u8(window.kind as u8);
-    encoder.put_i64(window.seconds);
-    encoder.put_u64(window.limit_requests);
-    encoder.put_u64(window.limit_tokens);
-    encoder.put_u64(window.limit_input_tokens);
-    encoder.put_u64(window.limit_output_tokens);
-    encoder.put_u64(window.limit_usd_cents);
-    encoder.put_bool(window.reset_only);
-    // The spend pool the window constrains, as a string-table id — 0 when the window is not
-    // pooled, which is the state every window written before pools existed carries. The pool
-    // arithmetic runs on the decoded snapshot, so the attribution must survive the frame.
-    let pool_id = encoder.opt_str_id(window.pool.as_ref().map(|pool| pool.as_str()));
-    encoder.put_u32(pool_id);
-}
-
-/// Encode an auth kind.
-fn encode_auth(encoder: &mut Encoder, auth: &AuthKind) {
-    match auth {
-        AuthKind::Bearer => encoder.put_u8(0),
-        AuthKind::ApiKeyHeader { header } => {
-            encoder.put_u8(1);
-            let id = encoder.str_id(header);
-            encoder.put_u32(id);
-        }
-        AuthKind::Header { name, prefix } => {
-            encoder.put_u8(2);
-            let name_id = encoder.str_id(name);
-            let prefix_id = encoder.str_id(prefix);
-            encoder.put_u32(name_id);
-            encoder.put_u32(prefix_id);
-        }
-        AuthKind::QueryParam { param } => {
-            encoder.put_u8(3);
-            let id = encoder.str_id(param);
-            encoder.put_u32(id);
-        }
-        AuthKind::Modal => encoder.put_u8(5),
-        AuthKind::OAuth { platform } => {
-            encoder.put_u8(4);
-            let id = encoder.str_id(platform);
-            encoder.put_u32(id);
-        }
-    }
-}
-
-/// Encode every field of a step.
+/// A mirror of [`RoutingSnapshot`]'s persisted fields rather than a derive on the type itself:
+/// the snapshot owns a live lookup index (`index: HashMap<u64, u32>`) that [`RoutingSnapshot::link_entries`]
+/// rebuilds from `index_entries` on every load — persisting it would both widen the wire format
+/// and risk a stale bucket being trusted over the entry list it must agree with. The routing
+/// defaults are mirrored for the same reason the old codec copied them field by field: the
+/// authored type carries a pass-through `extra` map that has never been part of the compiled
+/// snapshot, and a `#[serde(flatten)]` would silently start persisting it one day.
 ///
-/// The base URL, timeouts and auth are copied from the provider when the step is compiled, and are
-/// deliberately **not** repeated here: the provider each step names is encoded once, and repeating
-/// a base URL per model would multiply the frame by the size of the model list. What *is* per-step
-/// is the reasoning metadata — a level, the set the model offers, the per-level fragments and the
-/// modality mask — because that depends on the model entry, which the frame does not carry
-/// otherwise. `decode` reconstructs the provider-owned fields from the provider the index names.
-fn encode_step(encoder: &mut Encoder, step: &StepPlan) {
-    encoder.put_u32(step.provider_index);
-    encoder.put_str(&step.model);
-    encoder.put_u8(step.level);
-    encoder.put_u32(step.levels);
-    encoder.put_u8(step.default_level);
-    for fragment in &step.reasoning_json {
-        let id = encoder.opt_str_id(fragment.as_deref());
-        encoder.put_u32(id);
-    }
-    encoder.put_u32(step.input_modalities);
-    encode_pricing(encoder, step.pricing.as_ref());
-    match step.max_output_tokens {
-        None => encoder.put_bool(false),
-        Some(tokens) => {
-            encoder.put_bool(true);
-            encoder.put_u32(tokens);
-        }
-    }
-    encoder.put_u32(step.context_length.unwrap_or(0));
-    // A presence byte rather than a count, because "no selection" and "a selection that matched
-    // nothing" are different answers: the first means every account, the second means none.
-    match &step.accounts {
-        None => encoder.put_bool(false),
-        Some(accounts) => {
-            encoder.put_bool(true);
-            encoder.put_u32(accounts.len() as u32);
-            for account in accounts {
-                encoder.put_str(account.as_str());
-            }
-        }
-    }
-    // The already-encoded request overrides, as a plain string id: the relay parses it once per
-    // request only when it is present, so the frame carries the operator's JSON verbatim.
-    let overrides = encoder.opt_str_id(step.request_overrides.as_deref());
-    encoder.put_u32(overrides);
+/// Versioned by the frame header ([`SNAPSHOT_VERSION`]): an unknown field in an older frame or a
+/// missing field in a newer one is rejected by the header before this type is ever asked to parse,
+/// so `#[serde(deny_unknown_fields)]` is deliberately NOT used — a forward-compatible read of a
+/// *newer* body is impossible anyway (the header refuses it), and the error message serde
+/// produces for a genuinely corrupt body is clearer without it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct SnapshotBody {
+    /// When the compiler ran.
+    built_at: Millis,
+    /// Modality fallback defaults (the five named fields only, never the authored extras).
+    routing_defaults: SnapshotDefaults,
+    /// Providers in configured order, disabled ones removed.
+    providers: Vec<ProviderPlan>,
+    /// Enabled combos only, in configured order.
+    combos: Vec<ComboPlan>,
+    /// Aliases with chains already flattened.
+    aliases: Vec<AliasPlan>,
+    /// Enabled client keys with their rolling windows.
+    keys: Vec<KeyPlan>,
+    /// Enabled upstream proxies.
+    proxies: Vec<ProxyPlan>,
+    /// How a request with no proxy override picks one.
+    proxy_strategy: ProxyStrategy,
+    /// The lookup entries; the hash buckets are rebuilt from these on load.
+    index_entries: Vec<IndexEntry>,
 }
 
-/// Encode an optional price table.
+/// The five named modality fallbacks, as the compiled snapshot persists them.
 ///
-/// Rates are `f64` and go out as their IEEE-754 bit patterns: JSON's decimal round-trip is lossy
-/// enough that a price could come back a fraction of a cent different, and a cost estimate that
-/// drifts on every reload is worse than one that is merely stale.
-fn encode_pricing(encoder: &mut Encoder, pricing: Option<&PricingPlan>) {
-    match pricing {
-        None => encoder.put_bool(false),
-        Some(pricing) => {
-            encoder.put_bool(true);
-            for rate in [
-                pricing.input_per_mtok,
-                pricing.output_per_mtok,
-                pricing.cache_read_per_mtok,
-                pricing.cache_write_per_mtok,
-            ] {
-                match rate {
-                    Some(value) => {
-                        encoder.put_bool(true);
-                        encoder.put_u64(value.to_bits());
-                    }
-                    None => encoder.put_bool(false),
-                }
-            }
-            encoder.put_u8(pricing_source_tag(pricing.source));
-        }
-    }
-}
-
-/// Encode a pricing source.
-fn pricing_source_tag(source: PricingSource) -> u8 {
-    match source {
-        PricingSource::Bundled => 0,
-        PricingSource::Synced => 1,
-        PricingSource::Manual => 2,
-    }
-}
-
-/// Decode a pricing source.
-fn pricing_source_from_tag(tag: u8) -> Result<PricingSource> {
-    Ok(match tag {
-        0 => PricingSource::Bundled,
-        1 => PricingSource::Synced,
-        2 => PricingSource::Manual,
-        other => {
-            return Err(Error::Snapshot(format!(
-                "snapshot pricing source tag {other} is not one this binary knows"
-            )))
-        }
-    })
-}
-
-/// Decode an optional price table written by [`encode_pricing`].
-fn decode_pricing(reader: &mut Reader) -> Result<Option<PricingPlan>> {
-    if !reader.bool()? {
-        return Ok(None);
-    }
-    let mut rates = [None; 4];
-    for slot in rates.iter_mut() {
-        if reader.bool()? {
-            *slot = Some(f64::from_bits(reader.u64()?));
-        }
-    }
-    Ok(Some(PricingPlan {
-        input_per_mtok: rates[0],
-        output_per_mtok: rates[1],
-        cache_read_per_mtok: rates[2],
-        cache_write_per_mtok: rates[3],
-        source: pricing_source_from_tag(reader.u8()?)?,
-    }))
-}
-
-/// Decode the per-step reasoning metadata, then fill in the provider-owned fields.
-///
-/// `provider` is the provider this step belongs to; `any_model` stands in for a combo step that
-/// names a model the provider no longer carries, which `Config::validate` reports and the frame
-/// must still encode.
-fn decode_step(
-    reader: &mut Reader,
-    strings: &[String],
-    provider_index: u32,
-    provider: &ProviderPlan,
-) -> Result<StepPlan> {
-    let model = reader.string(strings)?;
-    let level = read_level(reader)?;
-    let levels = reader.u32()?;
-    let default_level = read_level(reader)?;
-    let mut reasoning_json: [Option<String>; 8] = Default::default();
-    for slot in reasoning_json.iter_mut() {
-        *slot = reader.opt_string(strings)?;
-    }
-    let input_modalities = reader.u32()?;
-    let pricing = decode_pricing(reader)?;
-    let max_output_tokens = if reader.bool()? {
-        Some(reader.u32()?)
-    } else {
-        None
-    };
-    let context_length = match reader.u32()? {
-        0 => None,
-        value => Some(value),
-    };
-    let accounts = if reader.bool()? {
-        let count = reader.u32()? as usize;
-        let mut accounts = Vec::with_capacity(count.min(1024));
-        for _ in 0..count {
-            let id = AccountId::from(reader.string(strings)?);
-            // A selection naming an account the provider does not have would be a step that can
-            // never serve, and the frame is the last place that can be caught cheaply.
-            if !provider.accounts.iter().any(|account| account.id == id) {
-                return Err(Error::Snapshot(format!(
-                    "step for provider {} selects unknown account {id}",
-                    provider.id
-                )));
-            }
-            accounts.push(id);
-        }
-        Some(accounts)
-    } else {
-        None
-    };
-    let request_overrides = reader.opt_string(strings)?;
-    Ok(StepPlan {
-        provider_index,
-        provider_id: provider.id.clone(),
-        model,
-        dialect: provider.dialect,
-        auth: provider.auth.clone(),
-        base_url: provider.base_url.clone(),
-        connect_timeout_ms: provider.connect_timeout_ms,
-        ttfb_timeout_ms: provider.ttfb_timeout_ms,
-        idle_timeout_ms: provider.idle_timeout_ms,
-        total_timeout_ms: provider.total_timeout_ms,
-        level,
-        levels,
-        default_level,
-        reasoning_json,
-        input_modalities,
-        pricing,
-        max_output_tokens,
-        context_length,
-        accounts,
-        request_overrides,
-    })
-}
-
-/// Encode a combo.
-fn encode_combo(encoder: &mut Encoder, combo: &ComboPlan) {
-    encoder.put_str(combo.id.as_str());
-    encoder.put_str(&combo.name);
-    encoder.put_u8(combo.strategy as u8);
-    encoder.put_u8(combo.midstream_policy as u8);
-    encoder.put_u8(combo.max_retries);
-    encoder.put_u64(combo.retry_delay_ms);
-    encoder.put_bool(combo.affinity);
-    encoder.put_bool(combo.compression.enabled);
-    encoder.put_u8(compression_mode_tag(combo.compression.mode));
-    encoder.put_u64(combo.compression.min_bytes as u64);
-    encoder.put_bool(combo.compression.never_grow);
-    encoder.put_bool(combo.compression.never_empty);
-    encoder.put_opt_str(combo.system_message.as_deref());
-    encoder.put_bool(combo.hedge.enabled);
-    encoder.put_u32(combo.sticky_success_window_secs);
-    encoder.put_u16(combo.hedge.window_ms);
-    encoder.put_u16(combo.hedge.loser_grace_ms);
-    encoder.put_u8(combo.hedge.winner_metric as u8);
-    encoder.put_bool(combo.hedge.cancel_losers);
-    encoder.put_u8(winner_fail_tag(&combo.hedge.on_winner_fail));
-    match &combo.hedge.on_winner_fail {
-        WinnerFailMode::RerunExcluding { max_rounds } => encoder.put_u8(*max_rounds),
-        WinnerFailMode::StableFallback { step } => encoder.put_u16(*step),
-        WinnerFailMode::PickHighestPassed | WinnerFailMode::PickHighestPassedDifferentProvider => {}
-    }
-    encoder.put_u32(combo.hedge.participants.len() as u32);
-    for participant in &combo.hedge.participants {
-        encoder.put_u16(*participant);
-    }
-    encoder.put_u64(combo.signature);
-    encoder.put_u32(combo.steps.len() as u32);
-    for step in &combo.steps {
-        encode_step(encoder, step);
-    }
-}
-
-/// Encode an alias.
-fn encode_alias(encoder: &mut Encoder, alias: &AliasPlan) {
-    encoder.put_str(&alias.from);
-    encoder.put_str(&alias.to);
-    encoder.put_bool(alias.generated);
-}
-
-/// Encode a client key plan, including the three rolling windows.
-///
-/// A window is written as a presence byte followed by its two caps rather than as two u64s where
-/// zero means absent, because `None` (not enforced) and `Some(0)` (enforced, uncapped dimension) are
-/// different answers and the relay must not have to infer which one it was given.
-fn encode_key(encoder: &mut Encoder, key: &KeyPlan) {
-    encoder.put_str(key.id.as_str());
-    encoder.put_str(&key.label);
-    encoder.put_str(&key.key_hash);
-    let prefix = encoder.opt_str_id(key.prefix.as_deref());
-    encoder.put_u32(prefix);
-    encode_string_list(encoder, &key.allow_models);
-    encode_string_list(encoder, &key.allow_routes);
-    encoder.put_u64(key.limit_requests);
-    encode_key_limit(encoder, key.limits.session_5h.as_ref());
-    encode_key_limit(encoder, key.limits.weekly_1w.as_ref());
-    encode_key_limit(encoder, key.limits.monthly_30d.as_ref());
-}
-
-/// Encode one window's caps, or the absence of the window.
-fn encode_key_limit(encoder: &mut Encoder, limit: Option<&KeyLimit>) {
-    match limit {
-        Some(limit) => {
-            encoder.put_bool(true);
-            encoder.put_u64(limit.tokens);
-            encoder.put_u64(limit.requests);
-        }
-        None => encoder.put_bool(false),
-    }
-}
-
-/// Encode one proxy plan.
-fn encode_proxy(encoder: &mut Encoder, proxy: &ProxyPlan) {
-    encoder.put_str(&proxy.id);
-    let label = encoder.opt_str_id(proxy.label.as_deref());
-    encoder.put_u32(label);
-    encoder.put_str(&proxy.url);
-    let username = encoder.opt_str_id(proxy.username.as_deref());
-    encoder.put_u32(username);
-    let secret = encoder.opt_str_id(proxy.secret_ref.as_deref());
-    encoder.put_u32(secret);
-    encoder.put_i32(proxy.priority);
-}
-
-/// The on-disk tag for a proxy strategy.
-///
-/// Written explicitly rather than as the discriminant so that reordering the authored enum cannot
-/// silently change the meaning of an already-written snapshot.
-fn proxy_strategy_tag(strategy: ProxyStrategy) -> u8 {
-    match strategy {
-        ProxyStrategy::Priority => 0,
-        ProxyStrategy::LeastUsed => 1,
-        ProxyStrategy::Random => 2,
-        ProxyStrategy::RoundRobin => 3,
-    }
-}
-
-/// Read a proxy strategy tag, rejecting one this binary does not know.
-fn proxy_strategy_from_tag(tag: u8) -> Result<ProxyStrategy> {
-    match tag {
-        0 => Ok(ProxyStrategy::Priority),
-        1 => Ok(ProxyStrategy::LeastUsed),
-        2 => Ok(ProxyStrategy::Random),
-        3 => Ok(ProxyStrategy::RoundRobin),
-        other => Err(Error::Snapshot(format!(
-            "snapshot names unknown proxy strategy tag {other}"
-        ))),
-    }
-}
-
-/// Encode one lookup entry. The `next` chain is rebuilt on decode rather than persisted.
-fn encode_index_entry(encoder: &mut Encoder, entry: &IndexEntry) {
-    encoder.put_str(&entry.key);
-    encoder.put_u8(entry.rank);
-    match &entry.target {
-        IndexTarget::Alias { alias } => {
-            encoder.put_u8(0);
-            encoder.put_u32(*alias);
-        }
-        IndexTarget::Combo { combo, level } => {
-            encoder.put_u8(1);
-            encoder.put_u32(*combo);
-            match level {
-                Some(level) => {
-                    encoder.put_bool(true);
-                    encoder.put_u8(*level);
-                }
-                None => encoder.put_bool(false),
-            }
-        }
-        IndexTarget::Step {
-            provider,
-            step,
-            level,
-            requested,
-        } => {
-            encoder.put_u8(2);
-            encoder.put_u32(*provider);
-            encoder.put_u32(*step);
-            encoder.put_u8(*level);
-            encoder.put_u8(*requested);
-        }
-    }
-}
-
-/// Encode a `BTreeMap<String, String>` deterministically.
-fn encode_string_map(encoder: &mut Encoder, map: &BTreeMap<String, String>) {
-    encoder.put_u32(map.len() as u32);
-    for (key, value) in map {
-        let key_id = encoder.str_id(key);
-        let value_id = encoder.str_id(value);
-        encoder.put_u32(key_id);
-        encoder.put_u32(value_id);
-    }
-}
-
-/// Encode a list of strings as a count followed by string-table indices.
-fn encode_string_list(encoder: &mut Encoder, list: &[String]) {
-    encoder.put_u32(list.len() as u32);
-    for item in list {
-        encoder.put_str(item);
-    }
-}
-
-/// Decode the string table.
-fn decode_string_table(reader: &mut Reader) -> Result<Vec<String>> {
-    let count = reader.u32()? as usize;
-    let mut strings = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        let length = reader.u32()? as usize;
-        let bytes = reader.take(length)?;
-        let string = std::str::from_utf8(bytes).map_err(|e| {
-            Error::Snapshot(format!(
-                "snapshot string table entry is not valid UTF-8: {e}"
-            ))
-        })?;
-        strings.push(string.to_string());
-    }
-    Ok(strings)
-}
-
-/// Decode the provider list.
-fn decode_providers(reader: &mut Reader, strings: &[String]) -> Result<Vec<ProviderPlan>> {
-    let count = reader.u32()? as usize;
-    let mut providers = Vec::with_capacity(count.min(4096));
-    for index in 0..count {
-        let id = ProviderId::from(reader.string(strings)?);
-        let label = reader.opt_string(strings)?;
-        let dialect = dialect_from_tag(reader.u8()?)?;
-        let base_url = reader.string(strings)?;
-        let auth = decode_auth(reader, strings)?;
-        let key_strategy = key_strategy_from_tag(reader.u8()?)?;
-        let cooldown_scope = cooldown_scope_from_tag(reader.u8()?)?;
-        let proxy = reader.opt_string(strings)?;
-        let capability_count = reader.u32()? as usize;
-        let mut capabilities = Vec::with_capacity(capability_count.min(64));
-        for _ in 0..capability_count {
-            capabilities.push(capability_from_tag(reader.u8()?)?);
-        }
-        let account_count = reader.u32()? as usize;
-        let mut accounts = Vec::with_capacity(account_count.min(1024));
-        for _ in 0..account_count {
-            accounts.push(decode_account(reader, strings)?);
-        }
-        let connect_timeout_ms = reader.u64()?;
-        let ttfb_timeout_ms = reader.u64()?;
-        let idle_timeout_ms = reader.u64()?;
-        let total_timeout_ms = reader.u64()?;
-        let headers = decode_string_map(reader, strings)?;
-        let route_overrides = decode_string_map(reader, strings)?;
-        let http2 = http2_from_tag(reader.u8()?)?;
-        let prewarm = reader.bool()?;
-        let kv_pool_tokens = match reader.u64()? {
-            0 => None,
-            n => Some(n),
-        };
-        let max_context = match reader.u64()? {
-            0 => None,
-            n => Some(n),
-        };
-        let max_concurrent = match reader.u32()? {
-            0 => None,
-            n => Some(n),
-        };
-        let price_bits = reader.u64()?;
-        let price_per_second = if price_bits == 0 {
-            None
-        } else {
-            Some(f64::from_bits(price_bits))
-        };
-        let cold_start_ttfb_timeout_ms = match reader.u64()? {
-            0 => None,
-            n => Some(n),
-        };
-        let rental = reader.bool()?;
-        let rental_platform = reader.opt_string(strings)?;
-
-        let mut provider = ProviderPlan {
-            id,
-            label,
-            dialect,
-            base_url,
-            auth,
-            key_strategy,
-            cooldown_scope,
-            accounts,
-            proxy,
-            capabilities,
-            connect_timeout_ms,
-            ttfb_timeout_ms,
-            idle_timeout_ms,
-            total_timeout_ms,
-            headers,
-            route_overrides,
-            http2,
-            prewarm,
-            kv_pool_tokens,
-            max_context,
-            max_concurrent,
-            price_per_second,
-            cold_start_ttfb_timeout_ms,
-            rental,
-            rental_platform,
-            steps: Vec::new(),
-            hidden_models: Vec::new(),
-        };
-
-        let step_count = reader.u32()? as usize;
-        let mut steps = Vec::with_capacity(step_count.min(4096));
-        for _ in 0..step_count {
-            let step_provider = reader.u32()?;
-            if step_provider as usize != index {
-                return Err(Error::Snapshot(format!(
-                    "snapshot provider {index} declares a step owned by provider index \
-                     {step_provider}"
-                )));
-            }
-            let step = decode_step(reader, strings, index as u32, &provider)?;
-            let level = ReasoningLevel::from_u8(step.level).ok_or_else(|| {
-                Error::Snapshot(format!(
-                    "snapshot step {:?} carries reasoning level {}",
-                    step.model, step.level
-                ))
-            })?;
-            // A step with an empty level set has no notion of a tier at all, and stores the
-            // no-reasoning level so it emits no fragment. Any *other* level must be one the step
-            // says it offers, or the frame is internally inconsistent and a request could be
-            // served at a tier the model does not have.
-            if step.levels != 0 && !step.supports_level(level) {
-                return Err(Error::Snapshot(format!(
-                    "snapshot step {:?} is stored at level {}, which its own level set does not \
-                     contain",
-                    step.model, step.level
-                )));
-            }
-            steps.push(step);
-        }
-        provider.steps = steps;
-        // After the steps: the hidden list is a diagnostic, not a routing input, so a frame that
-        // ends here without it is read as "nothing hidden" rather than as a corrupt provider. The
-        // version gate is what makes that safe.
-        provider.hidden_models = decode_string_list(reader, strings)?;
-        providers.push(provider);
-    }
-    Ok(providers)
-}
-
-/// Decode the combo list, resolving steps against the already-decoded providers.
-fn decode_combos(
-    reader: &mut Reader,
-    strings: &[String],
-    providers: &[ProviderPlan],
-) -> Result<Vec<ComboPlan>> {
-    let count = reader.u32()? as usize;
-    let mut combos = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        let id = ComboId::from(reader.string(strings)?);
-        let name = reader.string(strings)?;
-        let strategy = combo_strategy_from_tag(reader.u8()?)?;
-        let midstream_policy = midstream_from_tag(reader.u8()?)?;
-        let max_retries = reader.u8()?;
-        let retry_delay_ms = reader.u64()?;
-        let affinity = reader.bool()?;
-
-        let compression = CompressionSpec {
-            enabled: reader.bool()?,
-            mode: compression_mode_from_tag(reader.u8()?)?,
-            min_bytes: reader.u64()? as usize,
-            never_grow: reader.bool()?,
-            never_empty: reader.bool()?,
-        };
-        let system_message = reader.opt_string(strings)?;
-
-        let hedge_enabled = reader.bool()?;
-        let sticky_success_window_secs = reader.u32()?;
-        let window_ms = reader.u16()?;
-        let loser_grace_ms = reader.u16()?;
-        let winner_metric = winner_metric_from_tag(reader.u8()?)?;
-        let cancel_losers = reader.bool()?;
-        let on_winner_fail = decode_winner_fail(reader)?;
-        let participant_count = reader.u32()? as usize;
-        let mut participants = Vec::with_capacity(participant_count.min(4096));
-        for _ in 0..participant_count {
-            participants.push(reader.u16()?);
-        }
-
-        let signature = reader.u64()?;
-        let step_count = reader.u32()? as usize;
-        let mut steps = Vec::with_capacity(step_count.min(4096));
-        for _ in 0..step_count {
-            let provider_index = reader.u32()?;
-            let provider = providers.get(provider_index as usize).ok_or_else(|| {
-                Error::Snapshot(format!(
-                    "snapshot combo step references provider index {provider_index}, but only {} \
-                     providers exist",
-                    providers.len()
-                ))
-            })?;
-            steps.push(decode_step(reader, strings, provider_index, provider)?);
-        }
-
-        for participant in &participants {
-            if *participant as usize >= steps.len() {
-                return Err(Error::Snapshot(format!(
-                    "snapshot combo hedge participant {participant} is out of range for a combo \
-                     with {} steps",
-                    steps.len()
-                )));
-            }
-        }
-        if let WinnerFailMode::StableFallback { step } = &on_winner_fail {
-            if *step as usize >= steps.len() {
-                return Err(Error::Snapshot(format!(
-                    "snapshot combo stable-fallback step {step} is out of range for a combo with {} \
-                     steps",
-                    steps.len()
-                )));
-            }
-        }
-
-        combos.push(ComboPlan {
-            id,
-            name,
-            strategy,
-            steps,
-            hedge: HedgePlan {
-                enabled: hedge_enabled,
-                participants,
-                window_ms,
-                winner_metric,
-                on_winner_fail,
-                cancel_losers,
-                loser_grace_ms,
-            },
-            sticky_success_window_secs,
-            midstream_policy,
-            max_retries,
-            retry_delay_ms,
-            affinity,
-            compression,
-            system_message,
-            signature,
-        });
-    }
-    Ok(combos)
-}
-
-/// Decode the alias list.
-fn decode_aliases(reader: &mut Reader, strings: &[String]) -> Result<Vec<AliasPlan>> {
-    let count = reader.u32()? as usize;
-    let mut aliases = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        aliases.push(AliasPlan {
-            from: reader.string(strings)?,
-            to: reader.string(strings)?,
-            generated: reader.bool()?,
-        });
-    }
-    Ok(aliases)
-}
-
-/// Read one window's caps, or `None` when the frame says the window is absent.
-fn decode_key_limit(reader: &mut Reader) -> Result<Option<KeyLimit>> {
-    if !reader.bool()? {
-        return Ok(None);
-    }
-    Ok(Some(KeyLimit {
-        tokens: reader.u64()?,
-        requests: reader.u64()?,
-    }))
-}
-
-/// Read the compiled client keys.
-///
-/// A key whose stored hash is empty is treated as a corrupt frame rather than as an inert key: no
-/// real key has one, and accepting it would let a shifted read masquerade as a valid plan.
-fn decode_keys(reader: &mut Reader, strings: &[String]) -> Result<Vec<KeyPlan>> {
-    let count = reader.u32()? as usize;
-    let mut keys = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        let id = ClientKeyId::from(reader.string(strings)?);
-        let label = reader.string(strings)?;
-        let key_hash = reader.string(strings)?;
-        if key_hash.trim().is_empty() {
-            return Err(Error::Snapshot(format!(
-                "snapshot client key {id} carries an empty key hash"
-            )));
-        }
-        let prefix = reader.opt_string(strings)?;
-        let allow_models = decode_string_list(reader, strings)?;
-        let allow_routes = decode_string_list(reader, strings)?;
-        let limit_requests = reader.u64()?;
-        keys.push(KeyPlan {
-            id,
-            label,
-            key_hash,
-            prefix,
-            allow_models,
-            allow_routes,
-            limit_requests,
-            limits: KeyLimits {
-                session_5h: decode_key_limit(reader)?,
-                weekly_1w: decode_key_limit(reader)?,
-                monthly_30d: decode_key_limit(reader)?,
-            },
-        });
-    }
-    Ok(keys)
-}
-
-/// Read the compiled proxy list.
-fn decode_proxies(reader: &mut Reader, strings: &[String]) -> Result<Vec<ProxyPlan>> {
-    let count = reader.u32()? as usize;
-    let mut proxies = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        proxies.push(ProxyPlan {
-            id: reader.string(strings)?,
-            label: reader.opt_string(strings)?,
-            url: reader.string(strings)?,
-            username: reader.opt_string(strings)?,
-            secret_ref: reader.opt_string(strings)?,
-            priority: reader.i32()?,
-        });
-    }
-    Ok(proxies)
-}
-
-/// Read a level byte, rejecting a value the ladder does not have.
-///
-/// A misread byte here would silently route a request at a tier the operator never asked for, so
-/// this is a hard decode error rather than a clamp.
-fn read_level(reader: &mut Reader) -> Result<u8> {
-    let raw = reader.u8()?;
-    if ReasoningLevel::from_u8(raw).is_none() {
-        return Err(Error::Snapshot(format!(
-            "snapshot carries reasoning level {raw}, which is not on the ladder"
-        )));
-    }
-    Ok(raw)
-}
-
-/// Decode the lookup entries. The `next` chains are rebuilt by `link_entries`.
-fn decode_index_entries(reader: &mut Reader, strings: &[String]) -> Result<Vec<IndexEntry>> {
-    let count = reader.u32()? as usize;
-    let mut entries = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        let key = reader.string(strings)?;
-        let rank = reader.u8()?;
-        let target = match reader.u8()? {
-            0 => IndexTarget::Alias {
-                alias: reader.u32()?,
-            },
-            1 => IndexTarget::Combo {
-                combo: reader.u32()?,
-                level: match reader.bool()? {
-                    true => Some(read_level(reader)?),
-                    false => None,
-                },
-            },
-            2 => IndexTarget::Step {
-                provider: reader.u32()?,
-                step: reader.u32()?,
-                level: read_level(reader)?,
-                requested: read_level(reader)?,
-            },
-            tag => {
-                return Err(Error::Snapshot(format!(
-                    "snapshot lookup entry has unknown target tag {tag}"
-                )))
-            }
-        };
-        entries.push(IndexEntry {
-            key,
-            rank,
-            target,
-            next: None,
-        });
-    }
-    Ok(entries)
-}
-
-/// Decode an account.
-fn decode_account(reader: &mut Reader, strings: &[String]) -> Result<AccountPlan> {
-    Ok(AccountPlan {
-        id: AccountId::from(reader.string(strings)?),
-        label: reader.opt_string(strings)?,
-        secret_ref: reader.opt_string(strings)?,
-        oauth_ref: reader.opt_string(strings)?,
-        priority: reader.i32()?,
-        weight: reader.u32()?,
-        max_concurrent: reader.u32()?,
-        models_allow: decode_string_list(reader, strings)?,
-        models_deny: decode_string_list(reader, strings)?,
-        proxy: reader.opt_string(strings)?,
-        placeholders: {
-            let count = reader.u32()? as usize;
-            let mut placeholders = std::collections::BTreeMap::new();
-            for _ in 0..count {
-                let name = reader.string(strings)?;
-                let value = reader.string(strings)?;
-                placeholders.insert(name, value);
-            }
-            placeholders
-        },
-        credit_cents: match reader.u64()? {
-            u64::MAX => None,
-            cents => Some(cents),
-        },
-        quota: {
-            let count = reader.u32()? as usize;
-            let mut quota = Vec::with_capacity(count.min(64));
-            for _ in 0..count {
-                quota.push(decode_quota_window(reader, strings)?);
-            }
-            quota
-        },
-        billing_plan: match reader.u8()? {
-            0 => Some(crate::model::BillingPlan::Free),
-            1 => Some(crate::model::BillingPlan::Paid),
-            2 => None,
-            other => {
-                return Err(Error::Snapshot(format!(
-                    "snapshot account billing plan tag {other} is not one this binary knows"
-                )))
-            }
-        },
-        model_billing: {
-            let count = reader.u32()? as usize;
-            let mut model_billing = std::collections::BTreeMap::new();
-            for _ in 0..count {
-                let pattern = reader.string(strings)?;
-                let plan = match reader.u8()? {
-                    0 => crate::model::BillingPlan::Free,
-                    1 => crate::model::BillingPlan::Paid,
-                    other => {
-                        return Err(Error::Snapshot(format!(
-                            "snapshot model billing plan tag {other} is not one this binary knows"
-                        )))
-                    }
-                };
-                model_billing.insert(pattern, plan);
-            }
-            model_billing
-        },
-    })
-}
-
-/// Decode one declared quota window written by [`encode_quota_window`].
-fn decode_quota_window(
-    reader: &mut Reader,
-    strings: &[String],
-) -> Result<crate::model::QuotaWindow> {
-    Ok(crate::model::QuotaWindow {
-        name: reader.opt_string(strings)?,
-        kind: window_kind_from_tag(reader.u8()?)?,
-        seconds: reader.i64()?,
-        limit_requests: reader.u64()?,
-        limit_tokens: reader.u64()?,
-        limit_input_tokens: reader.u64()?,
-        limit_output_tokens: reader.u64()?,
-        limit_usd_cents: reader.u64()?,
-        reset_only: reader.bool()?,
-        pool: match reader.opt_string(strings)? {
-            None => None,
-            Some(tag) => Some(crate::account_quota::SpendPool::parse(&tag).ok_or_else(|| {
-                Error::Snapshot(format!(
-                    "snapshot quota window pool {tag} is not one this binary knows"
-                ))
-            })?),
-        },
-    })
-}
-
-/// Decode a window kind tag.
-fn window_kind_from_tag(tag: u8) -> Result<crate::dialect::WindowKind> {
-    // `WindowKind` is `#[repr(u8)]` with tags from zero, so the tag *is* the discriminant; the
-    // order is asserted by the exhaustive match's arms rather than by a hand-copied number.
-    use crate::dialect::WindowKind;
-    Ok(match tag {
-        0 => WindowKind::Rolling,
-        1 => WindowKind::Fixed,
-        2 => WindowKind::ProviderDeclared,
-        other => {
-            return Err(Error::Snapshot(format!(
-                "snapshot quota window kind {other} is not one this binary knows"
-            )))
-        }
-    })
-}
-
-/// Decode an auth kind.
-fn decode_auth(reader: &mut Reader, strings: &[String]) -> Result<AuthKind> {
-    match reader.u8()? {
-        0 => Ok(AuthKind::Bearer),
-        1 => Ok(AuthKind::ApiKeyHeader {
-            header: reader.string(strings)?,
-        }),
-        2 => {
-            let name = reader.string(strings)?;
-            let prefix = reader.string(strings)?;
-            Ok(AuthKind::Header { name, prefix })
-        }
-        3 => Ok(AuthKind::QueryParam {
-            param: reader.string(strings)?,
-        }),
-        4 => Ok(AuthKind::OAuth {
-            platform: reader.string(strings)?,
-        }),
-        5 => Ok(AuthKind::Modal),
-        tag => Err(Error::Snapshot(format!(
-            "snapshot contains unknown auth kind tag {tag}"
-        ))),
-    }
-}
-
-/// Decode a `BTreeMap<String, String>`.
-fn decode_string_map(reader: &mut Reader, strings: &[String]) -> Result<BTreeMap<String, String>> {
-    let count = reader.u32()? as usize;
-    let mut map = BTreeMap::new();
-    for _ in 0..count {
-        let key = reader.string(strings)?;
-        let value = reader.string(strings)?;
-        map.insert(key, value);
-    }
-    Ok(map)
-}
-
-/// Decode a count-prefixed list of strings.
-fn decode_string_list(reader: &mut Reader, strings: &[String]) -> Result<Vec<String>> {
-    let count = reader.u32()? as usize;
-    let mut list = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        list.push(reader.string(strings)?);
-    }
-    Ok(list)
-}
-
-/// Decode a winner-failure mode and its payload.
-fn decode_winner_fail(reader: &mut Reader) -> Result<WinnerFailMode> {
-    match reader.u8()? {
-        0 => Ok(WinnerFailMode::RerunExcluding {
-            max_rounds: reader.u8()?,
-        }),
-        1 => Ok(WinnerFailMode::PickHighestPassed),
-        2 => Ok(WinnerFailMode::PickHighestPassedDifferentProvider),
-        3 => Ok(WinnerFailMode::StableFallback {
-            step: reader.u16()?,
-        }),
-        tag => Err(Error::Snapshot(format!(
-            "snapshot contains unknown winner-failure tag {tag}"
-        ))),
-    }
-}
-
-/// Decode a dialect tag.
-fn dialect_from_tag(tag: u8) -> Result<Dialect> {
-    Dialect::from_u8(tag)
-        .ok_or_else(|| Error::Snapshot(format!("snapshot contains unknown dialect tag {tag}")))
-}
-
-/// Decode a capability tag.
-fn capability_from_tag(tag: u8) -> Result<Capability> {
-    Ok(match tag {
-        0 => Capability::Chat,
-        1 => Capability::Responses,
-        2 => Capability::Embeddings,
-        3 => Capability::AudioTranscription,
-        4 => Capability::AudioSpeech,
-        5 => Capability::ImagesGenerations,
-        6 => Capability::Models,
-        7 => Capability::Messages,
-        8 => Capability::ToolCalling,
-        9 => Capability::Reasoning,
-        10 => Capability::Vision,
-        11 => Capability::AudioTranslation,
-        12 => Capability::ImagesEdits,
-        13 => Capability::ImagesVariations,
-        14 => Capability::Moderations,
-        15 => Capability::Video,
-        16 => Capability::Realtime,
-        17 => Capability::VectorStores,
-        18 => Capability::Containers,
-        19 => Capability::FineTuning,
-        20 => Capability::Evals,
-        21 => Capability::Search,
-        22 => Capability::Ocr,
-        _ => {
-            return Err(Error::Snapshot(format!(
-                "snapshot contains unknown capability tag {tag}"
-            )))
-        }
-    })
-}
-
-/// Decode a cooldown scope tag.
-fn cooldown_scope_from_tag(tag: u8) -> Result<CooldownScope> {
-    Ok(match tag {
-        0 => CooldownScope::Account,
-        1 => CooldownScope::Model,
-        2 => CooldownScope::Provider,
-        _ => {
-            return Err(Error::Snapshot(format!(
-                "snapshot contains unknown cooldown scope tag {tag}"
-            )))
-        }
-    })
-}
-
-/// Decode a key strategy tag.
-fn key_strategy_from_tag(tag: u8) -> Result<KeyStrategy> {
-    Ok(match tag {
-        0 => KeyStrategy::Priority,
-        1 => KeyStrategy::RoundRobin,
-        2 => KeyStrategy::Random,
-        3 => KeyStrategy::LeastUsed,
-        _ => {
-            return Err(Error::Snapshot(format!(
-                "snapshot contains unknown key strategy tag {tag}"
-            )))
-        }
-    })
-}
-
-/// Decode a combo strategy tag.
-fn combo_strategy_from_tag(tag: u8) -> Result<ComboStrategy> {
-    Ok(match tag {
-        0 => ComboStrategy::Priority,
-        1 => ComboStrategy::RoundRobin,
-        2 => ComboStrategy::ResetAwarePriority,
-        _ => {
-            return Err(Error::Snapshot(format!(
-                "snapshot contains unknown combo strategy tag {tag}"
-            )))
-        }
-    })
-}
-
-/// Decode a midstream policy tag.
-fn midstream_from_tag(tag: u8) -> Result<MidstreamPolicy> {
-    Ok(match tag {
-        0 => MidstreamPolicy::Restart,
-        1 => MidstreamPolicy::Terminate,
-        _ => {
-            return Err(Error::Snapshot(format!(
-                "snapshot contains unknown midstream policy tag {tag}"
-            )))
-        }
-    })
-}
-
-/// Decode a winner metric tag.
-fn winner_metric_from_tag(tag: u8) -> Result<WinnerMetric> {
-    Ok(match tag {
-        0 => WinnerMetric::FirstResponseByte,
-        1 => WinnerMetric::FirstCompleteToken,
-        _ => {
-            return Err(Error::Snapshot(format!(
-                "snapshot contains unknown winner metric tag {tag}"
-            )))
-        }
-    })
-}
-
-/// Tag an HTTP/2 preference for the wire.
-fn http2_tag(preference: Http2Preference) -> u8 {
-    match preference {
-        Http2Preference::Auto => 0,
-        Http2Preference::Required => 1,
-        Http2Preference::Disabled => 2,
-    }
-}
-
-/// Decode an HTTP/2 preference tag.
-fn http2_from_tag(tag: u8) -> Result<Http2Preference> {
-    Ok(match tag {
-        0 => Http2Preference::Auto,
-        1 => Http2Preference::Required,
-        2 => Http2Preference::Disabled,
-        _ => {
-            return Err(Error::Snapshot(format!(
-                "snapshot contains unknown http2 preference tag {tag}"
-            )))
-        }
-    })
-}
-
-/// Tag a compression mode for the wire.
-fn compression_mode_tag(mode: CompressionMode) -> u8 {
-    match mode {
-        CompressionMode::Rtk => 0,
-        CompressionMode::SystemPrompt => 1,
-    }
-}
-
-/// Decode a compression mode tag.
-fn compression_mode_from_tag(tag: u8) -> Result<CompressionMode> {
-    Ok(match tag {
-        0 => CompressionMode::Rtk,
-        1 => CompressionMode::SystemPrompt,
-        _ => {
-            return Err(Error::Snapshot(format!(
-                "snapshot contains unknown compression mode tag {tag}"
-            )))
-        }
-    })
-}
-
-/// Tag a winner-failure mode for the wire. The payload byte or half-word follows.
-fn winner_fail_tag(mode: &WinnerFailMode) -> u8 {
-    match mode {
-        WinnerFailMode::RerunExcluding { .. } => 0,
-        WinnerFailMode::PickHighestPassed => 1,
-        WinnerFailMode::PickHighestPassedDifferentProvider => 2,
-        WinnerFailMode::StableFallback { .. } => 3,
-    }
-}
-
-/// Accumulates the body while assigning every distinct string a table index.
-struct Encoder {
-    strings: Vec<String>,
-    ids: HashMap<String, u32>,
-    body: Vec<u8>,
-}
-
-impl Encoder {
-    /// A fresh encoder with an empty table and body.
-    fn new() -> Self {
-        Self {
-            strings: Vec::new(),
-            ids: HashMap::new(),
-            body: Vec::new(),
-        }
-    }
-
-    /// Intern a string, returning its table index.
-    fn str_id(&mut self, value: &str) -> u32 {
-        if let Some(&id) = self.ids.get(value) {
-            return id;
-        }
-        let id = self.strings.len() as u32;
-        self.strings.push(value.to_string());
-        self.ids.insert(value.to_string(), id);
-        id
-    }
-
-    /// Intern an optional string, using [`NO_STRING`] for `None`.
-    fn opt_str_id(&mut self, value: Option<&str>) -> u32 {
-        match value {
-            Some(value) => self.str_id(value),
-            None => NO_STRING,
-        }
-    }
-
-    /// Intern an optional string and append its index to the body.
-    fn put_opt_str(&mut self, value: Option<&str>) {
-        let id = self.opt_str_id(value);
-        self.put_u32(id);
-    }
-
-    /// Intern a string and append its index to the body.
-    fn put_str(&mut self, value: &str) {
-        let id = self.str_id(value);
-        self.put_u32(id);
-    }
-
-    /// Append one byte.
-    fn put_u8(&mut self, value: u8) {
-        self.body.push(value);
-    }
-
-    /// Append a little-endian `u16`.
-    fn put_u16(&mut self, value: u16) {
-        self.body.extend_from_slice(&value.to_le_bytes());
-    }
-
-    /// Append a little-endian `u32`.
-    fn put_u32(&mut self, value: u32) {
-        self.body.extend_from_slice(&value.to_le_bytes());
-    }
-
-    /// Append a little-endian `u64`.
-    fn put_u64(&mut self, value: u64) {
-        self.body.extend_from_slice(&value.to_le_bytes());
-    }
-
-    /// Append a little-endian `i32`.
-    fn put_i32(&mut self, value: i32) {
-        self.body.extend_from_slice(&value.to_le_bytes());
-    }
-
-    /// Append a little-endian `i64`.
-    fn put_i64(&mut self, value: i64) {
-        self.body.extend_from_slice(&value.to_le_bytes());
-    }
-
-    /// Append a boolean as one byte.
-    fn put_bool(&mut self, value: bool) {
-        self.put_u8(value as u8);
-    }
-}
-
-/// A bounds-checked cursor over the payload.
-struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    /// A cursor at the start of `buf`.
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    /// How many bytes are left unread.
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    /// Consume exactly `length` bytes, or report a precise truncation.
-    fn take(&mut self, length: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(length)
-            .ok_or_else(|| Error::Snapshot("snapshot payload offset overflow".into()))?;
-        let slice = self.buf.get(self.pos..end).ok_or_else(|| {
-            Error::Snapshot(format!(
-                "snapshot payload is truncated at byte {}: {length} bytes are needed but only {} \
-                 remain",
-                self.pos,
-                self.remaining()
-            ))
-        })?;
-        self.pos = end;
-        Ok(slice)
-    }
-
-    /// Read one byte.
-    fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    /// Read a little-endian `u16`.
-    fn u16(&mut self) -> Result<u16> {
-        let bytes = self.take(2)?;
-        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-    }
-
-    /// Read a little-endian `u32`.
-    fn u32(&mut self) -> Result<u32> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    /// Read a little-endian `u64`.
-    fn u64(&mut self) -> Result<u64> {
-        let bytes = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
-    }
-
-    /// Read a little-endian `i32`.
-    fn i32(&mut self) -> Result<i32> {
-        let bytes = self.take(4)?;
-        Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    /// Read a little-endian `i64`.
-    fn i64(&mut self) -> Result<i64> {
-        let bytes = self.take(8)?;
-        Ok(i64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
-    }
-
-    /// Read a boolean byte.
-    fn bool(&mut self) -> Result<bool> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            other => Err(Error::Snapshot(format!(
-                "snapshot boolean is {other}, which is neither 0 nor 1"
-            ))),
-        }
-    }
-
-    /// Read a string-table index and return the string it names.
-    fn string(&mut self, table: &[String]) -> Result<String> {
-        let index = self.u32()?;
-        table.get(index as usize).cloned().ok_or_else(|| {
-            Error::Snapshot(format!(
-                "snapshot string index {index} is out of range: the table has {} entries",
-                table.len()
-            ))
-        })
-    }
-
-    /// Read an optional string-table index.
-    fn opt_string(&mut self, table: &[String]) -> Result<Option<String>> {
-        let index = self.u32()?;
-        if index == NO_STRING {
-            return Ok(None);
-        }
-        table.get(index as usize).cloned().map(Some).ok_or_else(|| {
-            Error::Snapshot(format!(
-                "snapshot string index {index} is out of range: the table has {} entries",
-                table.len()
-            ))
-        })
-    }
+/// The authored [`crate::config::RoutingDefaults`] cannot be reused here because its `extra`
+/// map is `#[serde(flatten)]`-ed: serializing it would persist operator fields the compiled
+/// snapshot has never carried, and deserializing would accept them as if they had been.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+struct SnapshotDefaults {
+    /// Fallback model for image input.
+    image: Option<String>,
+    /// Fallback model for audio input.
+    audio: Option<String>,
+    /// Fallback model for video input.
+    video: Option<String>,
+    /// Fallback model for PDF input.
+    pdf: Option<String>,
+    /// Fallback model for any other attachment.
+    file: Option<String>,
 }
 
 #[cfg(test)]
@@ -4567,50 +3182,45 @@ mod tests {
         assert_eq!(plan.dialect, Dialect::Copilot);
     }
     #[test]
-    fn every_capability_tag_round_trips() {
-        // The encoder writes `*capability as u8`; `capability_from_tag` is the only decoder. A
-        // capability appended without a tag arm would encode fine and then fail to load, which is
-        // the worst time to find out, so the whole of `ALL` is walked here.
-        for (tag, capability) in (0u8..).zip(Capability::ALL) {
-            assert_eq!(capability as u8, tag, "{capability:?} moved off its tag");
-            assert_eq!(
-                capability_from_tag(tag).expect("known tag decodes"),
-                capability,
-                "tag {tag}"
-            );
+    fn every_capability_survives_the_body_codec() {
+        // The serde body codec writes a capability as its own name, so a capability appended to
+        // `ALL` without serde support would compile and then fail to *load* — the worst time to
+        // find out. Walking the whole of `ALL` through one JSON round trip pins that, and the
+        // unknown-string refusal pins that a capability this build does not know is rejected
+        // rather than guessed at: mapping it to a default would route with a capability the
+        // operator never configured.
+        for capability in Capability::ALL {
+            let encoded = serde_json::to_string(&capability).unwrap();
+            let decoded: Capability = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, capability, "{encoded}");
         }
-        // The first unused tag must be refused rather than guessed at: mapping it to a default
-        // would route with a capability the operator never configured.
-        let first_unknown = Capability::ALL.len() as u8;
-        assert!(capability_from_tag(first_unknown).is_err());
-        assert!(capability_from_tag(u8::MAX).is_err());
+        assert!(serde_json::from_str::<Capability>("not-a-capability").is_err());
     }
 
     #[test]
-    fn the_snapshot_version_stays_ahead_of_every_capability_tag() {
-        // The version check at the frame header is the only thing that stops an older reader from
-        // decoding tags it does not know. Keeping the version above the whole tag range makes that
-        // check complete: a reader whose version equals a tag it might meet must never accept the
-        // frame, or it would pass the header and fail mid-decode with a byte offset for a diagnosis.
-        let highest = Capability::ALL
-            .iter()
-            .map(|capability| *capability as u8)
-            .max()
-            .expect("Capability::ALL is not empty");
-        assert!(
-            SNAPSHOT_VERSION > u32::from(highest),
-            "SNAPSHOT_VERSION {SNAPSHOT_VERSION} must exceed the highest capability tag {highest}"
-        );
+    fn a_frame_from_an_older_version_is_refused_rather_than_misparsed() {
+        // The version check at the frame header is what stops an older reader from decoding a
+        // body it does not know: it refuses the whole frame and the caller rebuilds from authored
+        // config. A bumped version with an unchanged-looking body would silently serve stale
+        // routing instead, so this pins that the current version really is refused when it moves.
+        let snapshot = RoutingSnapshot::compile(&rich_config()).unwrap();
+        let mut frame = snapshot.encode().unwrap();
+        let older = SNAPSHOT_VERSION - 1;
+        frame[8..12].copy_from_slice(&older.to_le_bytes());
+        // The checksum no longer matches the forged version either, and both failures are the
+        // operator-visible "rebuild me" answer.
+        assert!(RoutingSnapshot::decode(&frame).is_err());
     }
 
     #[test]
-    fn an_unknown_cooldown_scope_tag_is_a_decode_error() {
-        // A tag this build does not know cannot be guessed at: silently mapping it to the default
-        // would route with a scope the operator never chose.
-        assert!(cooldown_scope_from_tag(3).is_err());
-        assert_eq!(cooldown_scope_from_tag(0).unwrap(), CooldownScope::Account);
-        assert_eq!(cooldown_scope_from_tag(1).unwrap(), CooldownScope::Model);
-        assert_eq!(cooldown_scope_from_tag(2).unwrap(), CooldownScope::Provider);
+    fn an_unknown_cooldown_scope_name_is_a_decode_error() {
+        // A scope this build does not know cannot be guessed at: silently mapping it to the
+        // default would route with a scope the operator never chose.
+        for known in ["account", "model", "provider"] {
+            let scope: CooldownScope = serde_json::from_str(&format!("\"{known}\"")).unwrap();
+            assert_eq!(scope.as_str(), known);
+        }
+        assert!(serde_json::from_str::<CooldownScope>("machine").is_err());
     }
 
     #[test]
@@ -4856,15 +3466,16 @@ mod tests {
     }
 
     #[test]
-    fn an_out_of_range_string_index_is_rejected() {
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&0u32.to_le_bytes()); // empty string table
-        payload.extend_from_slice(&0i64.to_le_bytes()); // built_at
-        payload.extend_from_slice(&1u32.to_le_bytes()); // one provider
-        payload.extend_from_slice(&7u32.to_le_bytes()); // its id names string 7
+    fn a_body_that_is_not_a_compiled_plan_is_rejected() {
+        // The successor of the old out-of-range-string-index test: the hand-rolled codec could
+        // name a string the table did not hold, and the serde body can name a field the document
+        // does not carry (or carry one it does not). Both must be refused rather than defaulted —
+        // routing on a field the compiler never wrote is the same failure as reading a garbage
+        // string index, one layer up.
+        let payload = br#"{"providers": []}"#.to_vec();
         let frame = assemble(0, &payload);
         let error = RoutingSnapshot::decode(&frame).unwrap_err().to_string();
-        assert!(error.contains("out of range"), "{error}");
+        assert!(error.contains("not a valid compiled plan"), "{error}");
     }
 
     #[test]

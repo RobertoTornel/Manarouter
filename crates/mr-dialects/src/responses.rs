@@ -26,8 +26,7 @@ use mr_core::{Dialect, RouteKind};
 use serde_json::{json, Map, Value};
 
 use crate::openai::{
-    flatten_text, pivot_response_to_anthropic, rewrite_model, sse_to_anthropic,
-    AnthropicStreamState,
+    flatten_text, pivot_response_to_anthropic, rewrite_model, AnthropicStreamState,
 };
 use crate::sse;
 use crate::{Result, TranslateCtx, TranslateError, TranslatedRequest, SSE_DONE};
@@ -815,6 +814,16 @@ struct ResponseStreamState {
     sent_role: bool,
     /// The terminal frame has been emitted; the next event starts a new stream.
     done: bool,
+    /// The Anthropic framing state for an Anthropic client, owned by this stream.
+    ///
+    /// The pivot chunks this dialect builds are framed for an Anthropic client by
+    /// [`crate::openai`]'s inverse translator, which keeps its own accumulation (open content
+    /// block, tool-block indices, `message_start` bookkeeping). That accumulation is per stream,
+    /// so it lives here rather than in a per-thread cell: a thread is not a stream, and two
+    /// concurrent answers on one worker would otherwise splice their blocks and tool calls
+    /// together — the same defect `commandcode::Translator` documents. Owned by the same state
+    /// that owns the pivot accumulation, so the two halves of one stream cannot disagree.
+    anthropic: crate::openai::AnthropicStreamState,
 }
 
 impl ResponseStreamState {
@@ -832,6 +841,7 @@ impl ResponseStreamState {
             usage_seen: false,
             sent_role: false,
             done: false,
+            anthropic: crate::openai::AnthropicStreamState::new(ctx.upstream_model),
         }
     }
 }
@@ -1234,12 +1244,25 @@ fn error_frames(ctx: &TranslateCtx<'_>, error: &Value) -> Vec<String> {
 }
 
 /// Frame already-built pivot chunks, and close the client's stream the way its dialect requires.
-fn frames_for(ctx: &TranslateCtx<'_>, chunks: Vec<Value>, terminate: bool) -> Result<Vec<String>> {
+///
+/// The Anthropic half is framed against `state.anthropic` — the accumulation this stream owns —
+/// never the per-thread cell: a thread is not a stream, and two concurrent answers on one worker
+/// would otherwise splice their blocks and tool calls together.
+fn frames_for(
+    ctx: &TranslateCtx<'_>,
+    state: &mut ResponseStreamState,
+    chunks: Vec<Value>,
+    terminate: bool,
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for value in chunks {
         let payload = value.to_string();
         match ctx.client_dialect {
-            Dialect::Anthropic => out.extend(sse_to_anthropic(ctx, &payload)?),
+            Dialect::Anthropic => out.extend(crate::openai::translate_chunk_for(
+                &mut state.anthropic,
+                ctx,
+                &payload,
+            )?),
             _ => out.push(sse::data_frame(&payload)),
         }
     }
@@ -1247,7 +1270,11 @@ fn frames_for(ctx: &TranslateCtx<'_>, chunks: Vec<Value>, terminate: bool) -> Re
         match ctx.client_dialect {
             // Anthropic terminates on `message_stop`, which the adapter produces from the pivot's
             // own `[DONE]` sentinel; the sentinel itself is never forwarded.
-            Dialect::Anthropic => out.extend(sse_to_anthropic(ctx, SSE_DONE)?),
+            Dialect::Anthropic => out.extend(crate::openai::translate_chunk_for(
+                &mut state.anthropic,
+                ctx,
+                SSE_DONE,
+            )?),
             // Only a Chat Completions client sees `[DONE]`. A Responses client terminates on
             // `response.completed` and takes the pass-through arm above, so it never reaches here.
             _ => out.push(sse::data_frame(SSE_DONE)),
@@ -1331,7 +1358,7 @@ fn translate_event(
                         chunks.push(pivot_chunk(state, delta));
                     }
                     chunks.push(final_chunk(state));
-                    frames_for(ctx, chunks, true)
+                    frames_for(ctx, state, chunks, true)
                 }
                 None => Ok(Vec::new()),
             };
@@ -1405,7 +1432,7 @@ fn translate_event(
             }
             Step::Ignored => {}
         }
-        frames_for(ctx, chunks, terminate)
+        frames_for(ctx, state, chunks, terminate)
     }
 }
 

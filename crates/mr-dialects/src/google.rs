@@ -35,8 +35,8 @@ use mr_core::Dialect;
 use serde_json::{json, Map, Value};
 
 use crate::openai::{
-    flatten_text, pivot_response_to_anthropic, pivot_wants_stream, rewrite_model, sse_to_anthropic,
-    to_pivot_request, AnthropicStreamState, PivotRequest,
+    flatten_text, pivot_response_to_anthropic, pivot_wants_stream, rewrite_model, to_pivot_request,
+    AnthropicStreamState, PivotRequest,
 };
 use crate::sse;
 use crate::thought;
@@ -1337,7 +1337,13 @@ fn translate_stream_item(
     for c in &chunks {
         let body = c.to_string();
         match ctx.client_dialect {
-            Dialect::Anthropic => out.extend(sse_to_anthropic(ctx, &body)?),
+            Dialect::Anthropic => out.extend(crate::openai::translate_chunk_for(
+                state.anthropic.get_or_insert_with(|| {
+                    crate::openai::AnthropicStreamState::new(ctx.upstream_model)
+                }),
+                ctx,
+                &body,
+            )?),
             // Every other client on this route is a Chat Completions client.
             _ => out.push(sse::data_frame(&body)),
         }
@@ -1348,7 +1354,13 @@ fn translate_stream_item(
             // The adapter's `[DONE]` handling closes the open content block and emits
             // `message_stop`; feeding the literal frame through it is what keeps Anthropic
             // stream bookkeeping in one place.
-            Dialect::Anthropic => out.extend(sse_to_anthropic(ctx, crate::SSE_DONE)?),
+            Dialect::Anthropic => out.extend(crate::openai::translate_chunk_for(
+                state.anthropic.get_or_insert_with(|| {
+                    crate::openai::AnthropicStreamState::new(ctx.upstream_model)
+                }),
+                ctx,
+                crate::SSE_DONE,
+            )?),
             _ => out.push(format!("data: {}\n\n", crate::SSE_DONE)),
         }
     }
@@ -1443,6 +1455,16 @@ pub struct GoogleStreamState {
     pub thoughts_tokens: u64,
     /// Whether the terminal chunk has been emitted, so a stray later frame cannot emit twice.
     pub done: bool,
+    /// The Anthropic framing state for an Anthropic client, owned by this stream.
+    ///
+    /// The pivot chunks this dialect builds are framed for an Anthropic client by
+    /// [`crate::openai`]'s inverse translator, which keeps its own accumulation (open content
+    /// block, tool-block indices, `message_start` bookkeeping). That accumulation is per stream,
+    /// so it lives *here* rather than in the module's per-thread cell: a thread is not a stream,
+    /// and two concurrent answers on one worker would otherwise splice their blocks and tool
+    /// calls together — the same defect [`commandcode::Translator`] documents. Seeded lazily so
+    /// the model name (`ctx.upstream_model`) is available at first use.
+    pub anthropic: Option<crate::openai::AnthropicStreamState>,
 }
 
 thread_local! {

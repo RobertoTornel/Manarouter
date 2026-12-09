@@ -462,22 +462,60 @@ pub fn translate_sse_data_for(
         ),
         // Same shapes as the response half: Copilot's stream is OpenAI SSE end to end, so the
         // frames ride through untouched for an OpenAI client and into the Anthropic adapter for
-        // the rest.
+        // the rest. The adapter is driven against the state this stream owns (`state.anthropic`),
+        // never the per-thread cell: a thread is not a stream, and two concurrent streams on one
+        // worker would otherwise splice their blocks and tool calls together.
         (Dialect::OpenAi, Dialect::Copilot) => Ok(vec![data.to_owned()]),
-        (Dialect::Anthropic, Dialect::Copilot) => openai::sse_to_anthropic(ctx, data),
+        (Dialect::Anthropic, Dialect::Copilot) => openai::sse_to_anthropic_for(
+            ctx,
+            data,
+            state.as_mut().map(|s| {
+                s.anthropic
+                    .get_or_insert_with(|| openai::AnthropicStreamState::new(ctx.upstream_model))
+            }),
+        ),
         (Dialect::OpenAi, Dialect::ModalVllm) => Ok(vec![data.to_owned()]),
-        (Dialect::Anthropic, Dialect::ModalVllm) => openai::sse_to_anthropic(ctx, data),
+        (Dialect::Anthropic, Dialect::ModalVllm) => openai::sse_to_anthropic_for(
+            ctx,
+            data,
+            state.as_mut().map(|s| {
+                s.anthropic
+                    .get_or_insert_with(|| openai::AnthropicStreamState::new(ctx.upstream_model))
+            }),
+        ),
         // The Cursor state machine already renders OpenAI Chat Completions chunks, so the OpenAI
         // half is byte-identical and the Anthropic half is the ordinary OpenAI-to-Anthropic
-        // adapter.
+        // adapter — driven per stream, for the same reason as Copilot above.
         (Dialect::OpenAi, Dialect::Cursor) => Ok(vec![data.to_owned()]),
-        (Dialect::Anthropic, Dialect::Cursor) => openai::sse_to_anthropic(ctx, data),
+        (Dialect::Anthropic, Dialect::Cursor) => openai::sse_to_anthropic_for(
+            ctx,
+            data,
+            state.as_mut().map(|s| {
+                s.anthropic
+                    .get_or_insert_with(|| openai::AnthropicStreamState::new(ctx.upstream_model))
+            }),
+        ),
         // Anthropic SSE event names end to end: `message_start`, `content_block_delta`,
-        // `ping`/keep-alives. `(OpenAi, Zcode)` is the same conversion as `(OpenAi, Anthropic)`.
+        // `ping`/keep-alives. `(OpenAi, Zcode)` is the same conversion as `(OpenAi, Anthropic)`,
+        // again against the state this stream owns.
         (Dialect::Anthropic, Dialect::Zcode) => Ok(vec![data.to_owned()]),
-        (Dialect::OpenAi, Dialect::Zcode) => anthropic::sse_to_openai(ctx, data),
+        (Dialect::OpenAi, Dialect::Zcode) => anthropic::sse_to_openai_for(
+            ctx,
+            data,
+            state.as_mut().map(|s| {
+                s.openai
+                    .get_or_insert_with(|| openai::OpenAiStreamState::new_for(ctx.upstream_model))
+            }),
+        ),
         (Dialect::Anthropic, Dialect::ClaudeCli) => Ok(vec![data.to_owned()]),
-        (Dialect::OpenAi, Dialect::ClaudeCli) => anthropic::sse_to_openai(ctx, data),
+        (Dialect::OpenAi, Dialect::ClaudeCli) => anthropic::sse_to_openai_for(
+            ctx,
+            data,
+            state.as_mut().map(|s| {
+                s.openai
+                    .get_or_insert_with(|| openai::OpenAiStreamState::new_for(ctx.upstream_model))
+            }),
+        ),
         (Dialect::OpenAi, Dialect::CommandCodeGo)
         | (Dialect::Anthropic, Dialect::CommandCodeGo) => commandcode::sse_to_pivot(ctx, data),
         // Cloud Code's stream frames carry the same `{"response": ...}` wrapper, unwrapped per
@@ -944,5 +982,137 @@ mod tests {
 
         // Keep-alives and non-chunk payloads ride through untouched.
         assert_eq!(translate_sse_data(&ctx, "[DONE]").unwrap(), vec!["[DONE]"]);
+    }
+
+    /// Two Anthropic-client streams translated through the *per-stream* API on the same thread
+    /// must not touch each other's bookkeeping.
+    ///
+    /// This is the defect the `state` parameter exists for: before the dispatcher's arms routed
+    /// through it, a Copilot (or Modal vLLM, or Cursor) upstream answering an Anthropic client
+    /// accumulated in a per-thread cell, so a second stream on the same worker inherited the
+    /// first stream's `message_start`, open content block and tool indices — its answer was
+    /// emitted against someone else's message id, and a `content_block_start` arrived twice.
+    /// Interleaving the two streams here is the honest reproduction: each call goes through
+    /// `translate_sse_data_for` with its own `StreamState`, exactly as two concurrent relay
+    /// tasks on one worker thread would.
+    #[test]
+    fn interleaved_anthropic_client_streams_do_not_share_state() {
+        let ctx = TranslateCtx::new(RouteKind::Messages, Dialect::Copilot, "gpt-4o");
+        let mut a = StreamState::default();
+        let mut b = StreamState::default();
+
+        // Both streams open; only A is allowed to emit `message_start` for A's answer.
+        let open = r#"{"choices":[{"delta":{"role":"assistant"}}]}"#;
+        let a_start = translate_sse_data_for(&ctx, open, Some(&mut a))
+            .unwrap()
+            .join("");
+        assert!(a_start.contains("message_start"));
+        let b_start = translate_sse_data_for(&ctx, open, Some(&mut b))
+            .unwrap()
+            .join("");
+        assert!(
+            b_start.contains("message_start"),
+            "B must open its own message, not inherit A's already-started one"
+        );
+        // Each stream names its own message id, and never the other's.
+        let a_id = a.anthropic.as_ref().unwrap().message_id.clone();
+        let b_id = b.anthropic.as_ref().unwrap().message_id.clone();
+        assert_ne!(a_id, b_id, "two streams must not share one message id");
+        assert!(a_start.contains(&a_id));
+        assert!(!a_start.contains(&b_id));
+
+        // Interleaved tool calls: each stream opens one call and drips argument fragments into
+        // it. Under the thread-local arrangement B's fragment landed in A's call (and vice
+        // versa), which is the corruption the owned state exists to prevent.
+        let open_tool = |id: &str| {
+            r#"{"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "ID", "type": "function", "function": {"name": "f", "arguments": "{"}}]}}]}"#
+                .replace("ID", id)
+        };
+        let a_tool = translate_sse_data_for(&ctx, &open_tool("call_A"), Some(&mut a))
+            .unwrap()
+            .join("");
+        assert!(
+            a_tool.contains("content_block_start"),
+            "A opens its tool block"
+        );
+        let b_tool = translate_sse_data_for(&ctx, &open_tool("call_B"), Some(&mut b))
+            .unwrap()
+            .join("");
+        assert!(
+            b_tool.contains("content_block_start"),
+            "B opens its own tool block"
+        );
+
+        // A fragment of A's arguments, then a fragment of B's, then A's terminator: each stream
+        // closes exactly its own call.
+        let args = r#"{"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"x\"}"}}]}}]}"#;
+        let a_frag = translate_sse_data_for(&ctx, args, Some(&mut a))
+            .unwrap()
+            .join("");
+        assert!(a_frag.contains("content_block_delta"));
+        let b_frag = translate_sse_data_for(&ctx, args, Some(&mut b))
+            .unwrap()
+            .join("");
+        assert!(b_frag.contains("content_block_delta"));
+
+        let a_end = translate_sse_data_for(&ctx, "[DONE]", Some(&mut a))
+            .unwrap()
+            .join("");
+        assert!(
+            a_end.contains("message_stop"),
+            "A's own state must terminate A's message"
+        );
+        let b_end = translate_sse_data_for(&ctx, "[DONE]", Some(&mut b))
+            .unwrap()
+            .join("");
+        assert!(
+            b_end.contains("message_stop"),
+            "B's own state must terminate B's message"
+        );
+        assert!(!a_end.contains("call_B") && !b_end.contains("call_A"));
+    }
+
+    /// The same class, for the OpenAI-client direction: two streams fed by Anthropic-shaped
+    /// upstreams (Z.ai's ZCode or Claude CLI) must not share role/tool bookkeeping.
+    #[test]
+    fn interleaved_openai_client_streams_do_not_share_state() {
+        let ctx = TranslateCtx::new(RouteKind::ChatCompletions, Dialect::Zcode, "glm-4.6");
+        let mut a = StreamState::default();
+        let mut b = StreamState::default();
+
+        // The relay strips the `data:` prefix before calling the translator, so the payloads
+        // here are raw JSON — the same input a relay stream task produces.
+        let a_id = r#"{"type":"message_start","message":{"id":"msg_A"}}"#;
+        let b_id = r#"{"type":"message_start","message":{"id":"msg_B"}}"#;
+        let a_open = translate_sse_data_for(&ctx, a_id, Some(&mut a))
+            .unwrap()
+            .join("");
+        let b_open = translate_sse_data_for(&ctx, b_id, Some(&mut b))
+            .unwrap()
+            .join("");
+        assert!(a_open.contains("chatcmpl-"), "A renders OpenAI chunks");
+        assert!(b_open.contains("chatcmpl-"), "B renders OpenAI chunks");
+        let a_chunk_id = a.openai.as_ref().unwrap().id.clone();
+        let b_chunk_id = b.openai.as_ref().unwrap().id.clone();
+        assert_ne!(
+            a_chunk_id, b_chunk_id,
+            "two streams must not echo one chunk id"
+        );
+        assert!(!a_open.contains(&b_chunk_id));
+        assert!(!b_open.contains(&a_chunk_id));
+
+        // Interleaved deltas: A's text must not surface in B's stream and vice versa.
+        let a_text = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"A"}}"#;
+        let b_text = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"B"}}"#;
+        let a_out = translate_sse_data_for(&ctx, a_text, Some(&mut a))
+            .unwrap()
+            .join("");
+        let b_out = translate_sse_data_for(&ctx, b_text, Some(&mut b))
+            .unwrap()
+            .join("");
+        assert!(a_out.contains("A"));
+        assert!(b_out.contains("B"));
+        assert!(!a_out.contains(&b_chunk_id));
+        assert!(!b_out.contains(&a_chunk_id));
     }
 }

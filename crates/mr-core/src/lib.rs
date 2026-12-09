@@ -157,7 +157,14 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"MROUTES1";
 /// serving a frame the new logic would compile differently.
 /// Version 31 added the per-provider `rental` flag after `cold_start_ttfb_timeout_ms`:
 /// the layout changed, so a v30 frame would misread the next byte of the following field.
-pub const SNAPSHOT_VERSION: u32 = 32;
+/// Version 33 replaced the hand-rolled field-by-field body codec with a serde
+/// payload: the 32-byte header frame (magic, version, digest, length,
+/// checksum) is unchanged, but the body is now one JSON document of the
+/// compiled plans rather than a string table plus tagged records. A v32
+/// frame's body is not JSON, so it must be rejected and rebuilt from authored
+/// config — which the loader already treats as the normal path for a stale
+/// snapshot.
+pub const SNAPSHOT_VERSION: u32 = 33;
 
 /// Current on-disk database schema version.
 ///

@@ -4,8 +4,9 @@
 //!
 //! It owns everything about talking to a provider over TCP and TLS: connection reuse, the four
 //! timeouts, HTTP/2 negotiation, and the mechanics of getting a response body back without
-//! buffering it. Proxy endpoints are represented on [`UpstreamRequest`] for the server wiring seam,
-//! but this client currently uses its direct pooled connector and does not activate proxy routing.
+//! buffering it. Proxy endpoints are carried on [`UpstreamRequest`]: a proxied request is served
+//! only by the pool of its own proxy, and a proxy that cannot carry the request fails it — see
+//! `UpstreamRequest::proxy` for the fail-closed rule.
 //!
 //! It does **not** decide anything. It does not choose a provider, choose an account, attach a
 //! credential, build a route, translate a body, or know what a combo is. Those decisions were all
@@ -53,10 +54,12 @@ pub struct UpstreamRequest {
     pub headers: HeaderMap,
     /// A pre-resolved proxy endpoint, when selection and the vault lookup chose one.
     ///
-    /// `None` means a direct connection. `Some` means the request is written through that proxy;
-    /// the only fallback is a tunnel that never opened, which [`Upstream::send`] retries directly
-    /// because nothing was sent. A tunnel that opened and then failed is returned to the caller,
-    /// because retrying it would send a request the provider may already have.
+    /// `None` means a direct connection. `Some` means the request is written through that proxy
+    /// and **only** through it: if the tunnel cannot be established, [`Upstream::send`] fails the
+    /// request with [`UpstreamError::Proxy`] rather than egress directly. The decision record
+    /// (D4) is the reason — the next provider in a fallback might egress directly, and the
+    /// operator pinned this egress precisely so the request could not leave any other way. This
+    /// is the fail-closed rule, and it holds whether or not the request reached the provider.
     pub proxy: Option<crate::proxy::ProxyEndpoint>,
     /// The request body. Empty for a `GET`.
     pub body: Bytes,
@@ -333,14 +336,6 @@ pub enum UpstreamError {
     /// the tunnel may have carried the request before it broke, and a retry would send it twice.
     #[error("proxy egress failed: {0}")]
     Proxy(String),
-    /// The tunnel itself could not be established, so nothing was sent.
-    ///
-    /// The one proxy failure that *is* safe to retry directly, and the reason it is a separate
-    /// variant: the connector failed before a single byte of the request was written, so a direct
-    /// retry cannot double-send a `POST`. [`Upstream::send`] takes that retry itself, which is why
-    /// this variant does not normally reach a caller.
-    #[error("proxy tunnel could not be established: {0}")]
-    ProxyConnect(String),
 }
 
 /// The result type for this module.
@@ -611,42 +606,30 @@ impl Upstream {
         // A proxied request uses the client of its proxy, and that client's pool holds only
         // connections that went through that proxy.
         //
-        // The one exception is a tunnel that never opened. Nothing was written, so retrying
-        // directly cannot double-send the request, and the operator's stronger intent — that the
-        // request is served — wins over their intent that it egress through the proxy. A tunnel
-        // that opened and then broke is *not* retried: the request may already be at the provider,
-        // and a second copy would be a second charge.
+        // A proxy failure of any kind — a tunnel that never opened, one that opened and then
+        // broke — fails the request. Nothing is retried directly, not even the tunnel that never
+        // opened: the decision record (D4) is fail-closed, because the fallback provider a retry
+        // would reach might egress directly, and the operator pinned this egress precisely so the
+        // request could not leave any other way. The caller turns the returned
+        // [`UpstreamError::Proxy`] into a fatal 502 `proxy_error`, which is the loud failure the
+        // record asks for; it must not be folded into the ordinary transport-failure path, which
+        // would cooldown-and-failover to a provider that may not be allowed this egress.
         let resp = match &request.proxy {
             Some(endpoint) => {
                 let client = self.inner.proxy_client(endpoint)?;
-                // A handle copy, not a body copy: `Bytes` is reference-counted, and the headers are
-                // small. Kept only for the tunnel-never-opened retry below.
-                let direct_req = req.clone();
-                match send_with(&client, req, &request, started, true).await {
-                    Ok(resp) => resp,
-                    Err(UpstreamError::ProxyConnect(reason)) => {
-                        tracing::warn!(
-                            proxy_host = %endpoint.host,
-                            proxy_port = endpoint.port,
-                            error = %reason,
-                            "the proxy tunnel could not be established; retrying directly"
-                        );
-                        // A fresh clock, so the direct attempt is classified on its own timing
-                        // rather than inheriting the failed tunnel's elapsed time.
-                        send_with(
-                            &self.inner.client,
-                            direct_req,
-                            &request,
-                            Instant::now(),
-                            false,
-                        )
-                        .await?
-                    }
-                    Err(e) => return Err(e),
-                }
+                send_with(&client, req, &request, started, true).await
             }
-            None => send_with(&self.inner.client, req, &request, started, false).await?,
-        };
+            None => send_with(&self.inner.client, req, &request, started, false).await,
+        }
+        .map_err(|e| {
+            if let UpstreamError::Proxy(_) = &e {
+                tracing::warn!(
+                    error = %e,
+                    "the proxy egress could not be used; failing the request rather than egressing directly"
+                );
+            }
+            e
+        })?;
 
         let status = resp.status();
         let headers = resp.headers().clone();
@@ -805,19 +788,11 @@ fn classify(
         // as a plain connect failure would point the operator at the provider when the proxy is
         // what broke.
         //
-        // A connector failure is the one case where nothing was written, so it is reported as
-        // `ProxyConnect` and the caller may retry it directly. Everything else — a tunnel that
-        // opened and then stalled or broke — stays `Proxy`, which is never retried: the request may
-        // already be at the provider.
-        if error.is_connect() {
-            return UpstreamError::ProxyConnect(error.to_string());
-        }
-        if headers_at >= request.connect_timeout {
-            return UpstreamError::Proxy(format!(
-                "the tunnel did not complete within {:?}",
-                request.connect_timeout
-            ));
-        }
+        // Every proxied failure — a connector that could not open the tunnel, a tunnel that
+        // stalled or broke after opening — is reported as `Proxy`, which the caller turns into a
+        // fatal `proxy_error`. The former `ProxyConnect` variant, whose "nothing was written, so a
+        // direct retry is safe" reasoning the decision record (D4) rejected, no longer exists: a
+        // request that was pinned to an egress must not leave by another, whatever went wrong.
         return UpstreamError::Proxy(error.to_string());
     }
     if headers_at >= request.connect_timeout {
@@ -1225,25 +1200,39 @@ mod tests {
         }
     }
 
-    /// A tunnel that never opened must not cost the request.
+    /// A tunnel that never opened must fail the request, never fall back to a direct connection.
     ///
     /// The proxy here is a SOCKS5 endpoint with nothing listening on it, which is what a Tailscale
-    /// peer that is asleep or off the tailnet looks like. Nothing was written, so the request is
-    /// retried directly and the caller sees the provider's answer rather than a proxy error.
+    /// peer that is asleep or off the tailnet looks like. Nothing was written, so a direct retry
+    /// could not double-send the request — but the decision record (D4) still forbids it: the
+    /// request was pinned to this egress, and the caller the failover loop would reach next might
+    /// not be. The regression this test guards is that the request ends with
+    /// [`UpstreamError::Proxy`] at the caller while the provider stand-in observes **zero**
+    /// connections: not a direct one, and not a proxied one.
     #[tokio::test]
-    async fn a_tunnel_that_never_opened_is_retried_directly() {
-        // A real provider stand-in: it answers, so a successful retry is observable.
+    async fn a_tunnel_that_never_opened_fails_closed() {
+        // A real provider stand-in, held open for the whole test: the accept is only attempted
+        // under a timeout, so an `Err` from that timeout proves no connection ever arrived —
+        // direct or proxied.
         let provider = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let provider_addr = provider.local_addr().expect("addr");
         let served = tokio::spawn(async move {
-            let (mut socket, _) = provider.accept().await.expect("accept");
-            use tokio::io::AsyncWriteExt as _;
-            let _ = socket
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
-                .await;
-            let _ = socket.shutdown().await;
+            match tokio::time::timeout(Duration::from_secs(2), provider.accept()).await {
+                Ok(Ok((mut socket, _))) => {
+                    use tokio::io::AsyncWriteExt as _;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                        .await;
+                    let _ = socket.shutdown().await;
+                    false
+                }
+                // `Err(Elapsed)` is the expected outcome: nobody connected. The other `Err` arm is
+                // an accept error, which is a broken stand-in rather than the property under test.
+                Ok(Err(e)) => panic!("the provider stand-in failed to accept: {e}"),
+                Err(_) => true,
+            }
         });
 
         // A port that was bound and released: nothing is listening, so the tunnel cannot open.
@@ -1254,7 +1243,7 @@ mod tests {
         drop(dead);
 
         let upstream = Upstream::new(Duration::from_secs(5), 8).expect("client");
-        let response = upstream
+        let error = upstream
             .send(UpstreamRequest {
                 method: Method::POST,
                 url: format!("http://{provider_addr}/v1/chat/completions"),
@@ -1272,11 +1261,15 @@ mod tests {
                 total_timeout: Some(Duration::from_secs(5)),
             })
             .await
-            .expect("a dead tunnel must fall back to a direct connection");
-        assert_eq!(response.status, StatusCode::OK);
-        served
-            .await
-            .expect("the provider stand-in must have answered");
+            .expect_err("a dead tunnel must fail the request, not retry it directly");
+        assert!(
+            matches!(error, UpstreamError::Proxy(_)),
+            "expected UpstreamError::Proxy, got {error:?}"
+        );
+        assert!(
+            served.await.expect("the provider stand-in must not have been connected to"),
+            "a connection reached the provider despite the dead tunnel: the request egressed directly"
+        );
     }
 
     /// A provider that accepts the connection and then says nothing must fail like any other

@@ -564,7 +564,7 @@ pub fn map_finish_reason(reason: Option<&str>) -> Value {
 /// `content_block_delta`, `content_block_stop` and `message_stop` events, while Chat Completions
 /// simply emits deltas. Rebuilding the Anthropic shape therefore needs to remember which block is
 /// open and how many have been opened, which is what this holds.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct AnthropicStreamState {
     /// Whether `message_start` has been emitted.
     pub started: bool,
@@ -633,11 +633,10 @@ pub fn sse_to_anthropic_for(
     data: &str,
     slot: Option<&mut AnthropicStreamState>,
 ) -> Result<Vec<String>> {
-    let chunk: Value = match serde_json::from_str(data) {
-        Ok(v) => v,
-        Err(_) => return Ok(Vec::new()),
-    };
-    let _ = chunk;
+    // No pre-parse here: `[DONE]` is not JSON, and an early parse would return before the
+    // terminator arm below could close the message — an Anthropic client would never see
+    // `message_stop`. Malformed frames are skipped inside `translate_chunk`, which is the same
+    // place the thread-local arm has always skipped them.
     match slot {
         Some(state) => translate_chunk(ctx, data, state),
         None => STREAM_STATE.with(|cell| {

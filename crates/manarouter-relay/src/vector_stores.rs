@@ -55,7 +55,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::{Body as AxumBody, Bytes};
+use axum::body::Body as AxumBody;
 use axum::extract::{Path as RoutePath, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -67,6 +67,7 @@ use serde_json::{json, Map, Value};
 use mr_core::dialect::Capability;
 
 use crate::batch::Refusal;
+use crate::local_api::{read_bytes, read_json_body};
 use crate::server::AppState;
 
 // --- Limits ---------------------------------------------------------------------------------
@@ -386,10 +387,12 @@ fn snapshot_state(store: &Store) -> Result<AttachState, Refusal> {
 // --- HTTP handlers --------------------------------------------------------------------------
 
 async fn create_store(State(app): State<AppState>, headers: HeaderMap, body: AxumBody) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match create_store_inner(&app, body).await {
+    // A store created with files embeds them at create time — model calls made as this client.
+    let auth = match authorize_kept(&app, &headers) {
+        Ok(auth) => auth,
+        Err(denied) => return denied,
+    };
+    match create_store_inner(&app, &auth, body).await {
         Ok(value) => Json(value).into_response(),
         Err(refusal) => refusal.into_response(),
     }
@@ -473,10 +476,13 @@ async fn attach_file(
     RoutePath(id): RoutePath<String>,
     body: AxumBody,
 ) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match attach_file_inner(&app, &id, body).await {
+    // Attaching a file embeds its chunks through the relay's own embeddings route — one model
+    // call per batch, made as this client. The key's scopes and quota apply to those calls.
+    let auth = match authorize_kept(&app, &headers) {
+        Ok(auth) => auth,
+        Err(denied) => return denied,
+    };
+    match attach_file_inner(&app, &auth, &id, body).await {
         Ok(value) => Json(value).into_response(),
         Err(refusal) => refusal.into_response(),
     }
@@ -516,10 +522,12 @@ async fn create_file_batch(
     RoutePath(id): RoutePath<String>,
     body: AxumBody,
 ) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match create_file_batch_inner(&app, &id, body).await {
+    // Attaching a batch embeds every file in it — model calls made as this client.
+    let auth = match authorize_kept(&app, &headers) {
+        Ok(auth) => auth,
+        Err(denied) => return denied,
+    };
+    match create_file_batch_inner(&app, &auth, &id, body).await {
         Ok(value) => Json(value).into_response(),
         Err(refusal) => refusal.into_response(),
     }
@@ -545,10 +553,12 @@ async fn search(
     RoutePath(id): RoutePath<String>,
     body: AxumBody,
 ) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match search_inner(&app, &id, body).await {
+    // A text query is embedded before the search — a model call made as this client.
+    let auth = match authorize_kept(&app, &headers) {
+        Ok(auth) => auth,
+        Err(denied) => return denied,
+    };
+    match search_inner(&app, &auth, &id, body).await {
         Ok(value) => Json(value).into_response(),
         Err(refusal) => refusal.into_response(),
     }
@@ -572,10 +582,13 @@ async fn search_anywhere(
     headers: HeaderMap,
     body: AxumBody,
 ) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match search_anywhere_inner(&app, body).await {
+    // The local branch of this route embeds the query — a model call made as this client — and
+    // the provider branch forwards the body to a model route, where the outcome matters again.
+    let auth = match authorize_kept(&app, &headers) {
+        Ok(auth) => auth,
+        Err(denied) => return denied,
+    };
+    match search_anywhere_inner(&app, &auth, body).await {
         Ok(response) => response,
         Err(refusal) => refusal.into_response(),
     }
@@ -600,8 +613,12 @@ struct CreateRequest {
     embedding_model: Option<String>,
 }
 
-async fn create_store_inner(app: &AppState, body: AxumBody) -> Result<Value, Refusal> {
-    let value = read_json(body, MAX_BODY_BYTES).await?;
+async fn create_store_inner(
+    app: &AppState,
+    auth: &crate::state::AuthOutcome,
+    body: AxumBody,
+) -> Result<Value, Refusal> {
+    let value = read_json_body(body, MAX_BODY_BYTES).await?;
     let request: CreateRequest = parse_body(value)?;
 
     let name = match request.name {
@@ -639,6 +656,7 @@ async fn create_store_inner(app: &AppState, body: AxumBody) -> Result<Value, Ref
     } else {
         prepare_attachments(
             app,
+            auth,
             embedding_model.as_deref(),
             &file_ids,
             &HashSet::new(),
@@ -751,24 +769,25 @@ fn list_stores_inner(params: &ListParams) -> Result<Value, Refusal> {
                 })?
         }
     };
-    let page: Vec<Value> = views.iter().skip(start).take(limit).cloned().collect();
-    let has_more = views.len() > start + page.len();
+    let page = crate::local_api::page(&views, start, limit);
     let first_id = page
+        .items
         .first()
         .and_then(|view| view.get("id"))
         .cloned()
         .unwrap_or(Value::Null);
     let last_id = page
+        .items
         .last()
         .and_then(|view| view.get("id"))
         .cloned()
         .unwrap_or(Value::Null);
     Ok(json!({
         "object": "list",
-        "data": page,
+        "data": page.items.into_iter().cloned().collect::<Vec<Value>>(),
         "first_id": first_id,
         "last_id": last_id,
-        "has_more": has_more,
+        "has_more": page.has_more,
     }))
 }
 
@@ -778,7 +797,7 @@ fn retrieve_store_inner(id: &str) -> Result<Value, Refusal> {
 }
 
 async fn update_store_inner(id: &str, body: AxumBody) -> Result<Value, Refusal> {
-    let value = read_json(body, MAX_BODY_BYTES).await?;
+    let value = read_json_body(body, MAX_BODY_BYTES).await?;
     let object = value.as_object().ok_or_else(|| {
         Refusal::bad_request(
             "invalid_request_error",
@@ -874,14 +893,20 @@ struct AttachRequest {
     file_id: String,
 }
 
-async fn attach_file_inner(app: &AppState, id: &str, body: AxumBody) -> Result<Value, Refusal> {
-    let value = read_json(body, MAX_BODY_BYTES).await?;
+async fn attach_file_inner(
+    app: &AppState,
+    auth: &crate::state::AuthOutcome,
+    id: &str,
+    body: AxumBody,
+) -> Result<Value, Refusal> {
+    let value = read_json_body(body, MAX_BODY_BYTES).await?;
     let request: AttachRequest = parse_body(value)?;
     let store = open(id)?;
     let snapshot = snapshot_state(&store)?;
     let file_ids = std::slice::from_ref(&request.file_id);
     let prepared = prepare_attachments(
         app,
+        auth,
         snapshot.embedding_model.as_deref(),
         file_ids,
         &snapshot.ids,
@@ -976,13 +1001,13 @@ fn list_files_inner(id: &str, params: &FileListParams) -> Result<Value, Refusal>
                 })?
         }
     };
-    let page: Vec<Value> = files
+    let page = crate::local_api::page(&files, start, limit);
+    let has_more = page.has_more;
+    let page: Vec<Value> = page
+        .items
         .iter()
-        .skip(start)
-        .take(limit)
         .map(|file| file_json(&state.record, file))
         .collect();
-    let has_more = files.len() > start + page.len();
     let first_id = page
         .first()
         .and_then(|view| view.get("id"))
@@ -1110,10 +1135,11 @@ struct BatchRequest {
 
 async fn create_file_batch_inner(
     app: &AppState,
+    auth: &crate::state::AuthOutcome,
     id: &str,
     body: AxumBody,
 ) -> Result<Value, Refusal> {
-    let value = read_json(body, MAX_BODY_BYTES).await?;
+    let value = read_json_body(body, MAX_BODY_BYTES).await?;
     let request: BatchRequest = parse_body(value)?;
     if request.file_ids.is_empty() {
         return Err(Refusal::bad_request(
@@ -1131,6 +1157,7 @@ async fn create_file_batch_inner(
     let snapshot = snapshot_state(&store)?;
     let prepared = prepare_attachments(
         app,
+        auth,
         snapshot.embedding_model.as_deref(),
         &request.file_ids,
         &snapshot.ids,
@@ -1208,8 +1235,13 @@ struct RankingOptions {
     score_threshold: Option<f64>,
 }
 
-async fn search_inner(app: &AppState, id: &str, body: AxumBody) -> Result<Value, Refusal> {
-    let value = read_json(body, MAX_BODY_BYTES).await?;
+async fn search_inner(
+    app: &AppState,
+    auth: &crate::state::AuthOutcome,
+    id: &str,
+    body: AxumBody,
+) -> Result<Value, Refusal> {
+    let value = read_json_body(body, MAX_BODY_BYTES).await?;
     let request: SearchRequest = parse_body(value)?;
     validate_filters(request.filters.as_ref())?;
     let threshold = validate_ranking(request.ranking_options.as_ref())?;
@@ -1233,15 +1265,14 @@ async fn search_inner(app: &AppState, id: &str, body: AxumBody) -> Result<Value,
             };
             let model =
                 configured_embedding_model(app, explicit.as_deref()).ok_or_else(no_embedder)?;
-            let mut vectors = embed_texts(app, &model, &[text.to_owned()])
+            let mut vectors = embed_texts(app, auth, &model, &[text.to_owned()])
                 .await
-                .map_err(|detail| {
-                    Refusal::with_status(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream_error",
-                        format!(
-                            "embedding model \"{model}\" failed while embedding the search query: {detail}"
+                .map_err(|error| {
+                    embed_refusal(
+                        &format!(
+                            "embedding model \"{model}\" failed while embedding the search query"
                         ),
+                        error,
                     )
                 })?;
             vectors
@@ -1395,7 +1426,14 @@ struct TopSearchRequest {
     ranking_options: Option<RankingOptions>,
 }
 
-async fn search_anywhere_inner(app: &AppState, body: AxumBody) -> Result<Response, Refusal> {
+async fn search_anywhere_inner(
+    app: &AppState,
+    auth: &crate::state::AuthOutcome,
+    body: AxumBody,
+) -> Result<Response, Refusal> {
+    // The raw bytes are kept: when the body carries a `model`, they are forwarded to `/v1/search`
+    // untouched, so the provider search keeps the relay's ordinary request semantics — and the
+    // client's key is enforced by the dispatch path, not assumed.
     let bytes = read_bytes(body, MAX_BODY_BYTES).await?;
     let value: Value = if bytes.is_empty() {
         Value::Null
@@ -1415,9 +1453,11 @@ async fn search_anywhere_inner(app: &AppState, body: AxumBody) -> Result<Respons
     })?;
     if object.contains_key("model") {
         // `model` wins over the store keys; see the handler's comment. The bytes are passed
-        // through untouched so provider search keeps the relay's ordinary request semantics.
+        // through untouched so provider search keeps the relay's ordinary request semantics —
+        // and the client's key is enforced by the dispatch path, not assumed.
         return Ok(crate::server::dispatch_internal(
             app,
+            Some(auth.clone()),
             Method::POST,
             "/v1/search",
             bytes.to_vec(),
@@ -1518,15 +1558,12 @@ async fn search_anywhere_inner(app: &AppState, body: AxumBody) -> Result<Respons
         stores.push(store);
     }
     let model = model.ok_or_else(no_embedder)?;
-    let mut query_vectors = embed_texts(app, &model, std::slice::from_ref(&query))
+    let mut query_vectors = embed_texts(app, auth, &model, std::slice::from_ref(&query))
         .await
-        .map_err(|detail| {
-            Refusal::with_status(
-                StatusCode::BAD_GATEWAY,
-                "upstream_error",
-                format!(
-                    "embedding model \"{model}\" failed while embedding the search query: {detail}"
-                ),
+        .map_err(|error| {
+            embed_refusal(
+                &format!("embedding model \"{model}\" failed while embedding the search query"),
+                error,
             )
         })?;
     let query_vector = query_vectors
@@ -1589,6 +1626,7 @@ struct BatchFileMeta {
 
 async fn prepare_attachments(
     app: &AppState,
+    auth: &crate::state::AuthOutcome,
     explicit_model: Option<&str>,
     file_ids: &[String],
     existing_ids: &HashSet<String>,
@@ -1657,15 +1695,16 @@ async fn prepare_attachments(
         Vec::new()
     } else {
         let model = configured_embedding_model(app, explicit_model).ok_or_else(no_embedder)?;
-        embed_texts(app, &model, &texts).await.map_err(|detail| {
-            Refusal::with_status(
-                StatusCode::BAD_GATEWAY,
-                "upstream_error",
-                format!(
-                    "embedding model \"{model}\" failed while embedding the attached file(s): {detail}"
-                ),
-            )
-        })?
+        embed_texts(app, auth, &model, &texts)
+            .await
+            .map_err(|error| {
+                embed_refusal(
+                    &format!(
+                        "embedding model \"{model}\" failed while embedding the attached file(s)"
+                    ),
+                    error,
+                )
+            })?
     };
 
     let mut prepared = Vec::with_capacity(sources.len());
@@ -1860,24 +1899,65 @@ fn env_embedding_model() -> Option<String> {
 /// admission path as a client request. A non-2xx answer, a malformed body, a wrong vector count or a
 /// non-finite number is a failure with a message that names what went wrong; the caller turns that
 /// into a `502` and does not record a half-attached file.
+/// Map an embedding failure onto the refusal a client sees.
+///
+/// A refusal by the client's key passes through with its own status and code; anything else is
+/// the embedder failing and keeps the historical 502 `upstream_error` wrapping.
+fn embed_refusal(context: &str, error: EmbedError) -> Refusal {
+    match error {
+        EmbedError::Refused(status, code, message) => Refusal::with_status(status, code, message),
+        EmbedError::Failed(detail) => Refusal::with_status(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            format!("{context}: {detail}"),
+        ),
+    }
+}
+
+/// Why an embedding call failed.
+///
+/// A refusal by the *client's key* — its model scope or its spent quota — is the client's answer,
+/// not an upstream failure, and it propagates with its own status and code so the client sees the
+/// scope refusal rather than a 502 blaming the embedder. Everything else is the embedder or the
+/// relay failing, and keeps the historical `upstream_error` wrapping.
+enum EmbedError {
+    /// The key was refused; the status and code pass through unchanged.
+    Refused(StatusCode, &'static str, String),
+    /// The embedding failed for some other reason.
+    Failed(String),
+}
+
 async fn embed_texts(
     app: &AppState,
+    auth: &crate::state::AuthOutcome,
     model: &str,
     texts: &[String],
-) -> Result<Vec<Vec<f32>>, String> {
+) -> Result<Vec<Vec<f32>>, EmbedError> {
     if texts.is_empty() {
         return Ok(Vec::new());
     }
     let mut vectors = Vec::with_capacity(texts.len());
     for batch in texts.chunks(EMBED_BATCH) {
-        let body = serde_json::to_vec(&json!({"model": model, "input": batch}))
-            .map_err(|error| format!("the embedding request could not be encoded: {error}"))?;
-        let response =
-            crate::server::dispatch_internal(app, Method::POST, "/v1/embeddings", body).await;
+        let body =
+            serde_json::to_vec(&json!({"model": model, "input": batch})).map_err(|error| {
+                EmbedError::Failed(format!(
+                    "the embedding request could not be encoded: {error}"
+                ))
+            })?;
+        let response = crate::server::dispatch_internal(
+            app,
+            Some(auth.clone()),
+            Method::POST,
+            "/v1/embeddings",
+            body,
+        )
+        .await;
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), EMBED_RESPONSE_BYTES)
             .await
-            .map_err(|error| format!("the embedding response could not be read: {error}"))?;
+            .map_err(|error| {
+                EmbedError::Failed(format!("the embedding response could not be read: {error}"))
+            })?;
         if !status.is_success() {
             let detail = serde_json::from_slice::<Value>(&bytes)
                 .ok()
@@ -1889,20 +1969,35 @@ async fn embed_texts(
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(500).collect());
-            return Err(format!("the relay answered {status}: {detail}"));
+            // The key's own refusal is not the embedder's failure. It propagates unchanged so
+            // the client reads "your key may not call this model" instead of a 502.
+            let code = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .pointer("/error/code")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            return Err(match code.as_str() {
+                "key_scope_refused" => EmbedError::Refused(status, "key_scope_refused", detail),
+                "rate_limit_error" => EmbedError::Refused(status, "rate_limit_error", detail),
+                _ => EmbedError::Failed(format!("the relay answered {status}: {detail}")),
+            });
         }
-        let value: Value = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("the embedding response is not JSON: {error}"))?;
-        let data = value
-            .get("data")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "the embedding response has no `data` array".to_owned())?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+            EmbedError::Failed(format!("the embedding response is not JSON: {error}"))
+        })?;
+        let data = value.get("data").and_then(Value::as_array).ok_or_else(|| {
+            EmbedError::Failed("the embedding response has no `data` array".to_owned())
+        })?;
         if data.len() != batch.len() {
-            return Err(format!(
+            return Err(EmbedError::Failed(format!(
                 "the embedding response has {} vectors for {} inputs",
                 data.len(),
                 batch.len()
-            ));
+            )));
         }
         let mut ordered: Vec<Option<Vec<f32>>> = vec![None; batch.len()];
         for (position, item) in data.iter().enumerate() {
@@ -1912,50 +2007,59 @@ async fn embed_texts(
                 .map(|index| index as usize)
                 .unwrap_or(position);
             if index >= batch.len() {
-                return Err(format!(
+                return Err(EmbedError::Failed(format!(
                     "the embedding response names index {index} for {} inputs",
                     batch.len()
-                ));
+                )));
             }
             let embedding = item
                 .get("embedding")
                 .and_then(Value::as_array)
-                .ok_or_else(|| format!("the embedding at index {index} has no vector"))?;
+                .ok_or_else(|| {
+                    EmbedError::Failed(format!("the embedding at index {index} has no vector"))
+                })?;
             if embedding.is_empty() {
-                return Err(format!("the embedding at index {index} is empty"));
+                return Err(EmbedError::Failed(format!(
+                    "the embedding at index {index} is empty"
+                )));
             }
             let mut vector = Vec::with_capacity(embedding.len());
             for value in embedding {
                 let number = value.as_f64().ok_or_else(|| {
-                    format!("the embedding at index {index} contains a non-number")
+                    EmbedError::Failed(format!(
+                        "the embedding at index {index} contains a non-number"
+                    ))
                 })?;
                 if !number.is_finite() {
-                    return Err(format!(
+                    return Err(EmbedError::Failed(format!(
                         "the embedding at index {index} contains a non-finite number"
-                    ));
+                    )));
                 }
                 let narrowed = number as f32;
                 if !narrowed.is_finite() {
-                    return Err(format!(
+                    return Err(EmbedError::Failed(format!(
                         "the embedding at index {index} contains a number outside the f32 range"
-                    ));
+                    )));
                 }
                 vector.push(narrowed);
             }
             if ordered[index].is_some() {
-                return Err(format!("the embedding response repeats index {index}"));
+                return Err(EmbedError::Failed(format!(
+                    "the embedding response repeats index {index}"
+                )));
             }
             ordered[index] = Some(vector);
         }
         let dimensions = ordered.iter().flatten().next().map(Vec::len).unwrap_or(0);
         for (index, vector) in ordered.into_iter().enumerate() {
-            let vector =
-                vector.ok_or_else(|| format!("the embedding response omits index {index}"))?;
+            let vector = vector.ok_or_else(|| {
+                EmbedError::Failed(format!("the embedding response omits index {index}"))
+            })?;
             if vector.len() != dimensions {
-                return Err(format!(
+                return Err(EmbedError::Failed(format!(
                     "the embedding at index {index} has {} dimensions, expected {dimensions}",
                     vector.len()
-                ));
+                )));
             }
             vectors.push(vector);
         }
@@ -2532,34 +2636,20 @@ fn authorize(app: &AppState, headers: &HeaderMap) -> Option<Response> {
     crate::server::authorize_batch_request(app, headers)
 }
 
-async fn read_bytes(body: AxumBody, max: usize) -> Result<Bytes, Refusal> {
-    crate::server::read_body(body, max)
-        .await
-        .map_err(|error| match error {
-            crate::server::BodyError::TooLarge => Refusal::with_status(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "payload_too_large",
-                format!("the request body exceeds {max} bytes"),
-            ),
-            crate::server::BodyError::Read(detail) => Refusal::bad_request(
-                "invalid_request_error",
-                format!("the request body could not be read: {detail}"),
-            ),
-        })
+/// The same key check, keeping the outcome: the handlers whose work embeds text make model calls
+/// as the authenticated client, so its scopes and quota must reach the dispatch path.
+#[allow(clippy::result_large_err)] // the Err is the Response the caller returns untouched
+fn authorize_kept(
+    app: &AppState,
+    headers: &HeaderMap,
+) -> Result<crate::state::AuthOutcome, Response> {
+    crate::server::authorize_request(app, headers)
 }
 
-async fn read_json(body: AxumBody, max: usize) -> Result<Value, Refusal> {
-    let bytes = read_bytes(body, max).await?;
-    if bytes.is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_slice(&bytes).map_err(|error| {
-        Refusal::bad_request(
-            "invalid_request_error",
-            format!("the request body is not valid JSON: {error}"),
-        )
-    })
-}
+// `read_json` and `read_bytes` are the shared [`crate::local_api::read_json_body`] and
+// [`crate::local_api::read_bytes`]: this surface's copies were where that envelope came from, byte
+// for byte. The one caller that needs the raw bytes (`search_anywhere`, to forward them to
+// `/v1/search` when the body carries a `model`) uses [`crate::local_api::read_bytes`] directly.
 
 fn parse_body<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Refusal> {
     if value.is_null() {
@@ -2840,6 +2930,17 @@ mod tests {
         }
 
         async fn new_with(capabilities: Vec<Capability>) -> Self {
+            Self::new_with_key(capabilities, None).await
+        }
+
+        /// The same environment, with a client key installed (replacing the open relay).
+        ///
+        /// The key's hash is computed by the caller from the value its test will present, so
+        /// authentication succeeds and the key's scopes are the only thing that can refuse.
+        async fn new_with_key(
+            capabilities: Vec<Capability>,
+            key: Option<mr_core::model::ClientKey>,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("vector_stores");
             TEST_ROOT.with(|slot| *slot.borrow_mut() = Some(root));
@@ -2857,10 +2958,14 @@ mod tests {
             entry.id = "embed-1".to_owned();
             provider.models = vec![entry];
 
-            let config = mr_core::config::Config {
+            let mut config = mr_core::config::Config {
                 providers: vec![provider],
                 ..Default::default()
             };
+            let has_key = key.is_some();
+            if let Some(key) = key {
+                config.client_keys.push(key);
+            }
             let snapshot = mr_core::snapshot::RoutingSnapshot::compile(&config).unwrap();
             let relay = Arc::new(crate::state::RelayState::new(
                 &config,
@@ -2876,7 +2981,8 @@ mod tests {
             let store = Arc::new(mr_core::store::Store::open_in_memory().unwrap());
             let app = AppState {
                 relay,
-                no_key_required: true,
+                // A key exists, so the relay is no longer open: every call must present it.
+                no_key_required: !has_key,
                 health: Arc::new(crate::select::Health::new()),
                 vault,
                 oauth_refreshers: Arc::new(std::collections::HashMap::new()),
@@ -3607,6 +3713,147 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// A key scoped away from the embedding model cannot attach a file.
+    ///
+    /// This is the regression for the key-scope bypass: the attach handler authenticated the
+    /// client and discarded the outcome, and the internal embedding dispatch ran
+    /// `pre_authorized`, so any accepted key could embed through any model in the configuration.
+    /// The fix carries the outcome into the dispatch path, which enforces the model scope — and
+    /// the failure surfaces as the scope refusal, not as a silent embed.
+    #[tokio::test]
+    async fn a_key_scoped_away_from_the_embedder_cannot_attach_or_search() {
+        // The key's model scope names a model that is not the configured embedder
+        // (`p/embed-1`), so the attach's embedding call is a scope refusal.
+        let presented = "mr-scoped-key";
+        let key_hash: String = crate::state::RelayState::hash_presented(presented)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let env = TestEnv::new_with_key(
+            vec![Capability::Chat, Capability::Models, Capability::Embeddings],
+            Some(mr_core::model::ClientKey {
+                id: mr_core::ids::ClientKeyId::from_raw("scoped-key"),
+                label: "scoped".to_owned(),
+                key_hash,
+                prefix: None,
+                enabled: true,
+                allow_models: vec!["some-other/model".to_owned()],
+                allow_routes: Vec::new(),
+                allow_combos: Vec::new(),
+                limit_requests: 0,
+                limits: Default::default(),
+                note: None,
+            }),
+        )
+        .await;
+
+        let (status, store) = TestEnv::call_with_key(
+            &env.app,
+            Method::POST,
+            "/v1/vector_stores",
+            json!({"name": "docs"}),
+            Some(presented),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{store}");
+        let id = store["id"].as_str().unwrap().to_owned();
+        env.write_file(FILE_ALPHA, "alpha is a word.");
+
+        let (status, refusal) = TestEnv::call_with_key(
+            &env.app,
+            Method::POST,
+            &format!("/v1/vector_stores/{id}/files"),
+            json!({"file_id": FILE_ALPHA}),
+            Some(presented),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a key scoped to some-other/model must not embed through p/embed-1: {refusal}"
+        );
+        assert_eq!(refusal["error"]["code"], "key_scope_refused");
+
+        // The search query is embedded through the same model, so the same scope refuses it.
+        let (status, refusal) = TestEnv::call_with_key(
+            &env.app,
+            Method::POST,
+            &format!("/v1/vector_stores/{id}/search"),
+            json!({"query": "alpha"}),
+            Some(presented),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refusal}");
+        assert_eq!(refusal["error"]["code"], "key_scope_refused");
+        assert!(
+            env.seen.lock().unwrap().is_empty(),
+            "the scoped key must not have reached the embedding upstream"
+        );
+    }
+
+    /// The scope is enforced, not merely present: a key allowed the embedder attaches and
+    /// searches, and the upstream sees the embedding requests.
+    #[tokio::test]
+    async fn a_key_scoped_to_the_embedder_attaches_and_searches() {
+        let presented = "mr-embed-key";
+        let key_hash: String = crate::state::RelayState::hash_presented(presented)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let env = TestEnv::new_with_key(
+            vec![Capability::Chat, Capability::Models, Capability::Embeddings],
+            Some(mr_core::model::ClientKey {
+                id: mr_core::ids::ClientKeyId::from_raw("embed-key"),
+                label: "embed".to_owned(),
+                key_hash,
+                prefix: None,
+                enabled: true,
+                allow_models: vec!["p/embed-1".to_owned()],
+                allow_routes: Vec::new(),
+                allow_combos: Vec::new(),
+                limit_requests: 0,
+                limits: Default::default(),
+                note: None,
+            }),
+        )
+        .await;
+
+        let (status, store) = TestEnv::call_with_key(
+            &env.app,
+            Method::POST,
+            "/v1/vector_stores",
+            json!({"name": "docs"}),
+            Some(presented),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{store}");
+        let id = store["id"].as_str().unwrap().to_owned();
+        env.write_file(FILE_ALPHA, "alpha is a word.");
+
+        let (status, attached) = TestEnv::call_with_key(
+            &env.app,
+            Method::POST,
+            &format!("/v1/vector_stores/{id}/files"),
+            json!({"file_id": FILE_ALPHA}),
+            Some(presented),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{attached}");
+        let (status, search) = TestEnv::call_with_key(
+            &env.app,
+            Method::POST,
+            &format!("/v1/vector_stores/{id}/search"),
+            json!({"query": "alpha"}),
+            Some(presented),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{search}");
+        assert!(
+            !env.seen.lock().unwrap().is_empty(),
+            "the embedding upstream must have been called"
+        );
     }
 
     #[tokio::test]

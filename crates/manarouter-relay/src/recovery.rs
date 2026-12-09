@@ -315,6 +315,9 @@ pub struct RecoveryConfig {
     pub rerun_factory: Option<RerunFactory>,
     /// The maximum number of re-dispatch rounds allowed.
     pub rerun_max_rounds: u8,
+    /// The participant ids whose bodies have died during this request's recovery, shared with
+    /// the rerun factory so a later round never re-dials a source that already failed once.
+    pub failed_sources: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// The winner's body, watched.
@@ -376,6 +379,9 @@ pub struct RecoveryBody {
     /// The maximum number of re-dispatch rounds allowed. `1` for `stable-fallback`
     /// (one fallback step), `max_rounds` for `rerun-excluding`.
     rerun_max_rounds: u8,
+    /// Participant ids whose bodies have died during this recovery, shared with the rerun
+    /// factory so a later round never re-dials a source that already failed once.
+    failed_sources: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl RecoveryBody {
@@ -389,6 +395,7 @@ impl RecoveryBody {
             announceable,
             rerun_factory,
             rerun_max_rounds,
+            failed_sources,
         } = config;
         Self {
             current_id: winner_id.clone(),
@@ -415,6 +422,7 @@ impl RecoveryBody {
             rerun_future: None,
             rerun_rounds: 0,
             rerun_max_rounds,
+            failed_sources,
         }
     }
 
@@ -558,6 +566,16 @@ impl RecoveryBody {
     fn fail(&mut self, err: axum::Error, from: &str) -> FailOutcome {
         // Nothing of the failed source is still in flight: a half-written event dies with it.
         self.discard_tail(from);
+        // The source that just died is dead for the whole request, not just for this switch: a
+        // later rerun round must not re-dial it. Its 200 was already recorded as a success by
+        // the attempt, so no cooldown would say otherwise — this set is what does.
+        {
+            let mut dead = self
+                .failed_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            dead.insert(from.to_string());
+        }
         let action = decide(
             self.written,
             self.tool_call,
@@ -978,6 +996,9 @@ mod tests {
             announceable,
             rerun_factory: None,
             rerun_max_rounds: 1,
+            failed_sources: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         }
     }
 

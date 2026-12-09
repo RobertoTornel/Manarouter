@@ -196,6 +196,12 @@ impl JobLane {
         self.job_dir(id).join("job.json")
     }
 
+    /// Whether an id taken from a URL may name a job directory.
+    ///
+    /// This is the same positive-list check [`crate::local_api::valid_id`] makes, minus the `.`:
+    /// job ids are minted without one and name a directory, so a lone `.` or `..` must be refused.
+    /// A bad id is answered with the same 404 as an unknown one, because distinguishing them would
+    /// describe the lane's disk layout to a caller who has no business knowing it.
     fn validate_id(id: &str) -> Result<(), Refusal> {
         if id.is_empty()
             || id == "."

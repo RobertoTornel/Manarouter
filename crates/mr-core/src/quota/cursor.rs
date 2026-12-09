@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::quota::http::{QuotaRequest, QuotaResponse};
+use crate::quota::http::{number_keys, QuotaRequest, QuotaResponse};
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::UsageQuota;
 
@@ -193,17 +193,17 @@ pub fn parse_period_usage(body: &Value) -> Option<UsageQuota> {
     if plan_usage.is_empty() {
         return None;
     }
-    let limit = number_field(plan_usage, &["limit", "limitCents", "totalLimitCents"])
+    let limit = number_keys(plan_usage, &["limit", "limitCents", "totalLimitCents"])
         .unwrap_or(0.0)
         .max(0.0);
-    let spend = number_field(plan_usage, &["includedSpend", "usedCents", "used"])
+    let spend = number_keys(plan_usage, &["includedSpend", "usedCents", "used"])
         .map(|value| value.max(0.0))
         .unwrap_or_else(|| {
-            number_field(plan_usage, &["totalSpend"])
+            number_keys(plan_usage, &["totalSpend"])
                 .unwrap_or(0.0)
                 .max(0.0)
         });
-    let total_percent = number_field(plan_usage, &["totalPercentUsed", "percentUsed"])
+    let total_percent = number_keys(plan_usage, &["totalPercentUsed", "percentUsed"])
         .or_else(|| (limit > 0.0).then_some(spend * 100.0 / limit))?;
     let effective_limit = if limit > 0.0 { limit } else { 100.0 };
     let reset_at = body
@@ -223,11 +223,11 @@ pub fn parse_period_usage(body: &Value) -> Option<UsageQuota> {
     quota.remaining_percentage = 100.0 - clamp_percent(total_percent);
     quota.details.push(crate::quota::types::QuotaDetail {
         name: "Auto + Composer".into(),
-        used: number_field(plan_usage, &["autoPercentUsed"]).unwrap_or(0.0),
+        used: number_keys(plan_usage, &["autoPercentUsed"]).unwrap_or(0.0),
     });
     quota.details.push(crate::quota::types::QuotaDetail {
         name: "API".into(),
-        used: number_field(plan_usage, &["apiPercentUsed"]).unwrap_or(0.0),
+        used: number_keys(plan_usage, &["apiPercentUsed"]).unwrap_or(0.0),
     });
     Some(quota)
 }
@@ -238,9 +238,9 @@ pub fn parse_usage_summary(body: &Value) -> Option<UsageQuota> {
     if plan.is_empty() {
         return None;
     }
-    let used = number_field(plan, &["used"]);
-    let limit = number_field(plan, &["limit"]);
-    let raw_percent = number_field(plan, &["totalPercentUsed"]);
+    let used = number_keys(plan, &["used"]);
+    let limit = number_keys(plan, &["limit"]);
+    let raw_percent = number_keys(plan, &["totalPercentUsed"]);
     let percent = clamp_percent(raw_percent.or_else(|| Some(used? * 100.0 / limit?))?);
     let limit = limit.filter(|limit| *limit > 0.0).unwrap_or(100.0);
     let reset_at = body
@@ -259,9 +259,9 @@ pub fn parse_usage_summary(body: &Value) -> Option<UsageQuota> {
 /// Translate the legacy per-model request buckets, preferring `gpt-4` when present.
 pub fn parse_auth_usage(body: &Value) -> Option<UsageQuota> {
     let bucket = body.get("gpt-4").and_then(Value::as_object);
-    let mut used = bucket.and_then(|map| number_field(map, &["numRequests", "used"]));
+    let mut used = bucket.and_then(|map| number_keys(map, &["numRequests", "used"]));
     let mut limit =
-        bucket.and_then(|map| number_field(map, &["maxRequestUsage", "limit", "maxRequests"]));
+        bucket.and_then(|map| number_keys(map, &["maxRequestUsage", "limit", "maxRequests"]));
     if !matches!((used, limit), (Some(u), Some(l)) if l > 0.0 && u.is_finite()) {
         for (key, value) in body.as_object()? {
             if matches!(key.as_str(), "startOfMonth" | "billingCycleStart") {
@@ -270,8 +270,8 @@ pub fn parse_auth_usage(body: &Value) -> Option<UsageQuota> {
             let Some(map) = value.as_object() else {
                 continue;
             };
-            let candidate_used = number_field(map, &["numRequests", "used"]);
-            let candidate_limit = number_field(map, &["maxRequestUsage", "limit", "maxRequests"]);
+            let candidate_used = number_keys(map, &["numRequests", "used"]);
+            let candidate_limit = number_keys(map, &["maxRequestUsage", "limit", "maxRequests"]);
             if matches!((candidate_used, candidate_limit), (Some(u), Some(l)) if l > 0.0 && u.is_finite())
             {
                 used = candidate_used;
@@ -306,18 +306,6 @@ fn percent_quota(percent: f64, total: f64, reset_at: Option<i64>, reported: bool
     } else {
         UsageQuota::from_counts_unreported(used, total, reset_at)
     }
-}
-
-fn number_field(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
-    keys.iter().find_map(|key| match map.get(*key)? {
-        Value::Number(number) => number.as_f64().filter(|number| number.is_finite()),
-        Value::String(text) => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|number| number.is_finite()),
-        _ => None,
-    })
 }
 
 fn clamp_percent(percent: f64) -> f64 {
