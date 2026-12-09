@@ -2924,9 +2924,12 @@ struct ProxyChoice {
 /// reference must not take a provider offline, and a person's laptop being asleep must not stop
 /// their accounts from working.
 ///
-/// This is the *configuration* half of the fallback. The transport half lives in
-/// [`crate::upstream`]: a tunnel that cannot be established is retried once directly, while a
-/// request that may already have been sent is not.
+/// This is the *configuration* half of the downgrade, and the only half: once a request is
+/// pinned to a proxy, the transport half ([`crate::upstream`]) fails loudly instead of
+/// retrying directly — a request that reached the wire pinned to an egress never leaves by
+/// another (decision D4). The split is deliberate: a *misconfiguration* discovered before the
+/// request is sent should not take a provider offline, but a *tunnel that broke mid-flight*
+/// must not silently change the egress the operator chose.
 fn resolve_proxy(
     app: &AppState,
     snapshot: &mr_core::snapshot::RoutingSnapshot,
@@ -5342,31 +5345,39 @@ async fn attempt_step(
     // OpenAI-wire upstream other than OpenAI itself, which accepts and needs the explicit
     // spelling.
     if inspect_json && !translated_body && !provider.base_url.as_str().contains("api.openai.com") {
+        // Both rewrites below are passthrough-only and share one guard, so they also share one
+        // buffer copy: a body that needs neither pays a single to_vec here, not two back-to-back.
         let mut normalized = (*outgoing).to_vec();
+        let mut changed = false;
+        // Self-hosted OpenAI-compatible endpoints cannot always take `tool_choice: "auto"`
+        // (vLLM without `--enable-auto-tool-choice`/parse answers 400). Dropping the field is the
+        // same semantics - auto IS the default - so it is removed for any passthrough
+        // OpenAI-wire upstream other than OpenAI itself, which accepts and needs the explicit
+        // spelling.
         if strip_auto_tool_choice(&mut normalized) {
-            outgoing = normalized.into();
+            changed = true;
             tracing::debug!(provider = %provider.id, "dropped tool_choice=auto for endpoint");
         }
-    }
-    if inspect_json && !translated_body && !provider.base_url.as_str().contains("api.openai.com") {
-        let mut normalized = (*outgoing).to_vec();
         // OpenAI's `developer` role, written as `system` for wire-compatible upstreams that
-        // predate the rename (Mistral's platform answers `422: Input tag 'developer' … does
+        // predate the rename (Mistral's platform answers `422: Input tag 'developer' - does`
         // not match any of the expected tags` and never sees the request at all). Only a
-        // passthrough body is touched — a translated body's dialect already mapped the role
-        // on the way in — and only a real OpenAI upstream is spared, because there the role
+        // passthrough body is touched - a translated body's dialect already mapped the role
+        // on the way in - and only a real OpenAI upstream is spared, because there the role
         // is meaningful and accepted as sent. The rewrite happens only when a role actually
         // changes, so a body without the alias is passed through without a re-encode.
         // The vibe platform's own `metadata` block is a required field there, not an OpenAI
         // extra: the billing pass below needs the field to survive the strictness strip.
         let keep_metadata = step.dialect == Dialect::MistralVibeApi;
         if normalize_developer_role(&mut normalized, keep_metadata) {
-            outgoing = normalized.into();
+            changed = true;
             tracing::debug!(
                 provider = %step.provider_id,
                 model = %step.model,
                 "the developer role was normalized to system for this upstream"
             );
+        }
+        if changed {
+            outgoing = normalized.into();
         }
     }
     if step.dialect == Dialect::Antigravity && inspect_json {
