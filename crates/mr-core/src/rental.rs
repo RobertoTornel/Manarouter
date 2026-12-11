@@ -71,6 +71,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 use crate::gpu::arch::ArchFacts;
+use crate::gpu::engine::Engine;
 use crate::gpu::sizing::SizingResult;
 
 /// The key a [`RentalDeployment`] is stored under inside `Provider.extra`.
@@ -1009,6 +1010,26 @@ pub struct RentalDeployment {
     pub weight_quant: String,
     /// vLLM `--kv-cache-dtype` value: `auto` | `fp8` | `fp8_e4m3` | `fp8_e5m2` | `bfloat16`.
     pub kv_cache_dtype: String,
+    /// Which inference engine serves the model. Defaults to vLLM, the engine every deployment
+    /// written before engines existed used; an old config therefore loads unchanged and
+    /// round-trips byte-identically.
+    #[serde(
+        default = "crate::gpu::engine::default_engine",
+        skip_serializing_if = "crate::gpu::engine::default_engine_is_vllm"
+    )]
+    pub engine: Engine,
+    /// The model file inside the repository, for engines whose weights are a single file (GGUF).
+    /// `None` is the ordinary case for a safetensors repo, where the repository id is the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_file: Option<String>,
+    /// Fraction of GPU memory the engine may use (0.1-1.0 for vLLM's
+    /// `--gpu-memory-utilization`). `None` lets the engine choose its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_utilization: Option<f64>,
+    /// The final command sent to the engine server. When set, the panel shows it and the bundle
+    /// uses it verbatim, bypassing the generated command for this deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_override: Option<String>,
     /// vLLM `--max-model-len`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_model_len: Option<u64>,
@@ -1139,6 +1160,10 @@ impl RentalDeployment {
             gpu_count: 1,
             weight_quant: "none".to_string(),
             kv_cache_dtype: "auto".to_string(),
+            engine: Engine::Vllm,
+            model_file: None,
+            gpu_utilization: None,
+            command_override: None,
             max_model_len: None,
             max_num_seqs: None,
             shutdown_cooldown_secs: None,
@@ -1222,6 +1247,42 @@ impl RentalDeployment {
                     self.kv_cache_dtype
                 ),
             ));
+        }
+        // Engine-aware validation. llama.cpp serves one GGUF file, so `model_file` is required
+        // engine ignores `model_file` without error: vLLM and the best-effort engines take the
+        // repository id as the model reference, and a Custom engine takes its own command.
+        if matches!(self.engine, Engine::LlamaCpp)
+            && self
+                .model_file
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            out.push((
+                "model_file".to_string(),
+                "llama.cpp serves one GGUF file: a `model_file` naming the file inside \
+                 the repository is required for this engine"
+                    .to_string(),
+            ));
+        }
+        if let Some(util) = self.gpu_utilization {
+            if !(0.1..=1.0).contains(&util) {
+                out.push((
+                    "gpu_utilization".to_string(),
+                    "gpu_utilization must be between 0.1 and 1.0 (a fraction of GPU memory); \
+                     values below 0.1 are too small to serve anything and values above 1.0 are \
+                     not memory a card has"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(override_cmd) = self.command_override.as_deref() {
+            if override_cmd.trim().is_empty() {
+                out.push((
+                    "command_override".to_string(),
+                    "command_override is set but empty; omit it to use the generated command"
+                        .to_string(),
+                ));
+            }
         }
         if let Some(len) = self.max_model_len {
             if len == 0 {
@@ -2380,6 +2441,186 @@ mod tests {
         assert!(plan.waves.is_empty());
         assert!(plan.problems.is_empty());
     }
+
+    mod engine_field_tests {
+        use super::*;
+
+        /// A deployment as a pre-v0.4.1 config stored it: no engine fields at all.
+        const LEGACY_DEPLOYMENT_JSON: &str = r#"{"account":"a","repo":"org/repo","gpu":"L40S","weight_quant":"fp8","kv_cache_dtype":"fp8","max_model_len":8192}"#;
+
+        #[test]
+        fn a_legacy_deployment_deserialises_with_vllm_defaults() {
+            let d: RentalDeployment = serde_json::from_str(LEGACY_DEPLOYMENT_JSON).unwrap();
+            assert_eq!(d.engine, Engine::Vllm);
+            assert_eq!(d.model_file, None);
+            assert_eq!(d.gpu_utilization, None);
+            assert_eq!(d.command_override, None);
+        }
+
+        #[test]
+        fn a_legacy_deployment_round_trips_without_new_keys() {
+            let d: RentalDeployment = serde_json::from_str(LEGACY_DEPLOYMENT_JSON).unwrap();
+            let back = serde_json::to_string(&d).unwrap();
+            // The new fields are skipped when they hold their defaults, so a legacy config
+            // re-serialises with **no engine, model_file, gpu_utilization or command_override key**
+            // — the byte-identical property the v0.4.1 change promises. (The struct's pre-existing
+            // defaults — gpu_count, mode — re-serialise as they always did; that behaviour is pinned
+            // by the deployment_defaults test and not changed here.)
+            let obj: serde_json::Map<String, Value> = serde_json::from_str(&back).unwrap();
+            for absent in [
+                "engine",
+                "model_file",
+                "gpu_utilization",
+                "command_override",
+            ] {
+                assert!(
+                    !obj.contains_key(absent),
+                    "{absent} must not appear: {back}"
+                );
+            }
+            // And every legacy key survives with its value.
+            let legacy: serde_json::Map<String, Value> =
+                serde_json::from_str(LEGACY_DEPLOYMENT_JSON).unwrap();
+            for (key, value) in &legacy {
+                assert_eq!(obj.get(key), Some(value), "key {key} must round-trip");
+            }
+        }
+
+        #[test]
+        fn non_default_engine_fields_serialise_and_round_trip() {
+            let mut d: RentalDeployment = serde_json::from_str(LEGACY_DEPLOYMENT_JSON).unwrap();
+            d.engine = Engine::LlamaCpp;
+            d.model_file = Some("model-Q4_K_M.gguf".to_string());
+            d.gpu_utilization = Some(0.92);
+            d.command_override = Some("custom serve --flag".to_string());
+            let json = serde_json::to_string(&d).unwrap();
+            assert!(json.contains("\"engine\":\"llamacpp\""), "{json}");
+            assert!(
+                json.contains("\"model_file\":\"model-Q4_K_M.gguf\""),
+                "{json}"
+            );
+            assert!(json.contains("\"gpu_utilization\":0.92"), "{json}");
+            assert!(
+                json.contains("\"command_override\":\"custom serve --flag\""),
+                "{json}"
+            );
+            let back: RentalDeployment = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.engine, Engine::LlamaCpp);
+            assert_eq!(back.model_file.as_deref(), Some("model-Q4_K_M.gguf"));
+            assert_eq!(back.gpu_utilization, Some(0.92));
+            assert_eq!(
+                back.command_override.as_deref(),
+                Some("custom serve --flag")
+            );
+        }
+
+        #[test]
+        fn parse_deployment_round_trips_new_fields_through_the_extra_map() {
+            let mut d: RentalDeployment = serde_json::from_str(LEGACY_DEPLOYMENT_JSON).unwrap();
+            d.engine = Engine::Maya;
+            d.model_file = Some("maya-pack".to_string());
+            d.gpu_utilization = Some(0.8);
+            d.command_override = Some("maya --model m".to_string());
+            d.extra
+                .insert("future_key".to_string(), serde_json::json!({"x": 1}));
+            let value = d.to_extra_value().unwrap();
+            let map = std::collections::BTreeMap::from([(RENTAL_EXTRA_KEY.to_string(), value)]);
+            let parsed = parse_deployment("prov", &map).unwrap().unwrap();
+            assert_eq!(parsed.engine, Engine::Maya);
+            assert_eq!(parsed.model_file.as_deref(), Some("maya-pack"));
+            assert_eq!(parsed.gpu_utilization, Some(0.8));
+            assert_eq!(parsed.command_override.as_deref(), Some("maya --model m"));
+            // The unknown key survived, preserving the flat extra contract.
+            assert_eq!(parsed.extra["future_key"]["x"], 1);
+        }
+
+        #[test]
+        fn unknown_engine_words_deserialise_to_custom() {
+            let json = r#"{"account":"a","repo":"org/repo","gpu":"L40S","weight_quant":"fp8","kv_cache_dtype":"fp8","engine":"future-engine"}"#;
+            let d: RentalDeployment = serde_json::from_str(json).unwrap();
+            assert_eq!(d.engine, Engine::Custom("future-engine".to_string()));
+        }
+
+        #[test]
+        fn llama_cpp_requires_a_model_file() {
+            let mut d: RentalDeployment = serde_json::from_str(LEGACY_DEPLOYMENT_JSON).unwrap();
+            d.engine = Engine::LlamaCpp;
+            assert_eq!(d.model_file, None);
+            assert!(
+                d.problems().iter().any(|(field, _)| field == "model_file"),
+                "{:?}",
+                d.problems()
+            );
+            // A model file clears it.
+            d.model_file = Some("m.gguf".to_string());
+            assert!(!d.problems().iter().any(|(field, _)| field == "model_file"));
+        }
+
+        #[test]
+        fn gpu_utilization_is_validated_to_0_1_through_1_0() {
+            let mut d: RentalDeployment = serde_json::from_str(LEGACY_DEPLOYMENT_JSON).unwrap();
+            d.gpu_utilization = Some(0.05);
+            assert!(d
+                .problems()
+                .iter()
+                .any(|(field, _)| field == "gpu_utilization"));
+            d.gpu_utilization = Some(1.1);
+            assert!(d
+                .problems()
+                .iter()
+                .any(|(field, _)| field == "gpu_utilization"));
+            d.gpu_utilization = Some(0.1);
+            assert!(!d
+                .problems()
+                .iter()
+                .any(|(field, _)| field == "gpu_utilization"));
+            d.gpu_utilization = Some(1.0);
+            assert!(!d
+                .problems()
+                .iter()
+                .any(|(field, _)| field == "gpu_utilization"));
+            d.gpu_utilization = None;
+            assert!(!d
+                .problems()
+                .iter()
+                .any(|(field, _)| field == "gpu_utilization"));
+        }
+
+        #[test]
+        fn an_empty_command_override_is_a_problem() {
+            let mut d: RentalDeployment = serde_json::from_str(LEGACY_DEPLOYMENT_JSON).unwrap();
+            d.command_override = Some("   ".to_string());
+            assert!(d
+                .problems()
+                .iter()
+                .any(|(field, _)| field == "command_override"));
+            d.command_override = None;
+            assert!(!d
+                .problems()
+                .iter()
+                .any(|(field, _)| field == "command_override"));
+        }
+
+        #[test]
+        fn a_custom_engine_skips_engine_model_file_validation() {
+            // A Custom engine takes its own command; nothing about model_file is checked.
+            let mut d: RentalDeployment = serde_json::from_str(LEGACY_DEPLOYMENT_JSON).unwrap();
+            d.engine = Engine::Custom("tabbyapi".to_string());
+            d.model_file = Some("whatever".to_string());
+            assert!(!d.problems().iter().any(|(field, _)| field == "model_file"));
+        }
+
+        #[test]
+        fn vllm_ignores_a_model_file_without_an_error() {
+            // vLLM takes the repository id as the whole model reference; a stray `model_file` on a
+            // vLLM deployment is unused, not invalid — the spec pins "None-or-ignored (no error)".
+            let mut d: RentalDeployment = serde_json::from_str(LEGACY_DEPLOYMENT_JSON).unwrap();
+            d.model_file = Some("m.gguf".to_string());
+            assert!(!d.problems().iter().any(|(field, _)| field == "model_file"));
+            d.model_file = None;
+            assert!(!d.problems().iter().any(|(field, _)| field == "model_file"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2404,6 +2645,10 @@ mod derived_url_tests {
             gpu_count: 1,
             weight_quant: "fp8".to_owned(),
             kv_cache_dtype: "auto".to_owned(),
+            engine: Engine::Vllm,
+            model_file: None,
+            gpu_utilization: None,
+            command_override: None,
             max_model_len: Some(8192),
             max_num_seqs: Some(22),
             shutdown_cooldown_secs: None,

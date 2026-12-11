@@ -3452,3 +3452,528 @@ export function serveApplyPayload(draft) {
   if (baseUrl) wire.base_url = baseUrl;
   return wire;
 }
+// ---------------------------------------------------------------------------
+// v0.4.1 engines — the serving-engine dimension.
+//
+// Extends the wizard draft with the fields the v0.4.1 deployment grammar added
+// (engine, model_file, gpu_utilization, command_override, monthly_cap_usd) and derives
+// two things the dialog renders live: the engine's exact serve command (a JS port of
+// `mr-core`'s `serve_command`, crates/mr-core/src/gpu/engine.rs) and the maximum
+// concurrency the chosen card's real catalog VRAM can hold at the chosen context.
+//
+// Like the rest of this file: no DOM, no network, no clock.
+// ---------------------------------------------------------------------------
+
+/** The engine id every pre-engines catalog implies. */
+export const DEFAULT_ENGINE_ID = 'vllm';
+
+/** vLLM `--gpu-memory-utilization` bounds; the conductor accepts 0.1-1.0. */
+export const GPU_UTILIZATION_LIMITS = Object.freeze({ min: 0.1, max: 1 });
+
+/** The vLLM image the generated bundle pins (engine.rs VLLM_IMAGE). */
+export const VLLM_IMAGE = 'vllm/vllm-openai:v0.24.0';
+
+const FALLBACK_ENGINE = Object.freeze({
+  id: 'vllm',
+  label: 'vLLM',
+  model_file: 'safetensors',
+  kv_dtype_values: Object.freeze(['auto']),
+  quant_ids: Object.freeze([]),
+  image: VLLM_IMAGE,
+  notes: 'The catalog carries no engine table; vLLM is the only serving surface this panel can speak.',
+  sources: Object.freeze([]),
+});
+
+/**
+ * The catalog's engine rows, tolerating every spelling the API has used.
+ *
+ * Defensive on purpose: the bundle-gen worker publishes `engines`; a catalog that predates
+ * it answers without the key, and the caller renders a vLLM-only picker instead of crashing.
+ *
+ * @param {object|null} catalog
+ */
+export function catalogEngines(catalog) {
+  const body = asObject(catalog);
+  const rows = Array.isArray(body.engines) ? body.engines : [];
+  const out = [];
+  for (const row of rows) {
+    const entry = asObject(row);
+    const id = text(entry.id).trim();
+    if (!id) continue;
+    const modelFile = text(entry.model_file).trim();
+    out.push({
+      id,
+      label: text(entry.label).trim() || id,
+      model_file: ['safetensors', 'gguf', 'either'].includes(modelFile) ? modelFile : 'safetensors',
+      kv_dtype_values: asArray(entry.kv_dtype_values ?? entry.kvDtypeValues)
+        .map((v) => text(v).trim()).filter(Boolean),
+      quant_ids: asArray(entry.quant_ids ?? entry.quantIds)
+        .map((v) => text(v).trim()).filter(Boolean),
+      image: text(entry.image).trim() || null,
+      notes: text(entry.notes).trim(),
+      sources: asArray(entry.sources).map((v) => text(v).trim()).filter(Boolean),
+    });
+  }
+  return out;
+}
+
+/**
+ * One engine by id, or the vLLM fallback row when the catalog carries no engines array.
+ *
+ * A catalog that carries engines but not the requested id answers null: an unknown engine
+ * is never silently re-spelled into vLLM, whose command line would be wrong for it.
+ *
+ * @param {object|null} catalog
+ * @param {string} engineId
+ */
+export function engineById(catalog, engineId) {
+  const wanted = text(engineId).trim();
+  const engines = catalogEngines(catalog);
+  if (!engines.length) {
+    return !wanted || wanted === DEFAULT_ENGINE_ID ? fillFallbackVocab(catalog, FALLBACK_ENGINE) : null;
+  }
+  const found = engines.find((engine) => engine.id === wanted);
+  return found ?? null;
+}
+
+/** The fallback row, with the vocabularies the pre-engines catalog itself carries. */
+export function fallbackEngine(catalog) {
+  return fillFallbackVocab(catalog, FALLBACK_ENGINE);
+}
+
+function fillFallbackVocab(catalog, base) {
+  const index = catalogIndex(catalog);
+  return {
+    ...base,
+    kv_dtype_values: index.kvDtypes.map((d) => text(asObject(d).id)).filter(Boolean),
+    quant_ids: index.quants.map((q) => text(asObject(q).id)).filter(Boolean),
+  };
+}
+
+/**
+ * The quant options one engine's vocabulary admits, in catalog order.
+ *
+ * An engine row with an empty `quant_ids` constrains nothing (the honest reading of an
+ * absent vocabulary is "this row does not constrain quantisation"), so the full catalog
+ * list passes. A null engine filters nothing either — there is no vocabulary to apply.
+ *
+ * @param {object|null} catalog
+ * @param {string} engineId
+ */
+export function engineQuants(catalog, engineId) {
+  const engine = engineById(catalog, engineId);
+  if (!engine) return [];
+  const index = catalogIndex(catalog);
+  const wanted = new Set(engine.quant_ids);
+  const rows = wanted.size
+    ? index.quants.filter((q) => wanted.has(text(asObject(q).id)))
+    : index.quants;
+  return rows.map((q) => {
+    const entry = asObject(q);
+    const id = text(entry.id);
+    return { id, label: text(entry.label) || id };
+  });
+}
+
+/**
+ * The KV dtypes one engine's vocabulary admits, in the engine's own order (vLLM's is the
+ * catalog's). "auto" is labelled rather than printed as a bare id.
+ *
+ * @param {object|null} catalog
+ * @param {string} engineId
+ */
+export function engineKvDtypes(catalog, engineId) {
+  const engine = engineById(catalog, engineId);
+  if (!engine) return [];
+  const index = catalogIndex(catalog);
+  const labelOf = new Map(index.kvDtypes.map((d) => [text(asObject(d).id), text(asObject(d).label)]));
+  return engine.kv_dtype_values.map((id) => ({
+    id,
+    label: labelOf.get(id) || (id === 'auto' ? 'Auto (model dtype)' : id),
+  }));
+}
+
+/**
+ * Does this engine take its weights as a file inside a repo rather than the repo id?
+ *
+ * @param {object|null} catalog
+ * @param {string} engineId
+ */
+export function engineWantsModelFile(catalog, engineId) {
+  const engine = engineById(catalog, engineId);
+  return engine?.model_file === 'gguf';
+}
+
+/**
+ * A blank draft plus the engine-dimension fields.
+ *
+ * Defaults are the conductor's: engine vllm, no model file (a safetensors repo needs
+ * none), utilization unset (the engine default applies), no command override, no monthly
+ * cap (null on the wire means uncapped).
+ *
+ * @param {string} [platformId]
+ */
+export function emptyEngineDraft(platformId) {
+  return {
+    ...emptyDraft(platformId),
+    engine: DEFAULT_ENGINE_ID,
+    modelFile: '',
+    gpuUtilization: null,
+    commandOverride: '',
+    monthlyCapUsd: null,
+  };
+}
+
+const ENGINE_DRAFT_DEFAULTS = Object.freeze({
+  engine: DEFAULT_ENGINE_ID,
+  modelFile: '',
+  gpuUtilization: null,
+  commandOverride: '',
+  monthlyCapUsd: null,
+});
+
+/**
+ * Fill the engine-dimension defaults over a partial draft, without mutating the input.
+ *
+ * Validation of the numbers lives in `validateEngineFields`; this normalises shape only.
+ * `gpuUtilization` keeps null (unset) distinct from 0.92 (chosen): the dialog shows
+ * "engine default" for the first and the number for the second. A cap keeps null distinct
+ * from 0: null is uncapped, 0 is a real "spend nothing" ceiling.
+ *
+ * @param {object} draft
+ * @param {object|null} [catalog]
+ */
+export function normalizeEngineDraft(draft, catalog = null) {
+  const d = { ...ENGINE_DRAFT_DEFAULTS, ...asObject(draft) };
+  d.engine = text(d.engine).trim() || DEFAULT_ENGINE_ID;
+  d.modelFile = text(d.modelFile).trim();
+  // Not clamped: an out-of-range figure is validateEngineFields' answer to name, and
+  // clamping here would silently deploy a number the operator did not type.
+  d.gpuUtilization = toNumber(d.gpuUtilization);
+  d.commandOverride = text(d.commandOverride);
+  d.monthlyCapUsd = toNumber(d.monthlyCapUsd);
+  void catalog;
+  return d;
+}
+
+/**
+ * Field-level validation for the engine-dimension fields, in the panel's {field,message} shape.
+ *
+ * @param {object} draft
+ * @param {object|null} [catalog]
+ */
+export function validateEngineFields(draft, catalog = null) {
+  const d = normalizeEngineDraft(draft, catalog);
+  const problems = [];
+  const engines = catalogEngines(catalog);
+  if (engines.length && !engines.some((engine) => engine.id === d.engine)) {
+    problems.push(problem('engine', `"${d.engine}" is not an engine the catalog lists.`));
+  }
+  if (engineWantsModelFile(catalog, d.engine) && !d.modelFile) {
+    problems.push(problem('modelFile', 'This engine serves a GGUF file: name the file inside the repository.'));
+  }
+  if (d.gpuUtilization != null && !(d.gpuUtilization >= GPU_UTILIZATION_LIMITS.min && d.gpuUtilization <= GPU_UTILIZATION_LIMITS.max)) {
+    problems.push(problem('gpuUtilization', `GPU utilization must be between ${GPU_UTILIZATION_LIMITS.min} and ${GPU_UTILIZATION_LIMITS.max}.`));
+  }
+  if (d.commandOverride.trim() === '' && text(draft?.commandOverride).length > 0) {
+    problems.push(problem('commandOverride', 'A command override cannot be whitespace; clear the field to use the generated command.'));
+  }
+  if (d.monthlyCapUsd != null && d.monthlyCapUsd < 0) {
+    problems.push(problem('monthlyCapUsd', 'The monthly cap must be zero or a positive number of dollars, or empty for no cap.'));
+  }
+  return problems;
+}
+
+// ---------------------------------------------------------------------------
+// serve command (JS port of mr-core gpu::engine::serve_command)
+// ---------------------------------------------------------------------------
+
+/**
+ * Split a command shlex-style, matching `split_command` in engine.rs: whitespace-separated,
+ * quotes honoured (single quotes literal; double quotes with backslash and quote escapes
+ * only), a quoted empty argument is kept, an unterminated quote or trailing backslash is
+ * refused rather than guessed at.
+ *
+ * @param {string} command
+ * @returns {string[]|null} null when the command is malformed
+ */
+export function splitCommand(command) {
+  const out = [];
+  let current = '';
+  let hasCurrent = false;
+  const chars = String(command ?? '');
+  for (let i = 0; i < chars.length; i += 1) {
+    const c = chars[i];
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+      if (hasCurrent) { out.push(current); current = ''; hasCurrent = false; }
+    } else if (c === '\\') {
+      const next = chars[i + 1];
+      if (next === undefined) return null;
+      current += next;
+      hasCurrent = true;
+      i += 1;
+    } else if (c === "'") {
+      let closed = false;
+      for (let j = i + 1; j < chars.length; j += 1) {
+        if (chars[j] === "'") { closed = true; i = j; break; }
+        current += chars[j];
+        hasCurrent = true;
+      }
+      if (!closed) return null;
+      hasCurrent = true; // a quoted section is an argument even when empty
+    } else if (c === '"') {
+      let closed = false;
+      for (let j = i + 1; j < chars.length; j += 1) {
+        if (chars[j] === '"') { closed = true; i = j; break; }
+        if (chars[j] === '\\') {
+          const escaped = chars[j + 1];
+          if (escaped === undefined) return null;
+          if (escaped === '\\' || escaped === '"') { current += escaped; }
+          else { current += '\\' + escaped; }
+          hasCurrent = true;
+          j += 1;
+        } else {
+          current += chars[j];
+          hasCurrent = true;
+        }
+      }
+      if (!closed) return null;
+      hasCurrent = true;
+    } else {
+      current += c;
+      hasCurrent = true;
+    }
+  }
+  if (hasCurrent) out.push(current);
+  return out;
+}
+
+/** Quote one argv entry for display: minimal, shell-honest quoting. */
+function quoteArg(arg) {
+  if (arg === '') return "''";
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(arg)) return arg;
+  return "'" + String(arg).replace(/'/g, "'\\''") + "'";
+}
+
+/**
+ * The exact argv the engine server receives — the JS port of `serve_command`.
+ *
+ * The vLLM branch is pinned to the conductor's generated command: model,
+ * --served-model-name, then --max-model-len, --max-num-seqs, --kv-cache-dtype ("auto"
+ * omits the flag, as the template does), then --gpu-memory-utilization. llama.cpp:
+ * -m, -c, -np, -ctk/-ctv when a KV type is set, -ngl 999 unconditionally (GPU-only
+ * deployment), and the model file wins over the repo path for -m. Zero context or
+ * parallel omits the flag — an unset limit is "let the engine decide", never zero. An
+ * engine this panel has no facts for gets the model reference alone; no flags are invented.
+ *
+ * @param {object} spec {engine, modelPath, modelFile=null, context=0, parallel=0, kvType=null, gpuUtilization=null}
+ * @returns {string[]}
+ */
+export function serveCommandArgv(spec) {
+  const s = spec ?? {};
+  const engine = text(s.engine).trim() || DEFAULT_ENGINE_ID;
+  const modelPath = text(s.modelPath).trim();
+  const context = Math.max(0, Math.trunc(toNumber(s.context) ?? 0));
+  const parallel = Math.max(0, Math.trunc(toNumber(s.parallel) ?? 0));
+  const kvType = text(s.kvType).trim() || null;
+  const util = toNumber(s.gpuUtilization);
+  if (engine === 'vllm') {
+    const cmd = ['vllm', 'serve', modelPath, '--served-model-name', modelPath];
+    if (context > 0) cmd.push('--max-model-len', String(context));
+    if (parallel > 0) cmd.push('--max-num-seqs', String(parallel));
+    if (kvType && kvType !== 'auto') cmd.push('--kv-cache-dtype', kvType);
+    if (util != null) cmd.push('--gpu-memory-utilization', String(util));
+    return cmd;
+  }
+  if (engine === 'llamacpp') {
+    const model = text(s.modelFile).trim() || modelPath;
+    const cmd = ['llama-server', '-m', model, '-c', String(context), '-np', String(parallel)];
+    // 'auto' is a vLLM word, not a llama.cpp one; treat it as the engine default
+    // and omit both flags, exactly as an unset type is omitted.
+    if (kvType && kvType !== 'auto') cmd.push('-ctk', kvType, '-ctv', kvType);
+    cmd.push('-ngl', '999');
+    return cmd;
+  }
+  return [modelPath];
+}
+
+/**
+ * The generated serve command for a draft, as one shell string; null when the draft does
+ * not yet name a model. The parallel figure falls through max_num_seqs → sessions →
+ * batch size, because the deployment asks for concurrency under whichever name its mode
+ * uses and the command should show the number that will actually be sent.
+ *
+ * @param {object} draft
+ * @param {object|null} [catalog]
+ * @returns {string|null}
+ */
+export function serveCommandPreview(draft, catalog = null) {
+  const d = normalizeEngineDraft(draft, catalog);
+  const repo = text(d.repo).trim();
+  if (!repo) return null;
+  const parallel = d.mode === 'batch'
+    ? toNumber(d.maxNumSeqs) ?? toNumber(d.batchSize) ?? toNumber(d.sessions) ?? 0
+    : toNumber(d.maxNumSeqs) ?? toNumber(d.sessions) ?? toNumber(d.batchSize) ?? 0;
+  const argv = serveCommandArgv({
+    engine: d.engine,
+    modelPath: repo,
+    modelFile: d.modelFile,
+    context: Math.max(0, Math.trunc(toNumber(d.maxModelLen) ?? 0)),
+    parallel: Math.max(0, Math.trunc(parallel)),
+    kvType: text(d.kvCacheDtype).trim() || null,
+    gpuUtilization: d.gpuUtilization,
+  });
+  return argv.map(quoteArg).join(' ');
+}
+
+/**
+ * The create/update-deployment payload's engine-dimension fields.
+ *
+ * Absent means keep; null clears (the conductor's documented grammar). A cap of 0 is a
+ * real ceiling and is sent as 0, not dropped. `model_file` rides only when the engine
+ * wants one or the draft names one anyway — a safetensors repo pointed at an engine that
+ * ignores the field gets no invented empty string.
+ *
+ * @param {object} draft
+ * @param {object|null} [catalog]
+ */
+export function engineApplyFields(draft, catalog = null) {
+  const d = normalizeEngineDraft(draft, catalog);
+  const fields = { engine: d.engine || DEFAULT_ENGINE_ID };
+  if (engineWantsModelFile(catalog, d.engine) || d.modelFile) fields.model_file = d.modelFile;
+  if (d.gpuUtilization != null) fields.gpu_utilization = d.gpuUtilization;
+  if (d.commandOverride.trim()) fields.command_override = d.commandOverride.trim();
+  if (d.monthlyCapUsd != null) fields.monthly_cap_usd = d.monthlyCapUsd;
+  return fields;
+}
+
+// ---------------------------------------------------------------------------
+// max concurrency from real VRAM
+// ---------------------------------------------------------------------------
+
+/**
+ * The concurrency the chosen card's **real catalog VRAM** can hold at the chosen context.
+ *
+ * The chain is the sizing estimate's: total VRAM × count × gpu_utilization − weight bytes
+ * − the 8 GiB overhead = the KV budget; the budget over the per-token KV bytes = the pool;
+ * the pool over the context = the integer session count. Every dependency the dialog can
+ * change (GPU, count, weight quant, cache quant, utilization, context, probe) lands here
+ * through one of those terms, so the displayed number moves on every one of them.
+ *
+ * Terms the panel cannot know yet answer `value: null, known: false`, and `missing` says
+ * which ones — the dialog shows "—", never a number invented from unstated defaults.
+ *
+ * @param {object} draft
+ * @param {object|null} catalog
+ * @param {object|null} [probe] the probe result, when the caller holds it fresher than the draft
+ */
+export function maxConcurrency(draft, catalog, probe = null) {
+  const d = normalizeEngineDraft(draft, catalog);
+  const index = catalogIndex(catalog);
+  const gpu = gpuEntry(index, d.gpu);
+  const missing = [];
+  if (!d.gpu) missing.push('a GPU');
+  const vramPerCard = gpu == null ? null
+    : toNumber(gpu.vram_bytes ?? gpu.vramBytes)
+      ?? (toNumber(gpu.vram_gib ?? gpu.vramGib) != null
+        ? toNumber(gpu.vram_gib ?? gpu.vramGib) * 1024 ** 3 : null);
+  if (d.gpu && vramPerCard == null) missing.push(`vram_bytes for GPU "${d.gpu}"`);
+  if (vramPerCard == null) {
+    return {
+      value: null, known: false, missing,
+      poolTokens: null, kvBudgetBytes: null, kvBytesPerToken: null,
+      weightsBytes: null, vramBytes: null,
+      basis: 'no catalog VRAM for the chosen card yet',
+    };
+  }
+  const gpuCount = Math.max(1, Math.trunc(toNumber(d.gpuCount) ?? 1));
+  const utilization = d.gpuUtilization ?? DEFAULT_GPU_MEMORY_UTILIZATION;
+  const vramBytes = Math.round(vramPerCard * gpuCount);
+  const probed = probe ?? d.probe;
+  const sized = asObject(applySizing({ ...d, probe: probed }, probed, catalog).sizing);
+  const weightsBytes = toNumber(sized.weights_bytes);
+  const bytesPerToken = toNumber(sized.kv_bytes_per_token);
+  if (weightsBytes == null) missing.push('weight bytes (probe the repo)');
+  if (bytesPerToken == null) missing.push('the KV bytes per token (probe the repo)');
+  if (missing.length) {
+    return {
+      value: null, known: false, missing,
+      poolTokens: null, kvBudgetBytes: null, kvBytesPerToken: bytesPerToken,
+      weightsBytes, vramBytes,
+      basis: 'the probe has not resolved the architecture yet',
+    };
+  }
+  const kvBudget = Math.floor(vramBytes * utilization) - weightsBytes - OVERHEAD_BYTES;
+  const pool = kvBudget <= 0 || bytesPerToken <= 0 ? 0 : Math.floor(kvBudget / bytesPerToken);
+  const context = Math.max(0, Math.trunc(toNumber(d.maxModelLen) ?? 0));
+  if (!(context > 0)) {
+    missing.push('a context length');
+    return {
+      value: null, known: false, missing,
+      poolTokens: pool, kvBudgetBytes: kvBudget, kvBytesPerToken: bytesPerToken,
+      weightsBytes, vramBytes,
+      basis: 'set a context length to see how many sessions fit',
+    };
+  }
+  const value = Math.max(0, Math.floor(pool / context));
+  return {
+    value,
+    known: true,
+    missing: [],
+    poolTokens: pool,
+    kvBudgetBytes: kvBudget,
+    kvBytesPerToken: bytesPerToken,
+    weightsBytes,
+    vramBytes,
+    basis: `(${gib(vramBytes)} GiB × ${utilization} − ${gib(weightsBytes)} GiB weights − ${gib(OVERHEAD_BYTES)} GiB overhead) → ${pool.toLocaleString('en-US')} KV tokens ÷ ${context.toLocaleString('en-US')} per session`,
+  };
+}
+
+/**
+ * The "non-approved N" warning: the requested concurrency against the derived maximum.
+ *
+ * `approved` is the number the card can hold (when the sizing knows it); `requested` is the
+ * number the operator asked for (max_num_seqs, or the sessions/batch figure when no
+ * explicit cap was set). A disagreement is not refused — the engine queues the extras —
+ * but the dialog shows the number in red with the context it was derived at.
+ *
+ * @param {object} draft
+ * @param {object|null} catalog
+ * @param {object|null} [probe]
+ */
+export function nonApprovedN(draft, catalog, probe = null) {
+  const d = normalizeEngineDraft(draft, catalog);
+  const requested = Math.max(1, Math.trunc(d.mode === 'batch'
+    ? toNumber(d.maxNumSeqs) ?? toNumber(d.batchSize) ?? toNumber(d.sessions) ?? 0
+    : toNumber(d.maxNumSeqs) ?? toNumber(d.sessions) ?? toNumber(d.batchSize) ?? 0)) || null;
+  const derived = maxConcurrency(d, catalog, probe);
+  const context = Math.max(0, Math.trunc(toNumber(d.maxModelLen) ?? 0)) || null;
+  if (!derived.known || derived.value == null || requested == null) {
+    return { warn: false, requested, approved: derived.value ?? null, context, message: null };
+  }
+  const warn = requested > derived.value;
+  return {
+    warn,
+    requested,
+    approved: derived.value,
+    context,
+    message: warn
+      ? `non-approved N for ${context.toLocaleString('en-US')} context: you asked for ${requested} concurrent session${requested === 1 ? '' : 's'}, the card's KV pool holds ${derived.value} — extras queue, they do not fail`
+      : null,
+  };
+}
+
+/**
+ * The monthly-cap field for the review footer: value, raw string and its own problem.
+ *
+ * @param {object} draft
+ * @param {object|null} [catalog]
+ */
+export function monthlyCapField(draft, catalog = null) {
+  const d = normalizeEngineDraft(draft, catalog);
+  return {
+    value: d.monthlyCapUsd,
+    raw: d.monthlyCapUsd == null ? '' : String(d.monthlyCapUsd),
+    problem: validateEngineFields(d, catalog).find((p) => p.field === 'monthlyCapUsd')?.message ?? null,
+  };
+}

@@ -4535,6 +4535,9 @@ enum SkipCause {
     UnsupportedCapability,
     /// The step's base URL and route path do not form an absolute URL.
     UnbuildableUrl,
+    /// The step's rental deployment has spent its declared monthly cap: every account of the
+    /// provider is out until the calendar month turns over.
+    SpendCapExceeded,
 }
 
 impl SkipCause {
@@ -4553,6 +4556,10 @@ impl SkipCause {
             }
             SkipCause::UnbuildableUrl => {
                 "the provider's base URL did not form an absolute URL for this route"
+            }
+            SkipCause::SpendCapExceeded => {
+                "the rental deployment's monthly spend cap is reached; it returns when the \
+                 calendar month rolls over"
             }
         }
     }
@@ -5278,6 +5285,48 @@ async fn attempt_step(
             cause: SkipCause::NoUsableAccount,
             note: None,
         };
+    }
+
+    // --- The rental deployment's monthly spend cap. ---
+    //
+    // A rental provider that declares `monthly_cap_usd` is out of candidates for this request
+    // once its month-to-date attributed GPU spend has reached the cap: a rental is a metered
+    // machine, not a plan allowance, so waiting cannot help inside the month and no account of
+    // this provider may dial. The check sits with the other pre-dial admissions (the KV budget
+    // is the sibling below) because it decides whether *this provider* may be dialled at all.
+    // The reason is carried in the Attempt::Skip note so a terminal refusal names it instead of
+    // reporting a cooldown the request never hit.
+    if let Some(cap) = provider.monthly_cap_usd {
+        let spent = crate::account_spend::rental_month_spend_usd(
+            &app.quota_store,
+            step.provider_id.as_str(),
+            &step.model,
+        );
+        if spent >= cap {
+            tracing::info!(
+                provider = %step.provider_id,
+                model = %step.model,
+                spent_usd = spent,
+                cap_usd = cap,
+                "provider skipped: the rental's monthly spend cap is reached"
+            );
+            if is_sticky_step {
+                if let Some(combo) = combo {
+                    app.sticky_success
+                        .clear(&combo.id, client_session_hint(actx.headers));
+                }
+                sticky_cleared = true;
+            }
+            return Attempt::Skip {
+                sticky_cleared,
+                fallback_target: fallback_target.take(),
+                cause: SkipCause::SpendCapExceeded,
+                note: Some(format!(
+                    "the rental's monthly spend cap of ${cap:.2} is reached \
+                     (${spent:.2} spent this month)"
+                )),
+            };
+        }
     }
 
     // --- The credential, for each candidate until one can serve. ---
@@ -11498,6 +11547,7 @@ mod tests {
             max_context: None,
             max_concurrent: None,
             price_per_second: None,
+            monthly_cap_usd: None,
             cold_start_ttfb_timeout_ms: None,
             rental: false,
             rental_platform: None,

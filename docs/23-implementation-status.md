@@ -950,6 +950,62 @@ with failover behaving as designed. One tooling gap recorded, not blocking: `mr 
 probes port 20900 hardcoded and cannot target a non-default relay; its throwaway key was
 correctly refused by the live relay and cleaned up.
 
+## 6.10. v0.4.1 (2026-12-11): inference engines, the GGUF probe, monthly spend caps, and the switching demo
+
+Four capabilities, all verified by tests against the real code paths (the engine table, the
+relay's admission layer, and a failover harness driving the real `ModalWaker`); the two
+newly-catalogued engines are the deliberate exception and are marked unverified below.
+
+**Inference engines per deployment.** `RentalDeployment` carries `engine`
+(`crates/mr-core/src/gpu/engine.rs`), defaulting to `vllm` and omitted from the wire form when
+default, so pre-engine configs load unchanged. Known ids: `vllm`, `llamacpp`, `basalt`,
+`maya`; any other word deserialises as `custom:<slug>` rather than failing, so a config
+written by a newer release still loads. **vLLM behaviour is unchanged** — same bundle, same flags,
+same `vllm/vllm-openai:v0.24.0` image — and the vLLM branch of `serve_command` is pinned
+byte-for-byte to the conductor's generated command by a golden test on each side
+(`the_vllm_bundle_matches_mr_cores_serve_command_byte_for_byte`). **llamacpp** serves the GGUF
+from Hugging Face via `-m` with the pinned llama.cpp build `b12969` (the bundle downloads the
+two release tarballs at image build; flags `-c`/`-np`/`-ctk`/`-ctv`/`-ngl` verified
+against that build's server README, lines 71–72 and 85). **basalt** (`bin/basalt serve`,
+`.basalt` packs, NVFP4/STQ, Blackwell sm_120/121, CUDA 13) and **maya** (per-model builds,
+`setup.sh`, GGUF tiers XS/S/M/L or EXL3) are **catalogued best-effort with UNVERIFIED notes
+surfaced in the panel catalog** — their serve commands are documented shapes, not verified ones,
+and no deployment should be built on them before a live check. Advanced fields:
+`model_file` (required for llamacpp), `gpu_utilization` (0.1..=1.0, vLLM-only in effect),
+`command_override` (the operator's exact command, shlex-split, run verbatim), plus the existing
+`startup_flags`. `GET /api/gpu/catalog` now returns the engine table.
+
+**GGUF probe.** `POST /api/gpu/probe` on a repository that weights one `.gguf` file reads the
+GGUF header — a Range request for the first 16 KiB, never a full download — and reports the same
+`ArchFacts` shape the `config.json` path produces, with the source noted as
+`gguf-metadata`. A repo listing several unnamed `.gguf` files probes nothing and lists the
+files in a warning instead of guessing which one was meant.
+
+**Monthly per-model spend caps.** A deployment may declare `monthly_cap_usd`
+(`crates/mr-core/src/rental_caps.rs`; stored in the rental extra, no store or snapshot-format
+change): absent = uncapped, zero = capped immediately, negative refused at the API. Enforcement
+is in the relay **before dialling** (`attempt_step`): month-to-date attributed GPU spend ≥ cap →
+the provider is skipped with reason `spend_cap_exceeded` (sticky preference cleared, combo
+fallback taken). The window is the UTC calendar month. The month-to-date read is deliberately
+uncached — a TTL would admit the very request that crosses the cap — and the reasoning is
+documented in [25-gpu-rentals.md](25-gpu-rentals.md) §4.7. The conductor's rentals page shows the
+cap, the month spend and the window label per deployment.
+
+**Switching/holding demo and failover harness.** `scripts/gpu-switching-demo.py` (stdlib only,
+read-only — one `GET /api/gpu/rentals`, `--base-url`/`--json`) prints accounts/priority,
+deployments with their per-account toggles, month cap and spend, and the switching-rules narrative
+read off the live data. `crates/manarouter-relay/src/rental_failover.rs` is a scripted harness
+driving the **real** `ModalWaker` through `with_runner` (a fake deploy runner, so no CLI and
+no network): the bundle and credential gates, in-flight dedup and the 30 s
+`MIN_DEPLOY_INTERVAL` are all exercised on the same code path the production wake uses, and the
+scenario proves priority order, toggle holds, spend-cap skips, container-death failover and
+cap-reset return. 40 tests.
+
+**Colab login polish.** The panel's sign-in flow gained a `quota_project` option, status
+polling, and a suggested prefill for the Add-account form; `quota_project_note` explains the
+default-project 403. The endpoint surface is documented in
+[26-gpu-lanes.md](26-gpu-lanes.md), which was updated alongside this work.
+
 
 ## 7. Why this file is in the repository
 

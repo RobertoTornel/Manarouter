@@ -259,6 +259,9 @@ compute units, and every such route is a pass-through of one explicit operator r
 | `POST`/`GET` | `/api/gpu/lanes/colab/sessions` | submit and list *jobs* (finetune / custom) against a connected runtime |
 | `GET`/`DELETE` | `/api/gpu/lanes/colab/sessions/{id}` | one job / forget it (best-effort kernel interrupt) |
 | `GET` | `/api/gpu/lanes/colab/sessions/{id}/wait` | terminal-state report |
+| `POST`/`DELETE` | `/api/gpu/lanes/colab/login` | start / abandon a browser sign-in (body may carry `quota_project`) |
+| `GET` | `/api/gpu/lanes/colab/login/status?session_id=…` | poll a sign-in without blocking: `pending` / `done` / `error` / `unknown` |
+| `POST` | `/api/gpu/lanes/colab/login/complete` | finish a sign-in, store the grant at `colab:oauth` (blocks until the browser returns) |
 | `GET`/`POST` | `/api/gpu/lanes/colab/serving` | **refused: `501 serving_unavailable`** |
 
 **The serving refusal is a physical impossibility, not an unimplemented feature.** The documented
@@ -300,6 +303,18 @@ By hand, the same write is one action:
              "https://www.googleapis.com/auth/colaboratory.readonly"]}}}
 ```
 
+**Signing in with the browser instead of pasting a grant.** The same credential can be minted
+rather than pasted: `POST /api/gpu/lanes/colab/login` opens the Google consent page and returns a
+`session_id`; `GET /api/gpu/lanes/colab/login/status?session_id=…` polls it (`pending` /
+`done` / `error` / `unknown`), and `POST /api/gpu/lanes/colab/login/complete` blocks until the
+browser comes back and stores the grant at `colab:oauth` — the same document the paste path
+writes. The completion answer carries the account (id, label, email), a `suggested_account_id`
+for the panel's Add-account form (the email local-part, sanitized), and `quota_project`: the
+Cloud project the grant bills against. When none was supplied, the grant records Google's
+published colab-cli project — which a third-party client is **not allowed to bill against**, so
+the first lane call may be refused with `403 colab_quota_project_denied`. Pass a project you own
+as `quota_project` in the `login` body (or the `complete` body) to record it in the stored grant
+and avoid that refusal.
 The grant is refused at the door without an `access_token`; every other field is optional. Because
 a grant expires, an account may be re-created with the same id and a fresh grant, which overwrites
 `colab:oauth` — that is how the credential is rotated.

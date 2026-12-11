@@ -67,6 +67,7 @@ pub mod quota;
 pub mod realtime;
 pub mod reasoning;
 pub mod recovery;
+pub mod rental_failover;
 pub mod responses;
 pub mod select;
 pub mod server;
