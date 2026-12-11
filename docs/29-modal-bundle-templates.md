@@ -73,3 +73,34 @@ situation — two templates, the maintained one not the one the button uses — 
 * `auto_start_rentals` is `false` and is read **only at startup** (`startup.rs:274`). Turning it on
   therefore needs a relay restart, which is why a cold start still surfaces as a 503 rather than
   being held through the boot.
+
+## Update (2026-12-11): the dual-source question is resolved — the generator is engine-aware
+
+The open choice above is settled, in the direction of (a) with a twist: the conductor's template
+did not absorb the repo app's file, it stopped *duplicating* the command. The generator now builds
+the container's argv through `mr_core::gpu::serve_command` (`crates/mr-core/src/gpu/engine.rs`)
+instead of inlining its own `args` fragments, and the golden test
+`the_vllm_bundle_matches_mr_cores_serve_command_byte_for_byte` pins the generated rows to
+`serve_command`'s output byte for byte. A change to the vLLM command shape must now land in
+mr-core's engine table, or a golden test on one side or the other fails — the drift this document
+was written about can no longer happen silently.
+
+What the resolution covers, and what it does not:
+
+* **The vLLM bundle's argv** is shared with mr-core and pinned. The engine table's vLLM branch
+  mirrors the conductor's generated command; the two golden tests are the divergence tripwire.
+* **`deploy/modal-vllm-qwen38/app.py` remains the reference for the hand-tuned vLLM file** — its
+  measured reasoning (`app.server()` over `web_server`, `min_containers`, the 128k output
+  ceiling, the tuned flags) is not superseded, and the file still documents why each knob is what
+  it is. The conductor's engine-aware generator serves the panel's deploy button; the repo app
+  remains the maintained reference deployment.
+* **llamacpp bundles are generated per-deployment** from the same engine table: a plain Python
+  base image whose build downloads the pinned release tarballs (build `b12969`, the same
+  `LLAMA_TAG` the Kaggle serving lane pins, shared by value), with the GGUF fetched from
+  Hugging Face and served via `-m`. The engine table is also how the route gained basalt, maya
+  and `command_override` support without a second generator — see
+  [25-gpu-rentals.md](25-gpu-rentals.md) §4.6 for the engine catalogue and its unverified markers.
+
+The failures this page recorded (the 303-after-150 s decorator trap, the DeepGEMM and flashinfer
+env pins, the unbounded thinking) all remain true and remain fixed relay-side or in the generator;
+nothing in the engine work reopens them.

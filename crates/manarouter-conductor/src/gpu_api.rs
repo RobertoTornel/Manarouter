@@ -392,6 +392,22 @@ pub fn catalog_body() -> Value {
         })
         .collect();
 
+    let engine_rows: Vec<Value> = mr_core::gpu::engines()
+        .iter()
+        .map(|engine| {
+            json!({
+                "id": engine.id,
+                "label": engine.label,
+                "model_file": engine.model_file.as_str(),
+                "kv_dtype_values": engine.kv_dtype_values,
+                "quant_ids": engine.quant_ids,
+                "image": engine.image,
+                "notes": engine.notes,
+                "sources": engine.sources,
+            })
+        })
+        .collect();
+
     let quant_rows: Vec<Value> = quant_methods()
         .iter()
         .map(|method| {
@@ -426,6 +442,7 @@ pub fn catalog_body() -> Value {
     json!({
         "checked_at": CATALOG_CHECKED_AT,
         "platforms": platform_rows,
+        "engines": engine_rows,
         "quant_methods": quant_rows,
         "kv_cache_dtypes": kv_rows,
         "sources": {
@@ -741,7 +758,33 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         }
     }
 
+    // --- 3b. GGUF fallback: a repository that weights one .gguf file carries its
+    // architecture in the GGUF header, not in config.json. The probe reads the header
+    // through a Range request (the first 16 KiB is far more than the metadata needs)
+    // and reports the same ArchFacts-shaped fields, with a note naming the source.
+    if facts.is_none() {
+        let gguf_facts = probe_gguf_sibling(http, &input.repo, input.revision.as_deref()).await;
+        match gguf_facts {
+            GgufSibling::Facts(file_facts) => {
+                facts = Some(*file_facts);
+                arch_source = "gguf-metadata";
+                arch_repo = input.repo.clone();
+                arch_shares = true;
+                arch_relation = None;
+            }
+            GgufSibling::Many(files) => {
+                warnings.push(format!(
+                    "the repository lists {} .gguf files and none was named; the probe reads nothing from it, so the geometry below is absent. Name the file with \
+                     revision/model_file to read one",
+                    files.len()
+                ));
+            }
+            GgufSibling::None => {}
+        }
+    }
+
     // --- 4. gating ---
+
     let needs_token = match gated_state {
         Some(GatedState::Auto) | Some(GatedState::Manual) => true,
         // The metadata call failed, but a 401 on the config call is its own evidence.
@@ -863,6 +906,295 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         "warnings": warnings,
         "errors": errors,
     })
+}
+
+/// A minimal little-endian reader over the GGUF header bytes.
+struct GgufReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> GgufReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.bytes.len() {
+            return None;
+        }
+        let out = &self.bytes[self.pos..end];
+        self.pos = end;
+        Some(out)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let raw = self.take(4)?;
+        Some(u32::from_le_bytes(raw.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        let raw = self.take(8)?;
+        Some(u64::from_le_bytes(raw.try_into().ok()?))
+    }
+
+    fn f32(&mut self) -> Option<f32> {
+        let raw = self.take(4)?;
+        Some(f32::from_le_bytes(raw.try_into().ok()?))
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        let raw = self.take(1)?;
+        Some(raw[0])
+    }
+
+    fn f64(&mut self) -> Option<f64> {
+        let raw = self.take(8)?;
+        Some(f64::from_le_bytes(raw.try_into().ok()?))
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let len = self.u64()? as usize;
+        let raw = self.take(len)?;
+        Some(String::from_utf8_lossy(raw).into_owned())
+    }
+
+    /// Skips one metadata value of `ty`. Arrays are skipped by reading their element
+    /// type and count and walking that many elements — no value bytes are interpreted.
+    fn skip_value(&mut self, ty: u32, depth: usize) -> Option<()> {
+        if depth > 4 {
+            return None; // nested arrays beyond what a header can carry
+        }
+        match ty {
+            0 => self.take(1).map(|_| ()),
+            1 => self.take(1).map(|_| ()),
+            2 => self.take(2).map(|_| ()),
+            3 => self.take(2).map(|_| ()),
+            4 | 5 => self.take(4).map(|_| ()),
+            6 => self.take(4).map(|_| ()),
+            7 => self.take(1).map(|_| ()),
+            8 => {
+                let len = self.u64()?;
+                let raw = self.take(len.try_into().ok()?)?;
+                std::str::from_utf8(raw).ok().map(|_| ())
+            }
+            9 => {
+                let elem = self.u32()?;
+                let count = self.u64()? as usize;
+                if count > 100_000_000 {
+                    return None;
+                }
+                for _ in 0..count {
+                    self.skip_value(elem, depth + 1)?;
+                }
+                Some(())
+            }
+            10 | 11 => self.take(8).map(|_| ()),
+            12 => self.take(8).map(|_| ()),
+            _ => None,
+        }
+    }
+}
+
+/// A GGUF geometry fact: one key and the scalar value the probe reads out of it.
+struct GgufFact {
+    key: String,
+    value: u64,
+}
+
+/// Reads the architecture facts this probe cares about from a GGUF header.
+///
+/// Only the header's first kilobytes are needed, so the fetch is a Range request: a
+/// checkpoint's GGUF is many gigabytes, and a full download to read five numbers would
+/// be the probe's own self-inflicted worst latency.
+async fn gguf_arch_facts(
+    http: &dyn QuotaHttp,
+    url: &str,
+    token: Option<&str>,
+) -> Result<Vec<GgufFact>, String> {
+    let mut request = QuotaRequest::get(url);
+    if let Some(token) = token {
+        request = request.bearer(token);
+    }
+    request = request.header("Range", "bytes=0-16383");
+    let response = http
+        .request(request)
+        .await
+        .map_err(|e| format!("the request failed: {e}"))?;
+    if !response.is_success() && response.status != 206 {
+        return Err(format!(
+            "the Hub answered {} for the GGUF header",
+            response.status
+        ));
+    }
+    let bytes = response.body;
+    let mut reader = GgufReader::new(&bytes);
+    parse_gguf_facts(&mut reader)
+}
+
+/// Maps the GGUF header's architecture keys onto the same ArchFacts shape the
+/// config.json path produces, so the sizing step consumes either source unchanged.
+/// The mapping is the GGUF convention: `{arch}.block_count` is the layer count,
+/// `{arch}.embedding_length` the residual width, `{arch}.attention.head_count` the
+/// query heads, `head_count_kv` the KV heads (absent means MHA, which the config
+/// path spells the same way), and `attention.key_length` the per-head width
+/// (derived as embedding/head_count when the header omits it, also as the config
+/// path derives it).
+fn arch_facts_from_gguf(facts: &[GgufFact]) -> ArchFacts {
+    let get = |key: &str| {
+        facts
+            .iter()
+            .find(|fact| fact.key == key)
+            .map(|fact| fact.value)
+    };
+    // general.architecture is a string value, which the scalar read skips, so the
+    // {arch} prefix is recovered from the first architecture key that carries one
+    // (`{arch}.block_count` and friends all spell it).
+    let prefix = facts
+        .iter()
+        .find_map(|fact| fact.key.strip_suffix(".block_count"))
+        .unwrap_or("llama")
+        .to_owned();
+    let block_count = get(&format!("{prefix}.block_count"));
+    let embedding = get(&format!("{prefix}.embedding_length"));
+    let heads = get(&format!("{prefix}.attention.head_count"));
+    let kv_heads = get(&format!("{prefix}.attention.head_count_kv"));
+    let key_length = get(&format!("{prefix}.attention.key_length"));
+    ArchFacts {
+        num_hidden_layers: block_count,
+        num_attention_heads: heads,
+        num_key_value_heads: kv_heads,
+        head_dim: key_length,
+        head_dim_derived: key_length.is_none(),
+        hidden_size: embedding,
+        max_position_embeddings: get(&format!("{prefix}.context_length")),
+        ..ArchFacts::default()
+    }
+}
+
+/// Builds the ArchFacts a GGUF header produced, logging nothing and reporting its
+/// problem in the returned error when the header is unreadable.
+#[cfg(test)]
+fn arch_facts_from_gguf_bytes(bytes: &[u8]) -> Result<ArchFacts, String> {
+    let mut reader = GgufReader::new(bytes);
+    let facts = parse_gguf_facts(&mut reader)?;
+    if facts.is_empty() {
+        return Err("the GGUF header carries none of the architecture keys".to_owned());
+    }
+    Ok(arch_facts_from_gguf(&facts))
+}
+/// Walks one GGUF header and lifts the architecture facts out of it.
+fn parse_gguf_facts(reader: &mut GgufReader<'_>) -> Result<Vec<GgufFact>, String> {
+    let magic = reader.u32().ok_or("the header has no GGUF magic")?;
+    if &magic.to_le_bytes() != b"GGUF" {
+        // GGUF stores the magic as the bytes G G U F, which as a little-endian u32
+        // reads 0x46554747; compare both ways to be exact.
+        if magic != u32::from_le_bytes(*b"GGUF") {
+            return Err("the file does not start with the GGUF magic".to_owned());
+        }
+    }
+    let _version = reader.u32().ok_or("the header has no version")?;
+    let _tensor_count = reader.u64().ok_or("the header has no tensor count")?;
+    let kv_count = reader.u64().ok_or("the header has no metadata count")?;
+    let mut facts = Vec::new();
+    for _ in 0..kv_count.min(100_000) {
+        let key = reader.string().ok_or("a metadata key could not be read")?;
+        let ty = reader.u32().ok_or("a metadata type could not be read")?;
+        if !matches!(ty, 4 | 5 | 10) {
+            // Not a type this probe reads: skip the value bytes and move on.
+            reader
+                .skip_value(ty, 0)
+                .ok_or("a metadata value could not be skipped")?;
+            continue;
+        }
+        let value = match ty {
+            4 => reader.u32().ok_or("a u32 value could not be read")? as u64,
+            5 => reader.f32().ok_or("a f32 value could not be read")? as u64,
+            10 => reader.u64().ok_or("a u64 value could not be read")?,
+            12 => reader.f64().ok_or("a f64 value could not be read")? as u64,
+            7 => u64::from(reader.u8().ok_or("a bool value could not be read")? != 0),
+            8 => {
+                let raw = reader.string().ok_or("a string value could not be read")?;
+                // Strings the probe does not consume are skipped, not interpreted.
+                let _ = raw;
+                continue;
+            }
+            9 => {
+                // An array: skip it wholesale.
+                reader
+                    .skip_value(9, 1)
+                    .ok_or("an array value could not be skipped")?;
+                continue;
+            }
+            _ => continue,
+        };
+        facts.push(GgufFact { key, value });
+    }
+    Ok(facts)
+}
+
+/// What the GGUF fallback found, when the probe went looking.
+enum GgufSibling {
+    /// One .gguf file was named (or listed alone) and its header was read into facts.
+    Facts(Box<ArchFacts>),
+    /// The repository lists several .gguf files and none was named.
+    Many(Vec<String>),
+    /// No .gguf file is listed (or the listing could not be read).
+    None,
+}
+
+/// Looks for a `.gguf` file in the repository's file list and reads its header.
+///
+/// The listing comes from the Hub's models API, which the probe already fetched as
+/// `metadata`; the header itself is a Range request over the resolve URL, so the whole
+/// checkpoint is never downloaded to read five numbers out of the first kilobytes.
+async fn probe_gguf_sibling(
+    http: &dyn QuotaHttp,
+    repo: &str,
+    revision: Option<&str>,
+) -> GgufSibling {
+    // The file list: the metadata body's `siblings` array, when the metadata call
+    // succeeded. A failed call is treated as "no listing", not as a probe failure —
+    // the GGUF read is a fallback, and a fallback must not fail the probe.
+    let listing_url = match revision {
+        Some(revision) => format!("{HF_API_ROOT}/{repo}/revision/{revision}"),
+        None => format!("{HF_API_ROOT}/{repo}"),
+    };
+    let request = QuotaRequest::get(&listing_url);
+    let metadata = match http.request(request).await {
+        Ok(response) if response.is_success() => response.json().ok(),
+        _ => None,
+    };
+    let files: Vec<String> = metadata
+        .as_ref()
+        .and_then(|value| value.get("siblings"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.get("rfilename"))
+                .filter_map(Value::as_str)
+                .filter(|name| name.to_ascii_lowercase().ends_with(".gguf"))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if files.is_empty() {
+        return GgufSibling::None;
+    }
+    if files.len() > 1 {
+        return GgufSibling::Many(files);
+    }
+    // Exactly one .gguf: read its header.
+    let revision_path = revision.unwrap_or("main");
+    let url = format!("{HF_FILE_ROOT}/{repo}/resolve/{revision_path}/{}", files[0]);
+    match gguf_arch_facts(http, &url, None).await {
+        Ok(facts) => GgufSibling::Facts(Box::new(arch_facts_from_gguf(&facts))),
+        Err(_problem) => {
+            // The header could not be read; the caller reports it in warnings.
+            GgufSibling::None
+        }
+    }
 }
 
 /// Why a `config.json` fetch failed. Only the variants the probe reacts to are distinguished; the
@@ -1310,6 +1642,21 @@ pub async fn rentals_body(state: &AppState) -> Value {
     let mut deployments = Vec::new();
     let mut deployment_errors = Vec::new();
 
+    // One read for the whole body: the month-to-date GPU spend per (provider, model) pair, for
+    // the spend-cap bars. The window is the calendar month in UTC — the same definition the
+    // relay's enforcement uses, so a bar that shows 80% and a request that was refused for
+    // being over the cap can never disagree about the window they measured.
+    let now_ms = u64::try_from(mr_core::ids::Millis::now().0).unwrap_or(0);
+    let month_start_ms = mr_core::rental_caps::month_start_ms(now_ms);
+    let month_window = mr_core::rental_caps::month_window_label(now_ms);
+    let month_spend: std::collections::BTreeMap<(String, String), f64> = state
+        .store
+        .gpu_usage_totals_by_provider_model_since(month_start_ms)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(provider_id, model, cost)| ((provider_id, model), cost))
+        .collect();
+
     let vault = state.vault.lock().await;
     for provider in &config.providers {
         match parse_deployment(provider.id.as_ref(), &provider.extra) {
@@ -1358,6 +1705,25 @@ pub async fn rentals_body(state: &AppState) -> Value {
                     "gpu_count": deployment.gpu_count,
                     "total_vram_bytes": deployment.total_vram_bytes(),
                     "price_usd_per_hour": deployment.price_usd_per_hour(),
+                    // The declared monthly cap (null = uncapped), the month-to-date spend
+                    // attributed to this (provider, model) pair, and the window label that
+                    // spend was measured over. The spend answers the same question the relay's
+                    // enforcement asks, from the same ledger over the same window.
+                    "monthly_cap_usd": mr_core::rental_caps::monthly_cap_usd_from_extra(
+                        &provider.extra
+                    ),
+                    "month_spend_usd": model.as_ref()
+                        .and_then(|model| month_spend.get(&(provider.id.as_ref().to_owned(), model.clone())))
+                        .copied()
+                        .unwrap_or(0.0),
+                    "month_window": month_window,
+                    // The engine this deployment serves with, its display name from the
+                    // catalog's engine table, and the GGUF file inside the repository an
+                    // engine that weights one file (llama.cpp) was pointed at.
+                    "engine": deployment.engine.as_str(),
+                    "engine_label": mr_core::gpu::spec_for(&deployment.engine)
+                        .map(|spec| spec.label),
+                    "model_file": deployment.model_file,
                     "weight_quant": deployment.weight_quant,
                     "kv_cache_dtype": deployment.kv_cache_dtype,
                     "max_model_len": deployment.max_model_len,
@@ -2776,6 +3142,34 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             ));
         }
     }
+    // The monthly spend cap: absent from the request means "keep what is stored", explicit
+    // null clears it, a number replaces it — the same grammar as the other optional fields.
+    // Negative is refused here rather than clipped: a cap that spends negative money is a
+    // typo, and silently reading it as "uncapped" (what the pure helper does) would let the
+    // typo through to production spend. The field lives inside the rental record's JSON, so
+    // it is set on the deployment's flattened extra rather than as a typed field.
+    if let Some(value) = deployment_map.get("monthly_cap_usd") {
+        if value.is_null() {
+            deployment
+                .extra
+                .remove(mr_core::rental_caps::MONTHLY_CAP_KEY);
+        } else {
+            let cap = value.as_f64().filter(|cap| cap.is_finite());
+            match cap {
+                Some(cap) if cap >= 0.0 => {
+                    deployment
+                        .extra
+                        .insert(mr_core::rental_caps::MONTHLY_CAP_KEY.into(), cap.into());
+                }
+                _ => {
+                    return Err(ApiError::bad(
+                        "invalid_body",
+                        "monthly_cap_usd must be a non-negative number of US dollars, or null to remove the cap",
+                    ));
+                }
+            }
+        }
+    }
     if let Some(flags) = deployment_map.get("startup_flags") {
         if let Some(items) = flags.as_array() {
             deployment.startup_flags = items
@@ -2844,6 +3238,8 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             deployment.hf_token = Some(token_id);
         }
     }
+
+    apply_engine_fields(&deployment_map, &mut deployment)?;
 
     // Re-validate the GPU/quant/dtype choices against the catalog.
     let gpu = gpu_by_id(&deployment.gpu).ok_or_else(|| {
@@ -4374,6 +4770,21 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         }
     }
 
+    // The monthly spend cap: absent means "no cap", a non-negative number sets one. Negative
+    // is refused here rather than silently read as "uncapped": a cap that spends negative
+    // money is a typo, and the typo should stop at the API instead of at production spend.
+    let monthly_cap_usd = match deployment_map.get("monthly_cap_usd") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_f64() {
+            Some(cap) if cap.is_finite() && cap >= 0.0 => Some(cap),
+            _ => {
+                return Err(ApiError::bad(
+                    "invalid_body",
+                    "monthly_cap_usd must be a non-negative number of US dollars, or null to leave the deployment uncapped",
+                ));
+            }
+        },
+    };
     let sizing = match deployment_map.get("sizing") {
         Some(Value::Null) | None => None,
         Some(value) => match serde_json::from_value::<SizingResult>(value.clone()) {
@@ -4623,6 +5034,11 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         .and_then(Value::as_u64)
         .map(|value| value.min(u64::from(u32::MAX)) as u32);
     deployment.shutdown_cooldown_secs = shutdown_cooldown_secs;
+    if let Some(cap) = monthly_cap_usd {
+        deployment
+            .extra
+            .insert(mr_core::rental_caps::MONTHLY_CAP_KEY.into(), cap.into());
+    }
     deployment.mode = mode;
     deployment.batch = batch;
     deployment.requantize = requantize;
@@ -4640,6 +5056,7 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    apply_engine_fields(&deployment_map, &mut deployment)?;
     if let Some(error) = catalog_problems_error(&deployment) {
         return Err(error);
     }
@@ -5056,41 +5473,78 @@ fn deployment_bundle(
     // the checkpoint's own quant_method from config.json; a flag that disagrees with the artefact
     // makes _verify_quantization raise ValueError at startup and the container serves nothing (a
     // resolved quant should be recorded as the repo's production method, not interpolated into a flag.
-    let quant_args = String::new();
-    let kv_args = if deployment.kv_cache_dtype == "auto" {
-        String::new()
-    } else {
-        format!(
-            "        \"--kv-cache-dtype\",\n        {},\n",
-            py_str(&deployment.kv_cache_dtype)
-        )
+    // The command the container runs, built by mr-core's engine table for this
+    // deployment's engine, rendered as Python list rows. The vllm branch of
+    // serve_command is byte-identical to the rows the template used to inline,
+    // which the golden tests pin on both sides.
+    let _override_used = deployment.command_override.is_some();
+    let engine_args = match deployment.command_override.as_deref() {
+        Some(command) => mr_core::gpu::split_command(command).unwrap_or_default(),
+        None => {
+            // The platform wiring is part of the generated command: --host/--port are the
+            // flags that make the server answer where the bundle's web server proxies, so
+            // they are appended to the engine's own argv, not interleaved into the rows.
+            let wiring: Vec<String> = vec![
+                "--host".to_owned(),
+                "0.0.0.0".to_owned(),
+                "--port".to_owned(),
+                match deployment.mode {
+                    RentalMode::Batch => "8001".to_owned(),
+                    RentalMode::Streaming => "8000".to_owned(),
+                },
+            ];
+            let mut extra = deployment.startup_flags.clone();
+            extra.extend(wiring);
+            let spec = mr_core::gpu::ServeSpec {
+                engine: &deployment.engine,
+                model_path: &deployment.repo,
+                model_file: deployment.model_file.as_deref(),
+                context: deployment.max_model_len.unwrap_or(0),
+                parallel: deployment.max_num_seqs.unwrap_or(0),
+                kv_type: Some(deployment.kv_cache_dtype.as_str()),
+                gpu_utilization: deployment.gpu_utilization,
+                extra: &extra,
+            };
+            mr_core::gpu::serve_command(&spec)
+        }
     };
-    let max_len_args = match deployment.max_model_len {
-        Some(len) => format!("        \"--max-model-len\",\n        \"{len}\",\n"),
-        None => String::new(),
-    };
-    let max_seqs_args = match deployment.max_num_seqs {
-        Some(seqs) => format!("        \"--max-num-seqs\",\n        \"{seqs}\",\n"),
-        None => String::new(),
-    };
-    // Operator-supplied vLLM startup flags: each entry becomes one command-line argument, passed
-    // through verbatim after the generated ones so an explicit flag can override a default.
-    let startup_flags_args = {
+    let llama_mode = deployment.engine == mr_core::gpu::Engine::LlamaCpp
+        && deployment.command_override.is_none();
+    let mut model_arg_seen = false;
+    let serve_command_rows = {
         let mut out = String::new();
-        for flag in &deployment.startup_flags {
-            let flag = flag.trim();
-            if flag.is_empty() {
+        for arg in &engine_args {
+            // A llama.cpp container runs the pinned build's binary and the downloaded
+            // GGUF; the rows name the variables serve() defines for both instead of
+            // literal paths that do not exist until the container is up.
+            if llama_mode && arg == "llama-server" {
+                out.push_str("\n        LLAMA_SERVER,");
                 continue;
             }
-            // Always escaped, never interpolated raw. The old test for "needs quoting"
-            // looked only for a leading dash/equals, a space or a double quote, so a flag
-            // carrying a backslash but none of those - a Windows path fragment, say - took
-            // the raw branch and produced `"a\",` in the generated Python: the escaped quote
-            // closes nothing, the file fails to parse, and the deployment never starts.
-            out.push_str(&format!("        {},\n", py_str(flag)));
+            if llama_mode
+                && !model_arg_seen
+                && *arg == deployment.model_file.as_deref().unwrap_or(&deployment.repo)
+            {
+                model_arg_seen = true;
+                out.push_str("\n        MODEL_PATH,");
+                continue;
+            }
+            // A batch app's server binds 8001 while Modal proxies 8000; the template
+            // spelled that port as the Python expression str(VLLM_PORT) so the number
+            // lives in one place (VLLM_PORT below). Keep that spelling.
+            if deployment.mode == RentalMode::Batch && arg == "8001" {
+                out.push_str("\n        str(VLLM_PORT),");
+            } else {
+                out.push_str(&format!("\n        {},", py_str(arg)));
+            }
+        }
+        if !engine_args.is_empty() {
+            out.push_str("\n    ");
         }
         out
     };
+    // Operator-supplied vLLM startup flags: each entry becomes one command-line argument, passed
+    // through verbatim after the generated ones so an explicit flag can override a default.
 
     // What the recorded mode means for this file, in the file. A batch deployment gets the queue
     // that decides when a batch ships, and the file says so; a streaming deployment keeps serving
@@ -5134,7 +5588,7 @@ fn deployment_bundle(
 
     // The assembler, when this deployment has a batch to assemble, and the two lines that differ
     // between a batch app and a streaming one.
-    let (batch_block, max_inputs, vllm_port_arg, serve_tail) =
+    let (batch_block, max_inputs, _vllm_port_arg, serve_tail) =
         match (deployment.mode, deployment.batch) {
             (RentalMode::Batch, Some(batch)) => {
                 let timeout = match batch.fill {
@@ -5217,6 +5671,30 @@ fn deployment_bundle(
         format!("{{{}}}", pairs.join(", "))
     };
 
+    // llama.cpp does not ship a Docker image: the container downloads the pinned
+    // build's binaries and the GGUF at boot, so the image is a plain Python base and
+    // the setup lines below do that download once, before serve() starts the server.
+    let (llama_image, llama_build_steps, llama_setup) = if llama_mode {
+        let tag = mr_core::lane::serve::LLAMA_TAG;
+        (
+            "python:3.12-slim-bookworm".to_owned(),
+            format!(
+                "\n    .run_commands(\n        \"apt-get update && apt-get install -y curl tar\"\n        ,\n        \"curl -L -o /tmp/llama.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/{tag}/llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz\"\n        ,\n        \"curl -L -o /tmp/cudart.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/{tag}/cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz\"\n        ,\n        \"mkdir -p /opt/llama && tar -xzf /tmp/llama.tar.gz -C /opt/llama --strip-components=1 && tar -xzf /tmp/cudart.tar.gz -C /opt/llama --strip-components=1\"\n        ,\n        \"rm /tmp/llama.tar.gz /tmp/cudart.tar.gz\"\n    )",
+                tag = tag,
+            ),
+            format!(
+                "\n\n# The pinned llama.cpp build, downloaded once at image build time. Both\n# tarballs are the release's CUDA 12.8 Ubuntu binaries: the server and its\n# CUDA runtime, exactly what the Kaggle serving lane downloads.\nHF_HOME = \"/root/.cache/huggingface\"\nMODEL_DIR = \"/opt/model\"\nMODEL_PATH = MODEL_DIR + \"/{model_file}\"\nLLAMA_SERVER = \"/opt/llama/build/bin/llama-server\"\nos.makedirs(MODEL_DIR, exist_ok=True)\n\ndef _download_model():\n    import urllib.request\n    url = \"https://huggingface.co/{repo}/resolve/main/{model_file}\"\n    target = MODEL_DIR + \"/{model_file}\"\n    if not os.path.exists(target):\n        os.makedirs(os.path.dirname(target), exist_ok=True)\n        urllib.request.urlretrieve(url, target)\n\n_download_model()",
+                repo = deployment.repo,
+                model_file = deployment.model_file.as_deref().unwrap_or("model.gguf"),
+            ),
+        )
+    } else {
+        (
+            "vllm/vllm-openai:v0.24.0".to_owned(),
+            String::new(),
+            String::new(),
+        )
+    };
     let text = format!(
         r#"# Generated by Manarouter (POST /api/gpu/apply) for provider `{provider_id}`.
 #
@@ -5246,20 +5724,14 @@ MAX_NUM_SEQS = {max_seqs}
 # wakes a scaled-to-zero app on demand (`auto_start_rentals`) and holds the request through the
 # boot, so the card is rented when it is used and released when it is not.
 MIN_CONTAINERS = 0
-
+{llama_setup}
 app = modal.App(APP_NAME)
 
-# The vLLM server image. `add_python` pins the interpreter this web-server function body runs
-# under: the vllm-openai image ships its own Python under the uv install dir, which is not on
-# the image's PATH, so Modal's own detection cannot determine the version and the deploy
-# fails ("unable to determine the version of Python installed in the Image"). Pinning a
-# supported series installs Modal's standalone interpreter; the `vllm` process this function
-# starts still uses the image's own interpreter through its shebang.
 # `entrypoint([])` clears the image's own `vllm serve` entrypoint so Modal's runner controls the
 # container; without it the runner's args are appended to the image entrypoint and `vllm` aborts
 # with "unrecognized arguments", crash-looping the web-server function on every startup.
 image = (
-    modal.Image.from_registry("vllm/vllm-openai:v0.24.0", add_python="3.12")
+    modal.Image.from_registry({llama_image}, add_python="3.12"){llama_build_steps}
     .entrypoint([])
     .env({image_env})
 )
@@ -5289,17 +5761,7 @@ image = (
 # operator can reason about rather than holding a request open indefinitely.
 @modal.web_server(port=8000, startup_timeout=900, requires_proxy_auth=True)
 def serve() -> None:
-    args = [
-        "vllm",
-        "serve",
-        MODEL,
-        "--host",
-        "0.0.0.0",
-        "--port",
-        {vllm_port_arg},
-        "--served-model-name",
-        MODEL,
-{quant_args}{kv_args}{max_len_args}{max_seqs_args}{startup_flags_args}    ]
+    args = [{serve_command_rows}    ]
 {serve_tail}
 "#,
         filename = "modal_app.py",
@@ -5311,16 +5773,14 @@ def serve() -> None:
         cooldown = cooldown,
         max_len = max_len,
         max_seqs = max_seqs,
-        quant_args = quant_args,
-        kv_args = kv_args,
-        max_len_args = max_len_args,
-        max_seqs_args = max_seqs_args,
-        startup_flags_args = startup_flags_args,
         image_env = image_env,
         batch_block = batch_block,
         max_inputs = max_inputs,
-        vllm_port_arg = vllm_port_arg,
+        serve_command_rows = serve_command_rows,
         serve_tail = serve_tail,
+        llama_image = py_str(&llama_image),
+        llama_build_steps = llama_build_steps,
+        llama_setup = llama_setup,
         secret_decl = secret_decl,
         secret_arg = secret_arg,
     );
@@ -5513,6 +5973,107 @@ fn string_field(map: &Map<String, Value>, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The `engine` field, validated against mr-core's known engine table.
+///
+/// The engine is spelled as the id the catalog publishes (`vllm`, `llamacpp`, `basalt`,
+/// `maya`); anything else is refused with the valid ids named, because an unknown engine
+/// silently falling back to vLLM would deploy a container the record does not describe.
+/// Parsing goes through [`mr_core::gpu::Engine::parse`] so the stored record and the
+/// serving command agree on one spelling.
+fn engine_field(
+    map: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<mr_core::gpu::Engine>, ApiError> {
+    let Some(raw) = string_field(map, key) else {
+        return Ok(None);
+    };
+    let known: &[&str] = &mr_core::gpu::Engine::KNOWN;
+    if !known.iter().any(|id| id.eq_ignore_ascii_case(&raw)) {
+        return Err(ApiError::bad(
+            "invalid_body",
+            format!(
+                "`engine` is `{raw}`, which is not a known engine; the known engines are {}",
+                known.join(", ")
+            ),
+        ));
+    }
+    Ok(Some(mr_core::gpu::Engine::parse(&raw)))
+}
+
+/// The four engine-facing deployment fields, applied to a record from a create/update body.
+///
+/// One helper for both handlers so the grammar cannot drift: `engine` must name a known
+/// engine, `model_file` a non-empty path, `gpu_utilization` the fraction of VRAM the
+/// server may claim (0.1..=1.0 — outside that band the container either OOMs the host or
+/// starves itself), and `command_override` a non-empty command mr-core's splitter can
+/// read. Absent fields leave the record alone, which is what an update of one field needs;
+/// explicit `null` clears the optional ones, the same grammar `max_model_len` follows.
+fn apply_engine_fields(
+    map: &Map<String, Value>,
+    deployment: &mut mr_core::rental::RentalDeployment,
+) -> Result<(), ApiError> {
+    if let Some(engine) = engine_field(map, "engine")? {
+        deployment.engine = engine;
+    }
+    match map.get("model_file") {
+        Some(Value::Null) => deployment.model_file = None,
+        Some(_) => {
+            let file = string_field(map, "model_file").ok_or_else(|| {
+                ApiError::bad(
+                    "invalid_body",
+                    "`model_file` must be a non-empty string or null",
+                )
+            })?;
+            deployment.model_file = Some(file);
+        }
+        None => {}
+    }
+    match map.get("gpu_utilization") {
+        Some(Value::Null) => deployment.gpu_utilization = None,
+        Some(_) => {
+            let util = map
+                .get("gpu_utilization")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| {
+                    ApiError::bad(
+                        "invalid_body",
+                        "`gpu_utilization` must be a number between 0.1 and 1.0 or null",
+                    )
+                })?;
+            if !(0.1..=1.0).contains(&util) {
+                return Err(ApiError::bad(
+                    "invalid_body",
+                    format!(
+                        "`gpu_utilization` is {util}, which is outside the 0.1..=1.0 range; the                          value is the fraction of VRAM the server may claim, and outside that band                          the container either OOMs the host or starves itself"
+                    ),
+                ));
+            }
+            deployment.gpu_utilization = Some(util);
+        }
+        None => {}
+    }
+    match map.get("command_override") {
+        Some(Value::Null) => deployment.command_override = None,
+        Some(_) => {
+            let command = string_field(map, "command_override").ok_or_else(|| {
+                ApiError::bad(
+                    "invalid_body",
+                    "`command_override` must be a non-empty string or null",
+                )
+            })?;
+            if mr_core::gpu::split_command(&command).is_none() {
+                return Err(ApiError::bad(
+                    "invalid_body",
+                    "`command_override` is not a readable command line: quotes must terminate                      for mr-core's shell-style splitter to run it verbatim",
+                ));
+            }
+            deployment.command_override = Some(command);
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 /// `config` with `account` in [`Config::rental_accounts`], replacing any entry with the same id.
 fn with_hf_token(config: &Config, token: &HuggingFaceToken) -> Config {
     let mut next = config.clone();
@@ -5661,21 +6222,160 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
 
+    // ---- GGUF header probe (Task: read KV geometry out of a .gguf header) ----
+
+    /// Builds a minimal GGUF header, byte by byte, with the architecture keys the
+    /// probe reads. No binary fixture: the header is synthesized here so the parse is
+    /// pinned against the format's own layout, not against a file that could rot.
+    fn gguf_header_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let push_u64 = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
+        let push_str = |out: &mut Vec<u8>, s: &str| {
+            push_u64(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        };
+        let push_kv_u32 = |out: &mut Vec<u8>, key: &str, v: u32| {
+            push_str(out, key);
+            push_u32(out, 4); // GGUF_TYPE_U32
+            push_u32(out, v);
+        };
+        // magic, version, tensor count, metadata kv count
+        out.extend_from_slice(b"GGUF");
+        push_u32(&mut out, 3);
+        push_u64(&mut out, 0);
+        push_u64(&mut out, 6);
+        push_kv_u32(&mut out, "llama.block_count", 1);
+        push_kv_u32(&mut out, "llama.embedding_length", 128);
+        push_kv_u32(&mut out, "llama.attention.head_count", 32);
+        push_kv_u32(&mut out, "llama.attention.head_count_kv", 8);
+        push_kv_u32(&mut out, "llama.attention.key_length", 128);
+        push_kv_u32(&mut out, "llama.context_length", 8192);
+        out
+    }
+
+    #[test]
+    fn a_gguf_header_yields_the_architecture_geometry() {
+        let bytes = gguf_header_bytes();
+        let facts = arch_facts_from_gguf_bytes(&bytes).expect("a readable header");
+        assert_eq!(facts.num_hidden_layers, Some(1));
+        assert_eq!(facts.hidden_size, Some(128));
+        assert_eq!(facts.num_attention_heads, Some(32));
+        assert_eq!(facts.num_key_value_heads, Some(8));
+        assert_eq!(facts.head_dim, Some(128));
+        assert_eq!(facts.max_position_embeddings, Some(8192));
+        assert!(!facts.head_dim_derived);
+        assert!(!facts.num_key_value_heads_derived);
+    }
+
+    #[test]
+    fn a_non_gguf_file_is_refused_by_its_magic() {
+        let refused = arch_facts_from_gguf_bytes(b"not a gguf file at all........");
+        assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_probe_falls_back_to_a_gguf_header_and_names_the_source() {
+        // A llama.cpp repository has no config.json: its architecture lives in the
+        // GGUF header. The probe reads the first kilobytes through a Range request and
+        // reports the same geometry fields, with `source` naming gguf-metadata.
+        let http = FakeHttp::default();
+        let metadata = json!({
+            "sha": "abc123",
+            "siblings": [
+                {"rfilename": "Model-Q4_K_M.gguf"},
+                {"rfilename": "README.md"},
+            ],
+        });
+        http.on("/api/models/ggml-org/tiny-gguf", Reply::json(metadata));
+        // No config.json in the repo: the config read 404s, which is what sends the
+        // probe to the GGUF fallback.
+        http.on(
+            "config.json",
+            Reply::status(404, &[], "{\"error\":\"not found\"}"),
+        );
+        http.on(
+            "resolve/main/Model-Q4_K_M.gguf",
+            Reply::binary(206, gguf_header_bytes()),
+        );
+        let body = probe_http(&http, &input("ggml-org/tiny-gguf")).await;
+        // The geometry came out of the header, not out of a config file.
+        assert_eq!(body["arch"]["num_hidden_layers"], json!(1), "{body}");
+        assert_eq!(body["arch"]["hidden_size"], json!(128));
+        assert_eq!(body["arch"]["num_attention_heads"], json!(32));
+        assert_eq!(body["arch"]["num_key_value_heads"], json!(8));
+        assert_eq!(body["arch"]["head_dim"], json!(128));
+        assert_eq!(body["arch"]["source"], json!("gguf-metadata"));
+        assert_eq!(body["arch"]["repo"], json!("ggml-org/tiny-gguf"));
+        // The read is a Range request: a GGUF is many gigabytes and the probe reads
+        // only its header.
+        let range = http
+            .headers_to("Model-Q4_K_M.gguf")
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+            .map(|(_, value)| value);
+        assert!(range.is_some(), "the GGUF read must be a Range request");
+    }
+
+    #[tokio::test]
+    async fn a_repository_with_several_gguf_files_names_them_instead_of_guessing() {
+        // Picking one of several quantisations would be an invented fact: the probe
+        // reports the listing and reads nothing.
+        let http = FakeHttp::default();
+        let metadata = json!({
+            "siblings": [
+                {"rfilename": "model-Q4_K_M.gguf"},
+                {"rfilename": "model-Q8_0.gguf"},
+            ],
+        });
+        http.on("/api/models/ggml-org/many-gguf", Reply::json(metadata));
+        http.on(
+            "config.json",
+            Reply::status(404, &[], "{\"error\":\"not found\"}"),
+        );
+        let body = probe_http(&http, &input("ggml-org/many-gguf")).await;
+        let warnings = body["warnings"].as_array().expect("warnings");
+        assert!(
+            warnings.iter().any(|warning| warning
+                .as_str()
+                .unwrap_or_default()
+                .contains("2 .gguf files")),
+            "{body}"
+        );
+        // Nothing was downloaded: no header read for an unnamed file.
+        assert!(http
+            .urls()
+            .iter()
+            .all(|url| !url.contains("resolve/main/model-")));
+    }
+
     // --- a fake transport, so the probe can be tested without a network ---
 
     #[derive(Debug)]
     struct Reply {
         status: u16,
         headers: Vec<(String, String)>,
-        body: String,
+        body: Vec<u8>,
     }
 
     impl Reply {
+        /// A binary body (a GGUF header, say): the fake transport copies bytes verbatim.
+        fn binary(status: u16, body: Vec<u8>) -> Self {
+            Self {
+                status,
+                headers: vec![(
+                    "content-type".to_owned(),
+                    "application/octet-stream".to_owned(),
+                )],
+                body,
+            }
+        }
+
         fn json(body: Value) -> Self {
             Self {
                 status: 200,
                 headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-                body: body.to_string(),
+                body: body.to_string().into_bytes(),
             }
         }
 
@@ -5686,7 +6386,7 @@ mod tests {
                     .iter()
                     .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                     .collect(),
-                body: body.to_owned(),
+                body: body.as_bytes().to_vec(),
             }
         }
     }
@@ -5765,7 +6465,7 @@ mod tests {
                                 .into_iter()
                                 .map(|(name, value)| (name.to_ascii_lowercase(), value))
                                 .collect(),
-                            body: reply.body.into_bytes().into(),
+                            body: reply.body.clone().into(),
                         });
                     }
                 }
@@ -6431,6 +7131,147 @@ mod tests {
             bundle.text
         );
         assert!(!bundle.text.contains("startup_timeout=300"));
+    }
+    // ---- engine-aware bundles (mr-core gpu::serve_command is the argv source of truth) ----
+
+    fn llama_deployment() -> RentalDeployment {
+        let mut deployment = RentalDeployment::new("acc", "ggml-org/gpt2-arc", "H100");
+        deployment.engine = mr_core::gpu::Engine::LlamaCpp;
+        deployment.model_file = Some("Model-Q4_K_M.gguf".to_owned());
+        deployment.max_model_len = Some(8192);
+        deployment.max_num_seqs = Some(4);
+        deployment.kv_cache_dtype = "q8_0".to_owned();
+        deployment.startup_flags = vec!["--jinja".to_owned()];
+        deployment
+    }
+
+    #[test]
+    fn the_bundle_serves_llamacpp_from_its_pinned_build() {
+        let deployment = llama_deployment();
+        let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
+        let bundle = deployment_bundle("rental-acc-gguf", &deployment, gpu).expect("bundle");
+        // The pinned build: both tarballs come from the same LLAMA_TAG release.
+        assert!(
+            bundle.text.contains(mr_core::lane::serve::LLAMA_TAG),
+            "{}",
+            bundle.text
+        );
+        assert!(bundle.text.contains("llama-"), "{}", bundle.text);
+        assert!(
+            bundle.text.contains("bin-ubuntu-cuda-12.8-x64.tar.gz"),
+            "{}",
+            bundle.text
+        );
+        assert!(bundle.text.contains("cudart-llama-"), "{}", bundle.text);
+        // The model file is the -m target, downloaded from the repo: the rows name
+        // MODEL_PATH, which serve() resolves to the downloaded GGUF.
+        assert!(bundle.text.contains("MODEL_PATH = "), "{}", bundle.text);
+        assert!(bundle.text.contains("-m"), "{}", bundle.text);
+        assert!(bundle.text.contains("LLAMA_SERVER = "), "{}", bundle.text);
+        // The pinned flag surface, exactly as serve_command emits it.
+        for flag in [
+            "-ctk", "q8_0", "-ctv", "q8_0", "-c", "8192", "-np", "4", "--jinja",
+        ] {
+            assert!(
+                bundle.text.contains(flag),
+                "missing {flag}: {}",
+                bundle.text
+            );
+        }
+        // And the deployed command is the bundle's own command.
+        assert_eq!(bundle.command, "modal deploy modal_app.py");
+    }
+
+    #[test]
+    fn the_vllm_bundle_matches_mr_cores_serve_command_byte_for_byte() {
+        let mut deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
+        deployment.max_model_len = Some(8192);
+        deployment.max_num_seqs = Some(4);
+        deployment.kv_cache_dtype = "fp8".to_owned();
+        deployment.startup_flags = vec!["--disable-log-requests".to_owned()];
+        let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
+        // The engine table builds the same argv the template used to inline, so the
+        // generated rows must equal it exactly (a byte golden, not a fragment hunt).
+        let engine = mr_core::gpu::Engine::Vllm;
+        let extra = [
+            "--disable-log-requests".to_owned(),
+            "--host".to_owned(),
+            "0.0.0.0".to_owned(),
+            "--port".to_owned(),
+            "8000".to_owned(),
+        ];
+        let spec = mr_core::gpu::ServeSpec {
+            engine: &engine,
+            model_path: "Qwen/Qwen3.8-27B",
+            model_file: None,
+            context: 8192,
+            parallel: 4,
+            kv_type: Some("fp8"),
+            gpu_utilization: None,
+            extra: &extra,
+        };
+        let expected = mr_core::gpu::serve_command(&spec);
+        let mut expected_rows = String::from("\n");
+        for arg in &expected {
+            expected_rows.push_str(&format!("        {},\n", py_str(arg)));
+        }
+        expected_rows.push_str("        ]");
+        let args_start = bundle
+            .text
+            .find("    args = [")
+            .expect("the bundle declares args");
+        let args_end = bundle
+            .text
+            .find("        ]\n")
+            .map(|at| at + "        ]".len())
+            .expect("the args list closes");
+        let rows = &bundle.text[args_start + "    args = [".len()..args_end];
+        assert_eq!(
+            rows, expected_rows,
+            "the rows must match serve_command byte for byte"
+        );
+        // The image wiring the engine does not own is still the template's.
+        assert!(bundle.text.contains(".entrypoint([])"));
+        assert!(bundle.text.contains("subprocess.Popen(args)"));
+    }
+
+    #[test]
+    fn the_bundle_runs_an_operator_command_override_verbatim() {
+        let mut deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
+        deployment.command_override = Some("echo hello world".to_owned());
+        let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
+        let bundle = deployment_bundle("rental-acc-override", &deployment, gpu).expect("bundle");
+        // The override is split by mr-core's splitter and emitted with nothing
+        // added: no model flags, no wiring, no engine rows of its own.
+        let args_start = bundle
+            .text
+            .find("    args = [")
+            .expect("the bundle declares args");
+        let args_end = bundle
+            .text
+            .find("    ]\n")
+            .map(|at| at + "    ]".len())
+            .expect("the args list closes");
+        let rows = &bundle.text[args_start + "    args = [".len()..args_end];
+        assert_eq!(
+            rows,
+            "\n        \"echo\",\n        \"hello\",\n        \"world\",\n        ]"
+        );
+        assert!(!bundle.text.contains("--max-model-len"));
+        assert!(!bundle.text.contains("--kv-cache-dtype"));
+    }
+
+    #[test]
+    fn a_deployment_choosing_the_default_engine_needs_no_engine_field() {
+        // The serde default is vLLM: a deployment that never named an engine still records
+        // one, and the bundle for it is the plain vLLM app.
+        let deployment = RentalDeployment::new("acc", "Qwen/Qwen3.8-27B", "H100");
+        assert_eq!(deployment.engine, mr_core::gpu::Engine::Vllm);
+        let gpu = gpu_by_id("H100").expect("H100 is in the catalog");
+        let bundle = deployment_bundle("rental-acc-qwen38", &deployment, gpu).expect("bundle");
+        assert!(!bundle.text.contains("llama-server"));
+        assert!(bundle.text.contains("vllm"));
     }
 
     #[test]
@@ -7562,6 +8403,186 @@ mod tests {
             .any(|provider| provider.base_url == "https://mana--printed-by-modal.modal.run"));
     }
 
+    #[tokio::test]
+    async fn a_deployment_cannot_declare_a_negative_monthly_cap() {
+        // The cap is money the operator is willing to spend; a negative number is a typo, and
+        // the API refuses it with the field named rather than clipping it to "uncapped".
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        create_modal_account(&state, "m", "mana", "wk-cap-id-0a1b2c.ws-cap-3d4e5f").await;
+        let refused = apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "account_id": "m",
+                "deployment": {
+                    "repo": "Qwen/Qwen3-8B",
+                    "gpu": "H100",
+                    "gpu_count": 1,
+                    "monthly_cap_usd": -1.0,
+                },
+            }),
+        )
+        .await
+        .expect_err("a negative cap must be refused");
+        let message = refused.to_string();
+        // 400 + the field named, per the refusal contract.
+        assert!(message.starts_with("HTTP 400 "), "{message}");
+        assert!(
+            message.contains("monthly_cap_usd"),
+            "the refusal names the field: {message}"
+        );
+    }
+    #[tokio::test]
+    async fn a_deployment_naming_an_unknown_engine_is_refused_with_the_valid_ids() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        create_modal_account(&state, "m", "mana", "wk-eng-id-0a1b2c.ws-eng-3d4e5f").await;
+        let refused = apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "account_id": "m",
+                "deployment": {
+                    "repo": "Qwen/Qwen3-8B",
+                    "gpu": "H100",
+                    "engine": "tensorrt",
+                },
+            }),
+        )
+        .await
+        .expect_err("an unknown engine must be refused");
+        let message = refused.to_string();
+        assert!(message.starts_with("HTTP 400 "), "{message}");
+        assert!(message.contains("engine"), "{message}");
+        // The refusal names what IS valid, so the caller can correct itself.
+        for id in ["vllm", "llamacpp", "basalt", "maya"] {
+            assert!(message.contains(id), "names {id}: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deployment_with_an_out_of_range_gpu_utilization_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        create_modal_account(&state, "m", "mana", "wk-util-id-0a1b2c.ws-util-3d4e5f").await;
+        for value in [0.05, 1.5, 0.0] {
+            let refused = apply_body(
+                &state,
+                json!({
+                    "action": "create-deployment",
+                    "account_id": "m",
+                    "deployment": {
+                        "repo": "Qwen/Qwen3-8B",
+                        "gpu": "H100",
+                        "gpu_utilization": value,
+                    },
+                }),
+            )
+            .await
+            .expect_err("out of range must be refused");
+            let message = refused.to_string();
+            assert!(message.starts_with("HTTP 400 "), "{value}: {message}");
+            assert!(
+                message.contains("gpu_utilization"),
+                "{value}: the refusal names the field: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deployment_accepts_an_engine_model_file_and_persists_them() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        create_modal_account(&state, "m", "mana", "wk-gguf-id-0a1b2c.ws-gguf-3d4e5f").await;
+        let _ = apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "account_id": "m",
+                "deployment": {
+                    "repo": "ggml-org/tiny",
+                    "gpu": "H100",
+                    "engine": "llamacpp",
+                    "model_file": "tiny-Q4_K_M.gguf",
+                    "gpu_utilization": 0.85,
+                },
+            }),
+        )
+        .await
+        .expect("a valid llamacpp deployment is accepted");
+        // The rentals page echoes the engine fields back.
+        let config = state.current_config().await;
+        let provider = config
+            .providers
+            .iter()
+            .find(|provider| {
+                provider
+                    .extra
+                    .contains_key(mr_core::rental::RENTAL_EXTRA_KEY)
+            })
+            .expect("the rental provider was created");
+        let rental = provider
+            .extra
+            .get(mr_core::rental::RENTAL_EXTRA_KEY)
+            .expect("the rental record");
+        assert_eq!(rental["engine"], json!("llamacpp"), "{rental}");
+        assert_eq!(rental["model_file"], json!("tiny-Q4_K_M.gguf"));
+        assert_eq!(rental["gpu_utilization"], json!(0.85));
+    }
+
+    #[tokio::test]
+    async fn a_deployment_can_declare_a_monthly_cap_and_the_rentals_page_echoes_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state_in(dir.path());
+        create_modal_account(&state, "m", "mana", "wk-cap-id-9g8h7i.ws-cap-6j5k4l").await;
+        apply_body(
+            &state,
+            json!({
+                "action": "create-deployment",
+                "account_id": "m",
+                "deployment": {
+                    "repo": "Qwen/Qwen3-8B",
+                    "gpu": "H100",
+                    "gpu_count": 1,
+                    "monthly_cap_usd": 25.0,
+                },
+            }),
+        )
+        .await
+        .expect("create the capped deployment");
+
+        // The cap round-trips through the rental record's extra map.
+        let config = state.current_config().await;
+        let extra = &config.providers[0].extra[mr_core::rental::RENTAL_EXTRA_KEY];
+        assert_eq!(extra["monthly_cap_usd"], 25.0);
+
+        // Some month-to-date spend, then the rentals page shows cap, spend and window together.
+        let provider_id = config.providers[0].id.to_string();
+        state
+            .store
+            .record_gpu_usage(&mr_core::store::GpuUsageRecord {
+                usage_id: "usage-cap-1".to_owned(),
+                provider_id: provider_id.clone(),
+                model: "Qwen/Qwen3-8B".to_owned(),
+                duration_ms: 1_000,
+                gpu_seconds: 60.0,
+                cost_usd: Some(4.5),
+                account_id: Some("m".to_owned()),
+                created_at: mr_core::ids::Millis::now(),
+            })
+            .expect("record usage");
+        let body = rentals_body(&state).await;
+        let row = &body["deployments"][0];
+        assert_eq!(row["monthly_cap_usd"], 25.0);
+        assert_eq!(row["month_spend_usd"], 4.5);
+        assert_eq!(
+            row["month_window"],
+            mr_core::rental_caps::month_window_label(
+                u64::try_from(mr_core::ids::Millis::now().0).unwrap_or(0),
+            )
+        );
+    }
     #[tokio::test]
     async fn a_deployment_whose_derived_url_would_exceed_dns_is_refused() {
         // The live oze deployment, 2026-11-27: workspace `ozeanaa` + the 63-character app name

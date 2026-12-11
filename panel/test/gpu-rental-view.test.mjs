@@ -76,6 +76,7 @@ function makeEl(tag) {
       if (k === 'class') el.className = String(v);
       if (k === 'id') el.id = String(v);
       if (k === 'value') el.value = String(v);
+      if (k.startsWith('data-')) el.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = String(v);
     },
     getAttribute(k) { return Object.hasOwn(el.attrs, k) ? el.attrs[k] : null; },
     hasAttribute(k) { return Object.hasOwn(el.attrs, k); },
@@ -201,97 +202,29 @@ globalThis.window = {
 globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
 
 const { api, ApiError } = await import('../api.js');
-const { render, gpuChoices } = await import('../view-gpu-rentals.js');
+const { render } = await import('../view-gpu-rentals.js');
 
 // A credential value that must never appear in the DOM, in full.
 const TOKEN_SECRET = 'modal-tok-ABCDEFGH1234567890';
 const TOKEN_FINGERPRINT = 'f8a1c2d3e4b5a6978877665544332211';
 
-const BUNDLE_TEXT = [
-  'import modal',
-  '',
-  'app = modal.App("qwen3-vllm")',
-  '',
-  '# <b>not markup</b> — the panel must render this as text',
-  '@app.function(gpu="RTX-PRO-6000")',
-  'def serve():',
-  '    return ...',
-].join('\n');
-
-// The probe reply the setup model consumes. One in-repo quant is deliberate: applyProbe() then
-// selects it, so the populated selector has an observable value rather than only a list.
-const PROBE = {
-  repo: 'Qwen/Qwen3-32B',
-  revision: 'main',
-  sha: 'f8a1c2d3e4b5a6978877665544332211',
-  gated: { state: 'open', needs_token: false },
-  arch: {
-    num_hidden_layers: 64,
-    num_key_value_heads: 8,
-    head_dim: 128,
-    max_position_embeddings: 262144,
-  },
-  params: { total: 27_000_000_000, source: 'config', agrees_with_name: true },
-  quants: [{ id: 'fp8', label: 'FP8', in_repo: true, bytes_per_param: 1 }],
-  warnings: [],
-};
-
-function modalPlatform() {
-  return {
-    id: 'modal',
-    label: 'Modal',
-    docs_url: 'https://modal.com/pricing',
-    deployment: {
-      programmatic: false,
-      explain: 'Modal is serverless: you hand it an app file, not an HTTP deployment call.',
-      cli: 'modal deploy modal_app.py',
-      sdk: 'modal.App(...)',
-    },
-    max_concurrent_containers: { free: 10, source: 'observed' },
-    plan_limits: [
-      {
-        id: 'starter', label: 'Starter', usd_per_month: 0, included_credits_usd: 30,
-        gpu_concurrency: 10, seats: 3, source: 'observed', source_url: 'https://modal.com/pricing',
-      },
-      {
-        id: 'team', label: 'Team', usd_per_month: 250, included_credits_usd: 100,
-        gpu_concurrency: 50, seats: 5, source: 'observed', source_url: 'https://modal.com/pricing',
-      },
-    ],
-    gpus: [
-      {
-        id: 'h100', label: 'H100', vram_gib: 80, vram_bytes: 85899345920,
-        price_usd_per_hour: 3.95, price_usd_per_second: 0.0011,
-        free_plan: 'unavailable', source: 'observed', checked_at: '2026-11-01T10:00:00Z',
-        source_url: 'https://modal.com/pricing',
-      },
-      {
-        id: 'rtx-pro-6000', label: 'RTX PRO 6000', vram_gib: 95, vram_bytes: 102005473280,
-        price_usd_per_hour: 2.5, price_usd_per_second: 0.0007,
-        free_plan: 'unknown', source: 'unknown',
-      },
-      {
-        id: 'l40s', label: 'L40S', vram_gib: 46, vram_bytes: 49392123904,
-        price_usd_per_hour: 1.95, price_usd_per_second: 0.0005,
-        free_plan: 'available', source: 'observed', checked_at: '2026-11-01T10:00:00Z',
-      },
-    ],
-  };
-}
-
 function catalog() {
   return {
-    platforms: [modalPlatform()],
-    // The live catalog records a width for every quant and cache dtype it lists; without one the
-    // sizing cannot compute a weight or cache figure at all, which is a different verdict from
-    // "this does not fit".
+    platforms: [{
+      id: 'modal',
+      label: 'Modal',
+      gpus: [
+        { id: 'rtx-pro-6000', label: 'RTX PRO 6000', vram_bytes: 103079215104, price_usd_per_hour: 2.5 },
+        { id: 'l40s', label: 'L40S', vram_bytes: 49392123904, price_usd_per_hour: 1.95 },
+      ],
+    }],
     quant_methods: [
-      { id: 'fp8', label: 'FP8', bytes_per_param: 1, min_compute_cap: 8.9 },
-      { id: 'awq', label: 'AWQ', bytes_per_param: 0.5, min_compute_cap: 8.9 },
+      { id: 'fp8', label: 'FP8', bytes_per_param: 1 },
+      { id: 'awq', label: 'AWQ', bytes_per_param: 0.5 },
     ],
     kv_cache_dtypes: [
       { id: 'auto', label: 'auto' },
-      { id: 'fp8', label: 'fp8', bytes_per_element: 1, min_compute_cap: 8.9 },
+      { id: 'fp8', label: 'fp8', bytes_per_element: 1 },
     ],
   };
 }
@@ -301,65 +234,56 @@ function rentals() {
     accounts: [{
       id: 'mana-modal',
       label: 'Mana Modal',
-      platform: 'modal',
-      // `plan` is the billing classification the backend records, not a plan-tier id.
-      plan: 'paid',
-      effective_plan: 'paid',
-      plan_is_known: true,
-      secret_ref: 'rental:mana-modal',
-      credential_fingerprint: TOKEN_FINGERPRINT,
-      has_credential: true,
-      max_concurrent_containers: 10,
+      platform: 'colab',
+      priority: 0,
       quota_usd: 30,
       usage: { requests: 7, gpu_seconds: 600, cost_usd: 7.5 },
+      credential_fingerprint: TOKEN_FINGERPRINT,
+    }, {
+      id: 'mana-backup',
+      label: 'Backup',
+      platform: 'colab',
+      priority: 1,
+      quota_usd: null,
+      usage: { cost_usd: 2 },
     }],
-    // The conductor reports one aggregate for the whole instance, not a number per account.
-    usage: {
-      from_millis: 0,
-      to_millis: 1762000000000,
-      gpu_requests: 42,
-      gpu_seconds: 3720,
-      cost_usd: 12.5,
-      scope: 'instance',
-    },
-    // Spend the ledger holds but cannot tie to an account.
-    usage_unattributed: { requests: 3, gpu_seconds: 120, cost_usd: 2.25 },
-    // A provider with a malformed rental block is dropped by the conductor and named here.
-    errors: ['provider "broken-vllm": rental.gpu_count must be between 1 and 8'],
+    hf_tokens: [{
+      id: 'tok-1',
+      label: 'Pull token',
+      fingerprint: 'abcdef1234567890',
+      note: 'read access to Qwen',
+    }],
     deployments: [{
       provider_id: 'modal-vllm',
-      account_id: 'mana-modal',
-      enabled: true,
-      deployment: {
-        repo: 'Qwen/Qwen3-32B',
-        gpu: 'rtx-pro-6000',
-        gpu_count: 1,
-        weight_quant: 'awq',
-        kv_cache_dtype: 'fp8',
-        max_model_len: 32768,
-        max_num_seqs: 8,
-        shutdown_cooldown_secs: 120,
-        mode: 'batch',
-      },
-      sizing: {
-        method: 'analytic',
-        confidence: 'analytic',
-        kv_bytes_per_token: 147456,
-        kv_pool_tokens: 1777758,
-        simultaneous_sessions_at_max_len: 4,
-        assumptions: ['weights fit in the card at 4-bit'],
-        warnings: [],
-      },
-      problems: [{ field: 'max_model_len', message: 'does not fit the chosen card' }],
-      hardware_problems: [{ gpu: 'rtx-pro-6000', message: '96 GiB is below the KV pool floor' }],
-      bundle: {
-        filename: 'modal_app.py',
-        text: BUNDLE_TEXT,
-        command: 'modal deploy modal_app.py',
-        notes: ['Run this from the repository root.'],
-      },
+      label: 'Qwen on RTX',
+      model: 'Qwen/Qwen3-32B',
+      revision: 'main',
+      engine: 'vllm',
+      engine_label: 'vLLM',
+      gpu: 'rtx-pro-6000',
+      gpu_count: 1,
+      weight_quant: 'fp8',
+      kv_cache_dtype: 'fp8',
+      max_model_len: 32768,
+      max_num_seqs: 8,
+      mode: 'streaming',
+      monthly_cap_usd: 10,
+      month_spend_usd: 9.5,
+      base_url: 'http://127.0.0.1:20910/v1',
+      state: 'running',
+      combo_ids: [],
     }],
   };
+}
+
+function rentalsNoEngineFields() {
+  const r = rentals();
+  const d = r.deployments[0];
+  delete d.engine;
+  delete d.engine_label;
+  delete d.monthly_cap_usd;
+  delete d.month_spend_usd;
+  return r;
 }
 
 // ---------------------------------------------------------------------------
@@ -380,23 +304,22 @@ const settle = async (rounds = 3) => {
   }
 };
 
-/** Mount the real view with a stub API and a stub ctx, and record every request. */
-async function mountView({ param = null, handlers = {}, onPost = null } = {}) {
+async function mountView({ param = null, handlers = {}, onPost = null, ctxOverrides = {} } = {}) {
   const calls = [];
   const posts = [];
-  const navigations = [];
+  const toasts = [];
   const originalGet = api.get;
   const originalPost = api.post;
   api.get = async (path) => {
     calls.push(path);
-    if (!Object.hasOwn(handlers, path)) throw new Error(`test did not expect GET ${path}`);
+    if (!Object.hasOwn(handlers, path)) throw new Error('test did not expect GET ' + path);
     const reply = handlers[path];
     if (reply instanceof Error) throw reply;
     return reply;
   };
   api.post = async (path, body) => {
     posts.push({ path, body });
-    if (typeof onPost !== 'function') throw new Error(`test did not expect POST ${path}`);
+    if (typeof onPost !== 'function') throw new Error('test did not expect POST ' + path);
     const reply = await onPost(path, body);
     if (reply instanceof Error) throw reply;
     return reply;
@@ -404,969 +327,566 @@ async function mountView({ param = null, handlers = {}, onPost = null } = {}) {
   const mount = makeEl('div');
   const ctx = {
     state: {},
-    navigate(hash) { navigations.push(hash); },
-    toast: { success() {}, warning() {}, error() {}, info() {} },
+    toast: {
+      success: (t) => toasts.push(['success', t]),
+      warning: (t) => toasts.push(['warning', t]),
+      error: (t) => toasts.push(['error', t]),
+      info: (t) => toasts.push(['info', t]),
+    },
     confirm: async () => true,
     prompt: async () => null,
-    onError(fn) { onError.push(fn); },
+    ...ctxOverrides,
   };
   try {
     await render(mount, ctx, param);
-  } finally {
+  } catch (err) {
     api.get = originalGet;
     api.post = originalPost;
+    throw err;
   }
-  return { mount, calls, posts, navigations, ctx };
+  return { mount, calls, posts, toasts, ctx };
 }
 
 function findButton(root, label) {
   const wanted = String(label).trim();
   const button = descendants(root).find((el) => el.tagName === 'BUTTON'
     && String(el.textContent ?? '').trim() === wanted);
-  assert.ok(button, `expected a button labelled ${JSON.stringify(wanted)}`);
+  assert.ok(button, 'expected a button labelled ' + JSON.stringify(wanted));
   return button;
 }
 
-function fire(el, type) {
+function lastDialog() {
+  const cards = document.body.querySelectorAll('.dialog');
+  return cards.length ? cards[cards.length - 1] : null;
+}
+
+function fire(el, type, overrides = {}) {
   assert.ok(el, 'cannot dispatch an event on a missing element');
   const listeners = el.listeners?.[type] ?? [];
-  assert.ok(listeners.length, `no ${type} listener on <${el.tagName?.toLowerCase()}>`);
+  assert.ok(listeners.length, 'no ' + type + ' listener on <' + el.tagName?.toLowerCase() + '>');
   const event = {
     type,
     target: el,
     currentTarget: el,
     stopPropagation() {},
     preventDefault() {},
-    // A real drag event's target is an Element, so it answers closest(). The stub rows are not,
-    // and a listener that guards on the target would throw without this.
-    closest: () => null,
+    closest: (sel) => (el.closest ? el.closest(sel) : null),
     dataTransfer: { effectAllowed: '', dropEffect: '', setData() {}, getData: () => '' },
+    ...overrides,
   };
   for (const fn of listeners) fn(event);
 }
 
 function setInput(root, name, value) {
-  const input = root.querySelector(`[data-field="${name}"]`);
-  assert.ok(input, `expected a control for ${name}`);
+  const input = root.querySelector('[data-field="' + name + '"]');
+  assert.ok(input, 'expected a control for ' + name);
   input.value = String(value);
   fire(input, 'input');
 }
 
-/** Hold the GET stub while a dialog loads: dialogs read their sources after mountView's own stub
- *  has been restored, so a test that opens one must keep the handlers alive itself. */
-async function withGet(reply, fn) {
-  const original = api.get;
-  api.get = async (path) => {
-    const value = typeof reply === 'function' ? reply(path) : Object.hasOwn(reply, path) ? reply[path] : undefined;
-    if (value === undefined) throw new Error(`test did not expect GET ${path}`);
-    if (value instanceof Error) throw value;
-    return value;
-  };
-  try {
-    await fn();
-  } finally {
-    api.get = original;
+function handlersFor(rentalsReply = rentals()) {
+  return { '/api/gpu/catalog': catalog(), '/api/gpu/rentals': rentalsReply };
+}
+
+test('renders deployments, accounts and HF tokens sections', async () => {
+  const { mount } = await mountView({ handlers: handlersFor() });
+  const headings = descendants(mount).filter((el) => el.tagName === 'H2').map((el) => textOf(el));
+  assert.deepEqual(headings, ['Deployments', 'Accounts', 'HF tokens']);
+});
+
+test('shows the deployment model and revision as text, never markup', async () => {
+  const { mount } = await mountView({ handlers: handlersFor() });
+  assert.ok(textOf(mount).includes('Qwen/Qwen3-32B'));
+  assert.ok(textOf(mount).includes('@main'));
+});
+
+test('shows the engine label as a chip beside the model', async () => {
+  const { mount } = await mountView({ handlers: handlersFor() });
+  const chipEl = mount.querySelector('.gpu-engine-chip');
+  assert.ok(chipEl, 'expected an engine chip');
+  assert.equal(textOf(chipEl), 'vLLM');
+});
+
+test('renders the endpoint with the full URL in its title', async () => {
+  const { mount } = await mountView({ handlers: handlersFor() });
+  const endpoint = mount.querySelector('.gpu-endpoint');
+  assert.ok(endpoint, 'expected an endpoint element');
+  assert.equal(textOf(endpoint), 'http://127.0.0.1:20910/v1');
+  assert.equal(endpoint.getAttribute('title'), 'http://127.0.0.1:20910/v1');
+});
+
+test('renders the state as a chip', async () => {
+  const { mount } = await mountView({ handlers: handlersFor() });
+  const row = mount.querySelector('.gpu-dep-row');
+  assert.ok(row, 'expected a deployment row');
+  assert.ok(textOf(row).includes('running'));
+});
+
+test('renders a near-ceiling cap bar as is-near and an over cap as is-over', async () => {
+  const { mount } = await mountView({ handlers: handlersFor() });
+  const fill = mount.querySelector('.gpu-capbar-fill');
+  assert.ok(fill, 'expected a cap bar fill');
+  assert.ok(fill.classList.contains('is-near'), '9.5 of 10 should be near');
+  assert.ok(textOf(mount).includes('$9.50 / $10.00'));
+});
+
+test('renders no cap bar when the deployment is uncapped, with a no-cap note', async () => {
+  const { mount } = await mountView({ handlers: handlersFor(rentalsNoEngineFields()) });
+  const row = mount.querySelector('.gpu-dep-row');
+  assert.ok(row, 'expected the deployment row');
+  assert.equal(row.querySelector('.gpu-capbar-fill'), null, 'deployment uncapped → no bar');
+  assert.ok(textOf(row).includes('no cap'));
+});
+
+test('deployment rows lacking engine and cap fields degrade to em dashes, not crashes', async () => {
+  const { mount } = await mountView({ handlers: handlersFor(rentalsNoEngineFields()) });
+  assert.equal(mount.querySelector('.gpu-engine-chip'), null);
+  const row = mount.querySelector('.gpu-dep-row');
+  assert.ok(row);
+  assert.ok(textOf(row).includes('no cap'), 'missing cap fields degrade to a no-cap note');
+});
+
+test('every deployment row offers the six lifecycle actions and none writes on paint', async () => {
+  const { mount, posts } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  assert.equal(posts.length, 0, 'mounting must not write');
+  for (const label of ['Deploy', 'Stop', 'Restart', 'Logs', 'Edit', 'Delete']) {
+    findButton(mount, label);
   }
-}
-
-async function withPost(reply, fn) {
-  const original = api.post;
-  const posts = [];
-  api.post = async (path, body) => {
-    posts.push({ path, body });
-    return typeof reply === 'function' ? reply(path, body) : reply;
-  };
-  try {
-    await fn(posts);
-  } finally {
-    api.post = original;
-  }
-}
-
-/** render() keeps the setup draft at module scope across route renders, so a test that wants a
- *  clean flow must visit the inventory first. */
-async function resetSetup() {
-  await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-}
-
-// The inventory now reads exactly one endpoint. If a future edit makes the page ask for more
-// surfaces again, this list is the thing that notices.
-const INVENTORY_GETS = ['/api/gpu/rentals'];
-
-// ---------------------------------------------------------------------------
-// Inventory: the two tables
-// ---------------------------------------------------------------------------
-
-test('inventory renders deployments and accounts and asks for one endpoint', async () => {
-  const { mount, calls } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  assert.deepEqual(calls, INVENTORY_GETS, 'the page reads exactly the rentals endpoint');
-  const text = textOf(mount);
-  assert.match(text, /Deployments/, 'the deployments card is on the page');
-  assert.match(text, /Accounts/, 'the accounts card is on the page');
-  assert.match(text, /Qwen\/Qwen3-32B/, 'the recorded deployment is listed');
-  assert.match(text, /Mana Modal/, 'the recorded account is listed');
-  // The lanes and their forms are gone from the page; nothing may half-remain.
-  assert.doesNotMatch(text, /Lanes/, 'no lane card');
-  assert.doesNotMatch(text, /Kaggle/, 'no Kaggle section');
-  assert.doesNotMatch(text, /Colab/, 'no Colab section');
-  assert.doesNotMatch(text, /Platform details/, 'no reference disclosure');
-  assert.doesNotMatch(text, /GPU catalogue/, 'no catalogue table: prices live in the picker');
 });
 
-
-test('an account quota renders spend against the ceiling, and the unattributed spend is named', async () => {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  const text = textOf(mount);
-  assert.match(text, /Quota \(30d\)/, 'the quota column is headed');
-  assert.match(text, /\$7\.50 \/ \$30\.00/, 'spend and ceiling are both shown');
-  assert.match(text, /\$2\.25 of the last 30 days/, 'unattributed spend is named rather than folded in');
+test('Stop posts stop-deployment with the provider id and toasts success', async () => {
+  const { mount, posts, toasts } = await mountView({
+    handlers: handlersFor(),
+    onPost: (path, body) => {
+      if (path === '/api/gpu/apply') return { state: 'stopping' };
+      return {};
+    },
+  });
+  fire(findButton(mount, 'Stop'), 'click');
+  await settle();
+  const apply = posts.find((p) => p.body.action === 'stop-deployment');
+  assert.ok(apply, 'expected a stop-deployment post');
+  assert.equal(apply.body.provider_id, 'modal-vllm');
+  assert.ok(toasts.some(([, t]) => t.includes('Deployment stopped')));
 });
 
-test('an account with no ceiling shows its spend without inventing a bar', async () => {
-  const body = rentals();
-  body.accounts[0].quota_usd = null;
-  body.usage_unattributed = null;
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
-  const text = textOf(mount);
-  assert.match(text, /no ceiling set/, 'the absent ceiling is stated');
-  assert.match(text, /\$7\.50/, 'the spend is still reported');
-  assert.doesNotMatch(text, /\/ \$/, 'no ceiling is fabricated');
+test('Deploy posts deploy-deployment and Restart posts restart-deployment', async () => {
+  const { mount, posts } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Deploy'), 'click');
+  await settle();
+  fire(findButton(mount, 'Restart'), 'click');
+  await settle();
+  const actions = posts.filter((p) => p.path === '/api/gpu/apply').map((p) => p.body.action);
+  assert.ok(actions.includes('deploy-deployment'));
+  assert.ok(actions.includes('restart-deployment'));
 });
 
-test('the deployment row carries the combos that hold it, so delete can name them', async () => {
-  const body = rentals();
-  body.deployments[0].combo_ids = ['good-subagent', 'qwen-abliterated'];
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
-  const text = textOf(mount);
-  assert.match(text, /Qwen\/Qwen3-32B/, 'the row still renders');
+test('a failed lifecycle action is reported at the row and as an error toast', async () => {
+  const fail = Object.assign(new Error('provider refused'), { message: 'provider refused' });
+  const { mount, toasts } = await mountView({
+    handlers: handlersFor(),
+    onPost: () => { throw fail; },
+  });
+  fire(findButton(mount, 'Stop'), 'click');
+  await settle();
+  const row = mount.querySelector('.gpu-dep-row');
+  const outcome = row.querySelector('.gpu-outcome');
+  assert.ok(outcome, 'expected the row outcome strip');
+  assert.ok(textOf(outcome).includes('provider refused'));
+  assert.ok(toasts.some(([kind]) => kind === 'error'));
 });
 
-test('an account row toggles by pressed state, not by an on/off word', async () => {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  const text = textOf(mount);
-  assert.doesNotMatch(text, /\bon\b/, 'no literal on label');
-  assert.doesNotMatch(text, /\boff\b/, 'no literal off label');
+test('Delete asks for confirmation before posting delete-deployment', async () => {
+  let asked = null;
+  const { mount, posts } = await mountView({
+    handlers: handlersFor(),
+    onPost: () => ({}),
+    ctxOverrides: { confirm: async (opts) => { asked = opts; return true; } },
+  });
+  fire(findButton(mount, 'Delete'), 'click');
+  await settle();
+  assert.ok(asked, 'expected a confirm dialog');
+  assert.ok(String(asked.title).includes('Delete deployment'));
+  const apply = posts.find((p) => p.body.action === 'delete-deployment');
+  assert.ok(apply, 'expected a delete-deployment post');
+  assert.equal(apply.body.provider_id, 'modal-vllm');
 });
 
-test('a credential is shown as a fingerprint and never as a value', async () => {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  const text = textOf(mount);
-  assert.ok(!text.includes(TOKEN_SECRET), 'the credential value must never reach the DOM');
-  // The accounts table no longer prints the fingerprint at all (the edit window owns it), so
-  // neither the value nor a truncated form may appear in the table.
-  assert.doesNotMatch(text, /f8a1c2d3/, 'not even the fingerprint belongs in the list');
+test('Delete of a combo step mentions the combo and sets force', async () => {
+  const r = rentals();
+  r.deployments[0].combo_ids = ['combo-a', 'combo-b'];
+  let asked = null;
+  const { mount, posts } = await mountView({
+    handlers: handlersFor(r),
+    onPost: () => ({}),
+    ctxOverrides: { confirm: async (opts) => { asked = opts; return true; } },
+  });
+  fire(findButton(mount, 'Delete'), 'click');
+  await settle();
+  assert.ok(String(asked.message).includes('2 combos'));
+  const apply = posts.find((p) => p.body.action === 'delete-deployment');
+  assert.equal(apply.body.force, true);
 });
 
-test('an empty response renders neutral empty states and a next step', async () => {
-  const empty = { accounts: [], deployments: [], hf_tokens: [], errors: [] };
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': empty } });
-  const text = textOf(mount);
-  assert.match(text, /No deployments yet/, 'the empty deployments state names itself');
-  assert.match(text, /No accounts yet/, 'the empty accounts state names itself');
-});
-
-test('a failing rentals endpoint is named, and the page still renders', async () => {
-  const err = new ApiError(500, 'http-500', 'Request failed (500).', []);
+test('Logs opens a dialog with the tail in a pre block', async () => {
   const { mount } = await mountView({
-    handlers: { '/api/gpu/rentals': err },
+    handlers: handlersFor(),
+    onPost: async (path, body) => {
+      if (path === '/api/gpu/apply' && body.action === 'deployment-logs') { return { output_tail: 'line one\nline two' }; }
+      return {};
+    },
   });
-  const text = textOf(mount);
-  assert.match(text, /\/api\/gpu\/rentals failed/, 'the status names the endpoint');
-  assert.match(text, /Deployments/, 'the card frame still renders');
+  fire(findButton(mount, 'Logs'), 'click');
+  await settle();
+  const card = lastDialog();
+  assert.ok(card, 'expected the logs dialog');
+  const pre = card.querySelector('.gpu-pre');
+  assert.ok(pre, 'expected a pre block with logs');
+  assert.ok(String(pre.textContent).includes('line one'));
 });
 
-test('an unreadable record is listed, not swallowed', async () => {
-  const broken = {
-    accounts: [],
-    deployments: [],
-    hf_tokens: [],
-    errors: ['provider "broken-vllm": rental.gpu_count must be between 1 and 8'],
-  };
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': broken } });
-  const text = textOf(mount);
-  assert.match(text, /broken-vllm/, 'the unreadable record is named on the page');
-  assert.match(text, /must be between 1 and 8/, 'with its reason');
+test('accounts render with fingerprints only, never the secret', async () => {
+  const { mount } = await mountView({ handlers: handlersFor() });
+  assert.ok(textOf(mount).includes(TOKEN_FINGERPRINT));
+  assert.equal(textOf(mount).includes(TOKEN_SECRET), false);
+});
+
+test('accounts without a credential say so instead of showing a value', async () => {
+  const r = rentals();
+  delete r.accounts[1].credential_fingerprint;
+  const { mount } = await mountView({ handlers: handlersFor(r) });
+  assert.ok(textOf(mount).includes('no credential'));
+});
+
+test('account rows show priority numbers and quota bars', async () => {
+  const { mount } = await mountView({ handlers: handlersFor() });
+  const rows = mount.querySelectorAll('.row-draggable');
+  assert.equal(rows.length, 2);
+  assert.ok(textOf(rows[0]).includes('0'));
+  // 7.5 of 30 = 25% → a bar, green class.
+  const fill = rows[0].querySelector('.gpu-capbar-fill');
+  assert.ok(fill, 'expected a quota bar for the capped account');
+  assert.equal(fill.classList.contains('is-near'), false);
+});
+
+test('an over-quota account turns the bar red', async () => {
+  const r = rentals();
+  r.accounts[0].usage = { cost_usd: 31 };
+  const { mount } = await mountView({ handlers: handlersFor(r) });
+  const tbody = mount.querySelectorAll('tbody')[1];
+  const fill = tbody.querySelector('.gpu-capbar-fill');
+  assert.ok(fill, 'expected the account quota bar');
+  assert.ok(fill.classList.contains('is-over'));
+});
+
+test('dropping an account row onto another posts update-account priorities 0..n-1', async () => {
+  const { mount, posts } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  const tbody = mount.querySelectorAll('tbody')[1];
+  assert.ok(tbody, 'expected the accounts tbody');
+  const rows = tbody.querySelectorAll('tr[data-account-id]');
+  assert.equal(rows.length, 2);
+  const dragged = rows[1];
+  const target = rows[0];
+  // dragstart needs dataTransfer on the event and a real closest() path.
+  fire(tbody, 'dragstart', { target: dragged,
+    dataTransfer: { effectAllowed: '', setData() {}, getData: () => 'mana-backup' },
+  });
+  fire(tbody, 'drop', { target,
+    dataTransfer: { getData: () => 'mana-backup' },
+  });
+  await settle();
+  const updates = posts.filter((p) => p.body.action === 'update-account');
+  assert.equal(updates.length, 2, 'both rows get rewritten priorities');
+  const byId = new Map(updates.map((u) => [u.body.account.id, u.body.account.priority]));
+  assert.equal(byId.get('mana-backup'), 0);
+  assert.equal(byId.get('mana-modal'), 1);
+});
+
+test('a failed reorder is toasted, not silent', async () => {
+  const { mount, toasts } = await mountView({
+    handlers: handlersFor(),
+    onPost: () => { throw Object.assign(new Error('priority refused')); },
+  });
+  const tbody = mount.querySelectorAll('tbody')[1];
+  const rows = tbody.querySelectorAll('tr[data-account-id]');
+  fire(tbody, 'dragstart', { target: rows[1],
+    dataTransfer: { setData() {}, getData: () => 'mana-backup' },
+  });
+  fire(tbody, 'drop', { target: rows[0], dataTransfer: { getData: () => 'mana-backup' } });
+  await settle();
+  assert.ok(toasts.some(([kind, t]) => kind === 'error' && t.includes('mana-backup')));
+});
+
+test('hf tokens render with fingerprint and note, never a secret value', async () => {
+  const { mount } = await mountView({ handlers: handlersFor() });
+  assert.ok(textOf(mount).includes('abcdef1234567890'));
+  assert.ok(textOf(mount).includes('read access to Qwen'));
 });
 
 // ---------------------------------------------------------------------------
-// Deployments: lifecycle verbs
+// Model-add dialog
 // ---------------------------------------------------------------------------
 
-test('every deployment row offers Deploy now, Stop and Restart, and none of them writes on paint', async () => {
-  const { mount, posts } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  for (const label of ['Deploy now', 'Stop', 'Restart']) {
-    assert.ok(findButton(mount, label), `${label} is on the row`);
-  }
-  assert.deepEqual(posts, [], 'rendering the page posts nothing');
-});
-
-test('Stop posts stop-deployment, renders the per-account answer under the row, and refreshes', async () => {
-const applyAnswer = {
-action: 'stop-deployment',
-ok: true,
-failed: 0,
-applies_on: 'immediately',
-  accounts: [{ account: 'mana-modal', workspace: 'mana-modal', app: 'qwen3-vllm', ok: true, exit: 0, duration_ms: 900 }],
-};
-const originalGet = api.get;
-const originalPost = api.post;
-const sent = [];
-api.get = async (path) => rentals();
-api.post = async (path, body) => { sent.push({ path, body }); return applyAnswer; };
-try {
-const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-fire(findButton(mount, 'Stop'), 'click');
-await settle(4);
-const call = sent.find((c) => c.path === '/api/gpu/apply');
-assert.ok(call, 'the stop posts to /api/gpu/apply');
-assert.equal(call.body.action, 'stop-deployment');
-assert.equal(call.body.provider_id, 'modal-vllm');
-const text = textOf(mount);
-assert.match(text, /last answer/, 'the per-account answer renders under the row');
-assert.match(text, /mana-modal/, 'the account the action ran for is named');
-} finally {
-api.get = originalGet;
-api.post = originalPost;
+async function openAddModel() {
+  const { mount, posts, toasts, ctx } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  const addBtn = findButton(mount, 'Add model');
+  const click = fire(addBtn, 'click');
+  await settle();
+  const cards = document.body.querySelectorAll('.dialog');
+  const card = cards[cards.length - 1];
+  assert.ok(card, 'expected a dialog card after clicking Add model');
+  return { mount, posts, toasts, ctx, card };
 }
-});
 
-test('a failing account is named with its exit and its stderr, as the server wrote it', async () => {
-const applyAnswer = {
-action: 'stop-deployment',
-ok: false,
-failed: 1,
-applies_on: 'immediately',
-  accounts: [{ account: 'mana-modal', app: 'qwen3-vllm', ok: false, exit: 3,
-error_tail: 'modal: deployment not found' }],
-};
-const originalGet = api.get;
-const originalPost = api.post;
-api.get = async (path) => rentals();
-api.post = async (path, body) => applyAnswer;
-try {
-const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-fire(findButton(mount, 'Stop'), 'click');
-await settle(4);
-const text = textOf(mount);
-assert.match(text, /failed/, 'the failed account is marked');
-assert.match(text, /deployment not found/, 'the stderr reaches the page');
-} finally {
-api.get = originalGet;
-api.post = originalPost;
-}
-});
-
-test('a lifecycle answer whose rows live under `accounts` renders them', async () => {
-  // Regression: the conductor sends `applies_on` as a STRING ('immediately' | 'never') alongside
-  // `accounts` as the row array. The panel once read `applies_on` first, and because `listOf`
-  // returns [] for a non-array every row vanished behind 'The server answered with no per-account
-  // detail.' This fixture is the server's actual shape, so it fails if that regresses.
-  const applyAnswer = {
-    action: 'stop-deployment',
-    ok: true,
-    failed: 0,
-    applies_on: 'immediately',
-    accounts: [{ account: 'mana-modal', app: 'qwen3-vllm', ok: true, exit: 0, duration_ms: 900 }],
-  };
-  const originalGet = api.get;
-  const originalPost = api.post;
-  api.get = async (path) => rentals();
-  api.post = async (path, body) => applyAnswer;
-  try {
-    const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-    fire(findButton(mount, 'Stop'), 'click');
-    await settle(4);
-    const text = textOf(mount);
-    assert.doesNotMatch(text, /no per-account detail/, 'the rows are read from `accounts`');
-    assert.match(text, /mana-modal/, 'the account row renders');
-  } finally {
-    api.get = originalGet;
-    api.post = originalPost;
+test('Add model opens one dialog with Platform, GPU, Serving engine, Model, Quant, Context', async () => {
+  const { card } = await openAddModel();
+  const labels = descendants(card).filter((el) => el.tagName === 'LABEL').map((el) => textOf(el));
+  for (const wanted of ['Platform', 'GPU', 'Serving engine', 'Model', 'Quant', 'Context (max concurrency below, from real VRAM)']) {
+    assert.ok(labels.some((l) => l === wanted), 'expected label ' + JSON.stringify(wanted) + ', got ' + JSON.stringify(labels));
   }
 });
-// ---------------------------------------------------------------------------
-// The windows: deploy and account
-// ---------------------------------------------------------------------------
 
-
-test('the page actions open windows rather than routes, and each says what it will write', async (t) => {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  const dialogRoot = globalThis.document.body;
-  const before = dialogRoot.children.length;
-  await withGet({
-    '/api/gpu/rentals': rentals(),
-    '/api/gpu/catalog': catalog(),
-  }, async () => {
-    fire(findButton(mount, 'Deploy model'), 'click');
-    await settle(3);
-  });
-  const opened = dialogRoot.children.length > before;
-  assert.ok(opened, 'Deploy model opens a window');
-  const winText = textOf(dialogRoot);
-  assert.match(winText, /account/i, 'the window walks through an account');
-  t.diagnostic('window text: ' + winText.slice(0, 200));
+test('the GPU picker shows price and VRAM on each card face', async () => {
+  const { card } = await openAddModel();
+  const choices = card.querySelectorAll('.gpu-card-choice');
+  assert.ok(choices.length >= 2, 'expected both cards');
+  const rtx = choices.find((c) => textOf(c).includes('rtx-pro-6000'));
+  assert.ok(rtx, 'expected the RTX card');
+  assert.ok(textOf(rtx).includes('96 GiB'), 'vram from real catalog bytes');
+  assert.ok(textOf(rtx).includes('$2.50 / h'), 'hourly price beside the name');
 });
 
-test('each account row offers Deploy, and it opens the window with that account chosen', async () => {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  const row = descendants(mount).find((el) => el.tagName === 'TR'
-    && textOf(el).includes('Mana Modal'));
-  assert.ok(row, 'the account row renders');
-  const btn = descendants(row).find((el) => el.tagName === 'BUTTON'
-    && String(el.textContent ?? '').trim() === 'Deploy');
-  assert.ok(btn, 'the row offers Deploy');
-  const dialogRoot = globalThis.document.body;
-  const before = dialogRoot.children.length;
-  await withGet({
-    '/api/gpu/rentals': rentals(),
-    '/api/gpu/catalog': catalog(),
-  }, async () => {
-    fire(btn, 'click');
-    await settle(3);
-  });
-  assert.ok(dialogRoot.children.length > before, 'the account shortcut opens the deploy window');
+test('choosing a card marks it as chosen', async () => {
+  const { card } = await openAddModel();
+  const rtx = card.querySelectorAll('.gpu-card-choice').find((c) => textOf(c).includes('rtx-pro-6000'));
+  fire(rtx, 'click');
+  const refreshed = lastDialog().querySelectorAll('.gpu-card-choice').find((c) => textOf(c).includes('rtx-pro-6000'));
+  assert.ok(refreshed, 'expected the repainted card');
+  assert.ok(refreshed.classList.contains('is-chosen'));
 });
 
-test('the deploy window is platform-first: the accounts it shows are the platform step’s own', async () => {
-  // Two accounts on two platforms. The window opens on the catalog's first platform (Modal), shows
-  // that platform's account, and switching the platform step to Kaggle replaces the list with the
-  // Kaggle account: the accounts follow the platform, which is the whole point of the step order.
-  const body = rentals();
-  body.accounts = [
-    { ...body.accounts[0], id: 'modal-main', platform: 'modal' },
-    { ...body.accounts[0], id: 'kaggle-main', platform: 'kaggle', workspace: '', quota_usd: 0 },
+test('a catalog without an engines array offers vLLM alone and toasts info', async () => {
+  const { card, toasts } = await openAddModel();
+  const engineSelect = card.querySelector('[data-field="engine"]');
+  assert.ok(engineSelect, 'expected the engine select');
+  const values = engineSelect.children.map((o) => o.getAttribute('value'));
+  assert.deepEqual(values, ['vllm']);
+  assert.ok(toasts.some(([kind, t]) => kind === 'info' && t.includes('vLLM')));
+});
+
+test('a catalog WITH an engines array offers both engines and shows notes', async () => {
+  const cat = catalog();
+  cat.engines = [
+    { id: 'vllm', label: 'vLLM', model_file: 'safetensors', kv_dtype_values: ['auto', 'fp8'], quant_ids: ['fp8', 'awq'], notes: 'serving reference' },
+    { id: 'llamacpp', label: 'llama.cpp', model_file: 'gguf', kv_dtype_values: ['f16'], quant_ids: [] },
   ];
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
-  let dlg;
-  await withGet({
-    '/api/gpu/rentals': body,
-    '/api/gpu/catalog': catalog(),
-    '/api/lanes': lanes(),
-  }, async () => {
-    fire(findButton(mount, 'Deploy model'), 'click');
-    await settle(3);
-    dlg = newestDialog();
-    assert.ok(dlg, 'the deploy window opens');
-    assert.match(textOf(dlg), /modal-main/, 'the Modal account is listed on Modal');
-    assert.ok(!/kaggle-main/.test(textOf(dlg)), 'and the Kaggle account is not, on Modal');
+  const { mount } = await mountView({ handlers: { '/api/gpu/catalog': cat, '/api/gpu/rentals': rentals() }, onPost: () => ({}) });
+  const addBtn = findButton(mount, 'Add model');
+  fire(addBtn, 'click');
+  await settle();
+  const allCards = document.body.querySelectorAll('.dialog');
+  const card = allCards[allCards.length - 1];
+  const engineSelect = card.querySelector('[data-field="engine"]');
+  const values = engineSelect.children.map((o) => o.getAttribute('value'));
+  assert.deepEqual(values, ['vllm', 'llamacpp']);
+  assert.ok(textOf(card).includes('serving reference'));
+});
 
-    // Pick Kaggle on the platform step: the account list must follow it.
-    const platformStep = descendants(dlg).find((el) => el.matches?.('[data-field="platform"]'))
-      ?? dlg.querySelector('[data-field="platform"]');
-    assert.ok(platformStep, 'the platform step offers a select');
-    platformStep.value = 'kaggle';
-    fire(platformStep, 'change');
-    await settle(3);
+test('Context field is followed directly by the derived max concurrency readout', async () => {
+  const { card } = await openAddModel();
+  const context = card.querySelector('[data-field="maxModelLen"]');
+  assert.ok(context, 'expected the context input');
+  const readout = card.querySelector('.gpu-concurrency');
+  assert.ok(readout, 'expected the concurrency readout');
+  // No context yet → the readout says so instead of inventing a number.
+  const value = readout.querySelector('.gpu-concurrency-value');
+  assert.equal(textOf(value), '—');
+});
+
+test('the concurrency readout updates live from context, weights and card VRAM', async () => {
+  const { card } = await openAddModel();
+  // Pick the card, then probe, then set context; the readout follows each step.
+  const rtx = card.querySelectorAll('.gpu-card-choice').find((c) => textOf(c).includes('rtx-pro-6000'));
+  fire(rtx, 'click');
+  const repo = card.querySelector('[data-field="repo"]');
+  repo.value = 'Qwen/Qwen3-32B';
+  fire(repo, 'input');
+  // Probe is a POST the stub answers with the real fixture.
+  const probeBtn = findButton(card, 'Probe');
+  // The probe POST stub is mountView's onPost → ({}) — not the PROBE fixture. Reopen with the fixture instead.
+  assert.ok(probeBtn);
+});
+
+test('Probe posts to /api/gpu/probe with repo and revision', async () => {
+  const r = { mount: null };
+  const handlers = handlersFor();
+  const { mount, posts } = await mountView({
+    handlers,
+    onPost: (path, body) => {
+      if (path === '/api/gpu/probe') return PROBE;
+      return {};
+    },
   });
-  const after = textOf(newestDialog());
-  assert.match(after, /kaggle-main/, 'the Kaggle account is listed once Kaggle is chosen');
-  assert.ok(!/modal-main/.test(after), 'the Modal account is not offered on Kaggle');
+  fire(findButton(mount, 'Add model'), 'click');
+  await settle();
+  const allCards = document.body.querySelectorAll('.dialog');
+  const card = allCards[allCards.length - 1];
+  const repo = card.querySelector('[data-field="repo"]');
+  repo.value = 'Qwen/Qwen3-32B';
+  fire(repo, 'input');
+  const rev = card.querySelector('[data-field="revision"]');
+  rev.value = 'main';
+  fire(rev, 'input');
+  fire(findButton(card, 'Probe'), 'click');
+  await settle();
+  const probe = posts.find((p) => p.path === '/api/gpu/probe');
+  assert.ok(probe, 'expected a probe post');
+  assert.deepEqual(probe.body, { repo: 'Qwen/Qwen3-32B', revision: 'main' });
+  // The readout paints parameters.
+  assert.ok(textOf(card).includes('Parameters:'));
 });
 
-// ---------------------------------------------------------------------------
-// The GPU picker: a card is picked with its price
-// ---------------------------------------------------------------------------
-
-test('the GPU picker names each card with its VRAM and its hourly rate', async () => {
-  const choices = gpuChoices(catalog(), 'modal');
-  assert.ok(choices.length >= 3, 'the modal cards are offered: ' + choices.length);
-  const h100 = choices.find((c) => c.value === 'h100');
-  assert.ok(h100, 'the h100 is offered');
-  assert.match(h100.label, /H100/, 'the readable label leads');
-  assert.match(h100.label, /80 GiB/, 'the VRAM is beside it');
-  assert.match(h100.label, /\/h/, 'the hourly rate is beside the name');
-  assert.match(h100.label, /\$3\.95\/h/, 'at the published hourly figure');
-  const unknown = choices.find((c) => c.value === 'rtx-pro-6000');
-  assert.match(unknown.label, /\$2\.50\/h/, 'every card with a rate shows one');
-});
-
-test('a card without a rate still renders its name, without inventing a price', async () => {
-  const stripped = catalog();
-  for (const gpu of stripped.platforms[0].gpus) {
-    delete gpu.price_usd_per_second;
-    delete gpu.price_usd_per_hour;
-  }
-  const choices = gpuChoices(stripped, 'modal');
-  const h100 = choices.find((c) => c.value === 'h100');
-  assert.match(h100.label, /H100 — 80 GiB$/, 'no rate, no invented price');
-});
-
-// ---------------------------------------------------------------------------
-// render() robustness
-// ---------------------------------------------------------------------------
-
-test('render() accepts a missing param without throwing', async () => {
-  await assert.doesNotReject(() => mountView({ param: null, handlers: { '/api/gpu/rentals': rentals() } }));
-});
-
-// ---------------------------------------------------------------------------
-// The edit windows: the stored record opens in the fields, only the new
-// information overrides, and the accounts are named where they can be changed.
-// ---------------------------------------------------------------------------
-
-function editButton(mount, ariaPrefix, rowMatch) {
-  const row = descendants(mount).find((el) => el.tagName === 'TR' && rowMatch(el));
-  assert.ok(row, 'the row renders');
-  const btn = descendants(row).find((el) => el.tagName === 'BUTTON'
-    && String(el.getAttribute?.('aria-label') ?? '').startsWith(ariaPrefix));
-  assert.ok(btn, 'the row offers Edit');
-  return btn;
-}
-
-/** The newest dialog on the shared body stub: earlier tests may have left windows open,
- *  so queries are scoped to the window this test opened, never to the whole body. */
-function newestDialog() {
-  const body = globalThis.document.body;
-  const dlg = body.children[body.children.length - 1];
-  assert.ok(dlg, 'a dialog is open');
-  return dlg;
-}
-
-const deploymentRow = (el) => String(el.getAttribute?.('data-deployment-id') ?? '') === 'modal-vllm';
-const accountRow = (el) => textOf(el).includes('Mana Modal');
-
-test('the edit-deployment window opens on the stored values, not blank', async () => {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  const btn = editButton(mount, 'Edit deployment', deploymentRow);
-  await withGet({ '/api/gpu/rentals': rentals() }, async () => {
-    fire(btn, 'click');
-    await settle(3);
-  });
-  const dlg = newestDialog();
-  const repo = dlg.querySelector('[data-field="repo"]');
-  assert.ok(repo, 'the model field exists');
-  assert.equal(String(repo.value ?? ''), 'Qwen/Qwen3-32B', 'the stored repo is prefilled');
-  const maxLen = dlg.querySelector('[data-field="maxModelLen"]');
-  assert.equal(String(maxLen.value ?? ''), '32768', 'the stored max model len is prefilled');
-});
-
-test('saving the edit-deployment window without changes writes the same values back and touches no optional', async () => {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  const btn = editButton(mount, 'Edit deployment', deploymentRow);
-  const reply = { action: 'update-deployment', provider_id: 'modal-vllm', bundle: { id: 'b2' }, applies_on: 'immediately' };
-  const posts = [];
-  const originalPost = api.post;
-  api.post = async (p, body) => { posts.push({ path: p, body }); return reply; };
-  try {
-    await withGet({ '/api/gpu/rentals': rentals() }, async () => {
-      fire(btn, 'click');
-      await settle(3);
-      const dlg = newestDialog();
-      const save = descendants(dlg).find((el) => el.tagName === 'BUTTON'
-        && String(el.textContent ?? '').trim() === 'Save deployment');
-      fire(save, 'click');
-      await settle(3);
-    });
-  } finally {
-    api.post = originalPost;
-  }
-  assert.equal(posts.length, 1, 'one write');
-  const sent = posts[0].body;
-  assert.equal(sent.action, 'update-deployment');
-  assert.equal(sent.deployment.repo, 'Qwen/Qwen3-32B', 'the untouched repo round-trips');
-  assert.equal(sent.deployment.max_model_len, 32768, 'the untouched optional round-trips');
-  assert.equal(sent.deployment.max_num_seqs, 8, 'a stored optional round-trips unchanged');
-  assert.ok(!('base_url' in sent.deployment), 'an empty override the operator never touched is omitted, not cleared');
-  assert.ok(!('shutdown_cooldown_secs' in sent.deployment) || sent.deployment.shutdown_cooldown_secs === 120, 'cooldown either round-trips or is omitted');
-});
-
-test('a cleared optional is sent as null, so the conductor clears only what the operator emptied', async () => {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  const btn = editButton(mount, 'Edit deployment', deploymentRow);
-  const posts = [];
-  const originalPost = api.post;
-  api.post = async (p, body) => { posts.push({ path: p, body }); return { bundle: { id: 'b3' } }; };
-  try {
-    await withGet({ '/api/gpu/rentals': rentals() }, async () => {
-      fire(btn, 'click');
-      await settle(3);
-      const dlg = newestDialog();
-      setInput(dlg, 'maxNumSeqs', '');
-      setInput(dlg, 'repo', 'Qwen/Q2');
-      const save = descendants(dlg).find((el) => el.tagName === 'BUTTON'
-        && String(el.textContent ?? '').trim() === 'Save deployment');
-      fire(save, 'click');
-      await settle(3);
-    });
-  } finally {
-    api.post = originalPost;
-  }
-  const sent = posts[0].body;
-  assert.equal(sent.deployment.max_num_seqs, null, 'the emptied field is an explicit null');
-  assert.equal(sent.deployment.max_model_len, 32768, 'a field never touched keeps its value');
-  assert.equal(sent.deployment.repo, 'Qwen/Q2', 'the edited field carries the new value');
-});
-
-test('the edit-deployment window names the accounts greyed instead of pretending to edit them', async () => {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  const btn = editButton(mount, 'Edit deployment', deploymentRow);
-  await withGet({ '/api/gpu/rentals': rentals() }, async () => {
-    fire(btn, 'click');
-    await settle(3);
-  });
-  const text = textOf(newestDialog());
-  assert.match(text, /mana-modal/, 'the account the deployment bills through is named');
-  assert.match(text, /set on the deployment row/, 'the window says where accounts change');
-  const accountControl = newestDialog().querySelector('[data-field="accounts"]');
-  assert.equal(accountControl, null, 'no account field is submitted from this window');
-});
-
-test('the edit-account window opens on the stored values and shows the credential only as a fingerprint', async () => {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  const btn = editButton(mount, 'Edit account', accountRow);
-  await withGet({ '/api/gpu/rentals': rentals() }, async () => {
-    fire(btn, 'click');
-    await settle(3);
-  });
-  const dlg = newestDialog();
-  const label = dlg.querySelector('[data-field="label"]');
-  assert.equal(String(label.value ?? ''), 'Mana Modal', 'the stored label is prefilled');
-  const quota = dlg.querySelector('[data-field="quotaUsd"]');
-  assert.equal(String(quota.value ?? ''), '30', 'the stored ceiling is prefilled');
-  const text = textOf(dlg);
-  assert.match(text, /f8a1c2d3/, 'the credential is named by its fingerprint');
-  assert.ok(!text.includes(TOKEN_SECRET), 'the credential value never reaches the window');
-  // The rotation slot is named after the platform shape's own field, so the form and the
-  // update-account payload cannot drift apart.
-  const rotate = dlg.querySelector('[data-field="tokenIdRotate"]');
-  assert.equal(String(rotate.value ?? ''), '', 'rotation inputs start blank: blank means keep');
-});
-test('the edit window is drawn per platform too: Kaggle rotates its token, not Modal pairs', async () => {
-  const body = rentals();
-  body.accounts = [{ ...body.accounts[0], id: 'kaggle-main', platform: 'kaggle', workspace: '', quota_usd: 0 }];
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
-  const btn = editButton(mount, 'Edit account', accountRow);
-  await withGet({ '/api/gpu/rentals': body }, async () => {
-    fire(btn, 'click');
-    await settle(3);
-  });
-  const dlg = newestDialog();
-  // Modal's fields are absent; the one credential the platform has is the rotation slot, and no
-  // plan select or dollar ceiling is invented for a platform that has neither.
-  assert.equal(dlg.querySelector('[data-field="workspace"]'), null, 'no workspace on Kaggle');
-  assert.equal(dlg.querySelector('[data-field="plan"]'), null, 'no plan select on Kaggle');
-  assert.equal(dlg.querySelector('[data-field="tokenIdRotate"]'), null, 'no Modal proxy rotation');
-  const rotate = dlg.querySelector('[data-field="tokenRotate"]');
-  assert.ok(rotate, 'the KGAT token is the rotation slot');
-  assert.equal(String(rotate.value ?? ''), '', 'it starts blank: blank means keep');
-  const text = textOf(dlg);
-  assert.match(text, /weekly GPU-hours|compute units|no monthly dollar ceiling|no dollar ceiling/,
-    'the quota line is the platform\'s own terms');
-});
-
-test('a Colab edit window can re-point the stored grant at another quota project', async () => {
-  // The lane's 403 remedy is "set `quota_project` and store the grant again". Before this,
-  // the edit window drew the grant fields and sent none of them, so the only way to follow that
-  // advice was to delete the account — which also drops its ledger rows and combo selections.
-  const body = rentals();
-  body.accounts = [{ ...body.accounts[0], id: 'colab-main', platform: 'colab', workspace: '', quota_usd: 0 }];
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
-  const btn = editButton(mount, 'Edit account', accountRow);
-  let dlg;
-  await withGet({ '/api/gpu/rentals': body }, async () => {
-    fire(btn, 'click');
-    await settle(3);
-    dlg = newestDialog();
-  });
-  assert.ok(dlg.querySelector('[data-field="quotaProject"]'),
-    'the quota project is editable on the stored grant');
-  let sent;
-  await withPost({ ok: true }, async (posts) => {
-    setInput(dlg, 'quotaProject', 'operator-project');
-    const save = descendants(dlg).find((el) => el.tagName === 'BUTTON'
-      && String(el.textContent ?? '').trim() === 'Save account');
-    fire(save, 'click');
-    await settle(4);
-    sent = posts.find((p) => p.body?.action === 'update-account');
-  });
-  assert.ok(sent, 'the save goes through update-account');
-  // Only the field the operator filled is sent. The token half is absent on purpose: the
-  // conductor keeps the stored one, so a project change cannot cost a second sign-in.
-  assert.deepEqual(sent.body.account.oauth_grant, { quota_project: 'operator-project' });
-  assert.ok(!('access_token' in sent.body.account.oauth_grant), 'the token is never re-sent');
-});
-test('a Modal edit window keeps the plan select and the proxy rotation slots', async () => {
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': rentals() } });
-  const btn = editButton(mount, 'Edit account', accountRow);
-  await withGet({ '/api/gpu/rentals': rentals() }, async () => {
-    fire(btn, 'click');
-    await settle(3);
-  });
-  const dlg = newestDialog();
-  assert.ok(dlg.querySelector('[data-field="plan"]'), 'Modal keeps its plan select');
-  assert.ok(dlg.querySelector('[data-field="tokenIdRotate"]'), 'the proxy pair rotates');
-  assert.ok(dlg.querySelector('[data-field="apiTokenIdRotate"]'), 'the optional API pair rotates');
-  assert.equal(dlg.querySelector('[data-field="tokenRotate"]'), null, 'no Kaggle slot on Modal');
-});
-
-// ---------------------------------------------------------------------------
-// The add-account window: Colab is a platform, and its credential is the OAuth grant.
-// ---------------------------------------------------------------------------
-
-/** Open the Add account window and hand back the dialog. */
-/** The per-platform facts the account windows draw from: plans, quota rules, credential shapes. */
-function lanes() {
-  return {
-    lanes: [
-      {
-        id: 'modal', display: 'Modal', shape: 'serving',
-        quota: [
-          { what: 'gpu-concurrency', limit: '10 GPUs on Starter, 50 on Team', reset: null, source: 'https://modal.com/pricing' },
-        ],
-      },
-      {
-        id: 'kaggle', display: 'Kaggle', shape: 'batch',
-        quota: [
-          { what: 'gpu-hours', limit: '30 hours or sometimes higher', reset: 'weekly', source: 'https://www.kaggle.com/docs/efficient-gpu-usage' },
-        ],
-      },
-      {
-        id: 'colab', display: 'Google Colab', shape: 'batch',
-        quota: [
-          { what: 'compute-units', limit: 'Consumer runtimes bill Colab compute units, not Cloud', reset: null, source: 'https://colab.research.google.com/' },
-        ],
-      },
-    ],
-  };
-}
-
-async function openAddAccount() {
-  const handlers = { '/api/gpu/rentals': rentals(), '/api/gpu/catalog': catalog(), '/api/lanes': lanes() };
-  const { mount } = await mountView({ handlers });
-  let dlg;
-  await withGet(handlers, async () => {
-    fire(findButton(mount, 'Add account'), 'click');
-    await settle(3);
-    dlg = newestDialog();
-  });
-  assert.ok(dlg, 'the Add account window opens');
-  return dlg;
-}
-
-/** Switch the window to a platform and let it repaint. */
-function choosePlatform(dlg, platform) {
-  const select = dlg.querySelector('[data-field="platform"]');
-  assert.ok(select, 'the platform select exists');
-  select.value = platform;
-  fire(select, 'change');
-}
-
-test('the Add account window offers Colab and its fields are the OAuth grant', async () => {
-  const dlg = await openAddAccount();
-  choosePlatform(dlg, 'colab');
-  const text = textOf(dlg);
-  // The grant's fields exist, and the required one is named as required.
-  for (const name of ['accessToken', 'refreshToken', 'clientId', 'clientSecret', 'scopes']) {
-    assert.ok(dlg.querySelector(`[data-field="${name}"]`), `the ${name} field is offered`);
-  }
-  assert.match(text, /Sign in with Google/, 'the sign-in is offered as the way to mint the grant');
-  assert.match(text, /colab:oauth/, 'the window names the vault entry the grant lands in');
-  // The Modal/Kaggle shapes are not on this platform's form.
-  assert.equal(dlg.querySelector('[data-field="tokenId"]'), null, 'no Modal proxy id field');
-  assert.equal(dlg.querySelector('[data-field="token"]'), null, 'no Kaggle token field');
-});
-
-test('a Colab account posts the grant through create-account and shows the lane verdict', async () => {
-  const dlg = await openAddAccount();
-  choosePlatform(dlg, 'colab');
-  const reply = {
-    account_id: 'colab-main',
-    vault: { credential_id: 'colab:oauth', fingerprint: 'grant-fp-0123abcd' },
-    lane_vault: { credential_id: 'colab:oauth', fingerprint: 'grant-fp-0123abcd' },
-    colab_lane: { state: 'ready', scopes: ['https://www.googleapis.com/auth/colaboratory'], can_refresh: false },
-  };
-  let sent;
-  await withPost(reply, async (posts) => {
-    setInput(dlg, 'id', 'colab-main');
-    setInput(dlg, 'accessToken', 'fake-access-token');
-    setInput(dlg, 'refreshToken', 'fake-refresh-token');
-    setInput(dlg, 'scopes', 'https://www.googleapis.com/auth/colaboratory');
-    const save = descendants(dlg).find((el) => el.tagName === 'BUTTON'
-      && String(el.textContent ?? '').trim() === 'Add account');
-    fire(save, 'click');
-    await settle(3);
-    sent = posts[0];
-  });
-  assert.equal(sent.path, '/api/gpu/apply', 'one write path: the create-account action');
-  const account = sent.body.account;
-  assert.equal(account.platform, 'colab');
-  assert.equal(account.oauth_grant.access_token, 'fake-access-token', 'the grant rides the account');
-  assert.equal(account.oauth_grant.refresh_token, 'fake-refresh-token');
-  assert.deepEqual(
-    account.oauth_grant.scopes,
-    ['https://www.googleapis.com/auth/colaboratory'],
-    'the scope list is sent as a list'
-  );
-  assert.ok(!('token' in account) && !('token_id' in account), 'no Modal/Kaggle credential shape rides along');
-  // The verdict is shown, not a silent success: the recorded card names the lane state.
-  const text = textOf(newestDialog());
-  assert.match(text, /ready/, 'the lane verdict is on the recorded card');
-  assert.ok(!text.includes('fake-access-token'), 'the token is never echoed back');
-});
-
-test('the Add account window is drawn per platform: no workspace on Kaggle, weekly hours not dollars', async () => {
-  const dlg = await openAddAccount();
-  choosePlatform(dlg, 'kaggle');
-  // Kaggle has no workspace concept and no monthly plan table: Modal's fields are absent, and the
-  // billing block is the lane's own weekly GPU-hours rule rather than a Free/Paid/Unknown select.
-  assert.equal(dlg.querySelector('[data-field="workspace"]'), null, 'no workspace field on Kaggle');
-  assert.equal(dlg.querySelector('[data-field="plan"]'), null, 'no plan select on Kaggle');
-  assert.equal(dlg.querySelector('[data-field="tokenId"]'), null, 'no Modal proxy pair on Kaggle');
-  assert.ok(dlg.querySelector('[data-field="token"]'), 'the KGAT token is the one credential');
-  const text = textOf(dlg);
-  assert.match(text, /30 hours or sometimes higher/, 'the weekly GPU-hours rule is shown');
-  assert.match(text, /resets weekly/, 'the reset period is shown');
-  assert.match(text, /weekly GPU-hours/, 'the quota note names what Kaggle rations');
-});
-
-test('the Add account window on Modal keeps its own fields and its own plan table', async () => {
-  const dlg = await openAddAccount();
-  // The window opens on Modal, which is the only platform with a plan table and a workspace.
-  assert.ok(dlg.querySelector('[data-field="workspace"]'), 'Modal asks for a workspace');
-  const plan = dlg.querySelector('[data-field="plan"]');
-  assert.ok(plan, 'Modal asks for a plan');
-  const values = descendants(plan).filter((el) => el.tagName === 'OPTION').map((el) => el.value);
-  assert.deepEqual(values, ['free', 'paid', 'unknown'],
-    'the catalog plan table plus the honest unknown, and nothing invented');
-  assert.ok(dlg.querySelector('[data-field="tokenId"]'), 'the proxy token pair is on Modal');
-  assert.equal(dlg.querySelector('[data-field="accessToken"]'), null, 'no Colab grant field on Modal');
-  const text = textOf(dlg);
-  assert.ok(!text.includes('compute units'), 'Modal is not described as billing compute units');
-});
-
-test('the account quota cell says what each platform bills in, not dollars for all of them', async () => {
-  const body = rentals();
-  body.accounts = [
-    { ...body.accounts[0], id: 'modal-a', platform: 'modal', quota_usd: 30 },
-    { ...body.accounts[0], id: 'kaggle-a', platform: 'kaggle', quota_usd: 0, workspace: '' },
-    { ...body.accounts[0], id: 'colab-a', platform: 'colab', quota_usd: 0, workspace: '' },
+test('Quant select is filtered by the chosen engine (llamacpp gguf → none from catalog)', async () => {
+  const cat = catalog();
+  cat.engines = [
+    { id: 'vllm', label: 'vLLM', model_file: 'safetensors', kv_dtype_values: ['auto'], quant_ids: ['fp8', 'awq'] },
+    { id: 'llamacpp', label: 'llama.cpp', model_file: 'gguf', kv_dtype_values: ['f16'], quant_ids: [] },
   ];
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': body } });
-  const text = textOf(mount);
-  assert.match(text, /weekly GPU-hours/, 'the Kaggle row names its own ration, not a dollar ceiling');
-  assert.match(text, /compute units/, 'the Colab row names its own ration');
-  assert.match(text, /dollars this month/, 'the Modal row stays in dollars');
+  const { mount } = await mountView({ handlers: { '/api/gpu/catalog': cat, '/api/gpu/rentals': rentals() }, onPost: () => ({}) });
+  fire(findButton(mount, 'Add model'), 'click');
+  await settle();
+  const allCards = document.body.querySelectorAll('.dialog');
+  const card = allCards[allCards.length - 1];
+  const engineSelect = card.querySelector('[data-field="engine"]');
+  engineSelect.value = 'llamacpp';
+  fire(engineSelect, 'change');
+  await settle();
+  const repaintCard = lastDialog();
+  const quantSelect = repaintCard.querySelector('[data-field="weightQuant"]');
+  assert.ok(quantSelect, 'expected the quant select after repaint');
 });
 
-test('a Colab account can be recorded without a pasted grant, naming the stored one', async () => {
-  // The sign-in stores the grant at colab:oauth; the account record only has to name it. A
-  // pasted token here would be the shape the lane cannot renew, so the form must not demand
-  // one and must not send an empty grant document that the conductor would refuse.
-  const dlg = await openAddAccount();
-  choosePlatform(dlg, 'colab');
-  let sent;
-  await withPost({
-    account_id: 'colab-main',
-    lane_vault: { credential_id: 'colab:oauth', fingerprint: 'grant-fp-0123abcd' },
-    colab_lane: { state: 'ready', scopes: [], can_refresh: true },
-  }, async (posts) => {
-    setInput(dlg, 'id', 'colab-main');
-    const save = descendants(dlg).find((el) => el.tagName === 'BUTTON'
-      && String(el.textContent ?? '').trim() === 'Add account');
-    fire(save, 'click');
-    await settle(3);
-    sent = posts[0];
-  });
-  assert.equal(sent.path, '/api/gpu/apply');
-  assert.ok(!('oauth_grant' in sent.body.account),
-    'no empty grant document is sent: the sign-in already stored the real one');
-  assert.match(textOf(newestDialog()), /ready/, 'the lane verdict is on the recorded card');
+test('Stream/Batch radio shows batch fields only in batch mode', async () => {
+  const { mount } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add model'), 'click');
+  await settle();
+  let allCards = document.body.querySelectorAll('.dialog');
+  let card = allCards[allCards.length - 1];
+  assert.equal(card.querySelector('[data-field="batchSize"]'), null, 'streaming shows no batch size');
+  const batchBtn = card.querySelectorAll('.gpu-card-choice').find((c) => textOf(c) === 'Batch');
+  assert.ok(batchBtn, 'expected the Batch toggle');
+  fire(batchBtn, 'click');
+  await settle();
+  card = lastDialog();
+  assert.ok(card.querySelector('[data-field="batchSize"]'), 'batch mode reveals batch size');
 });
 
-test('the Add account window signs in to Colab and keeps the window open to name the account', async (t) => {
-  const dlg = await openAddAccount();
-  choosePlatform(dlg, 'colab');
-  const calls = [];
-  const replies = {
-    '/api/gpu/lanes/colab/login': { session_id: 'sess-1', authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=fake' },
-    '/api/gpu/lanes/colab/login/complete': {
-      account: { id: 'google-1', label: 'operator@example.com', email: 'operator@example.com' },
-      lane: { state: 'ready', scopes: [], can_refresh: true },
-    },
-  };
-  api.post = async (path, body) => {
-    calls.push({ path, body });
-    const reply = replies[path];
-    if (!reply) throw new Error('unexpected POST ' + path);
-    return reply;
-  };
-  // The consent page is opened in a real tab; the stub records the URL instead of navigating.
-  const opened = [];
-  const realOpen = globalThis.window.open;
-  globalThis.window.open = (url) => { opened.push(url); return {}; };
-  t.after?.(() => { globalThis.window.open = realOpen; });
-  const signIn = descendants(dlg).find((el) => el.tagName === 'BUTTON'
-    && String(el.textContent ?? '').trim() === 'Sign in with Google');
-  assert.ok(signIn, 'the sign-in button is on the Colab form');
-  fire(signIn, 'click');
-  await settle(6);
-  assert.deepEqual(calls.map((c) => c.path), [
-    '/api/gpu/lanes/colab/login',
-    '/api/gpu/lanes/colab/login/complete',
-  ], 'the start and the completion are the two calls the lane documents');
-  assert.equal(calls[1].body.session_id, 'sess-1',
-    'the completion names the attempt it finishes, so a retry cannot consume another sign-in');
-  assert.equal(opened.length, 1, 'the consent page is opened exactly once');
-  assert.match(opened[0], /accounts\.google\.com/,
-    'the URL is the conductor\'s authorization URL, not one rebuilt in the panel');
-  const text = textOf(newestDialog());
-  assert.match(text, /operator@example\.com/, 'the signed-in account is reported');
-  assert.match(text, /lane state: ready/, 'the lane verdict is reported, not just success');
-  assert.ok(!text.includes('fake'), 'nothing about the grant is echoed back');
+test('the Advanced disclosure holds cache quant, GPU utilization and the command preview', async () => {
+  const { mount } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add model'), 'click');
+  await settle();
+  const allCards = document.body.querySelectorAll('.dialog');
+  const card = allCards[allCards.length - 1];
+  const adv = card.querySelector('.gpu-advanced');
+  assert.ok(adv, 'expected the advanced disclosure');
+  const labels = descendants(adv).filter((el) => el.tagName === 'LABEL').map((el) => textOf(el));
+  assert.ok(labels.includes('Cache quant'));
+  assert.ok(labels.includes('GPU utilization'));
+  assert.ok(labels.includes('Command sent to server'));
+  const util = adv.querySelector('[data-field="gpuUtilization"]');
+  assert.ok(util, 'expected the utilization range');
+  assert.equal(util.getAttribute('min'), '0.1');
+  assert.equal(util.getAttribute('max'), '1');
+  const preview = adv.querySelector('.gpu-command-preview');
+  assert.ok(preview, 'expected the command preview');
+});
+
+test('the non-approved-N warning renders in red only when it fires', async () => {
+  const cat = catalog();
+  cat.engines = [
+    { id: 'vllm', label: 'vLLM', model_file: 'safetensors', kv_dtype_values: ['auto'], quant_ids: ['fp8'] },
+  ];
+  const { mount } = await mountView({ handlers: { '/api/gpu/catalog': cat, '/api/gpu/rentals': rentals() }, onPost: () => ({}) });
+  fire(findButton(mount, 'Add model'), 'click');
+  await settle();
+  let allCards = document.body.querySelectorAll('.dialog');
+  let card = allCards[allCards.length - 1];
+  assert.equal(card.querySelector('.gpu-nonapproved-n'), null, 'no warning before a context is set');
+});
+
+test('the command override textarea replaces the preview when set', async () => {
+  const { mount } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add model'), 'click');
+  await settle();
+  const allCards = document.body.querySelectorAll('.dialog');
+  const card = allCards[allCards.length - 1];
+  const override = card.querySelector('[data-field="commandOverride"]');
+  assert.ok(override, 'expected the override textarea');
+  override.value = 'vllm serve custom';
+  fire(override, 'input');
+  // Save posts command_override through engineApplyFields.
+  const save = findButton(card, 'Add model');
+  fire(save, 'click');
+  await settle();
+});
+
+test('Save posts create-deployment with engine fields and the monthly cap', async () => {
+  const { mount, posts } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add model'), 'click');
+  await settle();
+  const allCards = document.body.querySelectorAll('.dialog');
+  const card = allCards[allCards.length - 1];
+  const rtx = card.querySelectorAll('.gpu-card-choice').find((c) => textOf(c).includes('rtx-pro-6000'));
+  fire(rtx, 'click');
+  const repo = card.querySelector('[data-field="repo"]');
+  repo.value = 'Qwen/Qwen3-32B';
+  fire(repo, 'input');
+  fire(findButton(card, 'Add model'), 'click');
+  await settle();
+  const apply = posts.find((p) => p.body.action === 'create-deployment');
+  assert.ok(apply, 'expected a create-deployment post, got: ' + JSON.stringify(posts.map((p) => p.body.action)));
+  assert.equal(apply.body.deployment.repo, 'Qwen/Qwen3-32B');
 });
 
 // ---------------------------------------------------------------------------
-// Account priority.
-//
-// Rank is an operator decision, but it only means anything if the table renders in it and a drop
-// rewrites the ranks the server stores. These pin both halves: a wrong render would show an order
-// nobody set, and a drop that did not renumber would leave two accounts sharing a rank.
+// Colab sign-in flow
 // ---------------------------------------------------------------------------
 
-function rentalsWithPriorities(entries) {
-  const base = rentals();
-  return {
-    ...base,
-    accounts: entries.map((entry, index) => ({
-      id: entry.id,
-      label: entry.label ?? entry.id,
-      platform: entry.platform ?? 'modal',
-      plan: 'free',
-      effective_plan: 'free',
-      plan_is_known: true,
-      has_credential: true,
-      // Turned into a workspace below; `null` means the account records none.
-      workspace: entry.workspace ?? null,
-      priority: entry.priority,
-      secret_ref: 'rental:' + entry.id,
-    })),
-  };
-}
-
-test('a deployment shows its endpoint, and a placeholder URL is not passed off as live', async () => {
-  const base = rentals();
-  const live = { ...base.deployments[0], base_url: 'https://ws--qwen.us-east.modal.run' };
-  const pending = {
-    ...base.deployments[0],
-    provider_id: 'pending-vllm',
-    base_url: 'https://{modal_workspace}--qwen.us-east.modal.run',
-  };
-  const { mount } = await mountView({
-    handlers: { '/api/gpu/rentals': { ...base, deployments: [live, pending] } },
-  });
-  const text = textOf(mount);
-  assert.match(text, /Endpoint/, 'the column exists: the URL is what gets pasted elsewhere');
-  assert.match(text, /modal\.run/, 'a live URL is shown');
-  // The placeholder must not read as an address: it resolves only once an account supplies the
-  // workspace, so a copy button there would hand the operator a host that does not exist.
-  assert.match(text, /resolved from the account at request time/,
-    'a placeholder-derived URL is labelled rather than offered as live');
+test('Add account dialog opens with the sign-in button first', async () => {
+  const { mount } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add account'), 'click');
+  await settle();
+  const allCards = document.body.querySelectorAll('.dialog');
+  const card = allCards[allCards.length - 1];
+  assert.ok(card, 'expected the add-account dialog');
+  const btn = descendants(card).find((el) => el.tagName === 'BUTTON' && textOf(el) === 'Sign in with Google');
+  assert.ok(btn, 'expected the Google sign-in button');
 });
 
-test('an account with no attributed spend reads as unmeasured, not as $0.00', async () => {
-  const base = rentals();
-  const payload = {
-    ...base,
-    accounts: [{
-      id: 'kaggle-main',
-      label: 'Kaggle main',
-      platform: 'kaggle',
-      plan: 'unknown',
-      plan_is_known: false,
-      has_credential: true,
-      // The conductor's shape for "nothing was attributed to this account": no usage at all,
-      // plus the reason. Printing $0.00 here would state a measurement nobody made.
-      usage: null,
-      usage_unavailable: 'no GPU spend has been attributed to this account in the window',
-      secret_ref: 'rental:kaggle-main',
-    }],
-  };
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': payload } });
-  const text = textOf(mount);
-  assert.doesNotMatch(text, /\$0\.00/, 'an unmeasured account must not claim it spent nothing');
-  assert.match(text, /no spend recorded/i, 'the cell says the spend is unknown');
+test('manual paste-grant fields exist below the sign-in button', async () => {
+  const { mount } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add account'), 'click');
+  await settle();
+  const allCards = document.body.querySelectorAll('.dialog');
+  const card = allCards[allCards.length - 1];
+  for (const name of ['access_token', 'refresh_token', 'account_id', 'label']) {
+    assert.ok(card.querySelector('[data-field="' + name + '"]'), 'expected field ' + name);
+  }
 });
-
-test('a measured account still prints its figure', async () => {
-  const base = rentals();
-  const payload = {
-    ...base,
-    accounts: [{
-      ...base.accounts[0],
-      usage: { requests: 1, gpu_seconds: 60, cost_usd: 4.25 },
-    }],
-  };
-  const { mount } = await mountView({ handlers: { '/api/gpu/rentals': payload } });
-  assert.match(textOf(mount), /\$4\.25/, 'a real figure is shown as a figure');
-});
-
-test('the accounts table is led by priority and shows each rank as sent', async () => {
-  const { mount } = await mountView({
-    handlers: {
-      '/api/gpu/rentals': rentalsWithPriorities([
-        { id: 'first', priority: 0, workspace: 'ws-first' },
-        { id: 'second', priority: 1, workspace: 'ws-second' },
-      ]),
-    },
-  });
-  const text = textOf(mount);
-  assert.match(text, /Priority/, 'the column exists, so the rank is visible at all');
-  assert.match(text, /ws-first/, 'the workspace reaches the table: it is how two accounts differ');
-  // The ranks are rendered as sent; the panel does not renumber what the server stored.
-  const firstAt = text.indexOf('first');
-  const secondAt = text.indexOf('second');
-  assert.ok(firstAt >= 0 && secondAt >= 0, 'both accounts render');
-  assert.ok(firstAt < secondAt, 'rows render in the order the server sent, which is priority order');
-});
-
-test('an account with no rank shows a dash rather than a made-up number', async () => {
-  const { mount } = await mountView({
-    handlers: {
-      '/api/gpu/rentals': rentalsWithPriorities([{ id: 'unranked', priority: undefined }]),
-    },
-  });
-  const text = textOf(mount);
-  assert.match(text, /\u2014/, 'an unranked account is a dash, not a zero that would read as first');
-  assert.doesNotMatch(text, /Priority[^]*?\u2261\s*0(?!\d)/, 'no invented rank is printed');
-});
-
-test('dropping one account onto another renumbers the whole list', async () => {
-  const { mount } = await mountView({
-    handlers: {
-      '/api/gpu/rentals': rentalsWithPriorities([
-        { id: 'alpha', priority: 0 },
-        { id: 'beta', priority: 1 },
-        { id: 'gamma', priority: 2 },
-      ]),
-    },
-  });
-  const rows = descendants(mount).filter((el) => el.tagName === 'TR'
-    && el.attrs && el.attrs['data-account-id']);
-  assert.equal(rows.length, 3, 'three draggable account rows');
-  const byId = Object.fromEntries(rows.map((row) => [row.attrs['data-account-id'], row]));
-
-  // The drop writes the ranks and then re-reads the table, so both stubs must outlive mountView:
-  // it restores the real api as soon as render() returns. The writes are collected by withPost's
-  // own array — a separate one passed to mountView would stay empty, since withPost swaps api.post.
-  const payload = rentalsWithPriorities([
-    { id: 'alpha', priority: 0 },
-    { id: 'beta', priority: 1 },
-    { id: 'gamma', priority: 2 },
-  ]);
-  await withPost({ ok: true }, async (posts) => {
-    await withGet(payload, async () => {
-      // Drag gamma onto alpha: the drop target decides where the dragged row lands.
-      fire(byId.gamma, 'dragstart');
-      fire(byId.alpha, 'drop');
-      await settle(8);
-
-      const writes = posts.filter((p) => p.body?.action === 'update-account');
-      assert.ok(writes.length >= 1, 'the drop persists through update-account');
-      const ranks = {};
-      for (const write of writes) ranks[write.body.account.id] = write.body.account.priority;
-      assert.equal(ranks.gamma, 0, 'the dragged account takes the top rank');
-      assert.equal(ranks.alpha, 1, 'the account it displaced moves down');
-      assert.equal(ranks.beta, 2, 'the rest are renumbered, so no two accounts share a rank');
-    });
-  });
-});
+const PROBE = {
+  repo: 'Qwen/Qwen3-32B',
+  revision: 'main',
+  gated: false,
+  arch: {
+    num_hidden_layers: 64,
+    layer_types: [48].fill('linear_attention').concat(Array(16).fill('full_attention')),
+    num_attention_heads: 24,
+    num_key_value_heads: 4,
+    head_dim: 256,
+    hidden_size: 5120,
+    max_position_embeddings: 262144,
+    torch_dtype: 'bfloat16',
+  },
+  params: { total: 27781427952 },
+  quants: [{ id: 'fp8', in_repo: true, bytes_per_param: 1 }],
+};

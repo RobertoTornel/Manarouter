@@ -1298,6 +1298,7 @@ mod tests {
             max_context: None,
             max_concurrent: None,
             price_per_second: None,
+            monthly_cap_usd: None,
             cold_start_ttfb_timeout_ms: None,
             rental: false,
             rental_platform: None,

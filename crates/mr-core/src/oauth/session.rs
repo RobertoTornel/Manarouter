@@ -40,6 +40,13 @@ pub enum BindingError {
 #[derive(Clone)]
 pub struct OAuthSessions {
     sessions: Arc<Mutex<HashMap<String, Pending>>>,
+    /// Externally observable status of a sign-in, keyed by session id, for the
+    /// poll-by-status path (the Colab lane's `GET .../login/status`). Kept
+    /// separate from `sessions` so a status can be read while a completing call
+    /// has taken its session out of the live map, and so a `Done` status
+    /// outlives the blocking completion long enough for a panel to poll it.
+    /// Entries expire with the session TTL, exactly like the session itself.
+    status: Arc<Mutex<HashMap<String, (SessionStatus, tokio::time::Instant)>>>,
     /// Redirects pasted by hand, parked where a waiting browser flow can collect them.
     ///
     /// This is a second registry rather than a field on [`Pending`] because the waiting flow takes
@@ -66,6 +73,28 @@ struct ManualSlot {
     callback: Mutex<Option<Callback>>,
     notify: tokio::sync::Notify,
     expires: tokio::time::Instant,
+}
+
+/// The externally observable state of a sign-in, as the poll-by-status route reports it.
+///
+/// `Done` carries the token set and identity because the done payload is the same one the
+/// blocking completion returns: polling until `Done` is a full replacement for the blocking
+/// call, not a progress bar in front of it. The token material lives only in memory, exactly
+/// as `PendingKind::BrowserComplete` already keeps it.
+#[derive(Clone, Debug)]
+pub enum SessionStatus {
+    /// The attempt is live and still waiting for the browser (or a code).
+    Pending,
+    /// The browser came back, the code was exchanged, and the identity resolved.
+    ///
+    /// Boxed so a `Failed` poll does not carry 272 bytes of unused token space on the
+    /// stack — the status map is the only place these live, but it is cloned on every read.
+    Done {
+        tokens: Box<TokenSet>,
+        identity: Box<super::AccountIdentity>,
+    },
+    /// The attempt failed; the string is the human-readable reason.
+    Failed(String),
 }
 
 struct Pending {
@@ -136,6 +165,7 @@ impl OAuthSessions {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            status: Arc::new(Mutex::new(HashMap::new())),
             manual: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -188,6 +218,10 @@ impl OAuthSessions {
                 busy: false,
             })
             .await?;
+        // The status is observable from the moment the URL exists: a panel can start polling
+        // `?session_id=` before the browser has even opened.
+        self.set_status(&id, SessionStatus::Pending, SESSION_TTL)
+            .await;
         // The paste fallback is reachable from the moment the URL exists: an operator whose
         // browser cannot come back should not have to wait out the automatic path first.
         self.manual.lock().await.insert(
@@ -264,6 +298,8 @@ impl OAuthSessions {
                 expires,
             }),
         );
+        self.set_status(&id, SessionStatus::Pending, SESSION_TTL)
+            .await;
         Ok((id, url))
     }
 
@@ -298,6 +334,10 @@ impl OAuthSessions {
         let mut manual = self.manual.lock().await;
         for id in &stale {
             manual.remove(id);
+        }
+        let mut status = self.status.lock().await;
+        for id in &stale {
+            status.remove(id);
         }
     }
 
@@ -390,6 +430,12 @@ impl OAuthSessions {
             .lock()
             .await
             .retain(|_, slot| slot.expires > now);
+        // The status registry expires on the same clock, so an abandoned attempt cannot leave a
+        // `Done` payload readable in memory after the sign-in itself is gone.
+        self.status
+            .lock()
+            .await
+            .retain(|_, (_, expires)| *expires > now);
         if live >= MAX_SESSIONS {
             return Err("too many pending OAuth sessions; finish or restart one".into());
         }
@@ -442,6 +488,43 @@ impl OAuthSessions {
             return Err(BindingError::Mismatch);
         }
         Ok(())
+    }
+
+    /// Record a status entry for a session, under its own lock and TTL.
+    async fn set_status(&self, id: &str, kind: SessionStatus, ttl: Duration) {
+        self.status
+            .lock()
+            .await
+            .insert(id.to_owned(), (kind, tokio::time::Instant::now() + ttl));
+    }
+
+    /// The externally observable status of a sign-in, for the poll-by-status route.
+    ///
+    /// `None` means the id is unknown to this process — never started, or consumed more than
+    /// the TTL ago — which the route reports as `unknown`.
+    pub async fn login_status(&self, id: &str) -> Option<SessionStatus> {
+        let status = self.status.lock().await;
+        let (kind, expires) = status.get(id)?;
+        if *expires <= tokio::time::Instant::now() {
+            return None;
+        }
+        Some(kind.clone())
+    }
+
+    /// Whether a browser callback has parked for this attempt and nobody has consumed it yet.
+    ///
+    /// A non-consuming peek: the paste slot is the queue the loopback listener and the paste
+    /// fallback both fill, and [`finish_browser`](Self::finish_browser) is the only reader. A
+    /// status poll uses this to tell "the browser has come back but nobody exchanged the code
+    /// yet" from "still waiting", without stealing the callback out from under a blocking
+    /// completion that may be running in another request.
+    pub async fn callback_parked(&self, id: &str, provider_id: &str) -> bool {
+        let manual = self.manual.lock().await;
+        let Some(slot) = manual.get(id) else {
+            return false;
+        };
+        let parked = slot.callback.lock().await;
+        slot.provider_id == provider_id && parked.is_some()
     }
 
     /// Hand a pasted redirect URL to a sign-in that is already waiting for its browser callback.
@@ -531,6 +614,27 @@ impl OAuthSessions {
         // One exit for every path of the attempt we own — success, refusal, expiry — so a stale
         // slot can never outlive it.
         self.manual.lock().await.remove(id);
+        // Publish the outcome to the status map. The busy refusal is not a failure of the
+        // attempt: another caller is completing it right now, so the status stays `Pending` and
+        // the next poll sees the real result.
+        match &result {
+            Ok((tokens, identity)) => {
+                self.set_status(
+                    id,
+                    SessionStatus::Done {
+                        tokens: Box::new(tokens.clone()),
+                        identity: Box::new(identity.clone()),
+                    },
+                    SESSION_TTL,
+                )
+                .await;
+            }
+            Err(message) if message.contains("already in progress") => {}
+            Err(message) => {
+                self.set_status(id, SessionStatus::Failed(message.clone()), SESSION_TTL)
+                    .await;
+            }
+        }
         result
     }
 
@@ -882,6 +986,9 @@ impl OAuthSessions {
             _ => return Err("OAuth session not found or expired".into()),
         }
         sessions.remove(id);
+        // Acknowledging consumes the outcome: the grant was stored and the caller is done, so a
+        // later status poll must not keep serving the same payload.
+        self.status.lock().await.remove(id);
         Ok(())
     }
 

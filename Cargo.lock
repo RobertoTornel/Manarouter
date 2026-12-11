@@ -1734,7 +1734,7 @@ checksum = "227748d55f2f0ab4735d87fd623798cb6b664512fe979705f829c9f81c934465"
 
 [[package]]
 name = "manarouter-conductor"
-version = "0.3.5"
+version = "0.4.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "manarouter-relay"
-version = "0.3.5"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1933,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "mr-cli"
-version = "0.3.5"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1964,7 +1964,7 @@ dependencies = [
 
 [[package]]
 name = "mr-core"
-version = "0.3.5"
+version = "0.4.1"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -2006,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "mr-dialects"
-version = "0.3.5"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "flate2",

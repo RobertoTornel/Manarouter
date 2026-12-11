@@ -2028,3 +2028,459 @@ test('serveApplyPayload passes an idle limit through, and omits one rather than 
   const set = serveApplyPayload({ ...base, idleSecs: 900 });
   assert.equal(set.job.idle_secs, 900);
 });
+
+// ---------------------------------------------------------------------------
+// v0.4.1 engines — the serving-engine dimension (see the engine section at the
+// foot of ../gpu-setup-model.js). Everything here is pure data, like above.
+// ---------------------------------------------------------------------------
+
+import {
+  catalogEngines, engineById, fallbackEngine, engineQuants, engineKvDtypes,
+  engineWantsModelFile, emptyEngineDraft, normalizeEngineDraft,
+  validateEngineFields, splitCommand, serveCommandArgv, serveCommandPreview,
+  engineApplyFields, maxConcurrency, nonApprovedN, monthlyCapField,
+  DEFAULT_ENGINE_ID, GPU_UTILIZATION_LIMITS, VLLM_IMAGE,
+} from '../gpu-setup-model.js';
+
+/** A catalog shaped like the live API: engines, vram_bytes cards, plan per card. */
+function engineCatalog() {
+  return {
+    platforms: [
+      { id: 'modal', label: 'Modal', gpus: [
+        { id: 'RTX-PRO-6000', label: 'RTX PRO 6000', vram_bytes: 103079215104, price_usd_per_hour: 3.0312, plan: 'paid' },
+        { id: 'A100-80GB', label: 'A100 80GB', vram_bytes: 85899345920, price_usd_per_hour: 2.5 },
+      ]},
+      { id: 'colab', label: 'Colab', gpus: [] },
+    ],
+    quant_methods: [
+      { id: 'fp8', label: 'FP8', bytes_per_param: 1, min_compute_cap: 8.9 },
+      { id: 'awq', label: 'AWQ', bytes_per_param: 0.5, min_compute_cap: 8.9 },
+      { id: 'none', label: 'None', bytes_per_param: 2 },
+    ],
+    kv_cache_dtypes: [
+      { id: 'auto' },
+      { id: 'fp8', bytes_per_element: 1, min_compute_cap: 8.9 },
+      { id: 'bfloat16', bytes_per_element: 2 },
+    ],
+    engines: [
+      { id: 'vllm', label: 'vLLM', model_file: 'safetensors', kv_dtype_values: ['auto', 'fp8', 'bfloat16'],
+        quant_ids: ['fp8', 'awq', 'none'], image: 'vllm/vllm-openai:v0.24.0', notes: 'The default.', sources: ['https://docs.vllm.ai'] },
+      { id: 'llamacpp', label: 'llama.cpp', model_file: 'gguf', kv_dtype_values: ['f16', 'q8_0', 'q4_0'],
+        quant_ids: [], image: null, notes: 'GGUF only.', sources: [] },
+    ],
+  };
+}
+
+/** The probed Qwen3.8-27B architecture (same fixture the sizing tests use). */
+function engineProbe() {
+  return {
+    repo: 'orcarouter/Qwen3.8-27B-Uncensored-FP8',
+    arch: {
+      num_hidden_layers: 64,
+      layer_types: [...Array(48).fill('linear_attention'), ...Array(16).fill('full_attention')],
+      num_attention_heads: 24,
+      num_key_value_heads: 4,
+      head_dim: 256,
+      hidden_size: 5120,
+      max_position_embeddings: 262144,
+      torch_dtype: 'bfloat16',
+    },
+    quants: [{ id: 'fp8', in_repo: true, bytes_per_param: 1 }],
+    params: { total: 27_781_427_952 },
+  };
+}
+
+/** A draft with everything except the engine dimension chosen. */
+function engineDraft(overrides = {}) {
+  const d = emptyEngineDraft('modal');
+  d.platform = 'modal';
+  d.accountId = 'mana';
+  d.workspace = 'mana';
+  d.repo = 'orcarouter/Qwen3.8-27B-Uncensored-FP8';
+  d.gpu = 'RTX-PRO-6000';
+  d.weightQuant = 'fp8';
+  d.kvCacheDtype = 'auto';
+  d.maxModelLen = 32768;
+  d.sessions = 6;
+  return { ...d, ...overrides };
+}
+
+// ---------- catalogEngines / engineById ----------
+
+test('catalogEngines normalises every engine row with its own vocabularies', () => {
+  const engines = catalogEngines(engineCatalog());
+  assert.deepEqual(engines.map((e) => e.id), ['vllm', 'llamacpp']);
+  const vllm = engines[0];
+  assert.equal(vllm.model_file, 'safetensors');
+  assert.deepEqual(vllm.kv_dtype_values, ['auto', 'fp8', 'bfloat16']);
+  assert.deepEqual(vllm.quant_ids, ['fp8', 'awq', 'none']);
+  assert.equal(vllm.image, 'vllm/vllm-openai:v0.24.0');
+  const llama = engines[1];
+  assert.equal(llama.model_file, 'gguf');
+  assert.deepEqual(llama.quant_ids, []);
+});
+
+test('catalogEngines answers empty for a pre-engines catalog instead of crashing', () => {
+  assert.deepEqual(catalogEngines({}), []);
+  assert.deepEqual(catalogEngines(null), []);
+  assert.deepEqual(catalogEngines({ platforms: [] }), []);
+  // A malformed row is skipped, not invented.
+  assert.deepEqual(catalogEngines({ engines: [null, {}, { label: 'no id' }] }), []);
+});
+
+test('engineById falls back to vLLM for a pre-engines catalog, and never for a named other engine', () => {
+  const fallback = engineById({}, 'vllm');
+  assert.equal(fallback.id, 'vllm');
+  assert.equal(fallback.label, 'vLLM');
+  assert.equal(engineById({}, '').id, 'vllm', 'a blank id means the panel default');
+  assert.equal(engineById({}, 'llamacpp'), null, 'an engine the catalog does not carry is not re-spelled into vLLM');
+  const withEngines = engineById(engineCatalog(), 'llamacpp');
+  assert.equal(withEngines.id, 'llamacpp');
+  assert.equal(engineById(engineCatalog(), 'nope'), null);
+});
+
+test('fallbackEngine fills its vocabularies from the pre-engines catalog', () => {
+  const fb = fallbackEngine(engineCatalog());
+  assert.deepEqual(fb.kv_dtype_values, ['auto', 'fp8', 'bfloat16']);
+  assert.deepEqual(fb.quant_ids, ['fp8', 'awq', 'none']);
+  assert.equal(fb.model_file, 'safetensors');
+});
+
+// ---------- engine-filtered vocabularies ----------
+
+test('engineQuants filters the catalog quants to the engine vocabulary, in catalog order', () => {
+  const catalog = engineCatalog();
+  // vllm carries the whole matrix, so nothing is filtered out.
+  assert.deepEqual(engineQuants(catalog, 'vllm').map((q) => q.id), ['fp8', 'awq', 'none']);
+  // llamacpp declares no quants: its rows are GGUF quantisations baked into the
+  // files, so an empty vocabulary passes the catalog through unconstrained.
+  assert.deepEqual(engineQuants(catalog, 'llamacpp').map((q) => q.id), ['fp8', 'awq', 'none']);
+});
+
+test('engineQuants drops a quant the engine row does not name', () => {
+  const catalog = engineCatalog();
+  catalog.engines[0].quant_ids = ['fp8'];
+  assert.deepEqual(engineQuants(catalog, 'vllm').map((q) => q.id), ['fp8']);
+});
+
+test('engineKvDtypes follows the engine row order and labels auto', () => {
+  const catalog = engineCatalog();
+  const llama = engineKvDtypes(catalog, 'llamacpp');
+  assert.deepEqual(llama.map((d) => d.id), ['f16', 'q8_0', 'q4_0']);
+  assert.equal(llama[0].label, 'f16', 'a dtype outside the catalog keeps its id');
+  const vllm = engineKvDtypes(catalog, 'vllm');
+  assert.equal(vllm.find((d) => d.id === 'auto').label, 'Auto (model dtype)');
+  // A catalog row that carries a label field wins over the id fallback.
+  catalog.kv_cache_dtypes = [{ id: 'auto' }, { id: 'fp8', label: 'FP8 cache' }];
+  const labeled = engineKvDtypes(catalog, 'vllm');
+  assert.equal(labeled.find((d) => d.id === 'fp8').label, 'FP8 cache');
+  assert.deepEqual(engineKvDtypes(catalog, 'nope'), [], 'an unknown engine offers nothing');
+});
+
+test('engineWantsModelFile is true only for GGUF rows', () => {
+  const catalog = engineCatalog();
+  assert.equal(engineWantsModelFile(catalog, 'llamacpp'), true);
+  assert.equal(engineWantsModelFile(catalog, 'vllm'), false);
+  assert.equal(engineWantsModelFile(catalog, 'nope'), false);
+  assert.equal(engineWantsModelFile({}, 'llamacpp'), false, 'a pre-engines catalog has no GGUF row to name');
+});
+
+// ---------- draft shapes ----------
+
+test('emptyEngineDraft extends the wizard draft with the engine defaults', () => {
+  const d = emptyEngineDraft('modal');
+  assert.equal(d.platform, 'modal');
+  assert.deepEqual(d, {
+    ...emptyDraft('modal'),
+    engine: 'vllm',
+    modelFile: '',
+    gpuUtilization: null,
+    commandOverride: '',
+    monthlyCapUsd: null,
+  });
+});
+
+test('normalizeEngineDraft keeps null distinct from a chosen figure', () => {
+  assert.equal(normalizeEngineDraft({}).gpuUtilization, null);
+  assert.equal(normalizeEngineDraft({ gpuUtilization: '' }).gpuUtilization, null);
+  assert.equal(normalizeEngineDraft({ gpuUtilization: '0.9' }).gpuUtilization, 0.9);
+  assert.equal(normalizeEngineDraft({}).monthlyCapUsd, null);
+  assert.equal(normalizeEngineDraft({ monthlyCapUsd: '12.5' }).monthlyCapUsd, 12.5);
+  assert.equal(normalizeEngineDraft({ monthlyCapUsd: 0 }).monthlyCapUsd, 0, 'a zero cap is a real ceiling');
+  assert.equal(normalizeEngineDraft({ monthlyCapUsd: -5 }).monthlyCapUsd, -5,
+    'a negative cap keeps its value here; validateEngineFields names the mistake');
+  assert.equal(normalizeEngineDraft({ engine: '  llamacpp ' }).engine, 'llamacpp');
+  assert.equal(normalizeEngineDraft({ engine: '' }).engine, 'vllm');
+  assert.equal(normalizeEngineDraft({ modelFile: ' a.gguf ' }).modelFile, 'a.gguf');
+});
+
+// ---------- validateEngineFields ----------
+
+test('validateEngineFields passes a clean engine draft', () => {
+  const catalog = engineCatalog();
+  assert.deepEqual(validateEngineFields(engineDraft(), catalog), []);
+  assert.deepEqual(validateEngineFields(engineDraft({ engine: 'llamacpp', modelFile: 'm.gguf' }), catalog), []);
+});
+
+test('validateEngineFields names each bad field', () => {
+  const catalog = engineCatalog();
+  const problems = (d) => validateEngineFields(d, catalog);
+  assert.ok(problems(engineDraft({ engine: 'zzz' })).some((p) => p.field === 'engine'));
+  assert.ok(problems(engineDraft({ engine: 'llamacpp' })).some((p) => p.field === 'modelFile'),
+    'a GGUF engine without a file is named, not silently passed');
+  assert.ok(problems(engineDraft({ gpuUtilization: 2 })).some((p) => p.field === 'gpuUtilization'));
+  assert.ok(problems(engineDraft({ gpuUtilization: 0.05 })).some((p) => p.field === 'gpuUtilization'),
+    'below the conductor\'s 0.1 floor is refused');
+  assert.ok(problems(engineDraft({ monthlyCapUsd: -3 })).some((p) => p.field === 'monthlyCapUsd'));
+  assert.deepEqual(problems(engineDraft({ monthlyCapUsd: 0 })), [], 'a zero cap is valid');
+  assert.deepEqual(problems(engineDraft({ gpuUtilization: 1 })), [], '1.0 is valid');
+});
+
+test('validateEngineFields without an engines catalog does not refuse a named engine it cannot check', () => {
+  // A pre-engines catalog carries no engine table: there is nothing to check the id
+  // against, and inventing a refusal would block a legal deployment.
+  assert.deepEqual(validateEngineFields(engineDraft({ engine: 'llamacpp', modelFile: 'm.gguf' }), {}), []);
+});
+
+// ---------- splitCommand ----------
+
+test('splitCommand splits on whitespace and honours quotes', () => {
+  assert.deepEqual(splitCommand("say \"two words\" 'lit eral' esc\\ aped"),
+    ['say', 'two words', 'lit eral', 'esc aped']);
+});
+
+test('splitCommand keeps a quoted empty argument and refuses malformed commands', () => {
+  assert.deepEqual(splitCommand('cmd --flag "" tail'), ['cmd', '--flag', '', 'tail']);
+  assert.equal(splitCommand('a "unterminated'), null);
+  assert.equal(splitCommand("a 'unterminated"), null);
+  assert.equal(splitCommand('a \\'), null);
+  assert.deepEqual(splitCommand(''), []);
+});
+
+// ---------- serveCommandArgv (the JS port of mr-core serve_command) ----------
+
+test('the vllm argv is pinned to the conductor template order', () => {
+  assert.deepEqual(serveCommandArgv({
+    engine: 'vllm', modelPath: 'org/model', context: 8192, parallel: 4, kvType: 'fp8',
+  }), [
+    'vllm', 'serve', 'org/model', '--served-model-name', 'org/model',
+    '--max-model-len', '8192', '--max-num-seqs', '4', '--kv-cache-dtype', 'fp8',
+  ]);
+});
+
+test('a kv type of auto omits the vllm flag, like the template', () => {
+  const cmd = serveCommandArgv({
+    engine: 'vllm', modelPath: 'org/model', context: 8192, parallel: 4, kvType: 'auto',
+  });
+  assert.equal(cmd.includes('--kv-cache-dtype'), false);
+});
+
+test('a gpu utilization becomes a fraction flag, and zero context or parallel omits its flag', () => {
+  const cmd = serveCommandArgv({
+    engine: 'vllm', modelPath: 'org/model', context: 0, parallel: 0, kvType: null, gpuUtilization: 0.9,
+  });
+  assert.equal(cmd.includes('--max-model-len'), false);
+  assert.equal(cmd.includes('--max-num-seqs'), false);
+  const i = cmd.indexOf('--gpu-memory-utilization');
+  assert.equal(cmd[i + 1], '0.9');
+});
+
+test('the llamacpp argv matches the documented shape and falls back to the model path', () => {
+  assert.deepEqual(serveCommandArgv({
+    engine: 'llamacpp', modelPath: 'org/model-GGUF', modelFile: 'model-Q4_K_M.gguf',
+    context: 32768, parallel: 4, kvType: 'q8_0',
+  }), [
+    'llama-server', '-m', 'model-Q4_K_M.gguf', '-c', '32768', '-np', '4',
+    '-ctk', 'q8_0', '-ctv', 'q8_0', '-ngl', '999',
+  ]);
+  const minimal = serveCommandArgv({
+    engine: 'llamacpp', modelPath: 'org/model-GGUF', context: 8192, parallel: 2,
+  });
+  const m = minimal.indexOf('-m');
+  assert.equal(minimal[m + 1], 'org/model-GGUF', 'no file named: the path is what -m gets');
+  assert.equal(minimal.includes('-ctk'), false, 'no kv type: both cache flags are omitted');
+  assert.equal(minimal.includes('-ngl'), true, '-ngl is unconditional: the deployment is GPU-only');
+});
+
+test('llamacpp treats the vllm word auto as its default and emits no cache flags', () => {
+  const cmd = serveCommandArgv({
+    engine: 'llamacpp', modelPath: 'o/m', modelFile: 'm.gguf', context: 8192, parallel: 2, kvType: 'auto',
+  });
+  assert.equal(cmd.includes('-ctk'), false);
+  assert.equal(cmd.includes('-ctv'), false);
+});
+
+test('an unknown engine gets no invented flags', () => {
+  assert.deepEqual(serveCommandArgv({
+    engine: 'maya', modelPath: 'maya-model', context: 8192, parallel: 4, kvType: 'f16', gpuUtilization: 0.9,
+  }), ['maya-model'], 'no facts, no flags: the model reference alone');
+});
+
+// ---------- serveCommandPreview ----------
+
+test('the command preview is the whole argv as one shell line', () => {
+  const preview = serveCommandPreview(engineDraft({ maxNumSeqs: 6 }), engineCatalog());
+  assert.equal(preview,
+    'vllm serve orcarouter/Qwen3.8-27B-Uncensored-FP8 --served-model-name orcarouter/Qwen3.8-27B-Uncensored-FP8'
+    + ' --max-model-len 32768 --max-num-seqs 6');
+});
+
+test('the preview falls through to the mode concurrency when no max_num_seqs is set', () => {
+  const d = engineDraft({ maxNumSeqs: null });
+  assert.match(serveCommandPreview(d, engineCatalog()), /--max-num-seqs 6/, 'sessions=6 is the concurrency');
+  const batch = serveCommandPreview(engineDraft({ maxNumSeqs: null, mode: 'batch', batchSize: 12 }), engineCatalog());
+  assert.match(batch, /--max-num-seqs 12/, 'a batch deployment shows its batch size');
+});
+
+test('the preview is null before a repo is named, and names the gguf file for llamacpp', () => {
+  assert.equal(serveCommandPreview(engineDraft({ repo: '' }), engineCatalog()), null);
+  const llama = serveCommandPreview(engineDraft({
+    engine: 'llamacpp', modelFile: 'Qwen3.8-27B-Q4_K_M.gguf', kvCacheDtype: 'q8_0',
+  }), engineCatalog());
+  assert.match(llama, /^llama-server -m Qwen3\.8-27B-Q4_K_M\.gguf -c 32768/);
+  assert.match(llama, /-ctk q8_0 -ctv q8_0 -ngl 999$/);
+});
+
+test('the preview quotes an argument that needs it and drops the kv flag on auto', () => {
+  const weird = serveCommandPreview(engineDraft({ repo: 'org/a model with spaces' }), engineCatalog());
+  assert.ok(weird.includes("'org/a model with spaces'"), 'a repo with spaces is quoted');
+  assert.equal(serveCommandPreview(engineDraft(), engineCatalog()).includes('--kv-cache-dtype'), false,
+    'the fixture is on auto');
+});
+
+// ---------- engineApplyFields ----------
+
+test('engineApplyFields carries the wire grammar and distinguishes keep from clear', () => {
+  const catalog = engineCatalog();
+  assert.deepEqual(engineApplyFields(engineDraft(), catalog), { engine: 'vllm' },
+    'nothing set: only the engine id itself, no invented clears');
+  assert.deepEqual(engineApplyFields(engineDraft({
+    gpuUtilization: 0.9, monthlyCapUsd: 25, commandOverride: ' --enable-prefix-caching ',
+  }), catalog), {
+    engine: 'vllm',
+    gpu_utilization: 0.9,
+    command_override: '--enable-prefix-caching',
+    monthly_cap_usd: 25,
+  });
+  // A GGUF engine names its file; a safetensors one does not get an empty string invented.
+  assert.deepEqual(engineApplyFields(engineDraft({ engine: 'llamacpp', modelFile: 'm.gguf' }), catalog),
+    { engine: 'llamacpp', model_file: 'm.gguf' });
+  assert.equal(engineApplyFields(engineDraft(), catalog).model_file, undefined);
+  // A zero cap is sent; null is absent (keep), never 0.
+  assert.equal(engineApplyFields(engineDraft({ monthlyCapUsd: 0 }), catalog).monthly_cap_usd, 0);
+  assert.equal('monthly_cap_usd' in engineApplyFields(engineDraft({ monthlyCapUsd: null }), catalog), false);
+});
+
+// ---------- maxConcurrency ----------
+
+test('maxConcurrency derives the pool from the card\'s real catalog VRAM and the probe', () => {
+  const catalog = engineCatalog();
+  const derived = maxConcurrency(engineDraft(), catalog, engineProbe());
+  assert.equal(derived.known, true);
+  // 96 GiB × 0.92 − 25.87 GiB weights − 8 GiB overhead = 58 461 515 351 bytes of KV budget;
+  // ÷ 65 536 bytes/token = 892 051 pool tokens; ÷ 32 768 per session = 27.
+  assert.equal(derived.value, 27);
+  assert.equal(derived.poolTokens, 892051);
+  assert.equal(derived.kvBudgetBytes, 58461515351);
+  assert.match(derived.basis, /96 GiB/);
+});
+
+test('maxConcurrency moves on every dependency the dialog can change', () => {
+  const catalog = engineCatalog();
+  const probe = engineProbe();
+  const base = maxConcurrency(engineDraft(), catalog, probe).value;
+  // A smaller card lowers it (80 GiB A100 vs 96 GiB RTX PRO 6000).
+  const smaller = maxConcurrency(engineDraft({ gpu: 'A100-80GB' }), catalog, probe).value;
+  assert.ok(smaller < base, `${smaller} should fall below ${base}`);
+  // A narrower cache quant raises it.
+  const narrow = maxConcurrency(engineDraft({ kvCacheDtype: 'fp8' }), catalog, probe).value;
+  assert.ok(narrow > base, `fp8 KV (${narrow}) should exceed auto (${base})`);
+  // A higher utilization raises it.
+  const util = maxConcurrency(engineDraft({ gpuUtilization: 0.98 }), catalog, probe).value;
+  assert.ok(util > base, `0.98 (${util}) should exceed 0.92 (${base})`);
+  // A smaller context raises it.
+  const small = maxConcurrency(engineDraft({ maxModelLen: 8192 }), catalog, probe).value;
+  assert.ok(small > base, `8192 (${small}) should exceed 32768 (${base})`);
+  // A smaller weight quant raises it.
+  const probeAwq = { ...probe, quants: [{ id: 'awq', in_repo: true, bytes_per_param: 0.5 }] };
+  const lighter = maxConcurrency(engineDraft({ weightQuant: 'awq' }), catalog, probeAwq);
+  assert.ok(lighter.value > base, `awq (${lighter.value}) should exceed fp8 (${base})`);
+});
+
+test('maxConcurrency answers unknown rather than inventing from unstated defaults', () => {
+  const catalog = engineCatalog();
+  assert.equal(maxConcurrency(engineDraft({ gpu: '' }), catalog, engineProbe()).known, false,
+    'no card: unknown, and missing names it');
+  assert.ok(maxConcurrency(engineDraft({ gpu: '' }), catalog, engineProbe()).missing.some((m) => /GPU/.test(m)));
+  // A card the catalog does not know.
+  const ghost = maxConcurrency(engineDraft({ gpu: 'GHOST' }), catalog, engineProbe());
+  assert.equal(ghost.known, false);
+  assert.equal(ghost.value, null);
+  // No probe: weights and per-token bytes are missing.
+  const unprobed = maxConcurrency(engineDraft(), catalog, null);
+  assert.equal(unprobed.known, false);
+  assert.ok(unprobed.missing.some((m) => /probe/.test(m)));
+});
+
+test('maxConcurrency with no context names the missing context and keeps the pool', () => {
+  const catalog = engineCatalog();
+  const derived = maxConcurrency(engineDraft({ maxModelLen: null }), catalog, engineProbe());
+  assert.equal(derived.known, false);
+  assert.equal(derived.value, null);
+  assert.ok(derived.poolTokens > 0, 'the pool itself was still derivable');
+  assert.ok(derived.missing.some((m) => /context/.test(m)));
+});
+
+// ---------- nonApprovedN ----------
+
+test('nonApprovedN warns in red when the requested N exceeds the derived maximum', () => {
+  const catalog = engineCatalog();
+  const probe = engineProbe();
+  // The fixture holds 27 sessions at 32 768: asking for 200 is the non-approved case.
+  const warn = nonApprovedN(engineDraft({ maxNumSeqs: 200 }), catalog, probe);
+  assert.equal(warn.warn, true);
+  assert.equal(warn.requested, 200);
+  assert.equal(warn.approved, 27);
+  assert.equal(warn.context, 32768);
+  assert.match(warn.message, /non-approved N for 32,768 context/);
+  assert.match(warn.message, /200/);
+  assert.match(warn.message, /27/);
+});
+
+test('nonApprovedN stays silent when the request fits and when nothing is derivable', () => {
+  const catalog = engineCatalog();
+  const probe = engineProbe();
+  assert.equal(nonApprovedN(engineDraft({ maxNumSeqs: 6 }), catalog, probe).warn, false);
+  assert.equal(nonApprovedN(engineDraft({ maxNumSeqs: 27 }), catalog, probe).warn, false,
+    'exactly the maximum is approved');
+  // Nothing derivable: no warning, because there is no number to contradict.
+  const none = nonApprovedN(engineDraft({ gpu: '' }), catalog, probe);
+  assert.equal(none.warn, false);
+  assert.equal(none.message, null);
+});
+
+test('nonApprovedN reads the mode concurrency when no explicit max_num_seqs is set', () => {
+  const catalog = engineCatalog();
+  const warn = nonApprovedN(engineDraft({ maxNumSeqs: null, sessions: 200 }), catalog, engineProbe());
+  assert.equal(warn.requested, 200, 'sessions is the streaming concurrency');
+  const batch = nonApprovedN(engineDraft({ maxNumSeqs: null, mode: 'batch', batchSize: 200 }), catalog, engineProbe());
+  assert.equal(batch.requested, 200, 'batch size is the batch concurrency');
+});
+
+// ---------- monthlyCapField ----------
+
+test('monthlyCapField passes the value through and names its own problem', () => {
+  const catalog = engineCatalog();
+  assert.deepEqual(monthlyCapField(engineDraft(), catalog), { value: null, raw: '', problem: null });
+  const set = monthlyCapField(engineDraft({ monthlyCapUsd: '12.5' }), catalog);
+  assert.equal(set.value, 12.5);
+  assert.equal(set.raw, '12.5');
+  assert.equal(set.problem, null);
+});
+
+test('engine constants carry the conductor\'s bounds', () => {
+  assert.equal(DEFAULT_ENGINE_ID, 'vllm');
+  assert.equal(GPU_UTILIZATION_LIMITS.min, 0.1);
+  assert.equal(GPU_UTILIZATION_LIMITS.max, 1);
+  assert.equal(VLLM_IMAGE, 'vllm/vllm-openai:v0.24.0');
+});
