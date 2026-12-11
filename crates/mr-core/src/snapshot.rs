@@ -497,6 +497,16 @@ pub struct ProviderPlan {
     pub max_concurrent: Option<u32>,
     /// Price per second in USD. When set, GPU-second billing is enabled.
     pub price_per_second: Option<f64>,
+    /// The declared monthly spend cap for this provider's model, in USD, when this provider is a
+    /// rental deployment with a cap.
+    ///
+    /// Carried into the snapshot the same way `rental` is — as the one compiled question the relay
+    /// needs at request time rather than as raw `extra` JSON, because the relay deliberately does
+    /// not carry the authored `extra` map (see `rental`). The value comes from
+    /// `extra["rental"]["monthly_cap_usd"]`; `None` means the operator declared no cap (absent is
+    /// not zero — a zero cap is a valid "cap reached immediately" declaration, see
+    /// [`crate::rental_caps::monthly_cap_usd_from_extra`]).
+    pub monthly_cap_usd: Option<f64>,
     /// Request timeout used to accommodate cold starts.
     pub cold_start_ttfb_timeout_ms: Option<u64>,
     /// Whether this provider is a GPU rental we started, rather than a hosted API.
@@ -868,6 +878,10 @@ impl RoutingSnapshot {
                 max_context: provider.max_context,
                 max_concurrent: provider.max_concurrent,
                 price_per_second: provider.price_per_second,
+                // The deployment's declared cap, read from the same `extra["rental"]` record the
+                // deployment itself lives in. `None` when the operator declared none; the relay
+                // treats that as uncapped.
+                monthly_cap_usd: crate::rental_caps::monthly_cap_usd_from_extra(&provider.extra),
                 cold_start_ttfb_timeout_ms: provider.cold_start_ttfb_timeout_ms,
                 rental: provider.dialect == crate::dialect::Dialect::ModalVllm
                     || provider.extra.contains_key("serve"),
@@ -2938,7 +2952,7 @@ mod tests {
         ];
         let mut free = account("a1", "free-key", 0);
         free.model_plan = Some("free".into());
-        let mut unlabelled = account("a2", "any-key", 1);
+        let unlabelled = account("a2", "any-key", 1);
         alpha.accounts = vec![free, unlabelled];
         config.providers.push(alpha);
 

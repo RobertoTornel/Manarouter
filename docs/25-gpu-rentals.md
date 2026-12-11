@@ -407,6 +407,106 @@ card and 160–181 s on the more expensive one**. Cold-start cost is a fixed per
 per-request one, which is why the batch lane should say "too small to be worth a cold start" rather
 than quietly starting one.
 
+### 4.6 Inference engines
+
+A deployment names not only the card and the platform but the **engine** that serves the model on it
+— the `engine` field on `RentalDeployment` (`crates/mr-core/src/gpu/engine.rs`, added in
+v0.4.1). It is optional and defaults to `vllm`, so every deployment written before engines existed
+loads unchanged and serialises without the field. The known ids are `vllm`, `llamacpp`,
+`basalt` and `maya`; the set is deliberately open, and any other word is kept as a **custom**
+engine rather than refused — a config written by a newer release must still load.
+
+| Engine | id | Weights | Quant vocabulary | Image | Verification |
+|---|---|---|---|---|---|
+| vLLM | `vllm` | HF safetensors (repo id) | `--quantization` values (the sizing matrix) | `vllm/vllm-openai:v0.24.0` | the engine every prior deployment used; behaviour is unchanged |
+| llama.cpp | `llamacpp` | one GGUF file inside a repo | GGUF filename suffixes (`Q4_K_M`, `IQ4_XS`, …) | none — pinned release tarballs | flags verified against the **pinned build's** server README (see below) |
+| Basalt | `basalt` | either spelling | `nvfp4`, `stq`; KV is an int8 pack property | none known | **UNVERIFIED** — catalogued best-effort |
+| Maya | `maya` | either spelling | GGUF tiers `XS/S/M/L` or `exl3-3.5` | none known | **UNVERIFIED** — catalogued best-effort |
+| anything else | `custom:<slug>` | the engine's own | the engine's own | the engine's own | the operator's `command_override` is the whole truth |
+
+The catalog endpoint (`GET /api/gpu/catalog`) returns these rows alongside the platforms, and the
+panel renders their `notes` verbatim — so the basalt and maya rows surface their `UNVERIFIED`
+markers in the UI exactly as they are stated in code. **Basalt and Maya are catalogued best-effort**
+from each project's own material: what is recorded (Basalt's `bin/basalt serve` with `.basalt`
+packs, NVFP4/STQ, Blackwell sm_120/121 on CUDA 13; Maya's per-model builds via `setup.sh` with
+GGUF tiers or EXL3) is what that material states, and the exact serve surface, packaging and flag
+schema are unconfirmed. No fact was invented to fill a gap; neither engine should back a real
+deployment before a live run confirms its row.
+
+**The quant vocabularies are per-engine on purpose.** vLLM chooses a quantisation with a
+`--quantization` flag over safetensors weights; llama.cpp chooses it by *which GGUF file is
+downloaded* — `model-Q4_K_M.gguf` versus `model-Q8_0.gguf` — so the llama.cpp vocabulary is a
+list of filename suffixes, not argv fragments. The two are deliberately not normalised into each
+other: the string the engine receives is the string the table stores.
+
+**The advanced fields.** Alongside the existing `startup_flags` (each entry appended verbatim
+after the generated arguments), a deployment may carry:
+
+| Field | Meaning | Rules |
+|---|---|---|
+| `engine` | which engine serves the model | default `vllm`; omitted from the wire form when default |
+| `model_file` | the GGUF file inside the repository | **required for `llamacpp`** (it serves one file); other engines ignore it without error |
+| `gpu_utilization` | fraction of GPU memory the engine may use | `0.1..=1.0`; vLLM turns it into `--gpu-memory-utilization`, llama.cpp has no such flag and ignores it rather than fabricating one |
+| `command_override` | the operator's exact command | shlex-split (`mr_core::gpu::split_command`) and run verbatim — no generated flags, no wiring, nothing added; an unterminated quote or trailing backslash is refused rather than guessed at |
+
+The exact argv each engine receives is `mr_core::gpu::serve_command`. The vLLM branch is pinned
+byte-for-byte to the conductor's generated command — the divergence tripwire of
+[29-modal-bundle-templates.md](29-modal-bundle-templates.md) — and the llama.cpp branch emits
+`-m <file> -c <ctx> -np <seqs>`, `-ctk`/`-ctv` when a KV type is set, and `-ngl 999` (all
+layers offloaded; the deployment model is GPU-only). The flag spellings were verified against the
+pinned build's own README
+(`https://raw.githubusercontent.com/ggml-org/llama.cpp/b12969/tools/server/README.md`, lines
+71–72 for `-ctk`/`-ctv` and line 85 for `-ngl`) — **at the pinned revision `b12969`, not
+master**, because the kernel pins the build and a flag verified on master may not exist at the pin
+(a flag a build does not know is a server that refuses to start). `--kv-unified-per-slot` is
+deliberately not emitted: its presence at the pinned build is not settled.
+
+The llama.cpp bundle does not use the vLLM image: the container is a plain Python base whose image
+build downloads the **pinned release tarballs** (the llama.cpp build `b12969` — the same
+`LLAMA_TAG` the Kaggle serving lane pins, shared by value so the two cannot drift — its CUDA
+12.8 Ubuntu binaries and the CUDA runtime) and fetches the GGUF from Hugging Face at startup,
+serving it via `-m`. Prebuilt tarballs rather than a from-source build: faster image builds and a
+reproducible, pinned artefact, at the cost of depending on the release's own packaging.
+
+### 4.7 Monthly spend caps on a deployment
+
+A rental deployment may declare `monthly_cap_usd`: the most the operator is willing to be billed
+for that deployment's model in one calendar month. It lives inside the deployment's rental record
+(`Provider.extra["rental"]["monthly_cap_usd"]` — `crates/mr-core/src/rental_caps.rs`), so it
+needs no store migration and no snapshot-format change of its own. The grammar is the same as the
+other optional fields: absent means **no cap** (never zero — a cap nobody declared must not stop a
+deployment), `null` clears a stored one, a non-negative number sets one, and a **negative number
+is refused** by the conductor at create/update time rather than clipped — a cap that spends
+negative money is a typo, and the typo should stop at the API. `0` is a legal cap and means
+**capped immediately**.
+
+**Enforcement is in the relay, before dialling.** In `attempt_step`
+(`crates/manarouter-relay/src/server.rs`), a provider whose declared cap is reached —
+month-to-date attributed GPU spend ≥ cap, read from the usage ledger for that
+`(provider, model)` pair — is skipped before any account is dialled, with skip reason
+`spend_cap_exceeded`; a sticky success preference for the step is cleared and the combo falls
+back to its next step. A rental is a metered machine, not a plan allowance: waiting cannot help
+inside the month, so the provider is out until the calendar month turns over.
+
+**The window is the calendar month in UTC** — not a rolling 30 days. An operator reading
+"you spent $43.20 of $50.00 this month" is reading a month, and a sliding window would quietly
+resize itself every request; UTC keeps the window a pure function of the timestamp, so two relays
+behind one operator cannot disagree about enforcement.
+
+**The spend read is deliberately uncached.** A TTL on the month-to-date figure would make the
+enforcement decision lag the ledger by up to one request-window's worth of spend on exactly the
+requests pushing the total past the cap, and the failure mode is the bad one: the request that
+*crosses* the cap is admitted (the cache has not caught up), its GPU seconds land in the ledger,
+and the next request is refused against a number that includes what this one spent. The read is a
+single indexed aggregate over the GPU ledger, run at most once per attempted step — cheap enough
+that honesty costs nothing.
+
+The conductor's rentals page shows each deployment's cap, its month-to-date spend and the window
+label (e.g. `2026-12`) beside it, so a bar that shows 80 % and a request refused for being over
+the cap can never disagree about the window they measured. Both read the same
+`rental_caps` definitions; the same ledger attribution rules as §3.2 apply, so unattributed rows
+are never divided across deployments.
+
 ---
 
 ## 5. The KV cache number, and exactly how much to trust it (requirement 1)
@@ -569,6 +669,55 @@ panel marks the quantisation verdict `unverified` instead — see §4.4.
 
 The last five are the same rule stated five ways: where the platform does not publish a fact,
 Manarouter reports *what it does know* and *how it knows it*, and refuses to manufacture the rest.
+
+---
+
+## 8.1 Workarounds and native reimplementations
+
+The engine work reused no new dependency, and where it could not reuse anything it wrote the
+smallest native version and said so. This section lists every such decision, because a workaround
+that is not written down gets re-litigated (or quietly removed) by the next change.
+
+- **The GGUF header parser is a native, std-only implementation** (`GgufReader` and
+  `parse_gguf_facts` in `crates/manarouter-conductor/src/gpu_api.rs`). Existing readers — the
+  Python `gguf` package, the C++ reference reader — were reimplemented rather than added, at the
+  narrow slice the probe needs: magic, version, counts, and the scalar metadata keys that carry
+  architecture facts, with every other value type *skipped by structure* (type id, length, walk)
+  and never interpreted. It exists so `POST /api/gpu/probe` can read a repo that weights one
+  `.gguf` file without a new crate in the workspace.
+- **The shlex splitter is hand-rolled too** (`mr_core::gpu::split_command`), for the same reason:
+  splitting `command_override` into argv is twenty lines, and the crate's rule against a new
+  dependency for twenty lines is stated in its own doc comment. It honours single and double
+  quotes and backslash escaping, preserves explicitly quoted empty arguments, and answers `None`
+  for an unterminated quote or a trailing backslash — a malformed command is refused rather than
+  guessed at, because a command that means something else once a shell saw it is not a split.
+- **The llama.cpp flag surface was verified at the pinned build's README, not master.** The
+  kernel pins the build (`LLAMA_TAG = b12969`), so the documentation that governs it is the
+  documentation *of that build*:
+  `https://raw.githubusercontent.com/ggml-org/llama.cpp/b12969/tools/server/README.md` — lines
+  71–72 for `-ctk`/`-ctv` and line 85 for `-ngl`. A flag verified on master may not exist at
+  the pin, and a flag a build does not know is a server that refuses to start; the same reasoning
+  is why `--kv-unified-per-slot` is deliberately not emitted.
+- **Basalt and Maya are catalogued with explicit UNVERIFIED markers** rather than invented facts.
+  Each row's `notes` field states what the project's own material says and names every question
+  a live run must still answer, the engine-module test
+  (`undersourced_engines_say_so_in_their_notes`) pins that the markers are present, and the
+  panel surfaces the notes verbatim. The rest of the row stays empty where the material is silent
+  (Maya's KV vocabulary is `[]`) rather than borrowing a neighbour's vocabulary, which would be
+  an invented fact.
+- **The llama.cpp bundle downloads pinned release tarballs instead of building llama.cpp from
+  source.** The image build fetches the two release archives (the server binaries and the CUDA
+  runtime) for the pinned tag. The tradeoff is stated where the decision lives: a source build
+  would be slower and less reproducible, while a tarball depends on the release's own packaging
+  remaining available at the pinned URL.
+- **The bundle-template dual-source question is resolved, not open.**
+  [29-modal-bundle-templates.md](29-modal-bundle-templates.md) recorded that two programs could
+  deploy the same model and listed two ways to collapse them. The resolution: the conductor's
+  generator is now **engine-aware** and builds its command through
+  `mr_core::gpu::serve_command`, whose vLLM branch is pinned byte-for-byte to the generated
+  command — the test `the_vllm_bundle_matches_mr_cores_serve_command_byte_for_byte` is the
+  divergence tripwire against `deploy/modal-vllm-qwen38/app.py`. The repo app remains the
+  reference for the hand-tuned vLLM file.
 
 ---
 

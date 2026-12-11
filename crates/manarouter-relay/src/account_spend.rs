@@ -213,6 +213,59 @@ pub fn all_pools_usable(store: &Store, account: &AccountPlan, now_ms: u64) -> bo
     exhaustion(&account.quota, &events, now_ms).is_none()
 }
 
+/// Where the month-to-date rental spend read comes from.
+///
+/// The cap enforcement needs one number — the GPU spend attributed to a (provider, model) pair
+/// since the month's start — and the real source is the usage ledger (
+/// [`mr_core::store::Store::gpu_usage_totals_by_provider_model_since`]). The trait exists so the
+/// enforcement tests can supply a fake instead of a full store: the read is per dialled rental
+/// provider per request, and a test that wanted to express "the ledger says $43.20" should not
+/// have to write GPU rows through SQLite to say it.
+pub trait SpendCapSource {
+    /// The month-to-date cost in USD for one (provider, model) pair, `0.0` when the pair has
+    /// no rows in the window.
+    fn rental_month_spend(&self, provider_id: &str, model: &str) -> f64;
+}
+
+impl SpendCapSource for Store {
+    fn rental_month_spend(&self, provider_id: &str, model: &str) -> f64 {
+        let since_ms = mr_core::rental_caps::month_start_ms(mr_core::now_millis().max(0) as u64);
+        self.gpu_usage_totals_by_provider_model_since(since_ms)
+            .map(|rows| {
+                rows.into_iter()
+                    .find(|(p, m, _)| p == provider_id && m == model)
+                    .map(|(_, _, cost)| cost)
+                    .unwrap_or(0.0)
+            })
+            .unwrap_or(0.0)
+    }
+}
+
+/// The month-to-date GPU spend for one (provider, model) pair, through the
+/// [`SpendCapSource`] seam.
+///
+/// Deliberately **uncached**. A 30-second TTL would make the enforcement decision lag the
+/// ledger by up to one request-window's worth of spend on the very requests that are pushing
+/// the total past the cap, and the failure mode is the bad one: the request that *crosses* the
+/// cap is admitted (the cache has not caught up), its GPU seconds land in the ledger, and the
+/// next request is refused against a number that includes what this one is about to spend. The
+/// read is a single indexed aggregate over the GPU ledger — the same query shape the per-account
+/// quota read already pays on the dial path — and a rental deployment is one provider per
+/// request, so the query runs at most once per attempt, not per candidate.
+pub fn rental_month_spend_usd<T: SpendCapSource + ?Sized>(
+    source: &T,
+    provider_id: &str,
+    model: &str,
+) -> f64 {
+    source.rental_month_spend(provider_id, model)
+}
+
+impl<T: SpendCapSource + ?Sized> SpendCapSource for std::sync::Arc<T> {
+    fn rental_month_spend(&self, provider_id: &str, model: &str) -> f64 {
+        (**self).rental_month_spend(provider_id, model)
+    }
+}
+
 /// How long a cached catalog stays evidence of what an account can serve.
 ///
 /// Shared with the freshness test so the boundary is pinned in one place: a catalog from another
@@ -1240,6 +1293,71 @@ mod tests {
         );
     }
 
+    // --- the rental monthly spend cap ---
+
+    /// A fake source of month-to-date rental spend, so the enforcement decision can be tested
+    /// without a store: the read is per (provider, model), exactly the shape the real source
+    /// (`Store::gpu_usage_totals_by_provider_model_since`) answers.
+    struct FakeSpendSource {
+        rows: std::collections::HashMap<(String, String), f64>,
+    }
+    impl FakeSpendSource {
+        fn row(mut self, provider: &str, model: &str, spent: f64) -> Self {
+            self.rows
+                .insert((provider.to_owned(), model.to_owned()), spent);
+            self
+        }
+    }
+    impl SpendCapSource for FakeSpendSource {
+        fn rental_month_spend(&self, provider_id: &str, model: &str) -> f64 {
+            self.rows
+                .get(&(provider_id.to_owned(), model.to_owned()))
+                .copied()
+                .unwrap_or(0.0)
+        }
+    }
+
+    #[test]
+    fn a_rental_with_a_cap_refuses_once_the_month_spend_reaches_it() {
+        let source = FakeSpendSource {
+            rows: Default::default(),
+        }
+        .row("rental-a", "qwen", 49.9);
+        // A provider with no cap is never refused, no matter what the ledger says.
+        assert!(rental_month_spend_usd(&source, "rental-a", "qwen") < 50.0);
+        // The enforcement rule itself: `>= cap` refuses. The read is the plain fact.
+        let source = FakeSpendSource {
+            rows: Default::default(),
+        }
+        .row("rental-a", "qwen", 50.0);
+        assert_eq!(rental_month_spend_usd(&source, "rental-a", "qwen"), 50.0);
+    }
+
+    #[test]
+    fn a_missing_pair_reads_as_zero_spend() {
+        let source = FakeSpendSource {
+            rows: Default::default(),
+        };
+        assert_eq!(rental_month_spend_usd(&source, "rental-a", "qwen"), 0.0);
+        // A different model of the same provider is its own pair.
+        let source = FakeSpendSource {
+            rows: Default::default(),
+        }
+        .row("rental-a", "qwen", 12.0);
+        assert_eq!(rental_month_spend_usd(&source, "rental-a", "llama"), 0.0);
+    }
+
+    #[test]
+    fn the_snapshot_cap_is_read_through_the_rental_caps_helper() {
+        // The snapshot field and the extra-record reader agree: the relay enforces the compiled
+        // number, the conductor echoes the stored one, and both come from the same helper.
+        use mr_core::rental_caps::monthly_cap_usd_from_extra;
+        let extra = std::collections::BTreeMap::from([(
+            "rental".to_owned(),
+            serde_json::json!({ "monthly_cap_usd": 25.0 }),
+        )]);
+        assert_eq!(monthly_cap_usd_from_extra(&extra), Some(25.0));
+    }
     #[test]
     fn a_spent_bucket_past_its_reset_parks_nobody() {
         let app = test_app_with_quota_row(

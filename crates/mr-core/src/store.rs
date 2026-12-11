@@ -1565,6 +1565,38 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Aggregate self-hosted GPU billing per (provider, model) over `[since_ms, now)`.
+    ///
+    /// The monthly spend-cap read: the relay asks "how much has this rental deployment's model
+    /// already cost this calendar month?" before dialling it, and the conductor asks the same
+    /// question for the rentals page. The accounting rules are the ledger's own — rows with a
+    /// `NULL` cost contribute zero, and every row after `since_ms` counts once, exactly the
+    /// way [`Self::gpu_usage_totals_by_account`] measures its window.
+    ///
+    /// The result is a flat list, one row per distinct (provider_id, model) pair that saw any
+    /// usage in the window, with the summed cost. An empty window is an empty list — there is no
+    /// "unknown" row, because a pair that never spent is indistinguishable from one with zero
+    /// spend, and the caller's question is "how much has this pair spent", answered by zero.
+    pub fn gpu_usage_totals_by_provider_model_since(
+        &self,
+        since_ms: u64,
+    ) -> Result<Vec<(String, String, f64)>> {
+        let guard = self.guard()?;
+        let mut stmt = guard.prepare(
+            "SELECT provider_id, model, COALESCE(SUM(cost_usd), 0) FROM gpu_usage \
+             WHERE created_at >= ?1 GROUP BY 1, 2 ORDER BY 3 DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![since_ms as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, f64>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
     /// Aggregate self-hosted GPU billing per rental account over `[from, to)`.
     ///
     /// Rows with no recorded account — written before attribution existed, or by a caller that
@@ -3160,6 +3192,71 @@ mod tests {
         assert_eq!(all.cost_usd, 12.0);
     }
 
+    #[test]
+    fn gpu_spend_totals_by_provider_model_since_group_and_sum() {
+        let store = Store::open_in_memory().expect("open");
+        let record =
+            |usage_id: &str, provider: &str, model: &str, cost: f64, at: i64| GpuUsageRecord {
+                usage_id: usage_id.to_string(),
+                provider_id: provider.to_string(),
+                model: model.to_string(),
+                duration_ms: 1_000,
+                gpu_seconds: 1.0,
+                cost_usd: Some(cost),
+                account_id: Some("acct-a".to_string()),
+                created_at: t(at),
+            };
+        store
+            .record_gpu_usage(&record("u1", "rental-a", "qwen", 2.0, 10_000))
+            .expect("record");
+        store
+            .record_gpu_usage(&record("u2", "rental-a", "qwen", 3.0, 12_000))
+            .expect("record");
+        store
+            .record_gpu_usage(&record("u3", "rental-a", "llama", 4.0, 12_000))
+            .expect("record");
+        // A row with a NULL cost contributes zero, not an error and not a missing pair.
+        store
+            .record_gpu_usage(&GpuUsageRecord {
+                cost_usd: None,
+                ..record("u4", "rental-a", "qwen", 0.0, 12_000)
+            })
+            .expect("record uncosted");
+        // A row before `since` is outside the window entirely.
+        store
+            .record_gpu_usage(&record("u5", "rental-a", "qwen", 99.0, 1_000))
+            .expect("record old");
+
+        let totals = store
+            .gpu_usage_totals_by_provider_model_since(5_000)
+            .expect("query");
+        assert_eq!(
+            totals.len(),
+            2,
+            "rows before `since` do not appear: {totals:?}"
+        );
+        let qwen = totals
+            .iter()
+            .find(|(p, m, _)| p == "rental-a" && m == "qwen")
+            .expect("qwen");
+        assert_eq!(qwen.2, 5.0);
+        let llama = totals
+            .iter()
+            .find(|(p, m, _)| p == "rental-a" && m == "llama")
+            .expect("llama");
+        assert_eq!(llama.2, 4.0);
+        // A second provider is its own pair, even under the same model name.
+        store
+            .record_gpu_usage(&record("u6", "rental-b", "qwen", 7.0, 12_000))
+            .expect("record");
+        let totals = store
+            .gpu_usage_totals_by_provider_model_since(5_000)
+            .expect("query");
+        assert_eq!(totals.len(), 3);
+        assert!(totals
+            .iter()
+            .any(|(p, m, cost)| p == "rental-b" && m == "qwen" && *cost == 7.0));
+    }
     // -- the per-account spend ledger --------------------------------------------------
 
     #[test]
