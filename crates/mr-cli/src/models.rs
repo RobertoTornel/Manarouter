@@ -163,6 +163,7 @@ fn list(ctx: &Ctx, provider: Option<&str>, source: &Option<String>) -> Result<()
 #[derive(Debug)]
 struct Fetched {
     id: String,
+    pricing: Option<mr_core::model::PricingPlan>,
     /// Canonical `-<level>` suffixes folded from separate provider ids, when present.
     reasoning_levels: Vec<ReasoningLevel>,
     label: Option<String>,
@@ -212,6 +213,7 @@ fn parse_models(body: &str, dialect: mr_core::dialect::Dialect) -> Result<Vec<Fe
         let f = if let Some(s) = item.as_str() {
             Fetched {
                 id: s.to_owned(),
+                pricing: None,
                 reasoning_levels: Vec::new(),
                 label: None,
                 context_length: None,
@@ -244,6 +246,9 @@ fn parse_models(body: &str, dialect: mr_core::dialect::Dialect) -> Result<Vec<Fe
                 .unwrap_or_default();
             Fetched {
                 id: id.to_owned(),
+                pricing: item
+                    .get("pricing")
+                    .and_then(mr_core::pricing::provider_price),
                 reasoning_levels: Vec::new(),
                 label,
                 context_length: number(
@@ -347,11 +352,16 @@ fn merge(p: &mut Provider, fetched: Vec<Fetched>, now: Millis) -> (usize, usize)
                         existing.reasoning_levels = f.reasoning_levels;
                     }
                 }
+                if let Some(price) = &f.pricing {
+                    mr_core::pricing::apply(existing, price);
+                } else if existing.pricing.is_none() {
+                    mr_core::pricing::apply_reference_price(p.id.as_str(), existing);
+                }
                 existing.synced_at = Some(now);
                 refreshed += 1;
             }
             None => {
-                p.models.push(ModelEntry {
+                let mut model = ModelEntry {
                     id: f.id,
                     source: ModelSource::Synced,
                     label: f.label,
@@ -365,10 +375,17 @@ fn merge(p: &mut Provider, fetched: Vec<Fetched>, now: Millis) -> (usize, usize)
                     input_price_per_mtok: None,
                     output_price_per_mtok: None,
                     pricing: None,
+                    pricing_model: None,
                     request_overrides: None,
                     synced_at: Some(now),
                     hidden: false,
-                });
+                };
+                if let Some(price) = &f.pricing {
+                    mr_core::pricing::apply(&mut model, price);
+                } else {
+                    mr_core::pricing::apply_reference_price(p.id.as_str(), &mut model);
+                }
+                p.models.push(model);
                 added += 1;
             }
         }
@@ -725,6 +742,7 @@ mod tests {
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             pricing: None,
+            pricing_model: None,
             request_overrides: None,
             synced_at: None,
             hidden: false,
@@ -743,6 +761,7 @@ mod tests {
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             pricing: None,
+            pricing_model: None,
             request_overrides: None,
             synced_at: None,
             hidden: false,
@@ -752,6 +771,7 @@ mod tests {
             &mut p,
             vec![
                 Fetched {
+                    pricing: None,
                     id: "gpt-5.5".into(),
                     reasoning_levels: Vec::new(),
                     label: Some("provider label".into()),
@@ -760,6 +780,7 @@ mod tests {
                     capabilities: Vec::new(),
                 },
                 Fetched {
+                    pricing: None,
                     id: "o3".into(),
                     reasoning_levels: vec![ReasoningLevel::Low, ReasoningLevel::Max],
                     label: Some("new label".into()),
@@ -768,6 +789,7 @@ mod tests {
                     capabilities: Vec::new(),
                 },
                 Fetched {
+                    pricing: None,
                     id: "gpt-5.5-mini".into(),
                     reasoning_levels: Vec::new(),
                     label: None,

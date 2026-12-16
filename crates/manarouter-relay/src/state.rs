@@ -481,13 +481,6 @@ pub struct RelayState {
     /// restarts. Kept here rather than in the compiled snapshot because it is per-process and
     /// changes without a reload.
     modality_failures: ModalityFailures,
-    /// Startup config error, when the router started degraded instead of exiting.
-    ///
-    /// `None` is healthy. `Some(message)` means the process is serving the error instead of
-    /// routing: every route answers 503 with that message until the config is fixed and
-    /// the process restarts. Kept in an `ArcSwap` so a future hot-fix path can clear it
-    /// without restarting.
-    startup_error: ArcSwap<Option<String>>,
     /// The address this relay bound, captured at construction.
     ///
     /// A reload compiles a *new* configuration, so the keyless-bind rule startup enforced must be
@@ -504,21 +497,6 @@ pub struct RelayState {
 impl RelayState {
     /// Build the state from a configuration and its compiled snapshot.
     pub fn new(config: &Config, snapshot: RoutingSnapshot, upstream: Upstream) -> Self {
-        Self::with_startup_error(config, snapshot, upstream, None)
-    }
-
-    /// Build the state, optionally in degraded mode with a startup error message.
-    ///
-    /// Degraded mode is how the relay survives a bad configuration: instead of exiting,
-    /// it starts, binds its listener, and answers every request with the startup error
-    /// so the operator can see what to fix. The message is the human-readable reason the
-    /// configuration was rejected.
-    pub fn with_startup_error(
-        config: &Config,
-        snapshot: RoutingSnapshot,
-        upstream: Upstream,
-        startup_error: Option<String>,
-    ) -> Self {
         let keys = key_ring(config);
         Self {
             table: ArcSwap::from_pointee(RouteTable::new(snapshot)),
@@ -531,7 +509,6 @@ impl RelayState {
             rate_limit_retry: ArcSwap::from_pointee(config.rate_limit_retry.clone()),
             debug_log_messages: ArcSwap::from_pointee(config.debug_log_messages),
             modality_failures: ModalityFailures::default(),
-            startup_error: ArcSwap::from_pointee(startup_error),
             bind_addr: None,
         }
     }
@@ -543,25 +520,6 @@ impl RelayState {
     pub fn with_bind_addr(mut self, addr: SocketAddr) -> Self {
         self.bind_addr = Some(addr);
         self
-    }
-
-    /// The startup error, if the relay started degraded (see `with_startup_error`).
-    ///
-    /// `None` means healthy routing. `Some(message)` means every request must answer
-    /// 503 with that message until the process restarts with a fixed configuration.
-    pub fn startup_error(&self) -> Option<String> {
-        (*self.startup_error.load_full()).clone()
-    }
-
-    /// Clear the startup error, healing a degraded relay.
-    ///
-    /// Degraded mode answers 503 with the startup error on every route. The reloader can now fix
-    /// that in place: once a configuration parses, compiles and passes the reload gate, clearing
-    /// this and installing the snapshot hands the same `RelayState` a healthy routing table, and
-    /// the 503 gates (which read exactly this value) stop firing. Without it, a degraded relay
-    /// served the error until the process restarted even after the operator fixed config.json.
-    pub fn clear_startup_error(&self) {
-        self.startup_error.store(Arc::new(None));
     }
 
     /// The configured quota cooldown settings.
@@ -606,7 +564,10 @@ impl RelayState {
     /// and refusing to start would mean an operator has to run a second command before the relay
     /// works — which is a footgun, not a safety feature. Recompiling is cheap and idempotent.
     pub fn load() -> mr_core::error::Result<Self> {
-        let config = Config::load_default()?;
+        Self::from_disk_snapshot(&Config::load_default()?)
+    }
+
+    pub(crate) fn from_disk_snapshot(config: &Config) -> mr_core::error::Result<Self> {
         let path = mr_core::config::snapshot_path();
         let want = config.routing_digest();
 
@@ -626,7 +587,7 @@ impl RelayState {
                     config = want,
                     "compiled snapshot is stale; recompiling from the configuration"
                 );
-                Self::recompile(&config, &path)?
+                Self::recompile(config, &path)?
             }
             Err(e) => {
                 tracing::info!(
@@ -634,7 +595,7 @@ impl RelayState {
                     path = %path.display(),
                     "no usable compiled snapshot; compiling from the configuration"
                 );
-                Self::recompile(&config, &path)?
+                Self::recompile(config, &path)?
             }
         };
 
@@ -644,7 +605,7 @@ impl RelayState {
             // looking in `config.json` for a problem that is not there.
             mr_core::error::Error::InvalidState(format!("could not build the upstream client: {e}"))
         })?;
-        Ok(Self::new(&config, snapshot, upstream))
+        Ok(Self::new(config, snapshot, upstream))
     }
 
     /// Compile the configuration into a snapshot and cache it, without making the cache load-bearing.
@@ -704,11 +665,6 @@ impl RelayState {
             tracing::warn!(error = %e, "could not persist the recompiled snapshot");
         }
         self.install_reloaded(&config, snapshot);
-        // A degraded relay heals here: the incoming configuration parsed, compiled and passed the
-        // reload gate, so the 503-everything posture is no longer honest. The error is cleared
-        // after the snapshot is installed, so a request can never observe "healthy" with the old
-        // empty table still in place. A reload that fails above leaves the error untouched.
-        self.clear_startup_error();
         Ok(digest)
     }
 
@@ -740,21 +696,6 @@ impl RelayState {
         Ok(())
     }
 
-    /// Install everything a successfully loaded configuration resolved to.
-    ///
-    /// Split out of [`reload`](Self::reload) only so a test can drive it with a configuration it
-    /// built itself: `reload` reads the real config directory, which a unit test must not write.
-    ///
-    /// Every section here is one an operator expects a reload to pick up. Client keys live in the
-    /// same file as the routing table, so refreshing only the table would leave a revoked key
-    /// working until restart. Cooldown lengths, retry policy and the debug-log flag are policy
-    /// rather than routing state and so are not part of the snapshot — but leaving any of them
-    /// behind would make that section of config.json silently need a restart (the debug flag was
-    /// exactly that: flipped in the panel, no log lines, and the only advised remedy was
-    /// restarting the service).
-    ///
-    /// This does **not** clear `startup_error`: a degraded relay heals only through
-    /// [`reload`](Self::reload), after the reload gate has approved the incoming configuration.
     fn install_reloaded(&self, config: &Config, snapshot: RoutingSnapshot) {
         self.keys.store(Arc::new(key_ring(config)));
         self.keys_declared.store(
@@ -909,6 +850,7 @@ mod tests {
         mr_core::model::ClientKey {
             id: mr_core::ids::ClientKeyId::from_raw(id),
             label: label.to_owned(),
+            owner: None,
             key_hash: hash_hex.to_owned(),
             prefix: None,
             enabled,
@@ -952,7 +894,6 @@ mod tests {
             ),
             debug_log_messages: ArcSwap::from_pointee(false),
             modality_failures: ModalityFailures::default(),
-            startup_error: ArcSwap::from_pointee(None),
             bind_addr: None,
         }
     }
@@ -1262,23 +1203,5 @@ mod tests {
         config.client_keys.clear();
         s.reload_guard(&config)
             .expect("no known bind, nothing to refuse");
-    }
-
-    /// Clearing the startup error is what lets a degraded relay heal: the 503 gates read exactly
-    /// this value, so once it is `None` (and a fresh snapshot is installed) they stop firing.
-    #[test]
-    fn clearing_the_startup_error_heals_a_degraded_state() {
-        let s = RelayState::with_startup_error(
-            &Config::default(),
-            RoutingSnapshot::default(),
-            Upstream::default_pool().expect("a client can always be built"),
-            Some("the configuration is not valid".to_owned()),
-        );
-        assert_eq!(
-            s.startup_error().as_deref(),
-            Some("the configuration is not valid")
-        );
-        s.clear_startup_error();
-        assert!(s.startup_error().is_none(), "the heal must clear the gate");
     }
 }

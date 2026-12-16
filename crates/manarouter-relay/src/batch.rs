@@ -151,6 +151,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use crate::kv_budget::{AdmissionPool, GpuBilling, KvBudgetDenial, KvBudgetLease, KvBudgetLimits};
+use crate::local_api::Authorized;
 use crate::local_api::{page as list_page, write_atomic, write_atomic_async};
 use crate::server::AppState;
 
@@ -2411,11 +2412,9 @@ pub async fn create_file(
     State(app): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<FileParams>,
+    _: Authorized,
     request: Request,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     let is_form = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -2446,10 +2445,7 @@ pub async fn create_file(
     if let Err(refusal) = require_supported_purpose(purpose.as_deref()) {
         return refusal.into_response();
     }
-    match app.batch.put_file(bytes, filename, purpose).await {
-        Ok(view) => crate::server::json_response(StatusCode::OK, view),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(app.batch.put_file(bytes, filename, purpose).await)
 }
 
 /// A file uploaded to this lane must declare a purpose the lane can serve.
@@ -2540,24 +2536,18 @@ async fn read_upload_form(
 /// `GET /v1/files`.
 pub async fn list_files(
     State(app): State<AppState>,
-    headers: HeaderMap,
     Query(params): Query<ListParams>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     crate::server::json_response(StatusCode::OK, app.batch.files_view(limit(&params)))
 }
 
 /// `GET /v1/files/{id}`.
 pub async fn retrieve_file(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     match app.batch.file_view(&id) {
         Some(view) => crate::server::json_response(StatusCode::OK, view),
         None => Refusal::not_found("file", &id).into_response(),
@@ -2567,12 +2557,9 @@ pub async fn retrieve_file(
 /// `GET /v1/files/{id}/content`.
 pub async fn file_content(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     match app.batch.file_bytes(&id).await {
         Some(bytes) => {
             let mut response = Response::new(AxumBody::from(bytes));
@@ -2590,12 +2577,9 @@ pub async fn file_content(
 /// `DELETE /v1/files/{id}`.
 pub async fn delete_file(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     match app.batch.delete_file(&id).await {
         Some(Ok(view)) => crate::server::json_response(StatusCode::OK, view),
         Some(Err(refusal)) => refusal.into_response(),
@@ -2606,16 +2590,12 @@ pub async fn delete_file(
 /// `POST /v1/batches`.
 pub async fn create_batch(
     State(app): State<AppState>,
-    headers: HeaderMap,
+    Authorized(auth): Authorized,
     body: AxumBody,
 ) -> Response {
     // The outcome is kept, not checked and discarded: the batch's items run later, detached from
     // this request, so the only moment the client's key can be held to its scopes is now, at
     // upload. A key scoped away from a model must not be able to queue ten thousand calls to it.
-    let auth = match crate::server::authorize_request(&app, &headers) {
-        Ok(auth) => auth,
-        Err(denied) => return denied,
-    };
     let bytes = match crate::server::read_body(body, MAX_FILE_BYTES).await {
         Ok(bytes) => bytes,
         Err(error) => return error.into_response(),
@@ -2655,21 +2635,15 @@ pub async fn create_batch(
             Err(refusal) => return refusal.into_response(),
         },
     };
-    match app.batch.submit(spec, &auth).await {
-        Ok(view) => crate::server::json_response(StatusCode::OK, view),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(app.batch.submit(spec, &auth).await)
 }
 
 /// `GET /v1/batches`.
 pub async fn list_batches(
     State(app): State<AppState>,
-    headers: HeaderMap,
     Query(params): Query<ListParams>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     crate::server::json_response(
         StatusCode::OK,
         app.batch
@@ -2680,12 +2654,9 @@ pub async fn list_batches(
 /// `GET /v1/batches/{id}`.
 pub async fn retrieve_batch(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     match app.batch.batch_view(&id) {
         Some(view) => crate::server::json_response(StatusCode::OK, view),
         None => Refusal::not_found("batch", &id).into_response(),
@@ -2695,12 +2666,9 @@ pub async fn retrieve_batch(
 /// `POST /v1/batches/{id}/cancel`.
 pub async fn cancel_batch(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     match app.batch.cancel(&id).await {
         Some(Ok(view)) => crate::server::json_response(StatusCode::OK, view),
         Some(Err(refusal)) => refusal.into_response(),

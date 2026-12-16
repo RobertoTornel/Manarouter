@@ -251,6 +251,7 @@ fn build_key(cfg: &Config, args: &CreateArgs) -> Result<(ClientKey, String), Cli
     let key = ClientKey {
         id: ClientKeyId::generate(),
         label: args.label.clone().unwrap_or_else(|| "default".to_owned()),
+        owner: None,
         key_hash: sha256_hex(&plaintext),
         prefix: Some(key_prefix(&plaintext)),
         enabled: true,
@@ -556,6 +557,7 @@ mod tests {
         let key = ClientKey {
             id: ClientKeyId::generate(),
             label: "editor".into(),
+            owner: None,
             key_hash: "deadbeef".repeat(8),
             prefix: Some("mr-abc".into()),
             enabled: true,

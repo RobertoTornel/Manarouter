@@ -2522,6 +2522,25 @@ impl Store {
         Ok(())
     }
 
+    /// The fetch time and cached quota payload for a single provider account.
+    pub fn provider_quota_payload(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+    ) -> Result<Option<(Millis, String)>> {
+        let guard = self.guard()?;
+        let mut stmt = guard.prepare_cached(
+            "SELECT fetched_at, payload FROM provider_quota_state
+             WHERE provider_id = ?1 AND account_id = ?2",
+        )?;
+        let row = stmt
+            .query_row(params![provider_id, account_id], |row| {
+                Ok((Millis::from_millis(row.get(0)?), row.get(1)?))
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     /// The cached quota state of every account of one provider.
     ///
     /// An empty vector means "nothing cached", which is different from "cached and empty" and is

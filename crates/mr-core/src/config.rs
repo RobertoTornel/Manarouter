@@ -701,14 +701,16 @@ impl ProxyConfig {
 /// rather than from this one. A full `tailscale up --exit-node` is machine-wide and cannot be
 /// per-account, which is exactly why the per-account proxy is the mechanism here.
 ///
-/// A person is a convenience, not a second source of truth: an account that names its own
-/// [`crate::Account::proxy`] keeps it, and a person whose proxy is disabled or missing simply
-/// leaves their accounts on the provider's egress.
+/// A named local account profile shared by provider credentials and client keys.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PersonConfig {
-    /// The account tag that identifies this person. Matched case-insensitively.
+    /// Stable profile ID. The wire name is retained for existing configurations.
     pub tag: String,
-    /// The proxy their accounts egress through, by [`ProxyConfig::id`].
+    /// Exact identity or label matches, ignoring case and surrounding whitespace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// Optional default egress proxy for the profile.
+    #[serde(default)]
     pub proxy: String,
     /// Human label for the panel, when the tag is not the name to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -723,6 +725,7 @@ impl PersonConfig {
     pub fn new(tag: impl Into<String>, proxy: impl Into<String>) -> Self {
         Self {
             tag: tag.into(),
+            aliases: Vec::new(),
             proxy: proxy.into(),
             label: None,
             extra: Map::new(),
@@ -1824,32 +1827,63 @@ impl Config {
         problems
     }
 
-    /// Validate the people list and every reference into it.
-    ///
-    /// A person is a join between a tag and a proxy, so both halves are checked: an empty or
-    /// duplicated tag would make "whose accounts are these" ambiguous, and a proxy id that names
-    /// nothing would leave the person's accounts egressing directly while the operator believes
-    /// they leave through her machine. A *disabled* proxy is not a problem — that is a person whose
-    /// machine is off, and the documented behaviour is to fall back to a direct connection.
     fn validate_people(&self) -> Vec<String> {
         let mut problems = Vec::new();
-        let mut seen: BTreeMap<String, ()> = BTreeMap::new();
+        let mut seen = BTreeMap::new();
         for person in &self.people {
             let tag = person.tag.trim();
             if tag.is_empty() {
                 problems.push("person with an empty tag".to_string());
                 continue;
             }
-            if seen.insert(tag.to_ascii_lowercase(), ()).is_some() {
+            if seen.insert(tag.to_ascii_lowercase(), tag).is_some() {
                 problems.push(format!("duplicate person tag {tag:?}"));
             }
-            if person.proxy.trim().is_empty() {
-                problems.push(format!("person {tag:?} names no proxy"));
-            } else if self.proxy(&person.proxy).is_none() {
+            if !person.proxy.is_empty() && self.proxy(&person.proxy).is_none() {
                 problems.push(format!(
                     "person {tag:?} egresses through unknown proxy {:?}",
                     person.proxy
                 ));
+            }
+        }
+        for person in &self.people {
+            for alias in &person.aliases {
+                let name = alias.trim().to_ascii_lowercase();
+                if name.is_empty() {
+                    problems.push(format!(
+                        "account profile {:?} has an empty alias",
+                        person.tag
+                    ));
+                } else if seen
+                    .insert(name, person.tag.trim())
+                    .is_some_and(|id| id != person.tag.trim())
+                {
+                    problems.push(format!(
+                        "account profile alias {alias:?} matches multiple profiles"
+                    ));
+                }
+            }
+        }
+        for provider in &self.providers {
+            for account in &provider.accounts {
+                if let Some(id) = account.owner.as_deref().filter(|id| !id.is_empty()) {
+                    if self.person_for_tag(id).is_none() {
+                        problems.push(format!(
+                            "account {} names unknown profile {id:?}",
+                            account.id
+                        ));
+                    }
+                }
+            }
+        }
+        for key in &self.client_keys {
+            if let Some(id) = key.owner.as_deref() {
+                if self.person_for_tag(id).is_none() {
+                    problems.push(format!(
+                        "client key {} names unknown profile {id:?}",
+                        key.id
+                    ));
+                }
             }
         }
         problems
@@ -1940,13 +1974,33 @@ impl Config {
             .find(|p| p.tag.trim().eq_ignore_ascii_case(wanted))
     }
 
-    /// The person an account belongs to, by the first of its tags that names one.
-    ///
-    /// First rather than last so the order the operator wrote the tags in is the order that
-    /// decides, which is the only order they can see. An account tagged for two people egresses
-    /// through the first one's machine; the second tag still selects it for a combo step.
+    /// Resolve explicit assignment, legacy tags, and then exact identity or label matches.
     pub fn person_for_account(&self, account: &crate::model::Account) -> Option<&PersonConfig> {
-        account.tags.iter().find_map(|tag| self.person_for_tag(tag))
+        if let Some(owner) = account.owner.as_deref() {
+            return self.person_for_tag(owner);
+        }
+        account
+            .tags
+            .iter()
+            .find_map(|tag| self.person_for_tag(tag))
+            .or_else(|| {
+                [account.identity.as_deref(), account.label.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|identity| {
+                        let identity = identity.trim();
+                        if identity.is_empty() {
+                            return None;
+                        }
+                        self.people.iter().find(|person| {
+                            person.tag.trim().eq_ignore_ascii_case(identity)
+                                || person
+                                    .aliases
+                                    .iter()
+                                    .any(|alias| alias.trim().eq_ignore_ascii_case(identity))
+                        })
+                    })
+            })
     }
 
     /// Every enabled proxy, for selection.
@@ -1954,29 +2008,31 @@ impl Config {
         self.proxies.iter().filter(|p| p.enabled).collect()
     }
 
-    /// Which proxy a request for `provider` on `account` should use.
-    ///
-    /// The account's choice wins over the provider's, which is the whole reason both exist: several
-    /// accounts on one provider where only one needs to egress elsewhere is the case an operator
-    /// actually hits. Between the two sits the person the account is tagged for, so tagging an
-    /// account is enough to send it through that person's machine without repeating the proxy id on
-    /// every account. A reference to a proxy that is missing or disabled resolves to `None`, which
-    /// means a direct connection — the request still goes out, because silently failing every
-    /// request over a typo'd proxy id would be worse than egressing directly.
-    pub fn effective_proxy(
-        &self,
-        provider: &Provider,
-        account: Option<&crate::model::Account>,
-    ) -> Option<&ProxyConfig> {
-        let wanted = account
+    /// The configured proxy ID, including an explicit assignment to a disabled proxy.
+    pub fn assigned_proxy<'a>(
+        &'a self,
+        provider: &'a Provider,
+        account: Option<&'a crate::model::Account>,
+    ) -> Option<&'a str> {
+        account
             .and_then(|a| a.proxy.as_deref())
             .or_else(|| {
                 account
                     .and_then(|a| self.person_for_account(a))
                     .map(|person| person.proxy.as_str())
+                    .filter(|proxy| !proxy.is_empty())
             })
-            .or(provider.proxy.as_deref())?;
-        self.proxy(wanted).filter(|p| p.enabled)
+            .or(provider.proxy.as_deref())
+    }
+
+    /// The assigned proxy, if it is enabled.
+    pub fn effective_proxy(
+        &self,
+        provider: &Provider,
+        account: Option<&crate::model::Account>,
+    ) -> Option<&ProxyConfig> {
+        self.proxy(self.assigned_proxy(provider, account)?)
+            .filter(|proxy| proxy.enabled)
     }
 
     /// Whether the relay is configured to serve unauthenticated requests.
@@ -2077,6 +2133,11 @@ impl Config {
                 // A tag decides which machine the account egresses from, so it is routing-relevant
                 // even though it reads like a note.
                 a.tags.hash(&mut hasher);
+                a.owner.hash(&mut hasher);
+                if !self.people.is_empty() {
+                    a.identity.hash(&mut hasher);
+                    a.label.hash(&mut hasher);
+                }
                 a.proxy.hash(&mut hasher);
             }
             for plan in &p.model_plans {
@@ -2088,6 +2149,19 @@ impl Config {
                 m.id.hash(&mut hasher);
                 m.hidden.hash(&mut hasher);
                 m.context_length.hash(&mut hasher);
+                if let Some(price) = &m.pricing {
+                    price.source.hash(&mut hasher);
+                    price.input_per_mtok.map(f64::to_bits).hash(&mut hasher);
+                    price.output_per_mtok.map(f64::to_bits).hash(&mut hasher);
+                    price
+                        .cache_read_per_mtok
+                        .map(f64::to_bits)
+                        .hash(&mut hasher);
+                    price
+                        .cache_write_per_mtok
+                        .map(f64::to_bits)
+                        .hash(&mut hasher);
+                }
             }
         }
         for c in &self.combos {
@@ -2121,6 +2195,7 @@ impl Config {
         for (person_index, person) in self.people.iter().enumerate() {
             person_index.hash(&mut hasher);
             person.tag.hash(&mut hasher);
+            person.aliases.hash(&mut hasher);
             person.proxy.hash(&mut hasher);
             person.label.hash(&mut hasher);
         }
@@ -2496,6 +2571,7 @@ mod tests {
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             pricing: None,
+            pricing_model: None,
             request_overrides: None,
             synced_at: None,
             hidden: false,
@@ -2590,6 +2666,7 @@ mod tests {
         ClientKey {
             id: crate::ids::ClientKeyId::generate(),
             label: label.to_string(),
+            owner: None,
             key_hash: "hash".to_string(),
             prefix: None,
             enabled: true,
@@ -3378,6 +3455,7 @@ mod tests {
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             pricing: None,
+            pricing_model: None,
             request_overrides: None,
             synced_at: None,
             hidden: false,
@@ -4497,7 +4575,47 @@ mod tests {
     }
 
     #[test]
-    fn a_person_needs_a_tag_and_a_known_proxy() {
+    fn account_profile_aliases_select_egress_unless_manually_assigned() {
+        let mut config = Config::default();
+        config.proxies.push(proxy_config("home"));
+        let mut owner = person("primary", "home");
+        owner.aliases.push("member@example.invalid".into());
+        config.people.extend([owner, person("other", "")]);
+        let provider = provider("example");
+        let mut credential = account("different label");
+        credential.identity = Some(" Member@Example.Invalid ".into());
+
+        let proxy = |account: &crate::model::Account| {
+            config
+                .effective_proxy(&provider, Some(account))
+                .map(|proxy| proxy.id.as_str())
+        };
+        assert_eq!(proxy(&credential), Some("home"));
+        credential.owner = Some("other".into());
+        assert_eq!(config.person_for_account(&credential).unwrap().tag, "other");
+        assert_eq!(proxy(&credential), None);
+        credential.proxy = Some("home".into());
+        assert_eq!(proxy(&credential), Some("home"));
+        credential.owner = Some(String::new());
+        assert!(config.person_for_account(&credential).is_none());
+    }
+
+    #[test]
+    fn profile_aliases_cannot_claim_the_same_identity() {
+        let mut config = Config::default();
+        let mut one = person("first", "");
+        let mut two = person("second", "");
+        one.aliases.push("Member".into());
+        two.aliases.push(" member ".into());
+        config.people.extend([one, two]);
+        assert!(config
+            .validate_people()
+            .iter()
+            .any(|problem| problem.contains("multiple profiles")));
+    }
+
+    #[test]
+    fn a_profile_needs_an_id_and_may_name_a_known_proxy() {
         let mut config = Config::default();
         config.proxies.push(proxy_config("laptop"));
         config.people.push(person("", "laptop"));
@@ -4509,12 +4627,6 @@ mod tests {
             problems
                 .iter()
                 .any(|p| p.contains("person with an empty tag")),
-            "{problems:?}"
-        );
-        assert!(
-            problems
-                .iter()
-                .any(|p| p.contains("person \"alice\" names no proxy")),
             "{problems:?}"
         );
         assert!(

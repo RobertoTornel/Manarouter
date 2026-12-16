@@ -27,7 +27,7 @@ use mr_core::snapshot::AccountPlan;
 use mr_core::store::{AccountSpendRecord, Store};
 
 use crate::select::{CooldownReason, Health};
-use crate::usage_tap::{GenerationUsage, UsageTap};
+use crate::usage_tap::{GenerationUsage, ObservedBody, UsageSink};
 
 /// Append one dialled request to the spend ledger.
 ///
@@ -68,53 +68,83 @@ pub fn record_dial(
 ///
 /// `None` when the account declares no window that can stop it. A read since an earlier instant
 /// would pull events no window can see, which is a scan with no verdict at the end of it.
-fn since_for(account: &AccountPlan, now_ms: u64) -> Option<u64> {
-    let longest = account
-        .quota
+fn since_for(windows: &[mr_core::model::QuotaWindow], now_ms: u64) -> Option<u64> {
+    let longest = windows
         .iter()
         .filter(|window| window.seconds > 0 && window.constrains())
         .map(|window| window.seconds)
         .max()?;
-    let span_ms = u64::try_from(longest).ok()?.saturating_mul(1000);
-    Some(now_ms.saturating_sub(span_ms))
+    Some(now_ms.saturating_sub((longest as u64).saturating_mul(1000)))
 }
 
-/// Whether an account's declared windows are full for `model`, and when the last full one frees.
-///
-/// Reads the account's own events only, so the cost is proportional to one account's
-/// recent traffic rather than to the whole ledger. A generic window is measured over every event;
-/// a pooled one over the slice its pool names — the pools exist because Antigravity's own report
-/// cannot say which of its two allowances a cached window describes, while this ledger can say
-/// which model every dial used.
+fn recent_spend(store: &Store, account: &AccountPlan, now_ms: u64) -> Option<Vec<SpendEvent>> {
+    let since = since_for(&account.quota, now_ms)?;
+    store
+        .account_spend_since(account.id.as_str(), since)
+        .map_err(|error| {
+            tracing::warn!(
+                account = %account.id,
+                error = %error,
+                "could not read the account spend ledger; the account is treated as usable"
+            );
+        })
+        .ok()
+}
+
+/// Read this account's declared windows, retaining the reset of the controlling window.
 pub fn exhaustion_for(
     store: &Store,
     account: &AccountPlan,
     model: Option<&str>,
     now_ms: u64,
 ) -> Option<QuotaExhaustion> {
-    if account.quota.is_empty() {
-        return None;
-    }
-    let since = since_for(account, now_ms)?;
-    let events = match store.account_spend_since(account.id.as_str(), since) {
-        Ok(events) => events,
-        Err(error) => {
-            tracing::warn!(
-                account = %account.id,
-                error = %error,
-                "could not read the account spend ledger; the account is treated as usable"
-            );
-            return None;
+    let events = recent_spend(store, account, now_ms)?;
+    pool_exhaustion_from_events(model, &account.quota, &events, now_ms)
+}
+
+/// Quota input for a single ordering decision. Attempts reread quota before dialing.
+pub(crate) struct OrderingQuota {
+    exhausted: bool,
+    exhausted_pools: smallvec::SmallVec<[SpendPool; 2]>,
+    report: Option<serde_json::Value>,
+}
+
+impl OrderingQuota {
+    pub(crate) fn load(store: &Store, provider: &str, account: &AccountPlan, now_ms: u64) -> Self {
+        let mut exhausted_pools = smallvec::SmallVec::new();
+        let exhausted = if let Some(events) = recent_spend(store, account, now_ms) {
+            let exhausted = exhaustion(&account.quota, &events, now_ms).is_some();
+            if !exhausted {
+                exhausted_pools.extend(SpendPool::ALL.into_iter().filter(|&pool| {
+                    account.quota.iter().any(|window| window.pool == Some(pool))
+                        && pools_exhaustion(pool, &account.quota, &events, now_ms).is_some()
+                }));
+            }
+            exhausted
+        } else {
+            false
+        };
+        let report = (!exhausted)
+            .then(|| recent_quota(store, provider, account, now_ms))
+            .flatten();
+        Self {
+            exhausted,
+            exhausted_pools,
+            report,
         }
-    };
-    // The pool verdict first: it is the stricter, narrower read, and a full pool must hold the
-    // route even when the same events leave the generic windows under their limits. A hit from
-    // either carries a reset instant the caller parks the route with.
-    let pooled = pool_exhaustion_for_model(model, &account.quota, &events, now_ms);
-    if pooled.is_some() {
-        return pooled;
     }
-    exhaustion(&account.quota, &events, now_ms)
+
+    pub(crate) fn permits(&self, model: &str, now_ms: u64) -> bool {
+        !self.exhausted
+            && (self.exhausted_pools.is_empty()
+                || SpendPool::for_model(Some(model))
+                    .is_none_or(|pool| !self.exhausted_pools.contains(&pool)))
+            && self
+                .report
+                .as_ref()
+                .and_then(|report| reported_model_reset(report, model, now_ms))
+                .is_none()
+    }
 }
 
 /// Keep only the candidates whose declared windows are not full *for this model*.
@@ -190,19 +220,8 @@ pub fn all_pools_usable(store: &Store, account: &AccountPlan, now_ms: u64) -> bo
         // No pooled windows: the generic verdict is the whole story.
         return exhaustion_for(store, account, None, now_ms).is_none();
     }
-    let Some(since) = since_for(account, now_ms) else {
+    let Some(events) = recent_spend(store, account, now_ms) else {
         return true;
-    };
-    let events = match store.account_spend_since(account.id.as_str(), since) {
-        Ok(events) => events,
-        Err(error) => {
-            tracing::warn!(
-                account = %account.id,
-                error = %error,
-                "could not read the account spend ledger; the account is treated as usable"
-            );
-            return true;
-        }
     };
     for pool in SpendPool::ALL {
         if pools_exhaustion(pool, &account.quota, &events, now_ms).is_some() {
@@ -274,6 +293,22 @@ impl<T: SpendCapSource + ?Sized> SpendCapSource for std::sync::Arc<T> {
 /// for, because both answer from the same refresher on the same cadence.
 pub const MAX_CATALOG_AGE_MS: u64 = 3_600_000;
 
+fn recent_quota(
+    store: &Store,
+    provider: &str,
+    account: &AccountPlan,
+    now_ms: u64,
+) -> Option<serde_json::Value> {
+    let (fetched_at, payload) = store
+        .provider_quota_payload(provider, account.id.as_str())
+        .ok()??;
+    let fetched_at = fetched_at.as_millis() as u64;
+    if fetched_at > now_ms || now_ms - fetched_at > MAX_CATALOG_AGE_MS {
+        return None;
+    }
+    serde_json::from_str(&payload).ok()
+}
+
 /// Whether the provider's own catalog proves this account cannot serve this model.
 ///
 /// The conductor caches the provider's quota answer beside every account in
@@ -306,17 +341,7 @@ pub fn account_cannot_serve(
     model: &str,
     now_ms: u64,
 ) -> bool {
-    let Ok(rows) = store.provider_quota_state(provider_id) else {
-        return false;
-    };
-    let Some(row) = rows.into_iter().find(|row| row.account_id == account.id) else {
-        return false;
-    };
-    let fetched_at = row.fetched_at.as_millis() as u64;
-    if fetched_at > now_ms || now_ms.saturating_sub(fetched_at) > MAX_CATALOG_AGE_MS {
-        return false;
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.payload) else {
+    let Some(value) = recent_quota(store, provider_id, account, now_ms) else {
         return false;
     };
     let Some(models) = value
@@ -396,14 +421,11 @@ pub fn model_spent_until(
     model: &str,
     now_ms: u64,
 ) -> Option<u64> {
-    const MAX_ROW_AGE_MS: u64 = 3_600_000;
-    let rows = store.provider_quota_state(provider_id).ok()?;
-    let row = rows.into_iter().find(|row| row.account_id == account.id)?;
-    let fetched_at = row.fetched_at.as_millis() as u64;
-    if fetched_at > now_ms || now_ms.saturating_sub(fetched_at) > MAX_ROW_AGE_MS {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(&row.payload).ok()?;
+    let value = recent_quota(store, provider_id, account, now_ms)?;
+    reported_model_reset(&value, model, now_ms)
+}
+
+fn reported_model_reset(value: &serde_json::Value, model: &str, now_ms: u64) -> Option<u64> {
     let windows = value.get("windows")?.as_array()?;
     if windows.is_empty() {
         return None;
@@ -416,7 +438,7 @@ pub fn model_spent_until(
     // out of rotation for every model it served, so the request failed with a 402 about a
     // subscription the account actually has. A window only earns model-wide authority when it is
     // unnamed, or when it describes the whole pool rather than one plan line.
-    if windows.len() == 1 && names_a_plan_allowance(&windows[0], &value) {
+    if windows.len() == 1 && names_a_plan_allowance(&windows[0], value) {
         return None;
     }
     // The model's own detail row, when the provider names per-model consumption. Matching is
@@ -587,17 +609,7 @@ impl AccountSpendTicket {
         }
         // Re-measure from the ledger, this request included. The row was written at dial time,
         // so it is already in the events the read returns.
-        let Some(since) = self
-            .windows
-            .iter()
-            .filter(|window| window.seconds > 0 && window.constrains())
-            .map(|window| window.seconds)
-            .max()
-            .map(|seconds| {
-                self.occurred_at_ms
-                    .saturating_sub(u64::try_from(seconds).unwrap_or(0).saturating_mul(1000))
-            })
-        else {
+        let Some(since) = since_for(&self.windows, self.occurred_at_ms) else {
             return;
         };
         let events = match self
@@ -646,76 +658,15 @@ impl Drop for AccountSpendTicket {
     }
 }
 
-/// A response body that reports what the account spent.
-///
-/// Mirrors the per-key `TapBody`: the bytes pass through untouched, the tap only reads them, and a
-/// body dropped mid-stream still publishes the partial counts it saw.
-pub struct SpendBody<B> {
-    inner: B,
-    tap: UsageTap,
-    ticket: Arc<AccountSpendTicket>,
-    finished: bool,
-}
+/// A response body that reports observed usage to its provider-account ticket.
+pub type SpendBody<B> = ObservedBody<B, Arc<AccountSpendTicket>>;
 
-impl<B> SpendBody<B> {
-    /// Wrap a body so the usage it carries settles `ticket`.
-    pub fn new(inner: B, ticket: Arc<AccountSpendTicket>) -> Self {
-        Self {
-            inner,
-            tap: UsageTap::new(),
-            ticket,
-            finished: false,
-        }
-    }
-
-    fn publish(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        let tap = std::mem::replace(&mut self.tap, UsageTap::new());
-        let observed = tap.finish();
-        if observed.is_empty() {
-            return;
-        }
-        if let Ok(mut slot) = self.ticket.usage.lock() {
-            *slot = Some(observed);
-        }
-    }
-}
-
-impl<B> Drop for SpendBody<B> {
-    fn drop(&mut self) {
-        self.publish();
-        // The ticket settles when *it* is dropped, after this body is gone: it must outlive the
-        // last byte, not end with the last frame.
-    }
-}
-
-impl<B> http_body::Body for SpendBody<B>
-where
-    B: http_body::Body<Data = bytes::Bytes> + Unpin,
-{
-    type Data = B::Data;
-    type Error = B::Error;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let this = &mut *self;
-        match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
-            std::task::Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    this.tap.observe_chunk(data);
-                }
-                std::task::Poll::Ready(Some(Ok(frame)))
+impl UsageSink for Arc<AccountSpendTicket> {
+    fn publish(&self, _bytes: u64, usage: GenerationUsage) {
+        if !usage.is_empty() {
+            if let Ok(mut slot) = self.usage.lock() {
+                *slot = Some(usage);
             }
-            std::task::Poll::Ready(None) => {
-                this.publish();
-                std::task::Poll::Ready(None)
-            }
-            other => other,
         }
     }
 }
@@ -882,6 +833,10 @@ mod tests {
             exhaustion_for(&store, &account, Some("gemini-3-pro"), 4_000).is_none(),
             "the other pool keeps its own allowance"
         );
+
+        let quota = OrderingQuota::load(&store, "agy", &account, 4_000);
+        assert!(!quota.permits("claude-sonnet-5-5-high", 4_000));
+        assert!(quota.permits("gemini-3-pro", 4_000));
 
         // The selection path: the 5.5 step skips the spent account, the gemini step uses it.
         let sibling = account_with_windows("agy-2", 60, 1000);
@@ -1159,6 +1114,11 @@ mod tests {
                 {"name":"claude-opus-4-6-thinking [source=fetchAvailableModels family=claude]","used":1000.0}
             ]}]}"#,
         );
+        let now = app.now();
+        let quota = OrderingQuota::load(app.quota_store(), "p", &app.account, now);
+        assert!(!quota.permits("claude-opus-4-6-thinking", now));
+        assert!(quota.permits("gemini-3.5-flash-lite", now));
+
         assert_eq!(
             model_spent_until(
                 app.quota_store(),

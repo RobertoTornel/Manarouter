@@ -183,6 +183,7 @@ pub(crate) async fn run(
     let key = ClientKey {
         id: mr_core::ids::ClientKeyId::generate(),
         label: PROBE_LABEL.to_owned(),
+        owner: None,
         key_hash: crate::key::sha256_hex(&plaintext),
         prefix: Some(plaintext.chars().take(7).collect()),
         enabled: true,

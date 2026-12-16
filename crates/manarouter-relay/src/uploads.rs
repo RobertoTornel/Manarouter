@@ -84,7 +84,7 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path as RoutePath, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
@@ -94,7 +94,8 @@ use tokio::io::AsyncWriteExt;
 
 use crate::batch::{Refusal, MAX_FILE_BYTES};
 use crate::local_api::valid_id;
-use crate::server::{authorize_batch_request, json_response, AppState};
+use crate::local_api::Authorized;
+use crate::server::{json_response, AppState};
 
 /// The largest upload this surface will store, in bytes.
 ///
@@ -456,14 +457,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// `POST /v1/uploads`.
-pub async fn create_upload(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    request: Request,
-) -> Response {
-    if let Some(denied) = authorize_batch_request(&app, &headers) {
-        return denied;
-    }
+pub async fn create_upload(_: Authorized, request: Request) -> Response {
     let body = match read_json::<CreateUploadRequest>(request).await {
         Ok(body) => body,
         Err(refusal) => return refusal.into_response(),
@@ -522,23 +516,16 @@ pub async fn create_upload(
 
 /// `POST /v1/uploads/{id}/parts`.
 pub async fn add_part(
-    State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    _: Authorized,
     request: Request,
 ) -> Response {
-    if let Some(denied) = authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     if !valid_id(&id) {
         return no_such_upload(&id).into_response();
     }
     let lock = upload_lock(&id);
     let _guard = lock.lock().await;
-    match add_part_locked(&id, request).await {
-        Ok(part) => json_response(StatusCode::OK, part),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(add_part_locked(&id, request).await)
 }
 
 async fn add_part_locked(id: &str, request: Request) -> Result<Value, Refusal> {
@@ -681,13 +668,10 @@ async fn stream_into_temp(
 /// `POST /v1/uploads/{id}/complete`.
 pub async fn complete_upload(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    _: Authorized,
     request: Request,
 ) -> Response {
-    if let Some(denied) = authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     if !valid_id(&id) {
         return no_such_upload(&id).into_response();
     }
@@ -699,10 +683,7 @@ pub async fn complete_upload(
     };
     let lock = upload_lock(&id);
     let _guard = lock.lock().await;
-    match complete_locked(&app, &id, body).await {
-        Ok(file) => json_response(StatusCode::OK, file),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(complete_locked(&app, &id, body).await)
 }
 
 async fn complete_locked(
@@ -837,23 +818,13 @@ async fn assemble_into(id: &str, parts: &[PartRecord], path: &Path) -> Result<Ve
 }
 
 /// `POST /v1/uploads/{id}/cancel`.
-pub async fn cancel_upload(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    RoutePath(id): RoutePath<String>,
-) -> Response {
-    if let Some(denied) = authorize_batch_request(&app, &headers) {
-        return denied;
-    }
+pub async fn cancel_upload(RoutePath(id): RoutePath<String>, _: Authorized) -> Response {
     if !valid_id(&id) {
         return no_such_upload(&id).into_response();
     }
     let lock = upload_lock(&id);
     let _guard = lock.lock().await;
-    match cancel_locked(&id).await {
-        Ok(upload) => json_response(StatusCode::OK, upload),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(cancel_locked(&id).await)
 }
 
 async fn cancel_locked(id: &str) -> Result<Value, Refusal> {
@@ -935,6 +906,7 @@ mod tests {
             .collect();
         let config = mr_core::config::Config {
             client_keys: vec![mr_core::model::ClientKey {
+                owner: None,
                 id: mr_core::ids::ClientKeyId::from_raw("key-1"),
                 label: "uploads-test".to_owned(),
                 key_hash,

@@ -1,0 +1,53 @@
+name: Release binaries
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - name: Package services, panel and manual
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p package/bin dist
+          cp target/release/{mr,manarouter-relay,manarouter-conductor} package/bin/
+          cp -r panel docs LICENSE package/
+          rm -r package/panel/test
+          asset="manarouter-linux-$ARCH.tar.gz"
+          tar -czf "dist/$asset" -C package bin panel docs LICENSE
+          cd dist
+          sha256sum "$asset" > "$asset.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manarouter-${{ matrix.arch }}
+          path: dist/*
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

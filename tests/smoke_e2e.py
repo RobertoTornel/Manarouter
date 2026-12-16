@@ -50,13 +50,13 @@ def wait_http(url: str, process: subprocess.Popen[bytes], log_path: Path, timeou
     raise RuntimeError(f"timed out waiting for {url}: {last_error}; see {log_path}")
 
 
-def request_json(url: str, payload: dict | None = None) -> tuple[int, dict]:
+def request_json(url: str, payload: dict | None = None, method: str | None = None) -> tuple[int, dict]:
     data = None if payload is None else json.dumps(payload).encode()
     request = urllib.request.Request(
         url,
         data=data,
         headers={"Content-Type": "application/json"} if data is not None else {},
-        method="POST" if data is not None else "GET",
+        method=method or ("POST" if data is not None else "GET"),
     )
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
@@ -80,12 +80,16 @@ def main() -> int:
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(ROOT / "target")
     build([cargo, "build", "--locked", "-p", "mr-cli", "-p", "manarouter-conductor", "-p", "manarouter-relay"], ROOT, env)
-    mock_manifest = ROOT / "tools/mock-upstream/Cargo.toml"
-    build([cargo, "build", "--locked", "--manifest-path", str(mock_manifest), "--target-dir", str(ROOT / "target/mock-upstream"), "--bin", "mock-upstream"], ROOT, env)
+    mock_bin = os.environ.get("MANAROUTER_MOCK_UPSTREAM")
+    if mock_bin:
+        mock_bin = Path(mock_bin).resolve()
+    else:
+        mock_manifest = ROOT / "tools/mock-upstream/Cargo.toml"
+        build([cargo, "build", "--locked", "--manifest-path", str(mock_manifest), "--target-dir", str(ROOT / "target/mock-upstream"), "--bin", "mock-upstream"], ROOT, env)
+        mock_bin = ROOT / "target/mock-upstream/debug/mock-upstream"
 
     conductor_bin = ROOT / "target/debug/manarouter-conductor"
     relay_bin = ROOT / "target/debug/manarouter-relay"
-    mock_bin = ROOT / "target/mock-upstream/debug/mock-upstream"
     for binary in (conductor_bin, relay_bin, mock_bin):
         if not binary.is_file():
             raise RuntimeError(f"build did not produce {binary}")
@@ -200,6 +204,110 @@ def main() -> int:
             vault_text = (config_dir / "vault.enc").read_text(encoding="utf-8")
             if "e2e-placeholder-not-a-real-token" in vault_text:
                 raise AssertionError("synthetic credential was not encrypted in vault.enc")
+            relay_url = f"http://127.0.0.1:{relay_port}"
+            panel_url = f"http://127.0.0.1:{control_port}"
+            status, docs = request_json(f"{panel_url}/api/docs")
+            assert status == 200 and docs["docs"][0]["name"] == "index", docs
+            for path in ["guides/staging-and-testing", "guides%2Fstaging-and-testing"]:
+                assert b"20903" in wait_http(
+                    f"{panel_url}/api/docs/{path}", conductor, temp / "conductor.log"
+                )
+            status, _ = request_json(f"{panel_url}/api/docs/guides%2F..%2F..%2FAGENTS")
+            assert status == 404, status
+
+            # Kill the panel process and require an actual inference response while it is down.
+            conductor.kill()
+            conductor.wait(timeout=5)
+            status, output = request_json(f"{relay_url}/v1/chat/completions", {
+                "model": "mock/mock-model", "messages": [{"role": "user", "content": "panel down"}],
+            })
+            assert status == 200 and output["choices"], output
+            print("PASS: inference continued after the conductor was killed")
+
+            conductor = subprocess.Popen(
+                [str(conductor_bin)], cwd=ROOT, env=proc_env,
+                stdout=conductor_log, stderr=subprocess.STDOUT,
+            )
+            procs[-2] = ("conductor", conductor, conductor_log)
+            wait_http(f"{panel_url}/api/health", conductor, temp / "conductor.log")
+
+            # A relay-only TLS fault leaves the panel healthy and able to repair config.
+            relay.kill()
+            relay.wait(timeout=5)
+            broken = json.loads(json.dumps(config_after))
+            broken["relay"]["tls"] = {"cert": str(temp / "missing.cert"), "key": str(temp / "missing.key")}
+            (config_dir / "config.json").write_text(json.dumps(broken), encoding="utf-8")
+            relay = subprocess.Popen(
+                [str(relay_bin), "--port", str(relay_port)], cwd=ROOT, env=proc_env,
+                stdout=relay_log, stderr=subprocess.STDOUT,
+            )
+            procs[-1] = ("relay", relay, relay_log)
+            wait_http(f"{relay_url}/healthz", relay, temp / "relay.log")
+            status, error = request_json(f"{relay_url}/v1/models")
+            assert status == 503 and "relay TLS" in error["error"]["message"], error
+            health = json.loads(wait_http(f"{panel_url}/api/health", conductor, temp / "conductor.log"))
+            assert health["status"] == "ok", health
+            status, fixed = request_json(f"{panel_url}/api/config", config_after, "PUT")
+            assert status == 200, fixed
+            wait_http(f"{relay_url}/v1/models", relay, temp / "relay.log")
+            status, output = request_json(f"{relay_url}/v1/chat/completions", {
+                "model": "mock/mock-model", "messages": [{"role": "user", "content": "relay recovered"}],
+            })
+            assert status == 200 and output["choices"], output
+            print("PASS: panel repaired a failed relay startup and inference recovered in the same process")
+
+            # Profiles auto-match a stored credential label. A manual assignment takes
+            # precedence and does not change the credential or its provider plan.
+            profiles_url = f"{panel_url}/api/account-profiles"
+            status, profile_data = request_json(profiles_url)
+            assert status == 200 and not profile_data["profiles"], profile_data
+            owners = [{"tag": "operator", "aliases": ["E2E"]}, {"tag": "guest"}]
+            status, detail = request_json(profiles_url, {"previous": [], "profiles": owners}, "PUT")
+            assert status == 200, detail
+            status, detail = request_json(profiles_url, {"previous": [], "profiles": []}, "PUT")
+            assert status == 409, detail
+            _, profile_data = request_json(profiles_url)
+            credential = profile_data["credentials"][0]
+            assert credential["effective_owner"] == "operator", credential
+            assignment = f"{panel_url}/api/providers/mock/accounts/{account['id']}/assignment"
+            status, detail = request_json(f"{panel_url}/api/config", {
+                **config_after, "people": profile_data["profiles"],
+                "proxies": [{"id": "test-proxy", "url": "http://127.0.0.1:1", "enabled": False,
+                             "username": "fixture-user", "password": "fake-proxy-password"}],
+            }, "PUT")
+            assert status == 200, detail
+            on_disk = (config_dir / "config.json").read_text(encoding="utf-8")
+            assert "fake-proxy-password" not in on_disk
+            saved_proxy = json.loads(on_disk)["proxies"][0]
+            assert saved_proxy["username"] == "fixture-user" and saved_proxy["secret_ref"].startswith("proxy/")
+            status, detail = request_json(assignment, {"proxy": "test-proxy"}, "PUT")
+            assert status == 200, detail
+            status, detail = request_json(assignment, {"owner": "guest"}, "PUT")
+            assert status == 200, detail
+            _, profile_data = request_json(profiles_url)
+            assert profile_data["credentials"][0]["effective_owner"] == "guest", profile_data
+            assert profile_data["credentials"][0]["proxy"] == "test-proxy", profile_data
+
+            model_url = f"{panel_url}/api/providers/mock/models"
+            status, priced = request_json(model_url, {"id": "renamed", "pricing_model": "z-ai/glm-5.3-flash"})
+            assert status == 201 and priced["pricing"]["source"] == "bundled", priced
+            status, priced = request_json(model_url, {
+                "id": "renamed", "pricing_model": "z-ai/glm-5.3-flash",
+                "pricing": {"source": "manual", "input_per_mtok": 0.125},
+            })
+            assert status == 200 and priced["pricing"]["input_per_mtok"] == 0.125, priced
+            status, detail = request_json(f"{panel_url}/api/providers/mock/pricing/sync", {})
+            assert status == 200 and detail["updated"] == 0, detail
+
+            status, created = request_json(f"{panel_url}/api/keys", {
+                "label": "staging-key", "owner": "guest", "enabled": False,
+            })
+            assert status == 201, status
+            status, keys = request_json(f"{panel_url}/api/keys")
+            assert status == 200 and keys["keys"][0]["owner"] == "guest", status
+            assert "key" not in keys["keys"][0] and "key_hash" not in keys["keys"][0]
+            print("PASS: profile matching, manual assignment, client-key ownership, pricing aliases and manual overrides")
+
             print("PASS: isolated conductor + relay + mock-upstream; local chat request routed successfully")
             print(f"PASS: isolated config/state under {temp}; only a synthetic provider value, no real credentials or external endpoint")
             return 0

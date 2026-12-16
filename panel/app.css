@@ -9,32 +9,8 @@
  */
 
 :root {
-  --bg0: #101314;      /* page */
-  --bg1: #16191b;      /* cards, sidebar */
-  --bg2: #1d2123;      /* inputs, table head, code */
-  --bg3: #262b2e;      /* hover */
-  --line: #2b3134;
-  --line2: #3a4145;
-  --tx1: #e3e7e8;
-  --tx2: #9ba5a9;
-  --tx3: #6b7579;
-
-  --pink: #e7729f;
-  --pink-dim: rgba(231, 114, 159, 0.13);
-  --pink-deep: #cf4f85;
-  --on-pink: #180a11;
-
-  --green: #4cc38a;
-  --green-dim: rgba(76, 195, 138, 0.12);
-  --amber: #d9a441;
-  --amber-dim: rgba(217, 164, 65, 0.12);
-  --red: #ef6a6a;
-  --red-dim: rgba(239, 106, 106, 0.12);
-
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
-
-  --radius: 6px;
 }
 
 * { box-sizing: border-box; }
@@ -45,7 +21,6 @@ html, body {
 }
 
 body {
-  background: var(--bg0);
   color: var(--tx1);
   font: 13px/1.45 var(--sans);
   -webkit-font-smoothing: antialiased;
@@ -53,11 +28,6 @@ body {
 
 /* Every interactive element gets a visible pink focus ring. */
 :focus { outline: none; }
-:focus-visible {
-  outline: 2px solid var(--pink);
-  outline-offset: 1px;
-  border-radius: 3px;
-}
 
 .mono, code { font-family: var(--mono); font-size: 12px; }
 
@@ -78,7 +48,6 @@ body {
 
 #shell {
   display: grid;
-  grid-template-columns: 196px minmax(0, 1fr);
   height: 100vh;
 }
 
@@ -87,30 +56,20 @@ body {
 #shell[hidden], #login-root[hidden], [hidden] { display: none !important; }
 
 .sidebar {
-  background: var(--bg1);
-  border-right: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  padding: 12px 0;
   overflow-y: auto;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-weight: 650;
-  letter-spacing: 0.02em;
-  padding: 4px 16px 12px;
   color: var(--tx1);
 }
 
 /* The mark is decorative here: the name is right next to it, so the alt text is empty. */
 .brand-mark {
   display: block;
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
   flex: none;
 }
 
@@ -118,25 +77,17 @@ body {
 
 .sidebar nav ul {
   list-style: none;
-  margin: 0;
-  padding: 0;
 }
 
 .sidebar nav a {
-  display: block;
-  padding: 6px 16px;
-  color: var(--tx2);
   text-decoration: none;
   border-left: 2px solid transparent;
 }
 
-.sidebar nav a:hover { color: var(--tx1); background: var(--bg2); }
 
 /* Pink appears here exactly once per the design language: the active nav item. */
 .sidebar nav a[aria-current="page"] {
-  color: var(--pink);
   border-left-color: var(--pink);
-  background: var(--pink-dim);
 }
 
 /* ---------- live combo visualizer ----------
@@ -150,32 +101,21 @@ body {
  * remains in the live region and the title, and the live edge has a pulsing dot.
  */
 .combo-live {
-  margin: 2px 16px 8px;
-  padding: 5px 8px 6px;
-  height: 52px;
   overflow: hidden;
-  background: var(--bg2);
-  border: 1px solid var(--line);
   border-left: 2px solid var(--line2);
-  border-radius: 0 var(--radius) var(--radius) 0;
   font-family: var(--mono);
   font-size: 11px;
   line-height: 1.35;
 }
 
 .combo-live-link {
-  display: block;
   color: inherit;
   text-decoration: none;
-  border-radius: 2px;
 }
 .combo-live-link:focus-visible { outline: 1px solid var(--pink); outline-offset: 2px; }
 
 .combo-live-head {
-  display: flex;
-  align-items: baseline;
   justify-content: space-between;
-  gap: 6px;
 }
 
 .combo-live-combo,
@@ -185,18 +125,14 @@ body {
   white-space: nowrap;
 }
 
-.combo-live-combo { color: var(--tx1); }
 
 .combo-live-route {
   margin-top: 3px;
-  color: var(--tx2);
 }
 
 .combo-live-empty {
   display: flex;
   align-items: center;
-  height: 100%;
-  color: var(--tx3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -207,8 +143,6 @@ body {
  * the block is allowed to grow (and to wrap the route it could only ellipsize) for as long as the
  * pointer stays. Nothing is hidden behind a tooltip any more. */
 .combo-live:hover {
-  height: auto;
-  min-height: 52px;
   overflow: visible;
 }
 
@@ -232,7 +166,6 @@ body {
   width: 5px;
   height: 5px;
   margin-right: 5px;
-  border-radius: 50%;
   background: var(--green);
   vertical-align: 1px;
   animation: combo-live-pulse 1.6s ease-in-out infinite;
@@ -254,17 +187,13 @@ body {
 
 .sidebar-foot {
   margin-top: auto;
-  padding: 12px 16px 0;
   border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  gap: 8px;
 }
 
 .sidebar-meta {
-  color: var(--tx3);
   font-family: var(--mono);
-  font-size: 11px;
   overflow-wrap: anywhere;
 }
 
@@ -279,10 +208,6 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg1);
   flex: none;
 }
 
@@ -296,17 +221,12 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  background: var(--bg2);
-  border: 1px solid var(--line);
   color: var(--tx2);
-  border-radius: 999px;
-  padding: 3px 10px;
   font: 12px var(--sans);
   cursor: pointer;
 }
 .health-pill:hover { border-color: var(--line2); color: var(--tx1); }
 
-.dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .dot-idle { background: var(--tx3); }
 .dot-green { background: var(--green); }
 .dot-amber { background: var(--amber); }
@@ -315,7 +235,6 @@ body {
 /* ---------- main area ---------- */
 
 #main {
-  padding: 14px 16px 40px;
   overflow-y: auto;
   min-height: 0;
   flex: 1;
@@ -324,28 +243,12 @@ body {
 
 .toolbar {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
   flex-wrap: wrap;
 }
 .toolbar .spacer { flex: 1; }
-.toolbar .count { color: var(--tx3); }
 
-.card {
-  background: var(--bg1);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 12px;
-  margin-bottom: 12px;
-}
 .card > h2 {
-  font-size: 12px;
-  font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--tx3);
-  margin: 0 0 10px;
 }
 
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
@@ -353,14 +256,6 @@ body {
 .stat-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
-  gap: 8px;
-  margin-bottom: 12px;
-}
-.stat {
-  background: var(--bg1);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 8px 10px;
 }
 .stat .k { color: var(--tx3); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
 .stat .v { font-size: 15px; margin-top: 2px; overflow-wrap: anywhere; }
@@ -372,16 +267,10 @@ body {
   /* A wide table must not widen the mobile layout viewport. Making the
      scroller a containing block keeps its sticky header's overflow inside it. */
   position: relative;
-  overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg1);
   max-height: calc(100vh - 210px);
 }
 
 table.tbl {
-  width: 100%;
-  border-collapse: collapse;
   font-size: 13px;
 }
 
@@ -407,10 +296,8 @@ table.tbl {
   overflow-wrap: anywhere;
 }
 .tbl tr:last-child td { border-bottom: none; }
-.tbl tbody tr:hover td { background: var(--bg3); }
 
 /* Selected row is one of the sanctioned pink uses. */
-.tbl tbody tr.row-selected td { background: var(--pink-dim); }
 .tbl tbody tr.row-click { cursor: pointer; }
 
 .tbl .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -422,21 +309,6 @@ table.tbl {
 
 /* A model row's three controls belong on one line. Stacked, the visibility toggle alone made every
    row 126px tall and the 4,288-row table more than half a million pixels. */
-.tbl .model-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  flex-wrap: nowrap;
-  white-space: nowrap;
-}
-.tbl .model-actions > * { margin-left: 0; }
-.tbl .model-actions .check-row {
-  margin-bottom: 0;
-  flex-wrap: nowrap;
-  gap: 4px;
-}
-.tbl .model-actions .check-row label { flex: none; white-space: nowrap; }
 
 .pager {
   display: flex;
@@ -463,13 +335,6 @@ table.tbl {
 /* ---------- chips ---------- */
 
 .chip {
-  display: inline-block;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  line-height: 1.6;
-  white-space: nowrap;
-  border: 1px solid var(--line2);
   color: var(--tx2);
   background: var(--bg2);
 }
@@ -487,10 +352,8 @@ table.tbl {
 button.chip {
   cursor: pointer;
   font: inherit;
-  font-size: 11px;
   line-height: 1.6;
 }
-button.chip:hover { border-color: var(--tx3); color: var(--tx1); }
 .chip-active,
 button.chip.chip-active {
   color: var(--bg0);
@@ -503,31 +366,14 @@ button.chip.chip-active {
 
 .btn {
   appearance: none;
-  background: var(--bg2);
-  border: 1px solid var(--line2);
-  color: var(--tx1);
-  border-radius: var(--radius);
-  padding: 5px 12px;
-  font: 13px var(--sans);
-  cursor: pointer;
 }
-.btn:hover { background: var(--bg3); }
 /* A button label never wraps: "Edit" broken across two lines reads as a rendering bug. */
-.btn { white-space: nowrap; }
-.btn:disabled { opacity: 0.55; cursor: default; }
 
 /* Primary action: pink fill, white text — the strongest accent on any screen. */
-.btn-primary { background: var(--pink-deep); border-color: var(--pink-deep); color: #fff; font-weight: 600; }
-.btn-primary:hover { background: var(--pink); border-color: var(--pink); }
 
 /* Destructive actions are red — never pink. */
-.btn-danger { background: transparent; border-color: color-mix(in srgb, var(--red) 55%, transparent); color: var(--red); }
-.btn-danger:hover { background: var(--red-dim); border-color: var(--red); }
 
-.btn-ghost { background: transparent; border-color: transparent; color: var(--tx2); }
-.btn-ghost:hover { color: var(--tx1); background: var(--bg3); }
 
-.btn-sm { padding: 2px 8px; font-size: 12px; }
 
 /* The per-model test is a labelled button: an icon alone reads as decoration in a dense table, and
    this is the first thing an operator reaches for when a model stops answering. */
@@ -543,7 +389,6 @@ button.chip.chip-active {
   background: transparent;
   border: 1px solid transparent;
   color: var(--tx3);
-  border-radius: 4px;
   padding: 2px;
   cursor: pointer;
   display: inline-flex;
@@ -571,24 +416,17 @@ svg.i { width: 14px; height: 14px; display: block; }
 }
 .input {
   width: 100%;
-  background: var(--bg2);
-  border: 1px solid var(--line2);
-  color: var(--tx1);
-  border-radius: var(--radius);
-  padding: 5px 8px;
-  font: 13px var(--sans);
 }
 .input.mono { font-family: var(--mono); font-size: 12px; }
-.input::placeholder { color: var(--tx3); }
-textarea.input { resize: vertical; min-height: 60px; font-family: var(--mono); font-size: 12px; }
+textarea.input { font-family: var(--mono); font-size: 12px; }
 
 .input[aria-invalid="true"] { border-color: var(--red); }
 
-.secret-field { border: 2px solid var(--pink-deep); border-radius: var(--radius); padding: 6px; background: var(--bg2); }
+.secret-field { border: 2px solid var(--pink-deep); padding: 6px; background: var(--bg2); }
 .secret-field > label { font-weight: 600; color: var(--tx1); margin-bottom: 3px; }
 .secret-field > .input { border: 1px solid var(--line2); }
 
-.hint { color: var(--tx3); font-size: 11.5px; margin: 3px 0 0; }
+.hint { margin: 3px 0 0; }
 .hint .mono { color: var(--tx2); }
 
 /* ---------- help affordance (I2) ---------- */
@@ -601,7 +439,6 @@ textarea.input { resize: vertical; min-height: 60px; font-family: var(--mono); f
   background: var(--bg2);
   border: 1px solid var(--line2);
   color: var(--tx3);
-  border-radius: 50%;
   width: 14px;
   height: 14px;
   padding: 0;
@@ -634,7 +471,6 @@ textarea.input { resize: vertical; min-height: 60px; font-family: var(--mono); f
   background: var(--bg3);
   color: var(--tx1);
   border: 1px solid var(--line2);
-  border-radius: var(--radius);
   padding: 6px 8px;
   font: 11.5px/1.45 var(--sans);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
@@ -657,7 +493,6 @@ textarea.input { resize: vertical; min-height: 60px; font-family: var(--mono); f
   background: var(--bg3);
   color: var(--tx1);
   border: 1px solid var(--line2);
-  border-radius: var(--radius);
   padding: 6px 8px;
   font: 11.5px/1.45 var(--sans);
 }
@@ -675,15 +510,7 @@ textarea.input { resize: vertical; min-height: 60px; font-family: var(--mono); f
 
 .sr-only {
   position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
   clip-path: inset(50%);
-  white-space: nowrap;
-  border: 0;
 }
 
 .field-error {
@@ -696,7 +523,6 @@ textarea.input { resize: vertical; min-height: 60px; font-family: var(--mono); f
   border: 1px solid color-mix(in srgb, var(--red) 45%, transparent);
   background: var(--red-dim);
   color: var(--tx1);
-  border-radius: var(--radius);
   padding: 8px 10px;
   margin-bottom: 10px;
   font-size: 12.5px;
@@ -724,7 +550,6 @@ textarea.input { resize: vertical; min-height: 60px; font-family: var(--mono); f
   border: 1px solid color-mix(in srgb, var(--green) 45%, transparent);
   background: var(--green-dim);
   color: var(--tx1);
-  border-radius: var(--radius);
   padding: 8px 10px;
   margin-bottom: 10px;
   font-size: 12.5px;
@@ -733,7 +558,6 @@ textarea.input { resize: vertical; min-height: 60px; font-family: var(--mono); f
 
 fieldset.hedge {
   border: 1px solid var(--line);
-  border-radius: var(--radius);
   padding: 10px 12px;
   margin: 0 0 12px;
 }
@@ -744,7 +568,7 @@ fieldset.hedge legend, fieldset.plain legend {
   color: var(--tx3);
   padding: 0 6px;
 }
-fieldset.plain { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; margin: 0 0 12px; }
+fieldset.plain { border: 1px solid var(--line); padding: 10px 12px; margin: 0 0 12px; }
 
 /* One on/off row: box, its label, optional "?" dot, optional hint. Wraps rather than overflowing,
  * so a long label at 360px drops to a second line instead of pushing the box off-screen. */
@@ -762,9 +586,6 @@ fieldset.plain { border: 1px solid var(--line); border-radius: var(--radius); pa
  * it (all current ones) without a hand-built control to keep accessible. A checkbox with no
  * label of its own gets a pointer cursor from its wrapping label; standalone ones are set here. */
 input[type="checkbox"], input[type="radio"] {
-  accent-color: var(--pink);
-  width: 14px;
-  height: 14px;
   cursor: pointer;
   flex: none;
 }
@@ -783,7 +604,6 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
 .switch .track {
   width: 30px;
   height: 17px;
-  border-radius: 9px;
   background: var(--bg3);
   border: 1px solid var(--line2);
   position: relative;
@@ -797,7 +617,6 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
   inset-inline-start: 2px;      /* logical, so the knob starts on the reading-direction side */
   width: 11px;
   height: 11px;
-  border-radius: 50%;
   background: var(--tx3);
   transition: transform 120ms ease-out, background 120ms linear;
 }
@@ -806,7 +625,6 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
 /* The same 13px slide, mirrored: translateX is physical even when inset-inline-start is not. */
 .switch:dir(rtl) input:checked + .track::after { transform: translateX(-13px); }
 .switch input:focus-visible + .track { outline: 2px solid var(--pink); outline-offset: 2px; }
-.switch .switch-label { color: var(--tx2); }
 
 .grid-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0 12px; }
 
@@ -830,7 +648,6 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
   flex: 1 1 9px;
   min-width: 2px;
   max-width: 9px;
-  border-radius: 2px;
   background: var(--bg3);
   border: 1px solid var(--line2);
   display: inline-block;
@@ -842,16 +659,7 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
 }
 .chunks-na { color: var(--tx3); font-family: var(--mono); font-size: 12px; }
 .quota-pct { font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; }
-.quota-legend { color: var(--tx3); font-size: 11.5px; margin: 6px 0 0; }
-.quota-legend .swatch {
-  display: inline-block;
-  width: 9px;
-  height: 11px;
-  border-radius: 2px;
-  background: var(--pink);
-  vertical-align: -1px;
-  margin: 0 3px 0 0;
-}
+.quota-legend { margin: 6px 0 0; }
 
 /* ---------- quota windows: one colour scale, bars, glance chips ---------- */
 
@@ -867,7 +675,6 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
   display: inline-block;
   width: 8px;
   height: 8px;
-  border-radius: 50%;
   background: var(--quota-tone);
   margin-right: 5px;
   vertical-align: 0;
@@ -876,9 +683,7 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
 /* Accounts share the width. One card per row left a single short row of numbers stranded in a
  * 1200 px card and pushed the request ledger below thirteen screens of mostly empty space. */
 .quota-cards {
-  display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
-  gap: 12px;
   align-items: start;
   margin-bottom: 12px;
 }
@@ -888,26 +693,15 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
  * accounts keep the same grid they had before, so a provider with several quotas still reads as
  * one row of cards rather than a column of full-width panels. */
 .quota-provider {
-  margin-bottom: 14px;
-  padding: 8px 10px 10px;
-  background: var(--bg0);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
   transition: border-color .12s, box-shadow .12s;
 }
 .quota-provider.dragging { opacity: .45; }
-.quota-provider.drag-over { border-color: var(--pink); box-shadow: inset 0 0 0 1px var(--pink); }
+.quota-provider.drag-over { border-color: var(--pink); }
 .quota-provider-head {
-  display: flex;
-  align-items: center;
-  gap: 5px;
   min-width: 0;
   margin-bottom: 9px;
   padding-bottom: 7px;
-  border-bottom: 1px solid var(--line);
-  cursor: grab;
 }
-.quota-provider-head:active { cursor: grabbing; }
 .quota-provider-head h2 {
   margin: 0 0 0 3px;
   min-width: 0;
@@ -928,9 +722,7 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
 .quota-provider-count {
   margin-left: auto;
   flex: 0 0 auto;
-  color: var(--tx3);
   font-family: var(--mono);
-  font-size: 10.5px;
   text-transform: uppercase;
   letter-spacing: .04em;
 }
@@ -938,9 +730,7 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
 
 .quota-account { transition: border-color .12s, box-shadow .12s; }
 .quota-account.dragging { opacity: .45; }
-.quota-account.drag-over { box-shadow: inset 0 2px 0 var(--pink); }
-.quota-account-head { align-items: flex-start; }
-.quota-account-title { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1 1 auto; }
+.quota-account-title { display: flex; gap: 4px; }
 .quota-account-title h2 { flex: 1 1 auto; }
 .quota-grip { flex: 0 0 auto; cursor: grab; color: var(--tx3); opacity: .7; }
 .quota-account:hover .quota-grip,
@@ -968,18 +758,17 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
   border-top: 1px solid var(--line);
 }
 .quota-window:first-of-type { border-top: 0; padding-top: 2px; }
-.quota-window-name { font-family: var(--mono); font-size: 12px; color: var(--tx2); }
+.quota-window-name { font-family: var(--mono); }
 .quota-window-usage { display: flex; align-items: center; gap: 10px; row-gap: 4px; flex-wrap: wrap; min-width: 0; }
 .quota-bar {
   flex: 0 1 320px;
   min-width: 80px;
   height: 8px;
-  border-radius: 999px;
   background: var(--bg3);
   border: 1px solid var(--line2);
   overflow: hidden;
 }
-.quota-bar-fill { display: block; height: 100%; border-radius: 999px; background: var(--quota-tone); }
+.quota-bar-fill { display: block; height: 100%; background: var(--quota-tone); }
 .quota-readout { display: inline-flex; gap: 8px; align-items: baseline; white-space: nowrap; }
 .quota-window .quota-pct { color: var(--quota-tone); }
 .quota-used { color: var(--tx3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
@@ -987,7 +776,7 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
 .quota-reset-in { margin-left: auto; color: var(--tx3); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 /* The at-a-glance strip: one line per account, its windows as chips that jump to the card. */
-.quota-glance { display: flex; flex-direction: column; margin: 4px 0 8px; }
+.quota-glance { flex-direction: column; margin: 4px 0 8px; }
 .quota-glance-provider {
   display: flex;
   align-items: baseline;
@@ -997,35 +786,20 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
   padding: 5px 0 3px;
   border-top: 1px solid var(--line2);
 }
-.quota-glance-provider:first-child { margin-top: 0; border-top: 0; }
+.quota-glance-provider:first-child { border-top: 0; }
 .quota-glance-provider .mono { color: var(--tx1); font-size: 12px; }
 .quota-glance-provider .hint { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quota-glance-provider + .quota-glance-account { border-top: 0; }
 .quota-glance-account {
-  display: flex;
-  align-items: center;
-  gap: 10px;
   flex-wrap: wrap;
-  padding: 4px 0;
   border-top: 1px solid var(--line);
 }
 .quota-glance-account:first-child { border-top: 0; }
-.quota-glance-name {
-  flex: 0 1 190px;
-  min-width: 120px;
-  color: var(--tx2);
-  font-size: 11.5px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.quota-glance-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .quota-chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   padding: 2px 9px;
-  border-radius: 999px;
   font-family: var(--mono);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
@@ -1050,7 +824,6 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
   padding: 8px 12px;
   border: 1px solid color-mix(in srgb, var(--amber) 40%, transparent);
   background: var(--amber-dim);
-  border-radius: var(--radius);
   color: var(--tx1);
 }
 .banner .banner-text { flex: 1 1 auto; min-width: 200px; }
@@ -1060,103 +833,11 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
   border-left: 3px solid var(--pink);
   background: var(--pink-dim);
   padding: 8px 10px;
-  border-radius: 0 var(--radius) var(--radius) 0;
   margin-bottom: 10px;
   color: var(--tx2);
   font-size: 12.5px;
 }
 .callout strong { color: var(--tx1); }
-
-/* Down relay gets the one big red surface in the panel — it means requests are failing. */
-.relay-down {
-  border: 1px solid color-mix(in srgb, var(--red) 50%, transparent);
-  background: var(--red-dim);
-  border-radius: var(--radius);
-  padding: 12px;
-  margin-bottom: 12px;
-}
-.relay-down h2 { margin: 0 0 4px; font-size: 14px; color: var(--red); }
-.relay-up {
-  border: 1px solid var(--line);
-  background: var(--bg1);
-  border-radius: var(--radius);
-  padding: 12px;
-  margin-bottom: 12px;
-}
-.relay-up h2 { margin: 0 0 4px; font-size: 14px; color: var(--green); }
-
-/* ---------- recent combos on the overview ---------- */
-
-.recent-combos { margin-bottom: 12px; container-type: inline-size; }
-.recent-combos-head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-.recent-combos-head h2 {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--tx3);
-}
-.combo-row {
-  /* auto-fill, not auto-fit: with a single combo the empty tracks stay reserved, so the box keeps
-     the same width as a version stat instead of stretching across the page. */
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
-  grid-auto-rows: minmax(90px, auto);
-  gap: 8px;
-  overflow: hidden;
-  max-height: 90px;
-  /* The clipped row is the collapsed state; hovering or tabbing into it opens the overflow
-     downward instead of hiding boxes behind a "more" dialog. */
-}
-.combo-row:hover,
-.combo-row:focus-within {
-  max-height: none;
-  overflow: visible;
-}
-.combo-row:has(.combo-row-empty) { display: block; max-height: none; }
-.combo-row .combo-stat {
-  width: auto;
-  min-width: 0;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  font: inherit;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-  appearance: none;
-}
-/* The version stat is 74px tall while the eight stats wrap onto two rows (its row has no
-   three-line tile), and 90px once all eight fit on one line. Mirror that with the same 1096px
-   threshold the stat grid needs for eight 130px columns and seven 8px gaps. */
-@container (max-width: 1095px) {
-  .combo-row { grid-auto-rows: minmax(74px, auto); max-height: 74px; }
-}
-@media (max-width: 640px) {
-  .combo-row { grid-auto-rows: minmax(74px, auto); max-height: 74px; }
-}
-.combo-row .combo-stat .k,
-.combo-row .combo-stat .v,
-.combo-row .combo-stat .combo-stat-route {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.combo-row .combo-stat .combo-stat-route {
-  margin-top: 2px;
-  color: var(--tx3);
-  font-family: var(--mono);
-  font-size: 10.5px;
-}
-.combo-row .combo-stat:focus-visible { outline: 2px solid var(--pink); outline-offset: 1px; }
-.combo-row-empty { color: var(--tx3); font-size: 12px; padding: 4px 0; }
 
 /* .empty-state lives in lab.css, which loads after this sheet. */
 
@@ -1164,12 +845,9 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
 
 .combo-layout {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
   gap: 12px;
-  align-items: start;
 }
 
-.combo-list { list-style: none; margin: 0; padding: 0; }
 .combo-list button {
   display: block;
   width: 100%;
@@ -1185,8 +863,6 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
 .combo-list li:last-child button { border-bottom: none; }
 .combo-list button:hover { background: var(--bg3); }
 .combo-list button[aria-current="true"] { background: var(--pink-dim); box-shadow: inset 2px 0 0 var(--pink); }
-.combo-list .cname { font-family: var(--mono); font-size: 12.5px; }
-.combo-list .cmeta { color: var(--tx3); font-size: 11.5px; margin-top: 2px; display: flex; gap: 6px; flex-wrap: wrap; }
 
 ol.steps { list-style: none; margin: 0; padding: 0; }
 
@@ -1197,7 +873,6 @@ ol.steps { list-style: none; margin: 0; padding: 0; }
   gap: 6px;
   padding: 5px 6px;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
   background: var(--bg2);
   margin-bottom: 6px;
 }
@@ -1264,7 +939,6 @@ ol.steps { list-style: none; margin: 0; padding: 0; }
   list-style: none;
   background: var(--bg2);
   border: 1px solid var(--line2);
-  border-radius: var(--radius);
   box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
 }
 .search-select-list li {
@@ -1272,7 +946,6 @@ ol.steps { list-style: none; margin: 0; padding: 0; }
   gap: 8px;
   justify-content: space-between;
   padding: 5px 7px;
-  border-radius: 4px;
   font: 12.5px var(--mono);
   color: var(--tx1);
   cursor: pointer;
@@ -1313,11 +986,9 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   border: 0;
   background: none;
   color: var(--tx3);
-  font-size: 15px;
   line-height: 1;
   padding: 2px 3px;
   cursor: pointer;
-  border-radius: 4px;
 }
 .pin-btn:hover { color: var(--pink); background: var(--pink-dim); }
 .pin-btn.pinned { color: var(--pink); background: var(--pink-dim); }
@@ -1339,7 +1010,6 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .work-panel {
   background: var(--bg1);
   border: 1px solid var(--line2);
-  border-radius: var(--radius);
   overflow: hidden;
 }
 .work-panel .drawer-head { background: var(--bg2); }
@@ -1446,7 +1116,6 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .dialog-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.55);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -1454,18 +1123,10 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   z-index: 60;
 }
 
-.dialog {
-  background: var(--bg1);
-  border: 1px solid var(--line2);
-  border-radius: 8px;
-  width: min(460px, 100%);
-  padding: 14px 16px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
-}
 .dialog h2 { margin: 0 0 8px; font-size: 14px; }
-.dialog .dialog-msg { color: var(--tx2); margin: 0 0 6px; overflow-wrap: anywhere; }
-.dialog .dialog-warn { color: var(--amber); font-size: 12.5px; margin: 0 0 6px; }
-.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.dialog .dialog-msg { overflow-wrap: anywhere; }
+.dialog .dialog-warn { color: var(--amber); margin: 0 0 6px; }
+.dialog-actions { display: flex; justify-content: flex-end; }
 
 /* A content dialog's title row: heading on the left, close on the right. */
 .dialog-head {
@@ -1485,32 +1146,10 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .copy-ok { color: var(--green) !important; border-color: var(--green) !important; }
 
 /* A value that is itself the copy target: monospace, and it says so on hover. */
-.copy-target {
-  cursor: pointer;
-  border-bottom: 1px dashed var(--line2);
-}
-.copy-target:hover { color: var(--tx1); border-bottom-color: var(--pink); }
 
-.copy-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.copy-row .copy-value { overflow-wrap: anywhere; }
 
 /* ---------- Quick Connect (Overview) ---------- */
 
-.qc-grid { display: grid; gap: 10px; }
-.qc-endpoint {
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg2);
-  padding: 8px 10px;
-}
-.qc-endpoint .qc-url {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--tx1);
-  overflow-wrap: anywhere;
-}
-.qc-endpoint .qc-note { color: var(--tx3); font-size: 11.5px; margin-top: 2px; }
-.qc-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .key-reveal {
   display: flex;
@@ -1539,7 +1178,6 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   background: var(--bg2);
   border: 1px solid var(--line2);
   border-left-width: 3px;
-  border-radius: var(--radius);
   padding: 8px 10px;
   font-size: 12.5px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
@@ -1581,22 +1219,9 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .docs-nav li:last-child button { border-bottom: none; }
 .docs-nav button:hover { background: var(--bg3); }
 .docs-nav button[aria-current="true"] { background: var(--pink-dim); box-shadow: inset 2px 0 0 var(--pink); }
-.docs-nav .dtitle { font-weight: 600; font-size: 12.5px; }
-.docs-nav .dpurpose { color: var(--tx3); font-size: 11.5px; margin-top: 1px; }
 
 /* Legacy, unused: view-docs.js renders documents as markdown via markdown.js
    (HTML-escaped, fixed tag set) into .md-body. This block only suits verbatim text. */
-.doc-text {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font-family: var(--mono);
-  font-size: 12px;
-  line-height: 1.55;
-  margin: 0;
-  color: var(--tx1);
-  max-height: calc(100vh - 230px);
-  overflow-y: auto;
-}
 
 /* ---------- narrow screens ---------- */
 
@@ -1713,7 +1338,6 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 
 .config-fixes-item {
   border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 6px;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;

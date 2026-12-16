@@ -523,12 +523,12 @@ pub fn step_has_usable_account(
 /// only the cooldown map disagree with what an attempt will accept: they order and pin a step whose
 /// every candidate is spent, and the request pays a failed attempt before falling through. Passing
 /// the ledger's verdict as `spend_ok` makes the predicates agree with what an attempt will accept.
-pub fn step_has_usable_account_if(
-    provider: &ProviderPlan,
+pub fn step_has_usable_account_if<'a>(
+    provider: &'a ProviderPlan,
     health: &HashMap<String, Cooldown>,
     now_ms: u64,
     step: &StepPlan,
-    spend_ok: impl Fn(&AccountPlan) -> bool,
+    mut spend_ok: impl FnMut(&'a AccountPlan) -> bool,
 ) -> bool {
     provider.accounts.iter().any(|a| {
         step_allows_account(step, a)
@@ -562,7 +562,7 @@ pub fn order_steps(
     counter: u64,
     now_ms: u64,
 ) -> Vec<usize> {
-    order_steps_with(combo, providers, health, counter, now_ms, &|_, _| true)
+    order_steps_with(combo, providers, health, counter, now_ms, |_, _| true)
 }
 
 /// [`order_steps`] with the caller's declared-quota verdict per account.
@@ -572,69 +572,47 @@ pub fn order_steps(
 /// "available" on cooldowns alone, is attempted first, and is skipped — on every request — before
 /// the step that could serve is reached. Passing the spend-ledger verdict here puts such a step in
 /// the unavailable group up front, with its reset-aware position.
-pub fn order_steps_with(
-    combo: &ComboPlan,
-    providers: &[ProviderPlan],
+pub fn order_steps_with<'a>(
+    combo: &'a ComboPlan,
+    providers: &'a [ProviderPlan],
     health: &HashMap<String, Cooldown>,
     counter: u64,
     now_ms: u64,
     // Step-aware availability: the spend verdict can depend on the step's model (provider quota
     // reports are per-model), so the predicate sees the step and the account, mirroring
     // `server::step_can_serve`.
-    spend_ok: &dyn Fn(&StepPlan, &AccountPlan) -> bool,
+    mut spend_ok: impl FnMut(&'a StepPlan, &'a AccountPlan) -> bool,
 ) -> Vec<usize> {
-    let n = combo.steps.len();
-    // Proxy eligibility belongs here: once proxy selection is available, combine it with account
-    // health before applying priority/round-robin, but keep each candidate as its resolved step
-    // index. A `(provider, model, level)` sibling is a distinct route and must never be deduped by
-    // the bare upstream model id.
-    let available: Vec<bool> = (0..n)
-        .map(
-            |i| match providers.get(combo.steps[i].provider_index as usize) {
-                Some(p) => {
-                    let step = &combo.steps[i];
-                    step_has_usable_account_if(p, health, now_ms, step, |account| {
-                        spend_ok(step, account)
-                    })
-                }
-                None => false,
-            },
-        )
-        .collect();
-
-    match combo.strategy {
-        ComboStrategy::Priority => stable_partition_by(&available, true),
-        ComboStrategy::RoundRobin => {
-            // Rotate inside the healthy group only. Rotating the partitioned list moves entries
-            // across the availability boundary, so a counter of 1 hands the request to a parked
-            // step first -- discarding the partition on exactly the requests that need it. The
-            // parked steps keep their operator order behind the healthy ones, which is what makes
-            // "no usable account, therefore tried last" hold for every counter value.
-            let partitioned = stable_partition_by(&available, true);
-            let healthy_len = available.iter().filter(|ok| **ok).count();
-            let (healthy, parked) = partitioned.split_at(healthy_len);
-            let mut order = rotate_by(healthy, counter);
-            order.extend_from_slice(parked);
-            order
-        }
-        ComboStrategy::ResetAwarePriority => {
-            // Healthy steps keep the operator's order; unavailable steps follow, soonest reset first.
-            // The sort is stable and only ever reorders *within* the unavailable group, so the
-            // operator's preference survives inside both groups.
-            let mut healthy = Vec::with_capacity(n);
-            let mut unavailable = Vec::with_capacity(n);
-            for (i, ok) in available.iter().enumerate() {
-                if *ok {
-                    healthy.push(i);
-                } else {
-                    unavailable.push(i);
-                }
-            }
-            unavailable.sort_by_key(|&i| step_earliest_reset(&combo.steps[i], providers, health));
-            healthy.extend(unavailable);
-            healthy
+    let mut order = Vec::with_capacity(combo.steps.len());
+    let mut parked = smallvec::SmallVec::<[usize; 8]>::new();
+    for (index, step) in combo.steps.iter().enumerate() {
+        let available = providers
+            .get(step.provider_index as usize)
+            .is_some_and(|provider| {
+                step_has_usable_account_if(provider, health, now_ms, step, |account| {
+                    spend_ok(step, account)
+                })
+            });
+        if available {
+            order.push(index);
+        } else {
+            parked.push(index);
         }
     }
+
+    match combo.strategy {
+        ComboStrategy::RoundRobin if !order.is_empty() => {
+            let shift = (counter % order.len() as u64) as usize;
+            order.rotate_left(shift);
+        }
+        ComboStrategy::ResetAwarePriority => {
+            parked
+                .sort_by_key(|&index| step_earliest_reset(&combo.steps[index], providers, health));
+        }
+        _ => {}
+    }
+    order.extend_from_slice(&parked);
+    order
 }
 
 /// The earliest instant at which a step could become usable.
@@ -664,37 +642,6 @@ fn step_earliest_reset(
         })
         .min()
         .unwrap_or(u64::MAX)
-}
-
-/// Indices where `keep[i]` is true, in order, followed by those where it is false.
-///
-/// Written by hand rather than as a `sort_by_key`, because a sort is only stable by convention and a
-/// future change to `sort_unstable_by` would silently permute the operator's priority order. Here the
-/// property is in the loop rather than in the choice of function.
-fn stable_partition_by(keep: &[bool], first: bool) -> Vec<usize> {
-    let mut yes = Vec::with_capacity(keep.len());
-    let mut no = Vec::with_capacity(keep.len());
-    for (i, k) in keep.iter().enumerate() {
-        if *k == first {
-            yes.push(i);
-        } else {
-            no.push(i);
-        }
-    }
-    yes.extend(no);
-    yes
-}
-
-/// Rotate a list left by `by`, leaving an empty list alone.
-fn rotate_by(items: &[usize], by: u64) -> Vec<usize> {
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let shift = (by % items.len() as u64) as usize;
-    let mut out = Vec::with_capacity(items.len());
-    out.extend_from_slice(&items[shift..]);
-    out.extend_from_slice(&items[..shift]);
-    out
 }
 
 /// Every account a step may use, in the order the key strategy wants them tried.
@@ -1114,47 +1061,34 @@ pub fn hedge_decide(
         return HedgeDecision::NoWinner;
     }
 
-    // The best candidate: the first participant, in priority order, that replied inside the window.
-    let candidate = participants
-        .iter()
-        .position(|p| p.replied_in_window(window_ms));
-
-    if let Some(index) = candidate {
-        // Everyone above the candidate must be settled before we commit. A participant above it that
-        // is still pending could yet reply inside the window and would then outrank it.
-        let settled_above = participants[..index].iter().all(|p| p.is_resolved());
-        if settled_above {
+    let expired = elapsed_ms >= window_ms;
+    let mut first_reply = None;
+    for (index, participant) in participants.iter().enumerate() {
+        if participant.replied_in_window(window_ms) {
             return HedgeDecision::Resolved(index);
         }
-    }
-
-    // Window expired with no eligible reply: the race has no priority winner. Note this is checked
-    // only after the candidate search, so a participant that replied inside the window is never
-    // discarded because time passed while a higher-priority one was still pending.
-    if elapsed_ms >= window_ms {
-        // A reply that arrived after the window is still a reply. If nothing eligible exists, the
-        // best available answer is the highest-priority participant that replied at all, because the
-        // alternative — failing the request — throws away a working response.
-        if let Some(index) = participants.iter().position(|p| p.arrived_at_ms.is_some()) {
-            let settled_above = participants[..index].iter().all(|p| p.is_resolved());
-            if settled_above {
-                return HedgeDecision::Resolved(index);
+        if participant.arrived_at_ms.is_some() {
+            first_reply.get_or_insert(index);
+        } else if !participant.failed {
+            // A pending participant blocks every lower-priority eligibility decision.
+            if !expired {
+                return HedgeDecision::Waiting;
             }
+            return first_reply
+                .or_else(|| {
+                    participants[index + 1..]
+                        .iter()
+                        .position(|later| later.arrived_at_ms.is_some())
+                        .map(|offset| index + 1 + offset)
+                })
+                .map_or(HedgeDecision::Waiting, HedgeDecision::Resolved);
         }
-        // Everyone above still pending and the window is gone, so nothing above can win on
-        // eligibility any more; if some participant has replied, take the best of them.
-        if participants.iter().any(|p| p.arrived_at_ms.is_some()) {
-            if let Some(index) = participants.iter().position(|p| p.arrived_at_ms.is_some()) {
-                return HedgeDecision::Resolved(index);
-            }
-        }
-        if participants.iter().all(|p| p.is_resolved()) {
-            return HedgeDecision::NoWinner;
-        }
-        return HedgeDecision::Waiting;
     }
-
-    HedgeDecision::Waiting
+    if expired {
+        first_reply.map_or(HedgeDecision::NoWinner, HedgeDecision::Resolved)
+    } else {
+        HedgeDecision::Waiting
+    }
 }
 
 /// How long an account should be cooled down after a failure.
@@ -1793,7 +1727,7 @@ mod tests {
         let c = combo(ComboStrategy::Priority, vec![step(0, "a"), step(0, "b")]);
         let ps = vec![provider("p0", vec![account("a0")])];
         let seen: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
-        let order = order_steps_with(&c, &ps, &healthy(), 0, 0, &|step, _account| {
+        let order = order_steps_with(&c, &ps, &healthy(), 0, 0, |step, _account| {
             seen.borrow_mut().push(step.model.clone());
             step.model != "a"
         });
@@ -2606,16 +2540,80 @@ mod tests {
     }
 
     #[test]
-    fn rotate_by_leaves_an_empty_list_alone() {
-        assert_eq!(rotate_by(&[], 5), Vec::<usize>::new());
+    fn hedge_scan_matches_the_previous_decision_for_every_short_race() {
+        fn reference(participants: &[Participant], window: u64, elapsed: u64) -> HedgeDecision {
+            if participants.is_empty() {
+                return HedgeDecision::NoWinner;
+            }
+            if let Some(first) = participants
+                .iter()
+                .position(|p| p.replied_in_window(window))
+            {
+                if participants[..first].iter().all(Participant::is_resolved) {
+                    return HedgeDecision::Resolved(first);
+                }
+            }
+            if elapsed >= window {
+                if let Some(first) = participants.iter().position(|p| p.arrived_at_ms.is_some()) {
+                    return HedgeDecision::Resolved(first);
+                }
+                if participants.iter().all(Participant::is_resolved) {
+                    return HedgeDecision::NoWinner;
+                }
+            }
+            HedgeDecision::Waiting
+        }
+
+        let window = 3;
+        let outcomes = [
+            Participant::PENDING,
+            Participant::FAILED,
+            Participant::arrived(window),
+            Participant::arrived(window + 1),
+        ];
+        for len in 0..=6 {
+            for mut encoded in 0..outcomes.len().pow(len) {
+                let mut race = Vec::new();
+                for _ in 0..len {
+                    race.push(outcomes[encoded % outcomes.len()]);
+                    encoded /= outcomes.len();
+                }
+                for elapsed in [window - 1, window, window + 1] {
+                    assert_eq!(
+                        hedge_decide(&race, window, elapsed),
+                        reference(&race, window, elapsed),
+                        "{race:?} at {elapsed}ms",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_robin_leaves_an_empty_combo_alone() {
+        let combo = combo(ComboStrategy::RoundRobin, vec![]);
+        assert!(order_steps(&combo, &[], &healthy(), 5, 0).is_empty());
     }
 
     #[test]
     fn stable_partition_preserves_order_inside_both_groups() {
-        // The property the operator's priority order depends on.
+        let combo = combo(
+            ComboStrategy::Priority,
+            (0..5).map(|index| step(index, "model")).collect(),
+        );
+        let providers = (0..5)
+            .map(|index| {
+                let accounts = if index % 2 == 0 {
+                    vec![account("account")]
+                } else {
+                    vec![]
+                };
+                provider(&format!("p{index}"), accounts)
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            stable_partition_by(&[true, false, true, false, true], true),
-            vec![0, 2, 4, 1, 3]
+            order_steps(&combo, &providers, &healthy(), 0, 0),
+            [0, 2, 4, 1, 3]
         );
     }
 

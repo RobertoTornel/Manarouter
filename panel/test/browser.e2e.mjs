@@ -24,12 +24,19 @@ try {
 const panelRoot = fileURLToPath(repoRoot);
 const browserExecutable = process.env[browserName.toUpperCase() + '_EXECUTABLE'];
 const mime = { '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.html': 'text/html; charset=utf-8' };
+const accountProfiles = [];
+const providers = [{
+  id: 'local', label: 'Local test provider', dialect: 'open-ai',
+  base_url: 'http://127.0.0.1:29999', enabled: true, accounts: [{ id: 'local-account', label: 'Local account', enabled: true, proxy: 'existing' }],
+  models: [{ id: 'base-model' }, { id: 'flash-model' }],
+}];
 const sessionCookie = 'manarouter_session=isolated-e2e-session';
 let authenticated = false;
 let keyRecords = [];
 let nextKeyId = 1;
 let nextSecret = 1;
 let resetCalls = 0;
+let configReads = 0;
 let configRaw = JSON.stringify({ latency: { pool_idle_secs: 90, pool_max_idle_per_host: 4, hedge_width: 7, future_tuning: 'keep-me' }, providers: [] }, null, 2);
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
@@ -77,6 +84,7 @@ const server = createServer(async (req, res) => {
   }
   if (url.pathname === '/api/health') return send(200, { version: 'e2e', uptime_secs: 1, snapshot: { digest: 'test' }, counts: { providers: 0, combos: 0, aliases: 0, keys: keyRecords.length, accounts: 0 } });
   if (url.pathname === '/api/config/raw' && req.method === 'GET') {
+    configReads++;
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(configRaw);
   }
@@ -89,6 +97,36 @@ const server = createServer(async (req, res) => {
       req.on('error', reject);
     });
     return send(200, JSON.parse(configRaw));
+  }
+  const manual = [
+    { name: 'index', title: 'Manarouter manual' },
+    { name: 'guides/staging-and-testing', title: 'Staging and testing' },
+  ];
+  if (url.pathname === '/api/docs') return send(200, { docs: manual });
+  const doc = manual.find(({ name }) => url.pathname === `/api/docs/${encodeURIComponent(name)}`);
+  if (doc) {
+    const content = await readFile(join(panelRoot, 'docs', `${doc.name}.md`));
+    res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
+    return res.end(content);
+  }
+  if (url.pathname === '/api/account-profiles' && req.method === 'GET') {
+    return send(200, { profiles: accountProfiles, proxies: [], credentials: [] });
+  }
+  if (url.pathname === '/api/account-profiles' && req.method === 'PUT') {
+    const { profiles } = await readJson();
+    accountProfiles.splice(0, accountProfiles.length, ...profiles);
+    return send(200, { saved: true });
+  }
+  if (url.pathname === '/api/providers' && req.method === 'GET') return send(200, { providers });
+  if (url.pathname === '/api/providers/local/accounts/local-account/assignment' && req.method === 'PUT') {
+    const patch = await readJson();
+    assert.deepEqual(patch, { owner: 'local-operator' });
+    Object.assign(providers[0].accounts[0], patch);
+    return send(200, { saved: true });
+  }
+  if (url.pathname === '/api/providers/local' && req.method === 'PUT') {
+    providers[0] = await readJson();
+    return send(200, providers[0]);
   }
   if (url.pathname === '/api/ports') return send(200, { relay: { host: '127.0.0.1', port: 20900, running_port: 20900 }, control: { host: '127.0.0.1', port: 20901, running_port: 20901 } });
   if (url.pathname === '/api/keys' && req.method === 'GET') return send(200, { keys: keyRecords });
@@ -149,6 +187,9 @@ try {
   assert.equal((await page.locator('body').innerText()).includes('mr-e2e-secret-2'), false, 'the plaintext key must not remain rendered after its reveal dialog closes');
   await page.getByRole('link', { name: 'Settings' }).click();
   const lowResource = page.getByRole('checkbox', { name: 'Low-resource profile' });
+  const rawConfig = page.getByRole('textbox', { name: 'Raw configuration file contents' });
+  await assertEventually(async () => await rawConfig.inputValue() === configRaw);
+  assert.equal(configReads, 2, 'the settings cards share a read and the raw editor reads its own copy');
   await lowResource.check();
   await page.getByRole('button', { name: 'Save pool settings' }).click();
   await assertEventually(() => page.getByText('Saved · relay restart required').count().then((count) => count === 1));
@@ -157,7 +198,50 @@ try {
   assert.equal(savedConfig.latency.pool_max_idle_per_host, 2);
   assert.equal(savedConfig.latency.hedge_width, 7, 'unrelated latency values must be preserved');
   assert.equal(savedConfig.latency.future_tuning, 'keep-me', 'unknown raw fields must be preserved');
-  console.log('PASS: login, one-time client-key lifecycle, and low-resource pool settings save');
+  await page.getByRole('link', { name: 'Documentation' }).click();
+  await page.getByRole('link', { name: 'Stage and test on ports 20903 and 20904' }).click();
+  await page.getByRole('heading', { name: 'Staging and testing', exact: true }).waitFor();
+  assert.match(new URL(page.url()).hash, /guides%2Fstaging-and-testing$/);
+  await page.goBack();
+  await page.getByRole('heading', { name: 'Manarouter manual', exact: true }).waitFor();
+  await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Accounts' }).click();
+  await page.getByRole('button', { name: 'Add profile' }).click();
+  await page.getByLabel('Profile ID').fill('local-operator');
+  await page.getByLabel('Matching identities').fill('member@example.invalid');
+  await page.getByRole('button', { name: 'Save profiles' }).click();
+  await assertEventually(async () => accountProfiles[0]?.aliases?.[0] === 'member@example.invalid');
+  await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Providers' }).click();
+  await page.locator('[data-provider-id="local"] .provider-open').click();
+  await page.getByRole('button', { name: 'Edit account profile for Local account' }).click();
+  await page.getByRole('combobox', { name: 'Search account profiles' }).fill('local-oper');
+  await page.getByRole('option', { name: /local-operator/ }).click();
+  await assertEventually(async () => providers[0].accounts[0].owner === 'local-operator');
+  const drawer = page.locator('.drawer-body');
+  for (const section of ['Connection details', 'Timeouts', 'Headers', 'Route overrides']) {
+    const summary = drawer.locator('summary').filter({ hasText: new RegExp(`^${section}$`) });
+    await summary.click();
+    assert.equal(await summary.evaluate((node) => node.parentElement.open), true);
+    await summary.click();
+    assert.equal(await summary.evaluate((node) => node.parentElement.open), false);
+  }
+  await page.locator('#nav-list [data-route="proxies"]').click();
+  await page.getByRole('button', { name: 'Add proxy' }).waitFor();
+  await page.locator('#nav-list [data-route="providers"]').click();
+  await page.locator('[data-provider-id="local"] .provider-open').click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).first().click();
+  await page.getByRole('tab', { name: 'Plans' }).click();
+  await page.getByRole('button', { name: 'Add plan' }).click();
+  await page.getByLabel('Model plan id 1').fill('free');
+  const modelPicker = page.getByRole('combobox', { name: 'Model for plan 1' });
+  await modelPicker.fill('flash');
+  await page.getByRole('option', { name: 'flash-model' }).click();
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await assertEventually(async () => providers[0].model_plans?.[0]?.models?.[0] === 'flash-model');
+  authenticated = false;
+  await page.evaluate(() => { location.hash = '#/keys'; });
+  await page.getByRole('textbox', { name: 'Panel password' }).waitFor();
+  assert.equal(await page.locator('#shell').isHidden(), true);
+  console.log('PASS: login, client-key lifecycle, settings load and save, proxy navigation, provider dropdowns, account profiles, model plans, manual navigation, and session expiry');
 } finally {
   await browser.close();
   await new Promise((resolve) => server.close(resolve));

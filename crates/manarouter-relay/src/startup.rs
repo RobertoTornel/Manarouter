@@ -1,15 +1,4 @@
-//! Startup for the relay, callable from more than one binary.
-//!
-//! The `manarouter-relay` binary and `mr serve` need the same startup sequence — load and validate the
-//! configuration, resolve the bind address, refuse a keyless non-loopback bind, open the vault, build
-//! the `AppState`, then serve. Keeping it here rather than in the binary is what lets `mr serve`
-//! compose the relay without re-implementing any of it, and it means the integration tests and the
-//! latency benchmark exercise the same code the shipped binary runs.
-//!
-//! The functions return errors instead of calling `std::process::exit`. A process that exits inside a
-//! helper cannot be composed: `mr serve` has two services in one process, and the relay's decision to
-//! terminate has to become the whole process's decision at one place, not a `exit(2)` from a library
-//! function.
+//! Build the relay from local configuration and recover from startup errors.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -113,17 +102,14 @@ pub fn load_config() -> Result<Config, StartupError> {
         ))
     })?;
 
-    // Advisories are logged, not fatal: a provider that exists before its first account is how the
-    // panel and the quickstart both create providers, and a gateway that refuses to start on one
-    // leaves the operator with a configuration no command will fix.
-    for advisory in config
-        .validate()
-        .into_iter()
-        .filter(|p| mr_core::config::is_advisory(p))
-    {
-        tracing::warn!(problem = %advisory, "configuration advisory");
+    let mut problems = Vec::new();
+    for problem in config.validate() {
+        if mr_core::config::is_advisory(&problem) {
+            tracing::warn!(%problem, "configuration advisory");
+        } else {
+            problems.push(problem);
+        }
     }
-    let problems = config.validate_fatal();
     if !problems.is_empty() {
         let mut message = String::from("the configuration is not valid:");
         for problem in &problems {
@@ -135,33 +121,9 @@ pub fn load_config() -> Result<Config, StartupError> {
     Ok(config)
 }
 
-/// Build the relay's state, checking the configuration and the keyless-bind rule on the way.
-///
-/// Split from [`serve`] so `mr serve` can build the state, start listening, and only then report
-/// success — a caller that has to await the whole serve loop cannot tell "listening" from "started and
-/// already gone".
-///
-/// When `degraded` is `Some(message)` the state is built from an empty routing table and
-/// every routed handler answers 503 with that message (see
-/// `RelayState::with_startup_error`). The process still binds its listener, so the
-/// panel and the logs stay reachable while the operator fixes the configuration.
-/// Keyless-bind policy and vault/store opening are skipped in degraded mode: a broken
-/// config must not be able to widen exposure, and an unreadable vault must not stop the
-/// error from being served.
-pub fn build_state(
-    options: &RelayOptions,
-    config: &Config,
-    degraded: Option<String>,
-) -> Result<(AppState, SocketAddr), StartupError> {
-    let addr = resolve_addr(options, config)?;
-
-    if let Some(message) = degraded.clone() {
-        tracing::error!(error = %message, bind = %addr, "starting degraded: serving startup error");
-        return Ok((degraded_state(config, message, addr), addr));
-    }
-
+fn build_state(config: &Config, addr: SocketAddr) -> Result<AppState, StartupError> {
     let relay = Arc::new(
-        RelayState::load()
+        RelayState::from_disk_snapshot(config)
             .map_err(|e| StartupError::new(format!("could not load the routing table: {e}")))?
             .with_bind_addr(addr),
     );
@@ -263,7 +225,9 @@ pub fn build_state(
         jobs,
         auto_start_rentals: config.auto_start_rentals,
         waker: Arc::new(crate::modal_wake::ModalWaker::new(waker_dir)),
-        kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+        kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::on_port(
+            config.control.port,
+        )),
         rental_cooldown: config.rental_cooldown.clone(),
     };
     if config.auto_start_rentals {
@@ -290,14 +254,9 @@ pub fn build_state(
     // interval is cheaper than the machinery that would replace it.
     spawn_config_reloader(reload_handle);
 
-    Ok((state, addr))
+    Ok(state)
 }
 
-/// One refresher per OAuth platform, over a shared refresh store.
-///
-/// The healthy path and degraded mode build this map identically — the refreshers see the same
-/// vault and the same platforms either way — so the construction lives here rather than twice,
-/// where a future platform list edit could otherwise reach one path and not the other.
 fn oauth_refreshers_over(
     refresh_store: Arc<mr_core::oauth::refresh::VaultStore>,
 ) -> std::collections::HashMap<String, Arc<mr_core::oauth::refresh::Refresher>> {
@@ -315,151 +274,98 @@ fn oauth_refreshers_over(
         .collect()
 }
 
-/// Build the degraded state: an empty routing table, the error message, loopback-safe inputs.
-///
-/// Shares the `AppState` shape with the healthy path and the 2-second config poll with it: a
-/// degraded relay is waiting for the operator to fix config.json, so it must notice the fix and
-/// heal (`RelayState::reload` clears the startup error and installs the fresh snapshot once the
-/// incoming config passes the reload gate). It deliberately spawns no batch workers or version
-/// refresher: healing reuses the in-memory store and vault fallbacks this state booted with — a
-/// healed degraded relay serves with those handles, and full handle re-resolution still needs a
-/// restart.
-fn degraded_state(config: &Config, message: String, addr: SocketAddr) -> AppState {
-    use mr_core::snapshot::RoutingSnapshot;
-    let snapshot = RoutingSnapshot::default();
-    let upstream = crate::upstream::Upstream::from_latency(&config.latency).unwrap_or_else(|_| {
-        crate::upstream::Upstream::from_latency(&mr_core::config::LatencyConfig::default())
-            .expect("a default upstream client can always be built")
-    });
-    let relay = Arc::new(
-        RelayState::with_startup_error(config, snapshot, upstream, Some(message))
-            .with_bind_addr(addr),
-    );
-    let store = Arc::new(
-        mr_core::store::Store::open(&mr_core::config::database_path()).unwrap_or_else(|_| {
-            // An ephemeral store keeps degraded mode alive when the real one cannot be opened:
-            // the error must still be served, not a crash.
-            mr_core::store::Store::open(
-                &mr_core::config::state_dir().join(".degraded-state.sqlite"),
-            )
-            .expect("an ephemeral store can always be opened")
-        }),
-    );
-    // Vault opening is allowed to fail here (unlike the healthy path): refusing to start because
-    // the vault is unreadable would hide the configuration error behind a crash, and reporting
-    // that error is the entire purpose of degraded mode. Retrying open and panicking on a second
-    // failure turned a corrupt vault into an abort, so an unreadable vault now yields the
-    // non-persistent in-memory handle instead.
-    let vault =
-        Arc::new(Vault::open(mr_core::config::config_dir()).unwrap_or_else(|_| Vault::in_memory()));
-    let refresh_vault =
-        Vault::open(mr_core::config::config_dir()).unwrap_or_else(|_| Vault::in_memory());
-    let refresh_store = Arc::new(mr_core::oauth::refresh::VaultStore::new(refresh_vault));
-    let oauth_refreshers = oauth_refreshers_over(refresh_store);
-    let batch_executor = crate::server::ServerBatchExecutor::default();
-    let kv_usage = Arc::new(crate::kv_budget::AdmissionPool::new());
-    let batch = crate::batch::BatchLane::open(
-        mr_core::config::state_dir().join("batches"),
-        Arc::clone(&kv_usage),
-        Arc::new(batch_executor.clone()),
-        0,
-    );
-    let jobs = Arc::new(crate::jobs::JobLane::open(
-        mr_core::config::state_dir().join("jobs"),
-    ));
-    let state = AppState {
-        relay,
-        quota_store: Arc::clone(&store),
-        no_key_required: false,
-        health: Arc::new(Health::new()),
-        vault,
-        oauth_refreshers: Arc::new(oauth_refreshers),
-        quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&store))),
-        oauth_store: store,
-        sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
-        activity: Arc::new(crate::activity::ActivityLog::new()),
-        account_inflight: Arc::new(crate::state::AccountInflight::default()),
-        kv_usage,
-        batch,
-        jobs,
-        // Degraded mode serves the startup error on every route; the flag and the waker are
-        // carried for shape only, the request path that consults them is not reached.
-        auto_start_rentals: config.auto_start_rentals,
-        waker: Arc::new(crate::modal_wake::ModalWaker::new(
-            mr_core::config::config_dir(),
-        )),
-        kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
-        rental_cooldown: config.rental_cooldown.clone(),
-    };
-    batch_executor.install(state.clone());
-    // A degraded relay still watches config.json: the operator's fix is the exit, and without this
-    // loop the 503 answered every route until a restart nobody had a reason to suspect.
-    spawn_config_reloader(Arc::clone(&state.relay));
-    state
-}
+type Prepared = (AppState, SocketAddr, Option<tokio_rustls::TlsAcceptor>);
 
-/// Resolve the config for startup, degrading instead of failing when it is invalid.
-///
-/// A configuration that will not parse or will not validate must not stop the process:
-/// systemd would restart-loop it, and the panel the operator needs to fix it with would
-/// never come up. Instead the process still binds its listener (see `degraded_serve`)
-/// and answers routes with the error message.
-///
-/// The bind address must be known even on error, so this reads the raw JSON directly
-/// for `relay.host`/`relay.port` when a full load fails — the same precedence the
-/// healthy path uses (flag, then file, then default).
-fn resolve_degraded_config(options: &RelayOptions) -> (Config, Option<String>) {
-    match load_config() {
-        Ok(config) => (config, None),
-        Err(e) => {
-            let message = e.to_string();
-            tracing::error!(error = %message, "configuration rejected at startup; starting degraded");
-            (degraded_bind_config(options), Some(message))
-        }
+fn prepare(options: &RelayOptions) -> Result<Prepared, StartupError> {
+    let mut config = load_config()?;
+    if let Some(port) = std::env::var("MANAROUTER_CONTROL_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+    {
+        config.control.port = port;
     }
+    let addr = resolve_addr(options, &config)?;
+    let tls = config
+        .relay
+        .tls
+        .as_ref()
+        .map(super::server::tls_acceptor)
+        .transpose()
+        .map_err(|e| StartupError::new(format!("could not configure relay TLS: {e}")))?;
+    Ok((build_state(&config, addr)?, addr, tls))
 }
 
-/// A config carrying only the bind address, used when the real config cannot be loaded.
-///
-/// Defaults to loopback on `20900` (the documented relay port) rather than a wildcard:
-/// a degraded process must never widen its exposure just because its config is broken.
-fn degraded_bind_config(options: &RelayOptions) -> Config {
-    let mut config = Config::default();
-    // Raw read, bypassing validation and migration: a broken file that still has a
-    // readable `relay.host`/`relay.port` is honoured so the listener still comes up
-    // on the port the operator expects.
-    if let Ok(text) = std::fs::read_to_string(mr_core::config::config_path()) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(relay) = value.get("relay") {
-                if let Some(host) = relay.get("host").and_then(|v| v.as_str()) {
-                    config.relay.host = host.to_owned();
-                }
-                if let Some(port) = relay.get("port").and_then(|v| v.as_u64()) {
-                    if let Ok(port) = u16::try_from(port) {
-                        config.relay.port = port;
+/// During recovery, keep a loopback error endpoint and retry the complete startup path.
+/// A successful retry opens the real vault, store and workers before it serves inference.
+async fn recover(options: &RelayOptions, mut error: StartupError) -> Option<Prepared> {
+    use axum::{
+        routing::{any, get},
+        Router,
+    };
+    use std::time::Duration;
+
+    let port = options
+        .port
+        .or_else(|| {
+            let bytes = std::fs::read(mr_core::config::config_path()).ok()?;
+            let config: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            u16::try_from(config["relay"]["port"].as_u64()?).ok()
+        })
+        .unwrap_or(mr_core::DEFAULT_RELAY_PORT);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    tracing::error!(%error, %addr, "relay startup failed, retrying in recovery mode");
+
+    let (status, current) = tokio::sync::watch::channel(error.0.clone());
+    let app = Router::new()
+        .route("/healthz", get(server::healthz))
+        .route("/api/hello", any(server::healthz))
+        .fallback(
+            move |headers: axum::http::HeaderMap, uri: axum::http::Uri| {
+                let current = current.clone();
+                async move { server::recovery_response(&headers, &uri, &current.borrow()) }
+            },
+        );
+    let listen = async {
+        let result = match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => axum::serve(listener, app).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, %addr, "recovery endpoint unavailable");
+        }
+        std::future::pending::<std::convert::Infallible>().await
+    };
+    tokio::pin!(listen);
+    let mut shutdown = std::pin::pin!(server::shutdown_signal());
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => return None,
+            never = &mut listen => match never {},
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                match prepare(options) {
+                    Ok(ready) => return Some(ready),
+                    Err(next) if next.0 != error.0 => {
+                        tracing::error!(error = %next, "relay still recovering");
+                        status.send_replace(next.0.clone());
+                        error = next;
                     }
+                    Err(_) => {}
                 }
             }
         }
     }
-    if let Some(host) = &options.host {
-        config.relay.host = host.clone();
-    }
-    if let Some(port) = options.port {
-        config.relay.port = port;
-    }
-    config
 }
 
-/// Build the state and serve until the process is asked to stop.
 pub async fn serve(options: RelayOptions) -> Result<(), StartupError> {
-    let (config, degraded) = resolve_degraded_config(&options);
-    let (state, addr) = build_state(&options, &config, degraded)?;
-    // The Antigravity client version is refused when it falls behind a rolling minimum, so resolve
-    // it from the release feed in the background instead of pinning a literal. The request path
-    // only reads the cache; a failed probe leaves the last known version (or the fallback) in place.
+    let (state, addr, tls) = match prepare(&options) {
+        Ok(ready) => ready,
+        Err(error) => match recover(&options, error).await {
+            Some(ready) => ready,
+            None => return Ok(()),
+        },
+    };
     mr_core::quota::antigravity::spawn_version_refresher();
-    let tls = config.relay.tls.clone();
     server::serve(state, addr, tls)
         .await
         .map_err(|e| StartupError::new(format!("the listener failed: {e}")))

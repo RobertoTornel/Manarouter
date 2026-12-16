@@ -1071,6 +1071,7 @@ mod tests {
             cfg.client_keys.push(mr_core::model::ClientKey {
                 id: "k1".into(),
                 label: "editor".into(),
+                owner: None,
                 key_hash: "h".into(),
                 prefix: None,
                 enabled: true,

@@ -61,7 +61,7 @@ pub const VLLM_KV_CACHE_URL: &str =
     "https://docs.vllm.ai/en/stable/features/quantization/quantized_kvcache/";
 
 /// The operator's own measurements (issue #4), and the only source of `observed` figures here.
-pub const ISSUE_4_URL: &str = "docs/research/issue-4-spec.md";
+pub const ISSUE_4_URL: &str = "https://github.com/RobertoTornel/Manarouter/blob/7a6621ba71bedffcd101d1e0d97fafbeb7d03890/docs/research/issue-4-spec.md";
 
 /// A CUDA compute capability, ordered so `>=` means "at least this capable".
 ///
