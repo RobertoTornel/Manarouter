@@ -10,6 +10,7 @@
 //! | `antigravity`      | [`antigravity::Antigravity`] | out-of-band paste code + PKCE (T2 experimental, T1 selectable) |
 //! | `cursor`           | [`cursor::Cursor`]   | browser-completion page + poll     |
 //! | `zcode`            | [`zcode::Zcode`]     | brokered CLI login: created, then polled until the browser finishes |
+//! | `freebuff`         | [`freebuff::Freebuff`] | fingerprint login on freebuff.com, created, then polled until the browser finishes |
 //! | `mistral-vibe-api` | [`mistral_api::MistralApi`] | browser sign-in on Mistral's own page, exchanged for the platform API key |
 //! | `claude`           | [`claude::Claude`]   | pasted-code login (redirect on Anthropic's own origin) |
 //! | `cline`            | not registered       | no verified interactive flow      |
@@ -48,6 +49,7 @@ pub mod codex;
 pub mod copilot;
 pub mod cursor;
 pub mod flow;
+pub mod freebuff;
 pub mod migrate;
 pub mod mistral_api;
 pub use mistral_oidc::mistral_oidc_key_id_token;
@@ -837,6 +839,7 @@ use claude::Claude;
 use codex::Codex;
 use copilot::Copilot;
 use cursor::Cursor;
+use freebuff::Freebuff;
 use mistral_api::MistralApi;
 mod colab;
 mod mistral_oidc;
@@ -852,15 +855,17 @@ static CODEX: Codex = Codex;
 static COPILOT: Copilot = Copilot;
 static ANTIGRAVITY: Antigravity = Antigravity::ide();
 static CURSOR: Cursor = Cursor;
+static FREEBUFF: Freebuff = Freebuff;
 static MISTRAL_API: MistralApi = MistralApi;
 static ZCODE: Zcode = Zcode;
 
 /// Registration order for implemented platforms, matching `catalog/providers.toml`.
-static PLATFORMS: [&'static dyn OAuthPlatform; 8] = [
+static PLATFORMS: [&'static dyn OAuthPlatform; 9] = [
     &CODEX,
     &COPILOT,
     &ANTIGRAVITY,
     &CURSOR,
+    &FREEBUFF,
     &MISTRAL_API,
     &ZCODE,
     &CLAUDE,

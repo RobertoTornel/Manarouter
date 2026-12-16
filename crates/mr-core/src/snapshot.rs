@@ -2285,12 +2285,15 @@ fn dialect_reasoning_fragment(
         // and omitting the field is how every one of them expresses "do not reason".
         return None;
     }
-    if dialect == Dialect::Cursor {
+    if dialect == Dialect::Cursor || dialect == Dialect::Freebuff {
         // The Cursor agent frame carries no reasoning field of any kind: the model is named by id
-        // and the server decides how much to think. `expressible_reasoning_levels` therefore offers
-        // only `none`, and a non-`none` level reaching this point means a hand-built step bypassed
-        // the compiler. Emitting a fragment would be pointless — the relay's Cursor encoder reads
-        // only the model id from this body — so the honest answer is the same one `none` gets.
+        // and the server decides how much to think. Freebuff is the same on its chat surface — the
+        // CLI's body names the model and the root agent, and no effort field survives the envelope.
+        // `expressible_reasoning_levels` therefore offers only `none` for both, and a non-`none`
+        // level reaching this point means a hand-built step bypassed the compiler. Emitting a
+        // fragment would be pointless — the relay's Cursor encoder reads only the model id from
+        // this body, and Freebuff's transport envelopes whatever it is handed — so the honest
+        // answer is the same one `none` gets.
         return None;
     }
     let effort = effort_spelling(dialect, level);
@@ -2302,7 +2305,10 @@ fn dialect_reasoning_fragment(
         | Dialect::MistralVibeApi
         | Dialect::Copilot
         | Dialect::CommandCodeGo
-        | Dialect::Cursor => {
+        | Dialect::Cursor
+        // Freebuff is grouped here only because the match must be total: the early return above
+        // answers for it before this table is reached.
+        | Dialect::Freebuff => {
             serde_json::json!({ "reasoning_effort": effort })
         }
         Dialect::Codex => {
