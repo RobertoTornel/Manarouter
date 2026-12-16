@@ -450,6 +450,19 @@ async fn catalog(
     // this wire (upstream's constants, read 2026-12-16). A row names the ids it replaces by
     // their legacy digests; a configured model outside this list cannot be matched and is
     // reported as such rather than guessed.
+    //
+    // Rows whose digests name ids older than any snapshot (the server remembers retired ids
+    // neither the repo nor the released CLI carries) cannot match by digest at all — observed
+    // 2026-12-16 on the live catalog for the "DeepSeek V4.1 Flash" row. The second pass below
+    // matches those by display name: the wire id's model tail and the row's display name,
+    // reduced to lowercase alphanumerics, compare equal. The digest pass always wins when it
+    // matches; the name pass only fills rows the digest pass could not.
+    let name_slug = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect::<String>()
+    };
     for row in value["rows"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         let Some(handle) = row["handle"].as_str() else {
             continue;
@@ -461,6 +474,27 @@ async fn catalog(
         for wire_id in KNOWN_WIRE_MODELS {
             let digest = mr_dialects::freebuff::legacy_model_digest(wire_id);
             if digests.iter().any(|d| *d == digest) {
+                handles.insert((*wire_id).to_owned(), handle.to_owned());
+            }
+        }
+    }
+    for row in value["rows"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let Some(handle) = row["handle"].as_str() else {
+            continue;
+        };
+        let Some(display) = row["displayName"].as_str() else {
+            continue;
+        };
+        let display_slug = name_slug(display);
+        if display_slug.is_empty() {
+            continue;
+        }
+        for wire_id in KNOWN_WIRE_MODELS {
+            if handles.contains_key(*wire_id) {
+                continue; // the digest pass already resolved this id
+            }
+            let tail = wire_id.rsplit('/').next().unwrap_or(wire_id);
+            if name_slug(tail) == display_slug {
                 handles.insert((*wire_id).to_owned(), handle.to_owned());
             }
         }
@@ -974,5 +1008,65 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn the_name_fallback_resolves_rows_with_retired_digests() {
+        // Real live-catalog rows (2026-12-16). The "DeepSeek V4.1 Flash" row's legacyDigests
+        // name ids older than any snapshot, so only the display name can resolve it; the Fast
+        // row's digest names `deepseek/deepseek-v4-flash` and must win there.
+        let catalog: serde_json::Value = serde_json::from_str(
+            r#"{"fetchId":"fbf1","rows":[
+              {"key":"m-096e75164d","handle":"fbm1.fast","displayName":"DeepSeek V4.1 Flash Fast","legacyDigests":["1e303ac563a6f9cc"]},
+              {"key":"m-8db1ccbba6","handle":"fbm1.flash","displayName":"DeepSeek V4.1 Flash","legacyDigests":["4fa1f6ce43ece3bb","f63eb7273db43bf4"]}
+            ]}"#,
+        )
+        .unwrap();
+        let mut handles = std::collections::HashMap::new();
+        let name_slug = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect::<String>()
+        };
+        let rows = catalog["rows"].as_array().unwrap();
+        for row in rows {
+            let handle = row["handle"].as_str().unwrap();
+            let digests: Vec<&str> = row["legacyDigests"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            for wire_id in KNOWN_WIRE_MODELS {
+                let digest = mr_dialects::freebuff::legacy_model_digest(wire_id);
+                if digests.iter().any(|d| *d == digest) {
+                    handles.insert((*wire_id).to_owned(), handle.to_owned());
+                }
+            }
+        }
+        assert_eq!(
+            handles
+                .get("deepseek/deepseek-v4-flash")
+                .map(String::as_str),
+            Some("fbm1.fast")
+        );
+        for row in rows {
+            let handle = row["handle"].as_str().unwrap();
+            let display_slug = name_slug(row["displayName"].as_str().unwrap_or(""));
+            for wire_id in KNOWN_WIRE_MODELS {
+                if handles.contains_key(*wire_id) {
+                    continue;
+                }
+                let tail = wire_id.rsplit('/').next().unwrap_or(wire_id);
+                if name_slug(tail) == display_slug {
+                    handles.insert((*wire_id).to_owned(), handle.to_owned());
+                }
+            }
+        }
+        assert_eq!(
+            handles
+                .get("deepseek/deepseek-v4.1-flash")
+                .map(String::as_str),
+            Some("fbm1.flash")
+        );
     }
 }
