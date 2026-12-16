@@ -6077,11 +6077,20 @@ async fn attempt_step(
                 // header (the catalogue ships `deny`); anything else is `deny` too — refusing to
                 // guess is the point of a default.
                 let data_collection = "deny";
+                // The account's Freebuff user id (the OAuth `me` id) rides the transport's
+                // acting-user header and metadata, exactly as the CLI sends its own.
+                let freebuff_user_id = oauth_tokens
+                    .as_ref()
+                    .and_then(|t| t.extra.get("user_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
                 crate::freebuff_transport::run_turn(
                     crate::freebuff_transport::Turn {
                         upstream: app.relay.upstream(),
                         state: &crate::freebuff_transport::FreebuffState::shared(),
                         credential,
+                        user_id: &freebuff_user_id,
                         base_url: step.base_url.as_str(),
                         model: step.model.as_str(),
                         data_collection,
