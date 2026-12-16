@@ -56,6 +56,7 @@ pub mod count_tokens;
 pub mod cursor_transport;
 pub mod egress;
 pub mod evals;
+pub mod freebuff_transport;
 pub mod jobs;
 pub mod kaggle_wake;
 pub mod kv_budget;

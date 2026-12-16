@@ -1114,11 +1114,19 @@ note = "UNCERTAIN: recorded from the reference router's registry, not confirmed 
 [[providers]]
 id = "freebuff"
 label = "Freebuff"
-dialect = "open-ai"
+dialect = "freebuff"
 base_url = "https://www.codebuff.com/api/v1"
-auth = { type = "bearer" }
-capabilities = ["chat", "models", "tool-calling"]
-note = "UNCERTAIN: recorded from the reference router's registry, not confirmed against the vendor's own documentation; capabilities are declared conservatively because the reference does not record per-provider reasoning or vision support."
+auth = { type = "oauth", platform = "freebuff" }
+oauth_platform = "freebuff"
+capabilities = ["chat", "tool-calling"]
+
+[providers.headers]
+# The inference host (www.codebuff.com) is the OpenAI-compatible surface; the login flow runs
+# on freebuff.com and is implemented in `mr-core/src/oauth/freebuff.rs`. The user agent is what
+# the reference client sends; the golden-header test keeps the code and this row identical.
+"User-Agent" = "ai-sdk/openai-compatible/1.0/codebuff"
+
+note = "UNCERTAIN: recorded from the reference router's registry and a ported client, not confirmed against the vendor's own documentation; capabilities are declared conservatively because the reference does not record per-provider reasoning or vision support. Login is the Freebuff CLI's fingerprint flow on freebuff.com (no refresh grant — an expired credential is repaired by signing in again); inference answers on www.codebuff.com with the same bearer. One account holds one active session locked to one model: a different model while a session is active is refused with `model_locked`. Wire ids keep their old names after the underlying model moves: `deepseek/deepseek-v4-flash` has served DeepSeek V4.1 Flash since 2026-09-10 and `mimo/mimo-v2.5` serves MiMo 2.6 Flash — name rows by the wire id, not the advertised version."
 [[providers]]
 id = "freeinference"
 label = "FreeInference"

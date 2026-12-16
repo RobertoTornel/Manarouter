@@ -500,12 +500,34 @@ async function addAccountFlow(view, ctx) {
   let closeRef = null;
   const done = contentDialog(dialogRoot(), 'Add account', (body, close) => {
     closeRef = close;
+    // The platforms the backend's create-account action knows how to serve, plus a free-form
+    // entry for anything else (the backend stores unknown slugs as `custom:<slug>`). Kept here
+    // rather than derived from /api/gpu/catalog: the catalog names platforms with GPUs; this
+    // dialog names platforms with credentials, and the two sets are not the same.
+    const PLATFORMS = [
+      { id: 'modal', label: 'Modal', credential: 'token-pair' },
+      { id: 'kaggle', label: 'Kaggle', credential: 'single-token' },
+      { id: 'colab', label: 'Google Colab', credential: 'oauth-grant' },
+      { id: 'custom', label: 'Other (custom platform)', credential: 'single-token' },
+    ];
     const idInput = h('input', { class: 'input', 'data-field': 'account_id', placeholder: 'account id' });
     const labelInput = h('input', { class: 'input', 'data-field': 'label', placeholder: 'label' });
+    const customInput = h('input', {
+      class: 'input mono', 'data-field': 'custom_platform',
+      placeholder: 'platform slug, e.g. runpod', style: 'display:none',
+    });
     const statusBox = h('div', { class: 'gpu-signin-status' });
     const noteBox = h('div', { class: 'gpu-signin-note' });
+    // Colab's grant halves (sent as an oauth_grant object). Hidden for every other platform.
     const accessToken = h('input', { class: 'input', type: 'password', 'data-field': 'access_token', placeholder: 'paste a grant by hand (optional)' });
     const refreshToken = h('input', { class: 'input', type: 'password', 'data-field': 'refresh_token', placeholder: 'lets the lane renew it (optional)' });
+    // Modal's credential halves, and the single token Kaggle/custom take.
+    const tokenId = h('input', { class: 'input mono', type: 'password', 'data-field': 'token_id', placeholder: 'Token ID (wk-…)' });
+    const tokenSecret = h('input', { class: 'input mono', type: 'password', 'data-field': 'token_secret', placeholder: 'Token Secret (ws-…)' });
+    const singleToken = h('input', { class: 'input mono', type: 'password', 'data-field': 'token', placeholder: 'the platform API token' });
+    const workspace = h('input', { class: 'input mono', 'data-field': 'workspace', placeholder: 'workspace, e.g. mana' });
+    const platformSel = h('select', { class: 'input', 'data-field': 'platform' },
+      ...PLATFORMS.map((p) => h('option', { value: p.id }, p.label)));
     const signInButton = button('Sign in with Google', async () => {
       signInButton.disabled = true;
       statusBox.replaceChildren(h('span', { class: 'hint' }, 'Waiting for the sign-in to finish…'));
@@ -539,15 +561,45 @@ async function addAccountFlow(view, ctx) {
     const saveButton = button('Save account', async () => {
       saveButton.disabled = true;
       try {
+        const choice = platformSel.value;
         const account = {
           id: idInput.value.trim(),
           label: labelInput.value.trim(),
-          platform: 'colab',
         };
-        const access = accessToken.value.trim();
-        const refresh = refreshToken.value.trim();
-        if (access) account.access_token = access;
-        if (refresh) account.refresh_token = refresh;
+        if (choice === 'custom') {
+          const slug = customInput.value.trim();
+          if (!slug) throw new Error('Name the platform first: a slug like `runpod` or `lambda`.');
+          account.platform = 'custom:' + slug;
+        } else {
+          account.platform = choice;
+        }
+        if (choice === 'modal') {
+          const ws = workspace.value.trim();
+          if (!ws) throw new Error('A Modal account needs its workspace: the name its apps deploy into.');
+          account.workspace = ws;
+          const id = tokenId.value.trim();
+          const secret = tokenSecret.value.trim();
+          if (id && secret) {
+            account.token_id = id;
+            account.token_secret = secret;
+          } else if (id || secret) {
+            throw new Error('The Modal credential is two halves: fill both Token ID and Token Secret, or neither (to record the account without a credential).');
+          }
+        } else if (choice === 'kaggle' || choice === 'custom') {
+          const token = singleToken.value.trim();
+          if (token) account.token = token;
+        } else if (choice === 'colab') {
+          const access = accessToken.value.trim();
+          const refresh = refreshToken.value.trim();
+          if (access || refresh) {
+            account.oauth_grant = {};
+            if (access) account.oauth_grant.access_token = access;
+            if (refresh) account.oauth_grant.refresh_token = refresh;
+          }
+          // No grant fields filled: the request carries no oauth_grant, which the backend reads
+          // as "the browser sign-in already stored it" — so a sign-in-then-save round trip needs
+          // no re-paste.
+        }
         await applyCall({ action: 'create-account', account });
         ctx.toast.success('Account saved.');
         close();
@@ -559,16 +611,61 @@ async function addAccountFlow(view, ctx) {
       }
     }, { className: 'btn btn-primary' });
     const cancelBtn = button('Cancel', () => close());
+
+    // Per-platform form: which controls exist, and what the hint says. Rebuilt on change rather
+    // than toggled, so a platform switch never leaves a stale value behind in a hidden field.
+    const dynamicBox = h('div', {});
+    function platformInfo() {
+      return PLATFORMS.find((p) => p.id === platformSel.value) ?? PLATFORMS[0];
+    }
+    function fieldRow(labelText, input, hintText) {
+      const row = h('div', { class: 'field' }, fieldLabel(labelText), input);
+      if (hintText) row.append(h('p', { class: 'hint' }, hintText));
+      return row;
+    }
+    function renderPlatform() {
+      const info = platformInfo();
+      const isColab = info.id === 'colab';
+      const isModal = info.id === 'modal';
+      const isCustom = info.id === 'custom';
+      customInput.style.display = isCustom ? '' : 'none';
+      signInButton.style.display = isColab ? '' : 'none';
+      dynamicBox.replaceChildren();
+      dynamicBox.append(
+        h('div', { class: 'field' }, fieldLabel('Platform'), platformSel),
+        isCustom ? fieldRow('Platform slug', customInput, 'Stored as a custom platform; the backend accepts any slug.') : null,
+      );
+      if (isColab) {
+        dynamicBox.append(
+          fieldRow('Access token', accessToken, 'Optional: leave both blank after a browser sign-in and the stored grant is used.'),
+          fieldRow('Refresh token', refreshToken, 'Optional: lets the Colab lane renew the grant itself.'),
+        );
+      } else if (isModal) {
+        dynamicBox.append(
+          fieldRow('Workspace', workspace, 'The Modal workspace this account deploys into — the half of the app URL Manarouter can know without deploying.'),
+          fieldRow('Token ID', tokenId, 'Both halves, or neither: the pair is one credential (wk-… . ws-…).'),
+          fieldRow('Token Secret', tokenSecret, null),
+        );
+      } else {
+        dynamicBox.append(fieldRow(
+          isCustom ? 'API token' : 'Kaggle token (KGAT)',
+          singleToken,
+          isCustom
+            ? 'One opaque token, sent the way the platform expects. Optional: an account can be recorded before its credential exists.'
+            : 'One opaque token from kaggle.com/settings — it may contain no dot.',
+        ));
+      }
+    }
+    platformSel.addEventListener('change', renderPlatform);
+    renderPlatform();
+
     body.append(
-      hint('Sign in with Google once; the panel stores the grant and renews it.'),
+      h('div', { class: 'field' }, fieldLabel('Account id'), idInput),
+      h('div', { class: 'field' }, fieldLabel('Label'), labelInput),
+      dynamicBox,
       h('div', { class: 'dialog-actions' }, signInButton),
       statusBox,
       noteBox,
-      h('h3', null, 'Manual paste'),
-      h('div', { class: 'field' }, fieldLabel('Account id'), idInput),
-      h('div', { class: 'field' }, fieldLabel('Label'), labelInput),
-      h('div', { class: 'field' }, fieldLabel('Access token'), accessToken),
-      h('div', { class: 'field' }, fieldLabel('Refresh token'), refreshToken),
       h('div', { class: 'dialog-actions' }, cancelBtn, saveButton));
   });
   await done;

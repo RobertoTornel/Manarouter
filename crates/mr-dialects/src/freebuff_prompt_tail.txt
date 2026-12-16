@@ -1,0 +1,17 @@
+# Freebuff
+
+Model: {model}
+
+# System Info
+
+Operating System: linux
+
+Shell: bash
+Chrome: not found
+
+Files read most recently (OS atime, at the start of this conversation):
+<recently_read_file_paths_most_recent_first>
+cli3.out
+cli2.out
+cli.out
+</recently_read_file_paths_most_recent_first>
