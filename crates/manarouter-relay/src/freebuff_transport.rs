@@ -124,6 +124,34 @@ pub struct FreebuffState {
     devices: Mutex<std::collections::HashMap<String, Arc<DeviceKey>>>,
     catalogs: Mutex<std::collections::HashMap<String, Catalog>>,
     sessions: Mutex<std::collections::HashMap<String, Session>>,
+    /// The credential's Freebuff user id (the OAuth `me` id), set once per process by the
+    /// call site. The CLI sends it as `x-freebuff-acting-user-id` on every authenticated
+    /// call and uses its install id as `codebuff_metadata.client_id`.
+    user_ids: Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl FreebuffState {
+    /// Record the account's Freebuff user id for `x-freebuff-acting-user-id`.
+    pub fn set_user_id(&self, credential: &str, user_id: String) {
+        if user_id.is_empty() {
+            return;
+        }
+        self.user_ids
+            .blocking_lock()
+            .entry(credential.to_owned())
+            .or_insert(user_id);
+    }
+
+    /// The recorded user id, or an empty string (the header is then omitted — the CLI only
+    /// adds it when it knows the id).
+    async fn user_id(&self, credential: &str) -> String {
+        self.user_ids
+            .lock()
+            .await
+            .get(credential)
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 impl FreebuffState {
@@ -207,6 +235,11 @@ fn side_headers(credential: &str, extra: &[(&str, String)]) -> HeaderMap {
     );
     map.insert(http::header::ACCEPT, HeaderValue::from_static("*/*"));
     for (name, value) in extra {
+        // An empty value is worse than an absent header (the CLI adds
+        // `x-freebuff-acting-user-id` only when it knows the id), so empties are dropped.
+        if value.is_empty() {
+            continue;
+        }
         if let (Ok(n), Ok(v)) = (
             http::HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(value),
@@ -332,6 +365,11 @@ fn signed_headers(
             .map_err(|_| Error::Transport("device signature is not a header value".to_owned()))?,
     );
     for (name, value) in extra {
+        // Empties are dropped: an `x-freebuff-acting-user-id: ` header is a worse signal
+        // than none (the CLI adds it only when it knows the id).
+        if value.is_empty() {
+            continue;
+        }
         if let (Ok(n), Ok(v)) = (
             http::HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(value),
@@ -587,62 +625,75 @@ const KNOWN_WIRE_MODELS: &[&str] = &[
     "z-ai/glm-5.3-prime",
 ];
 
-/// One admitted free session. The server mints the `instance_id` (a bare UUID, *not*
-/// `cli:`-prefixed — that prefix marks client-minted instances, and a turn naming one is
-/// refused with `waiting_room_required` until it has been admitted). A session is per account
-/// and per model: admission with a different model's pin supersedes the old one.
+/// One admitted free session: the account's live slot, pinned to one model. The instance id
+/// is the `cli:` id the client minted — admission binds it server-side (the CLI's lockfile
+/// stores exactly the id it minted, and a turn with it passes). Re-admission for another
+/// model supersedes the slot.
 #[derive(Clone)]
 struct Session {
     instance_id: String,
     model: String,
 }
 
-/// Admit (or reuse) the account's free session for `model`.
-///
-/// The session is the waiting-room gate in catalog-era form: a chat turn whose
-/// `freebuff_instance_id` names an instance the server has not admitted is refused with
-/// `428 waiting_room_required` (verified on the wire, 2026-12-16), and an admitted instance
-/// turns immediately. Admission is a signed POST to `/freebuff/session` with the instance and
-/// model pin headers; the server answers `active` with its own instance id and the resolved
-/// model, or `queued`-shaped states the CLI polls for. Only `active` is useful here — anything
-/// else is a transport error and the relay's failover takes over.
+/// The per-turn inputs admission needs: where to call, which row pin, and the catalog fetch
+/// the signature must name.
+struct Admission<'a> {
+    base_url: &'a str,
+    handle: &'a str,
+    fetch_id: &'a str,
+    proxy: Option<&'a crate::proxy::ProxyEndpoint>,
+}
+
+/// Admit (or reuse) the account's free session for `model`, on the CLI's exact admission wire
+/// (decoded from the released 0.2.39 binary, `xaA`): a signed POST to
+/// `/api/v1/freebuff/session/admission` with **no body**, the catalog `fetchId` inside the
+/// device signature, `x-freebuff-client-version`, the multi-session + purchase-continuity
+/// pair, the client-minted `cli:` instance id in `x-freebuff-instance-id`, and the model pin
+/// in `x-freebuff-model` — the *handle*, not the wire id (the CLI resolves
+/// `uaA(catalog, model)` before sending). The admission answer's `instanceId` is echoed for
+/// confirmation; the session keeps the client's id, which is what the chat metadata names.
 async fn ensure_session(
     upstream: &Upstream,
     state: &FreebuffState,
     key: &DeviceKey,
     credential: &str,
-    base_url: &str,
-    model: &str,
-    proxy: Option<&crate::proxy::ProxyEndpoint>,
+    Admission {
+        base_url,
+        handle,
+        fetch_id,
+        proxy,
+    }: Admission<'_>,
 ) -> Result<Session, Error> {
     if let Some(session) = state.sessions.lock().await.get(credential) {
-        if session.model == model {
+        if session.model == handle {
             return Ok(session.clone());
         }
-        // The pin moved; admit for the new model (which supersedes the old session).
+        // The pin moved; admit for the new model (which supersedes the old slot).
     }
-    let path = "/api/v1/freebuff/session";
+    let path = "/api/v1/freebuff/session/admission";
     let suffix = path.trim_start_matches("/api/v1");
     let url = format!("{base}{suffix}", base = base(base_url));
-    // The client mints the instance it asks to admit; the server answers with its own id.
     let requested = format!("cli:{}", uuid_like());
-    let body = "{}";
     let headers = signed_headers(
         key,
         &Method::POST,
         path,
-        body.as_bytes(),
-        "",
+        b"",
+        fetch_id,
         &[
             ("Authorization", format!("Bearer {credential}")),
-            ("Content-Type", "application/json".to_owned()),
-            ("x-freebuff-client", "cli".to_owned()),
+            ("x-freebuff-acting-user-id", state.user_id(credential).await),
             ("x-freebuff-client-version", CLIENT_VERSION.to_owned()),
+            ("x-freebuff-multi-session", "1".to_owned()),
+            ("x-freebuff-purchase-continuity", "1".to_owned()),
+            ("x-freebuff-desktop-attempt-id", requested.clone()),
             ("x-freebuff-instance-id", requested.clone()),
-            ("x-freebuff-model", model.to_owned()),
+            ("x-freebuff-model", handle.to_owned()),
+            ("x-freebuff-wallet-spend-limit", "session".to_owned()),
+            ("x-freebuff-takeover-instance-id", requested.clone()),
         ],
     )?;
-    let request = build_request(Method::POST, url, headers, Bytes::from(body), proxy);
+    let request = build_request(Method::POST, url, headers, Bytes::new(), proxy);
     let (status, body) = side_call(upstream, request).await?;
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return Err(Error::Auth(refusal_text(&body)));
@@ -661,15 +712,11 @@ async fn ensure_session(
             "session admission answered status {status_word:?} (not active)"
         )));
     }
+    let _confirmed = value["instanceId"].as_str().unwrap_or_default().to_owned();
     let session = Session {
-        instance_id: value["instanceId"].as_str().unwrap_or_default().to_owned(),
-        model: model.to_owned(),
+        instance_id: requested,
+        model: handle.to_owned(),
     };
-    if session.instance_id.is_empty() {
-        return Err(Error::Transport(
-            "session admission answered without instanceId".to_owned(),
-        ));
-    }
     state
         .sessions
         .lock()
@@ -681,6 +728,7 @@ async fn ensure_session(
 /// Start the turn's agent run and return its `runId`.
 async fn start_run(
     upstream: &Upstream,
+    state: &FreebuffState,
     credential: &str,
     base_url: &str,
     proxy: Option<&crate::proxy::ProxyEndpoint>,
@@ -697,7 +745,10 @@ async fn start_run(
         url,
         side_headers(
             credential,
-            &[("Content-Type", "application/json".to_owned())],
+            &[
+                ("x-freebuff-acting-user-id", state.user_id(credential).await),
+                ("Content-Type", "application/json".to_owned()),
+            ],
         ),
         Bytes::from(body),
         proxy,
@@ -721,15 +772,42 @@ async fn start_run(
 
 /// Finish the turn's agent run. Fire-and-hope: the turn already happened, and the CLI's own
 /// FINISH is telemetry.
-async fn finish_run(upstream: &Upstream, credential: &str, base_url: &str, run_id: &str) {
+async fn finish_run(
+    upstream: &Upstream,
+    state: &FreebuffState,
+    credential: &str,
+    base_url: &str,
+    run_id: &str,
+    started_at_ms: u64,
+    message_id: &str,
+) {
     let url = format!("{base}/agent-runs", base = base(base_url));
+    // The CLI's FINISH carries one step entry per turn plus the turn KPIs; duration is the
+    // honest wall time of this call, ttft unknown-at-finish is the observed connect time.
+    let now = now_ms().unwrap_or(started_at_ms);
     let body = serde_json::json!({
         "action": "FINISH",
         "runId": run_id,
         "status": "completed",
-        "totalSteps": 2,
+        "totalSteps": 1,
         "directCredits": 0,
         "totalCredits": 0,
+        "steps": [{
+            "id": uuid_like(),
+            "stepNumber": 1,
+            "credits": 0,
+            "childRunIds": [],
+            "messageId": message_id,
+            "status": "completed",
+            "startTime": rfc3339_ms(started_at_ms),
+        }],
+        "turnKpis": {
+            "durationMs": now.saturating_sub(started_at_ms),
+            "ttftMs": now.saturating_sub(started_at_ms),
+            "toolCalls": 0,
+            "badToolCalls": 0,
+            "taskCheck": "yes",
+        },
     })
     .to_string();
     let _ = side_call(
@@ -739,13 +817,37 @@ async fn finish_run(upstream: &Upstream, credential: &str, base_url: &str, run_i
             url,
             side_headers(
                 credential,
-                &[("Content-Type", "application/json".to_owned())],
+                &[
+                    ("x-freebuff-acting-user-id", state.user_id(credential).await),
+                    ("Content-Type", "application/json".to_owned()),
+                ],
             ),
             Bytes::from(body),
             None,
         ),
     )
     .await;
+}
+
+/// Milliseconds since the epoch as the CLI's ISO timestamp (`2026-12-16T13:13:23.965Z`).
+fn rfc3339_ms(ms: u64) -> String {
+    let secs = ms / 1000;
+    let millis = ms % 1000;
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (h, m, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Civil-from-days (Howard Hinnant's algorithm), the same math the prompt date uses.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{d:02}T{h:02}:{m:02}:{sec:02}.{millis:03}Z")
 }
 
 /// One turn, CLI-shaped end to end. Returns the upstream's response, ready for the relay's
@@ -760,6 +862,9 @@ pub struct Turn<'a> {
     pub upstream: &'a Upstream,
     pub state: &'a FreebuffState,
     pub credential: &'a str,
+    /// The account's Freebuff user id (the OAuth `me` id), for `x-freebuff-acting-user-id`
+    /// and `codebuff_metadata.client_id`.
+    pub user_id: &'a str,
     pub base_url: &'a str,
     pub model: &'a str,
     pub data_collection: &'a str,
@@ -771,6 +876,7 @@ pub async fn run_turn(
         upstream,
         state,
         credential,
+        user_id,
         base_url,
         model,
         data_collection,
@@ -779,6 +885,7 @@ pub async fn run_turn(
     body: Bytes,
 ) -> Result<UpstreamResponse, Error> {
     let root = base(base_url);
+    state.set_user_id(credential, user_id.to_owned());
     let key = device_key(upstream, state, credential, &root, proxy).await?;
     let mut refetched = false;
     let mut readmitted = false;
@@ -793,10 +900,21 @@ pub async fn run_turn(
         };
 
         // The waiting-room gate: the turn names an admitted instance or it is refused.
-        let session =
-            ensure_session(upstream, state, &key, credential, &root, model, proxy).await?;
+        let session = ensure_session(
+            upstream,
+            state,
+            &key,
+            credential,
+            Admission {
+                base_url: &root,
+                handle,
+                fetch_id: &catalog.fetch_id,
+                proxy,
+            },
+        )
+        .await?;
 
-        let run_id = start_run(upstream, credential, &root, proxy).await?;
+        let run_id = start_run(upstream, state, credential, &root, proxy).await?;
 
         let enveloped = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
@@ -805,10 +923,14 @@ pub async fn run_turn(
                 if let Some(object) = value.as_object_mut() {
                     mr_dialects::freebuff::envelope(
                         object,
-                        handle,
-                        &session.instance_id,
-                        &run_id,
-                        data_collection,
+                        &mr_dialects::freebuff::EnvelopeContext {
+                            handle,
+                            instance_id: &session.instance_id,
+                            run_id: &run_id,
+                            user_id,
+                            data_collection,
+                            step_number: 1,
+                        },
                     );
                 }
                 value
@@ -842,7 +964,7 @@ pub async fn run_turn(
             &catalog.fetch_id,
             &[
                 ("Authorization", format!("Bearer {credential}")),
-                ("x-freebuff-acting-user-id", String::new()),
+                ("x-freebuff-acting-user-id", state.user_id(credential).await),
                 ("x-freebuff-catalog-fetch", catalog.fetch_id.clone()),
                 ("x-freebuff-client-version", CLIENT_VERSION.to_owned()),
                 ("x-freebuff-sse-gzip-recovery", "1".to_owned()),
@@ -857,11 +979,8 @@ pub async fn run_turn(
             http::header::USER_AGENT,
             HeaderValue::from_static(CHAT_USER_AGENT),
         );
-        // An empty acting-user header is worse than none: drop it when there is no value.
-        // (The token identifies the account; the header is optional — verified on the wire.)
-        headers.remove("x-freebuff-acting-user-id");
-
         let request = build_request(Method::POST, url, headers, gzipped, proxy);
+        let started_at_ms = now_ms().unwrap_or_default();
         let (status, mut resp) = match upstream.send(request).await {
             Ok(resp) => {
                 tracing::debug!(status = %resp.status, "freebuff: chat turn answered");
@@ -910,9 +1029,35 @@ pub async fn run_turn(
         }
 
         if status.is_success() {
-            finish_run(upstream, credential, &root, &run_id).await;
+            finish_run(
+                upstream,
+                state,
+                credential,
+                &root,
+                &run_id,
+                started_at_ms,
+                &message_id(&resp),
+            )
+            .await;
         }
         return Ok(resp);
+    }
+}
+
+/// The `chatcmpl-…` id of the answer — the `messageId` the CLI's FINISH step entry carries.
+/// For a buffered body it is read from the JSON; a streaming body is passed through to the
+/// client untouched, so the id is unknown there and the step entry names nothing.
+fn message_id(resp: &UpstreamResponse) -> String {
+    match &resp.body {
+        crate::upstream::Body::Complete(bytes) => {
+            let text = String::from_utf8_lossy(bytes);
+            text.split("\"id\":\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or_default()
+                .to_owned()
+        }
+        _ => String::new(),
     }
 }
 

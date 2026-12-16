@@ -105,13 +105,33 @@ pub const SYSTEM_PROMPT: &str = concat!(
 /// [`SYSTEM_PROMPT`] with the slots filled — the gate reads the prompt's opening, the client
 /// keeps its instructions. Fields the CLI deletes before sending (`codebuff`, a client-supplied
 /// `codebuff_metadata`, the OpenAI `provider` string) are removed here too.
-pub fn envelope(
-    body: &mut Map<String, Value>,
-    handle: &str,
-    instance_id: &str,
-    run_id: &str,
-    data_collection: &str,
-) {
+pub struct EnvelopeContext<'a> {
+    /// The account's catalog handle for this turn's model.
+    pub handle: &'a str,
+    /// The live session's instance id (the id admitted at `/freebuff/session/admission` —
+    /// for the CLI's multi-session flow, the `cli:` id the client minted).
+    pub instance_id: &'a str,
+    /// The `agent-runs START` id for this turn.
+    pub run_id: &'a str,
+    /// The account's Freebuff user id (the OAuth `me` id) — the CLI's stable
+    /// `codebuff_metadata.client_id` (its install id) is per install, and one stable id per
+    /// account is the closest honest equivalent.
+    pub user_id: &'a str,
+    /// The operator's privacy choice; the reference client sends `deny`.
+    pub data_collection: &'a str,
+    /// One turn past the session's root — the CLI's `llm_step_number` (1-based per session).
+    pub step_number: u32,
+}
+
+pub fn envelope(body: &mut Map<String, Value>, context: &EnvelopeContext<'_>) {
+    let EnvelopeContext {
+        handle,
+        instance_id,
+        run_id,
+        user_id,
+        data_collection,
+        step_number,
+    } = *context;
     let date = current_date();
     // The CLI's Model line names the model; the handle (what this body carries) is what we have
     // here. The server's gate does not read this line — it verified any prompt prefix — so the
@@ -159,8 +179,6 @@ pub fn envelope(
             }
         }
     }
-    let trace_session_id = uuid_v4();
-    let client_id = uuid_v4();
     // Stream is what the CLI sends; the relay forces it at the header layer too, but the body
     // carrying `stream: true` keeps the upstream's framing decision and the body's consistent.
     if body.get("stream").is_none() {
@@ -169,17 +187,38 @@ pub fn envelope(
     body.remove("codebuff");
     body.remove("codebuff_metadata");
     body.remove("provider");
-    // The CLI adds the multi-session + surface pair only to `cli:`-prefixed instances (its
-    // `jWA`): a server-admitted instance is a bare UUID and rides without them.
+    // The metadata, key for key the captured CLI turn (0.2.39): the instance (multi-session
+    // pair only on a `cli:`-prefixed one — the CLI's `jWA`), the env block (`yWA`/`_VH`: the
+    // `v1;err=1` fallback shape the CLI emits whenever its collector fails or is skipped),
+    // the repo snapshot (the CLI's no-git shape), the compaction identity, and the per-turn
+    // counters. `trace_session_id` is per session; `client_id` is the CLI's install id —
+    // the account's Freebuff user id stands in for it so an account keeps one stable id.
     let mut metadata = serde_json::Map::new();
     metadata.insert("freebuff_instance_id".to_owned(), json!(instance_id));
     if instance_id.starts_with("cli:") {
         metadata.insert("freebuff_multi_session".to_owned(), json!("1"));
         metadata.insert("surface".to_owned(), json!("cli"));
     }
-    metadata.insert("trace_session_id".to_owned(), json!(trace_session_id));
+    metadata.insert("freebuff_client_env".to_owned(), json!("v1;err=1"));
+    metadata.insert(
+        "freebuff_input_profile".to_owned(),
+        json!("v1;tc=0;ke=0;mc=0;pc=0;pe=0;ms=0;cps=0"),
+    );
+    metadata.insert("trace_session_id".to_owned(), json!(uuid_v4()));
+    metadata.insert(
+        "repo_snapshot".to_owned(),
+        json!(r#"{"gitAvailable":false,"repositoryVisibility":"unknown","fileCount":0,"fileCountIsLowerBound":false,"testFileCount":0,"changedFileCount":0,"changedFileScanTruncated":false}"#),
+    );
+    metadata.insert("compaction_version".to_owned(), json!("summary-v1"));
+    metadata.insert("compaction_root_model".to_owned(), json!(handle));
+    metadata.insert("compaction_root_version".to_owned(), json!("summary-v1"));
+    metadata.insert("compaction_root_run_id".to_owned(), json!(run_id));
+    metadata.insert("compaction_request_id".to_owned(), json!(uuid_v4()));
+    metadata.insert("compaction_request_group".to_owned(), json!("other"));
+    metadata.insert("llm_step_number".to_owned(), json!(step_number.to_string()));
+    metadata.insert("task_check".to_owned(), json!("1"));
     metadata.insert("run_id".to_owned(), json!(run_id));
-    metadata.insert("client_id".to_owned(), json!(client_id));
+    metadata.insert("client_id".to_owned(), json!(user_id));
     metadata.insert("cost_mode".to_owned(), json!("free"));
     body.insert("codebuff_metadata".to_owned(), Value::Object(metadata));
     body.insert(
@@ -408,15 +447,33 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        envelope(&mut body, "fbm1.handle", "inst-9", "run-1", "deny");
+        envelope(
+            &mut body,
+            &EnvelopeContext {
+                handle: "fbm1.handle",
+                instance_id: "cli:test",
+                run_id: "run-1",
+                user_id: "user-1",
+                data_collection: "deny",
+                step_number: 1,
+            },
+        );
         // The model is the handle, not the wire id.
         assert_eq!(body.get("model").unwrap(), "fbm1.handle");
         let meta = body.get("codebuff_metadata").unwrap();
-        assert_eq!(meta.get("freebuff_instance_id").unwrap(), "inst-9");
+        assert_eq!(meta.get("freebuff_instance_id").unwrap(), "cli:test");
         assert_eq!(meta.get("run_id").unwrap(), "run-1");
         assert_eq!(meta.get("cost_mode").unwrap(), "free");
-        // A server-admitted instance (bare UUID) carries no surface/multi-session pair.
-        assert!(meta.get("surface").is_none());
+        // A cli:-prefixed instance carries the multi-session pair; the env/repo/compaction
+        // block matches the captured CLI turn.
+        assert_eq!(meta.get("freebuff_multi_session").unwrap(), "1");
+        assert_eq!(meta.get("surface").unwrap(), "cli");
+        assert_eq!(meta.get("freebuff_client_env").unwrap(), "v1;err=1");
+        assert_eq!(meta.get("compaction_version").unwrap(), "summary-v1");
+        assert_eq!(meta.get("compaction_root_model").unwrap(), "fbm1.handle");
+        assert_eq!(meta.get("llm_step_number").unwrap(), "1");
+        assert_eq!(meta.get("task_check").unwrap(), "1");
+        assert_eq!(meta.get("client_id").unwrap(), "user-1");
         // The client's own metadata and provider string are gone; the object form replaced them.
         assert!(body.get("codebuff").is_none());
         assert!(body
@@ -444,7 +501,17 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        envelope(&mut body, "fbm1.h", "inst-9", "r", "deny");
+        envelope(
+            &mut body,
+            &EnvelopeContext {
+                handle: "fbm1.h",
+                instance_id: "cli:test",
+                run_id: "r",
+                user_id: "user-1",
+                data_collection: "deny",
+                step_number: 1,
+            },
+        );
         let parts = body["messages"][0]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 2);
         assert!(parts[0]["text"]
@@ -462,7 +529,17 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        envelope(&mut body, "fbm1.h", "inst-9", "r", "deny");
+        envelope(
+            &mut body,
+            &EnvelopeContext {
+                handle: "fbm1.h",
+                instance_id: "cli:test",
+                run_id: "r",
+                user_id: "user-1",
+                data_collection: "deny",
+                step_number: 1,
+            },
+        );
         // The gate reads the prompt's opening; a body without a system message gets one.
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], "system");
