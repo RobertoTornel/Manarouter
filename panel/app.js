@@ -16,15 +16,6 @@ import {
 
 import { renderLogin } from './view-login.js';
 import { renderOverview } from './view-overview.js';
-import { renderProviders } from './view-providers.js';
-import { renderCombos } from './view-combos.js';
-import { renderKeys } from './view-keys.js';
-import { renderAliases } from './view-aliases.js';
-import { renderModels } from './view-models.js';
-import { renderQuota } from './view-quota.js';
-import { renderSettings } from './view-settings.js';
-import { renderDocs } from './view-docs.js';
-import { render as renderGpuRentals } from './view-gpu-rentals.js';
 import { startComboLive } from './combo-live.js';
 
 // ---------------------------------------------------------------------------
@@ -105,8 +96,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function restartFlow() {
   if (state.restarting) return; // a restart is already in flight — no double submit
   const ok = await confirmDialog(dialogRoot, {
-    title: 'Restart Manarouter?',
-    message: 'The relay and control plane will restart. In-flight requests may be dropped; the panel reconnects automatically.',
+    title: 'Restart the panel?',
+    message: 'The panel service will restart and reconnect automatically.',
     confirmLabel: 'Restart',
     danger: false, // disruptive, not destructive — so the confirm button is pink, not red
   });
@@ -243,19 +234,21 @@ async function enterApp() {
 
 const ROUTES = [
   { id: 'overview', re: /^#\/overview$/, title: 'Overview', navLabel: 'Overview', navTitle: 'See gateway health and configured resource counts.', render: renderOverview },
-  { id: 'providers', re: /^#\/providers$/, title: 'Providers', navLabel: 'Providers', navTitle: 'Manage upstream providers, accounts, and models.', render: renderProviders },
-  { id: 'combos', re: /^#\/combos(?:\/(.+))?$/, title: 'Combos', navLabel: 'Combos', navTitle: 'Combine models into reusable routing presets.', render: renderCombos },
-  { id: 'keys', re: /^#\/keys$/, title: 'Keys', navLabel: 'Keys', navTitle: 'Create and manage client API keys.', render: renderKeys },
-  { id: 'aliases', re: /^#\/aliases$/, title: 'Aliases', navLabel: 'Aliases', navTitle: 'Create operator-authored model-name rewrites.', render: renderAliases },
-  { id: 'models', re: /^#\/models$/, title: 'Models', navLabel: 'Models', navTitle: 'Browse available models and their capabilities.', render: renderModels },
-  { id: 'quota', re: /^#\/quota$/, title: 'Quota', navLabel: 'Quota', navTitle: 'Review declared limits and observed usage.', render: renderQuota },
-  { id: 'settings', re: /^#\/settings$/, title: 'Settings', navLabel: 'Settings', navTitle: 'Configure panel access, listen ports, and relay settings.', render: renderSettings },
-  { id: 'docs', re: /^#\/docs(?:\/(.+))?$/, title: 'Documentation', navLabel: 'Documentation', navTitle: 'Read and download Manarouter documentation.', render: renderDocs },
+  { id: 'providers', re: /^#\/providers$/, title: 'Providers', navLabel: 'Providers', navTitle: 'Manage upstream providers, accounts, and models.', load: () => import('./view-providers.js').then((view) => view.renderProviders) },
+  { id: 'accounts', re: /^#\/accounts$/, title: 'Accounts', navLabel: 'Accounts', navTitle: 'Assign provider credentials and proxies to account profiles.', load: () => import('./view-accounts.js').then((view) => view.renderAccounts) },
+  { id: 'combos', re: /^#\/combos(?:\/(.+))?$/, title: 'Combos', navLabel: 'Combos', navTitle: 'Combine models into reusable routing presets.', load: () => import('./view-combos.js').then((view) => view.renderCombos) },
+  { id: 'keys', re: /^#\/keys$/, title: 'Keys', navLabel: 'Keys', navTitle: 'Create and manage client API keys.', load: () => import('./view-keys.js').then((view) => view.renderKeys) },
+  { id: 'aliases', re: /^#\/aliases$/, title: 'Aliases', navLabel: 'Aliases', navTitle: 'Create operator-authored model-name rewrites.', load: () => import('./view-aliases.js').then((view) => view.renderAliases) },
+  { id: 'models', re: /^#\/models$/, title: 'Models', navLabel: 'Models', navTitle: 'Browse available models and their capabilities.', load: () => import('./view-models.js').then((view) => view.renderModels) },
+  { id: 'quota', re: /^#\/quota$/, title: 'Quota', navLabel: 'Quota', navTitle: 'Review declared limits and observed usage.', load: () => import('./view-quota.js').then((view) => view.renderQuota) },
+  { id: 'settings', re: /^#\/settings$/, title: 'Settings', navLabel: 'Settings', navTitle: 'Configure panel access, listen ports, and relay settings.', load: () => import('./view-settings.js').then((view) => view.renderSettings) },
+  { id: 'proxies', re: /^#\/proxies$/, title: 'Proxies', navLabel: 'Proxies', navTitle: 'Configure upstream proxies and their selection strategy.', load: () => import('./view-proxies.js').then((view) => view.renderProxies) },
+  { id: 'docs', re: /^#\/docs(?:\/(.+))?$/, title: 'Documentation', navLabel: 'Documentation', navTitle: 'Read and download Manarouter documentation.', load: () => import('./view-docs.js').then((view) => view.renderDocs) },
   // The setup flow lives on a sub-path of the same route (`#/gpu-rentals/new/<step>`), so the
   // regex captures the step — the same shape the combos and docs routes use.
   // The GPU lane workbench (Kaggle fine-tune runs, Colab runtimes and jobs, Modal deployment
   // records) lives on this one route; the setup wizard follows it under #/gpu-rentals/new/<step>.
-  { id: 'gpu-rentals', re: /^#\/gpu-rentals(?:\/(.+))?$/, title: 'GPU rentals', navLabel: 'GPU', navTitle: 'Rent GPUs: Modal deployments and their accounts.', render: renderGpuRentals }
+  { id: 'gpu-rentals', re: /^#\/gpu-rentals(?:\/(.+))?$/, title: 'GPU rentals', navLabel: 'GPU', navTitle: 'Rent GPUs: Modal deployments and their accounts.', load: () => import('./view-gpu-rentals.js').then((view) => view.render) }
 ];
 
 // Bumped on every route render: a stale view's late rejection must not touch the current route.
@@ -318,8 +311,10 @@ function renderRoute() {
   const view = h('div', { class: 'route-view' },
     h('div', { class: 'toolbar' }, spinner(), h('span', { class: 'count' }, 'Loading…')));
   mainEl.replaceChildren(head, view);
-  Promise.resolve(route.render(view, ctx, param)).catch((err) => {
-    if (seq !== routeSeq) return; // a newer route owns <main>; its error screen is not ours to show
+  Promise.resolve(route.load?.() ?? route.render).then((render) => {
+    if (seq === routeSeq && !shell.hidden) return render(view, ctx, param);
+  }).catch((err) => {
+    if (seq !== routeSeq || shell.hidden) return; // a newer route owns <main>; its error screen is not ours to show
     clear(view);
     const box = errorBlock(err);
     const retry = h('button', { class: 'btn', type: 'button' }, 'Retry');
@@ -446,13 +441,13 @@ function updateBanner() {
   text.append(document.createTextNode(
     changes.length ? changes.join('; ') + '. ' : 'Saved port changes are not live yet. ',
   ));
-  text.append(document.createTextNode('They apply on the next restart.'));
+  text.append(document.createTextNode('Restart each affected service to apply its changes.'));
   box.append(text);
 
   if (state.restarting) {
     box.append(h('span', { class: 'count' }, 'restarting…'));
   } else {
-    const btn = h('button', { class: 'btn btn-sm', type: 'button' }, 'Restart now');
+    const btn = h('button', { class: 'btn btn-sm', type: 'button' }, 'Restart panel');
     btn.addEventListener('click', () => restartFlow());
     box.append(btn);
   }

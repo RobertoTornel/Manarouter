@@ -206,7 +206,7 @@ pub fn calibration_points() -> &'static [CalibrationPoint] {
                 cold_start_secs: Some((160.0, 181.0)),
                 cold_start_note: None,
                 source: FactSource::Observed,
-                source_url: "docs/research/issue-4-spec.md".to_string(),
+                source_url: "https://github.com/RobertoTornel/Manarouter/blob/7a6621ba71bedffcd101d1e0d97fafbeb7d03890/docs/research/issue-4-spec.md".to_string(),
                 measured_at: None,
             },
             CalibrationPoint {
@@ -221,7 +221,7 @@ pub fn calibration_points() -> &'static [CalibrationPoint] {
                     "one figure (~110 s) is recorded, so no range is claimed here".to_string(),
                 ),
                 source: FactSource::Observed,
-                source_url: "docs/research/issue-4-spec.md".to_string(),
+                source_url: "https://github.com/RobertoTornel/Manarouter/blob/7a6621ba71bedffcd101d1e0d97fafbeb7d03890/docs/research/issue-4-spec.md".to_string(),
                 measured_at: None,
             },
         ]
@@ -1078,7 +1078,7 @@ mod tests {
         MeasuredReference {
             kv_pool_tokens: 1_777_758,
             card: "RTX-PRO-6000".to_string(),
-            source: "docs/research/issue-4-spec.md".to_string(),
+            source: "https://github.com/RobertoTornel/Manarouter/blob/7a6621ba71bedffcd101d1e0d97fafbeb7d03890/docs/research/issue-4-spec.md".to_string(),
             measured_at: None,
         }
     }
@@ -1114,7 +1114,7 @@ mod tests {
                 .with_measurement(MeasuredReference {
                     kv_pool_tokens: 281_729,
                     card: "L40S".to_string(),
-                    source: "docs/research/issue-4-spec.md".to_string(),
+                    source: "https://github.com/RobertoTornel/Manarouter/blob/7a6621ba71bedffcd101d1e0d97fafbeb7d03890/docs/research/issue-4-spec.md".to_string(),
                     measured_at: None,
                 })
                 .with_architecture(
@@ -1432,7 +1432,7 @@ mod tests {
         assert_eq!(points.len(), 2);
         for point in points {
             assert_eq!(point.source, FactSource::Observed);
-            assert_eq!(point.source_url, "docs/research/issue-4-spec.md");
+            assert_eq!(point.source_url, "https://github.com/RobertoTornel/Manarouter/blob/7a6621ba71bedffcd101d1e0d97fafbeb7d03890/docs/research/issue-4-spec.md");
             assert_eq!(point.kv_cache_dtype, "fp8");
             assert_eq!(point.weights_bytes, MEASURED_WEIGHTS_BYTES);
         }

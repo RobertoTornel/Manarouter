@@ -256,6 +256,7 @@ static UNKNOWN_MODEL: std::sync::LazyLock<ModelEntry> = std::sync::LazyLock::new
     input_price_per_mtok: None,
     output_price_per_mtok: None,
     pricing: None,
+    pricing_model: None,
     request_overrides: None,
     synced_at: None,
     hidden: false,
@@ -844,7 +845,10 @@ impl RoutingSnapshot {
             let accounts = accounts
                 .into_iter()
                 .map(|a| {
-                    let person = config.person_for_account(a).map(|p| p.proxy.as_str());
+                    let person = config
+                        .person_for_account(a)
+                        .map(|p| p.proxy.as_str())
+                        .filter(|proxy| !proxy.is_empty());
                     account_plan(
                         provider.id.as_str(),
                         a,
@@ -2772,6 +2776,7 @@ mod tests {
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             pricing: None,
+            pricing_model: None,
             request_overrides: None,
             synced_at: None,
             hidden: false,
@@ -2869,6 +2874,7 @@ mod tests {
         let mut client_key = ClientKey {
             id: ClientKeyId::from_raw("key-one"),
             label: "desktop".into(),
+            owner: None,
             key_hash: "a".repeat(64),
             prefix: Some("mr-a".into()),
             enabled: true,

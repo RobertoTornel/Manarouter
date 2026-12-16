@@ -41,6 +41,7 @@ pub mod lane;
 pub mod model;
 pub mod oauth;
 pub mod placeholders;
+pub mod pricing;
 pub mod published;
 pub mod quota;
 pub mod rental;

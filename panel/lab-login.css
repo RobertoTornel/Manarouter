@@ -34,7 +34,7 @@
   border-bottom: 1px solid var(--line);
 }
 
-.login-mark { width: 26px; height: 26px; border-radius: 0; flex: none; }
+.login-mark { width: 26px; height: 26px; flex: none; }
 
 .login-brand-name {
   font-size: 13.5px;

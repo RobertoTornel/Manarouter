@@ -132,12 +132,18 @@ pub struct FreebuffState {
 
 impl FreebuffState {
     /// Record the account's Freebuff user id for `x-freebuff-acting-user-id`.
-    pub fn set_user_id(&self, credential: &str, user_id: String) {
+    ///
+    /// Async, like every other accessor on this state: the call site runs on the relay's
+    /// tokio workers, and a `blocking_lock` there panics ("Cannot block the current thread
+    /// from within a runtime") — which is exactly what a release relay did on 2026-12-16,
+    /// taking the process down on the first Freebuff turn.
+    pub async fn set_user_id(&self, credential: &str, user_id: String) {
         if user_id.is_empty() {
             return;
         }
         self.user_ids
-            .blocking_lock()
+            .lock()
+            .await
             .entry(credential.to_owned())
             .or_insert(user_id);
     }
@@ -885,7 +891,7 @@ pub async fn run_turn(
     body: Bytes,
 ) -> Result<UpstreamResponse, Error> {
     let root = base(base_url);
-    state.set_user_id(credential, user_id.to_owned());
+    state.set_user_id(credential, user_id.to_owned()).await;
     let key = device_key(upstream, state, credential, &root, proxy).await?;
     let mut refetched = false;
     let mut readmitted = false;

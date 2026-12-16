@@ -71,6 +71,85 @@ use mr_dialects::sse::{Frame, Framer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A receiver for the final measurement from an observed response body.
+pub trait UsageSink {
+    fn publish(&self, bytes: u64, usage: GenerationUsage);
+}
+
+impl<T: UsageSink> UsageSink for Option<T> {
+    fn publish(&self, bytes: u64, usage: GenerationUsage) {
+        if let Some(sink) = self {
+            sink.publish(bytes, usage);
+        }
+    }
+}
+
+impl<A: UsageSink, B: UsageSink> UsageSink for (A, B) {
+    fn publish(&self, bytes: u64, usage: GenerationUsage) {
+        self.0.publish(bytes, usage);
+        self.1.publish(bytes, usage);
+    }
+}
+
+/// Observe each frame once and give every subscriber the same measurement at EOF or drop.
+pub struct ObservedBody<B, S: UsageSink> {
+    inner: B,
+    sink: S,
+    tap: Option<UsageTap>,
+    bytes: u64,
+}
+
+impl<B, S: UsageSink> ObservedBody<B, S> {
+    pub fn new(inner: B, sink: S) -> Self {
+        Self {
+            inner,
+            sink,
+            tap: Some(UsageTap::new()),
+            bytes: 0,
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(tap) = self.tap.take() {
+            self.sink.publish(self.bytes, tap.finish());
+        }
+    }
+}
+
+impl<B, S: UsageSink> Drop for ObservedBody<B, S> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl<B, S> http_body::Body for ObservedBody<B, S>
+where
+    B: http_body::Body<Data = bytes::Bytes> + Unpin,
+    S: UsageSink + Unpin,
+{
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_frame(cx);
+        match &poll {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(tap), Some(data)) = (&mut this.tap, frame.data_ref()) {
+                    this.bytes += data.len() as u64;
+                    tap.observe_chunk(data);
+                }
+            }
+            std::task::Poll::Ready(None) => this.finish(),
+            _ => {}
+        }
+        poll
+    }
+}
+
 /// What one streamed response turned out to have used, and how long it took to write.
 ///
 /// Both fields preserve the "unknown is not zero" distinction described in the module docs, which
@@ -715,6 +794,48 @@ fn non_empty_str(value: &Value, key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn one_body_publishes_to_both_ledgers_even_when_dropped_early() {
+        use std::sync::Mutex;
+
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<(u64, GenerationUsage)>>);
+
+        impl UsageSink for &Sink {
+            fn publish(&self, bytes: u64, usage: GenerationUsage) {
+                self.0.lock().unwrap().push((bytes, usage));
+            }
+        }
+
+        for finish in [false, true] {
+            let frame = Bytes::from_static(
+                b"data: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n",
+            );
+            let key = Sink::default();
+            let account = Sink::default();
+            let mut observed = ObservedBody::new(Full::new(frame.clone()), (&key, &account));
+            assert_eq!(
+                observed.frame().await.unwrap().unwrap().data_ref(),
+                Some(&frame)
+            );
+            if finish {
+                assert!(observed.frame().await.is_none());
+            }
+            drop(observed);
+
+            let key = key.0.into_inner().unwrap();
+            assert_eq!(key, account.0.into_inner().unwrap());
+            assert_eq!(key.len(), 1);
+            assert_eq!(key[0].0, frame.len() as u64);
+            assert_eq!(key[0].1.usage.input_tokens, Some(7));
+            assert_eq!(key[0].1.usage.output_tokens, Some(3));
+        }
+    }
+
     use std::time::Duration;
 
     /// Build a frame carrying an SSE `data:` payload, the way the relay's framer would.

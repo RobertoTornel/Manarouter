@@ -1,6 +1,7 @@
-// view-settings.js — relay ports, pool, authentication, proxy and quota display settings,
+// view-settings.js — relay ports, pool, authentication and quota display settings,
 // panel password, and the raw configuration editor with validate + save.
 
+import { parseConfig, readConfig, renderValidation } from './config-editor.js';
 import { api } from './api.js';
 import { h, chip, field, toggle, errorBlock, applyFieldErrors, clearFieldErrors } from './dom.js';
 import {
@@ -13,23 +14,32 @@ export async function renderSettings(mount, ctx) {
   const latencyCard = h('div', { class: 'card' }, h('h2', {}, 'Relay connection pool'));
   const accessCard = h('div', { class: 'card' }, h('h2', {}, 'Client-key access'));
   const diagnosticsCard = h('div', { class: 'card' }, h('h2', {}, 'Relay diagnostics'));
-  const proxiesCard = h('div', { class: 'card wide' }, h('h2', {}, 'Upstream proxies'));
-  const peopleCard = h('div', { class: 'card wide' }, h('h2', {}, 'People and their machines'));
   const quotaDisplayCard = h('div', { class: 'card' }, h('h2', {}, 'Quota display'));
   const quotaProbeCard = h('div', { class: 'card wide' }, h('h2', {}, 'Quota probing'));
   const pricingCard = h('div', { class: 'card' }, h('h2', {}, 'Pricing data'));
   const passwordCard = h('div', { class: 'card' }, h('h2', {}, 'Panel password'));
   const rawCard = h('div', { class: 'card wide' }, h('h2', {}, 'Raw configuration'));
   // Eight full-width cards made Settings a long single column with no reading rhythm. A two-up
-  // grid keeps the wide forms (ports, proxies, people, raw JSON) full width and pairs the short
+  // grid keeps the wide forms (ports and raw JSON) full width and pairs the short
   // ones. Quota probing joins them wide: a candidate list is a row of paths, each with its own
   // label and reorder buttons, and pairing it with a narrow card would squeeze the paths into a
   // column.
   mount.replaceChildren(h('div', { class: 'settings-grid' },
-    portsCard, latencyCard, accessCard, diagnosticsCard, proxiesCard, peopleCard, quotaDisplayCard, quotaProbeCard,
+    portsCard, latencyCard, accessCard, diagnosticsCard, quotaDisplayCard, quotaProbeCard,
     pricingCard, passwordCard, rawCard));
 
-  await Promise.all([renderPorts(), renderPassword(), renderLatency(), renderAccess(), renderDiagnostics(), renderProxies(), renderPeople(), renderQuotaDisplay(), renderQuotaProbe(), renderPricing()]);
+  const rawConfig = api.getRaw('/api/config/raw');
+  const initialConfig = rawConfig.then(parseConfig);
+  const configCard = (card, title, render) => initialConfig.then(render, (err) => {
+    card.replaceChildren(h('h2', {}, title), errorBlock(err));
+  });
+  await Promise.all([
+    renderPorts(), renderPassword(), renderLatency(rawConfig, initialConfig), renderPricing(),
+    configCard(accessCard, 'Client-key access', renderAccess),
+    configCard(diagnosticsCard, 'Relay diagnostics', renderDiagnostics),
+    configCard(quotaDisplayCard, 'Quota display', renderQuotaDisplay),
+    configCard(quotaProbeCard, 'Quota probing', renderQuotaProbe),
+  ]);
   renderRaw(); // sequential on purpose: the textarea is heavy and it can stream in last
 
   // ------------------------------------------------------------------ ports
@@ -55,7 +65,7 @@ export async function renderSettings(mount, ctx) {
 
     const preview = h('div');
     const saveBtn = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save ports');
-    const restartBtn = h('button', { class: 'btn', type: 'button' }, 'Restart now');
+    const restartBtn = h('button', { class: 'btn', type: 'button' }, 'Restart panel');
     const pendingChip = chip('pending restart', 'chip-amber', 'Saved changes are not live yet');
 
     function dirty() {
@@ -114,7 +124,7 @@ export async function renderSettings(mount, ctx) {
     portsCard.replaceChildren(
       h('h2', {}, 'Listen ports'),
       h('p', { class: 'hint settings-lede' },
-        'Changing a port does not move the listener immediately — edits apply on the next restart.'),
+        'Port and host edits apply when the affected service restarts.'),
       h('div', { class: 'grid-2' },
         h('fieldset', { class: 'plain' },
           h('legend', {}, 'Relay (data plane)'),
@@ -189,11 +199,10 @@ export async function renderSettings(mount, ctx) {
 
   // --------------------------------------------------------- global connection pool
 
-  async function renderLatency() {
+  async function renderLatency(rawConfig, initialConfig) {
     latencyCard.append('loading…');
-    let raw;
     try {
-      raw = await api.getRaw('/api/config/raw');
+      await rawConfig;
     } catch (err) {
       latencyCard.replaceChildren(h('h2', {}, 'Relay connection pool'), errorBlock(err));
       return;
@@ -201,8 +210,7 @@ export async function renderSettings(mount, ctx) {
 
     let config;
     try {
-      config = JSON.parse(raw);
-      if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Configuration must be an object.');
+      config = await initialConfig;
     } catch (err) {
       latencyCard.replaceChildren(
         h('h2', {}, 'Relay connection pool'),
@@ -298,14 +306,7 @@ export async function renderSettings(mount, ctx) {
 
   // --------------------------------------------------------------- client-key access
 
-  async function renderAccess() {
-    let config;
-    try {
-      config = await readConfig();
-    } catch (err) {
-      accessCard.replaceChildren(h('h2', {}, 'Client-key access'), errorBlock(err));
-      return;
-    }
+  function renderAccess(config) {
 
     const noKey = toggle('Allow requests without a client key', {
       checked: config.no_key_required === true,
@@ -347,14 +348,7 @@ export async function renderSettings(mount, ctx) {
 
   // ------------------------------------------------------------- relay diagnostics
 
-  async function renderDiagnostics() {
-    let config;
-    try {
-      config = await readConfig();
-    } catch (err) {
-      diagnosticsCard.replaceChildren(h('h2', {}, 'Relay diagnostics'), errorBlock(err));
-      return;
-    }
+  function renderDiagnostics(config) {
 
     const debugLog = toggle('Log all messages for debugging (debugLogMessages)', {
       // The API serializes the camelCase serde name (`debugLogMessages`); the snake_case
@@ -411,280 +405,10 @@ export async function renderSettings(mount, ctx) {
     );
   }
 
-  // ------------------------------------------------------------------- proxy pool
-
-  async function renderProxies() {
-    let config;
-    try {
-      config = await readConfig();
-    } catch (err) {
-      proxiesCard.replaceChildren(h('h2', {}, 'Upstream proxies'), errorBlock(err));
-      return;
-    }
-
-    const proxies = Array.isArray(config.proxies) ? config.proxies.map((proxy) => ({ ...proxy })) : [];
-    const strategy = h('select', { class: 'input', 'aria-label': 'Proxy selection strategy' });
-    for (const [value, label] of [['priority', 'Priority'], ['least-used', 'Least used'], ['random', 'Random'], ['round-robin', 'Round robin']]) {
-      strategy.append(h('option', { value }, label));
-    }
-    strategy.value = config.proxy_strategy ?? 'priority';
-    const list = h('div', { class: 'stack' });
-    const status = h('div');
-    const controlsByProxy = new Map();
-
-    function syncProxyControls() {
-      for (const [proxy, controls] of controlsByProxy) {
-        proxy.id = controls.id.value.trim();
-        proxy.url = controls.url.value.trim();
-        proxy.enabled = controls.enabled.checked;
-        proxy.priority = Number(controls.priority.value);
-      }
-    }
-
-    function drawProxies() {
-      controlsByProxy.clear();
-      list.replaceChildren();
-      if (!proxies.length) list.append(h('p', { class: 'hint' }, 'No upstream proxies configured.'));
-      for (const [index, proxy] of proxies.entries()) {
-        const id = h('input', { class: 'input mono', type: 'text', value: proxy.id ?? '', 'aria-label': `Proxy ${index + 1} id` });
-        const url = h('input', { class: 'input mono', type: 'text', value: proxy.url ?? '', placeholder: 'http://proxy.example:8080', 'aria-label': `Proxy ${index + 1} URL` });
-        const enabled = toggle(`Proxy ${index + 1} enabled`, {
-          checked: proxy.enabled !== false,
-          help: 'Disabled proxies stay configured but are not selected for upstream requests.',
-        });
-        const priority = h('input', { class: 'input mono', type: 'number', step: '1', value: String(Number.isInteger(proxy.priority) ? proxy.priority : 0), 'aria-label': `Proxy ${index + 1} priority` });
-        const remove = h('button', { class: 'btn btn-sm', type: 'button' }, 'Remove proxy');
-        remove.addEventListener('click', () => {
-          syncProxyControls();
-          proxies.splice(index, 1);
-          drawProxies();
-        });
-        const row = h('div', { class: 'card settings-proxy' },
-          h('div', { class: 'grid-2' },
-            field('Proxy ID', id, { hint: 'Stable id used by provider/account proxy references.' }),
-            field('Proxy URL', url, { hint: 'Use http://, https://, socks4:// or socks5://. Authentication secrets are managed separately; do not include passwords in the URL.' })),
-          enabled.row,
-          field('Priority', priority, { hint: 'Lower numbers are selected first with the priority strategy.' }),
-          remove,
-        );
-        list.append(row);
-        controlsByProxy.set(proxy, { id, url, enabled: enabled.input, priority });
-      }
-    }
-    drawProxies();
-
-    const add = h('button', { class: 'btn', type: 'button' }, 'Add proxy');
-    add.addEventListener('click', () => {
-      syncProxyControls();
-      proxies.push({ id: '', url: '', enabled: true, priority: proxies.length });
-      drawProxies();
-    });
-    const save = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save proxies');
-    save.addEventListener('click', async () => {
-      const latest = await readConfig().catch((err) => {
-        status.replaceChildren(errorBlock(err));
-        return null;
-      });
-      if (!latest) return;
-      syncProxyControls();
-      const nextProxies = proxies.map((proxy) => ({ ...proxy }));
-      const invalid = nextProxies.find((proxy) => !proxy.id || !proxy.url || !Number.isInteger(proxy.priority));
-      if (invalid) {
-        status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' }, 'Each proxy needs a non-empty id, a URL, and an integer priority.'));
-        return;
-      }
-      latest.proxies = nextProxies;
-      latest.proxy_strategy = strategy.value;
-      try {
-        await api.putRaw('/api/config/raw', JSON.stringify(latest, null, 2));
-        await renderValidation(status);
-        ctx.toast.success('Proxy settings saved.');
-      } catch (err) {
-        status.replaceChildren(errorBlock(err));
-      }
-    });
-    proxiesCard.replaceChildren(
-      h('h2', {}, 'Upstream proxies'),
-      h('p', { class: 'hint' }, 'These endpoints route upstream provider traffic. URLs can reveal internal hostnames; passwords must not be embedded in the URL. No proxy URLs or credentials are written to browser logs.'),
-      field('Selection strategy', strategy, { help: 'Priority chooses the lowest number first; least-used, random and round-robin distribute among eligible enabled proxies.' }),
-      list,
-      h('div', { class: 'dialog-actions' }, add, save), status,
-    );
-  }
-
-  // ------------------------------------------------------------------ people
-
-  /// People, and the machine each one's traffic should leave from.
-  ///
-  /// A person is a tag plus a proxy. An account tagged `alice` egresses through alice's Tailscale
-  /// exit node without a second per-account proxy reference that could drift away from the tag —
-  /// the tag *is* the assignment. The entries live in the configuration file rather than behind
-  /// their own endpoint, so this card reads and writes the whole document exactly as the proxy list
-  /// above does: one validated commit, one digest bump, no half-saved people.
-  async function renderPeople() {
-    let config;
-    try {
-      config = await readConfig();
-    } catch (err) {
-      peopleCard.replaceChildren(h('h2', {}, 'People and their machines'), errorBlock(err));
-      return;
-    }
-
-    const proxies = Array.isArray(config.proxies) ? config.proxies : [];
-    const providerList = Array.isArray(config.providers) ? config.providers : [];
-    const people = Array.isArray(config.people) ? config.people.map((person) => ({ ...person })) : [];
-    const list = h('div', { class: 'stack' });
-    const status = h('div');
-    const controlsByPerson = new Map();
-
-    function syncControls() {
-      for (const [person, controls] of controlsByPerson) {
-        person.tag = controls.tag.value.trim();
-        person.label = controls.label.value.trim() || null;
-        person.proxy = controls.proxy.value;
-      }
-    }
-
-    // The join is the point of this card. A person with no tagged accounts routes nothing at all,
-    // and nothing else in the panel would say so: the accounts themselves look perfectly ordinary.
-    function accountsTagged(tag) {
-      const needle = String(tag ?? '').trim().toLowerCase();
-      if (!needle) return [];
-      const found = [];
-      for (const provider of providerList) {
-        for (const account of Array.isArray(provider.accounts) ? provider.accounts : []) {
-          const tags = Array.isArray(account.tags) ? account.tags : [];
-          if (tags.some((t) => String(t ?? '').trim().toLowerCase() === needle)) {
-            found.push(`${account.label || account.identity || account.id} (${provider.id})`);
-          }
-        }
-      }
-      return found;
-    }
-
-    function drawJoin(slot, tag) {
-      const found = accountsTagged(tag);
-      slot.replaceChildren(found.length
-        ? h('span', {}, 'Tagged accounts: ', h('span', { class: 'mono' }, found.join(', ')))
-        : h('span', { class: 'hint' }, 'No account carries this tag yet. Add it to an account under Providers.'));
-    }
-
-    function drawPeople() {
-      controlsByPerson.clear();
-      list.replaceChildren();
-      if (!people.length) {
-        list.append(h('p', { class: 'hint' },
-          'No people yet. A person is a tag plus a proxy; tagging an account with that tag sends it through their machine.'));
-      }
-      for (const [index, person] of people.entries()) {
-        const tag = h('input', {
-          class: 'input mono', type: 'text', value: person.tag ?? '',
-          'aria-label': `Person ${index + 1} tag`, placeholder: 'alice',
-        });
-        const label = h('input', {
-          class: 'input', type: 'text', value: person.label ?? '',
-          'aria-label': `Person ${index + 1} label`, placeholder: 'optional display name',
-        });
-        const proxy = h('select', { class: 'input', 'aria-label': `Person ${index + 1} proxy` },
-          ...(person.proxy ? [] : [h('option', { value: '' }, 'choose a proxy…')]),
-          ...proxies.map((option) => h('option', { value: option.id, selected: person.proxy === option.id },
-            option.enabled === false ? `${option.id} (disabled)` : option.id)),
-          // A proxy this person already names but the list no longer has must stay visible: a
-          // select whose value matches no option shows the first one, and saving would then
-          // silently repoint the person at a different machine.
-          ...(person.proxy && !proxies.some((option) => option.id === person.proxy)
-            ? [h('option', { value: person.proxy, selected: true }, `${person.proxy} (unknown)`)]
-            : []));
-        const join = h('p', { class: 'hint settings-person-join' });
-        drawJoin(join, person.tag);
-        tag.addEventListener('input', () => drawJoin(join, tag.value));
-
-        const remove = h('button', { class: 'btn btn-sm', type: 'button' }, 'Remove person');
-        remove.addEventListener('click', () => {
-          syncControls();
-          people.splice(index, 1);
-          drawPeople();
-        });
-        const row = h('div', { class: 'card settings-proxy' },
-          h('div', { class: 'grid-2' },
-            field('Tag', tag, { hint: 'The word accounts carry. Accounts tagged alice egress through alice\u2019s proxy.' }),
-            field('Label', label, { hint: 'Optional. Shown instead of the tag where the panel has room.' })),
-          field('Proxy', proxy, { hint: 'A Tailscale exit node is usually a SOCKS5 endpoint on a tailnet address, for example socks5h://100.64.0.7:1080. Add it above first.' }),
-          join,
-          remove);
-        list.append(row);
-        controlsByPerson.set(person, { tag, label, proxy });
-      }
-    }
-    drawPeople();
-
-    const add = h('button', { class: 'btn', type: 'button' }, 'Add person');
-    add.addEventListener('click', () => {
-      syncControls();
-      people.push({ tag: '', label: null, proxy: proxies.length === 1 ? proxies[0].id : '' });
-      drawPeople();
-    });
-    const save = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save people');
-    save.addEventListener('click', async () => {
-      const latest = await readConfig().catch((err) => {
-        status.replaceChildren(errorBlock(err));
-        return null;
-      });
-      if (!latest) return;
-      syncControls();
-      const nextPeople = people.map((person) => ({
-        tag: person.tag,
-        label: person.label,
-        proxy: person.proxy,
-      }));
-      const blank = nextPeople.find((person) => !person.tag || !person.proxy);
-      if (blank) {
-        status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' },
-          'Each person needs a tag and a proxy. Add the proxy above first if the list is still empty.'));
-        return;
-      }
-      // The server refuses duplicates too, but with a message about a tag rather than a row; the
-      // card can say which row.
-      const seen = new Map();
-      const duplicate = nextPeople.find((person) => {
-        const key = person.tag.toLowerCase();
-        if (seen.has(key)) return true;
-        seen.set(key, person);
-        return false;
-      });
-      if (duplicate) {
-        status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' },
-          `Two people share the tag ${JSON.stringify(duplicate.tag)}. Tags identify a person, so each one has to be unique.`));
-        return;
-      }
-      latest.people = nextPeople;
-      try {
-        await api.putRaw('/api/config/raw', JSON.stringify(latest, null, 2));
-        await renderValidation(status);
-        ctx.toast.success('People saved.');
-      } catch (err) {
-        status.replaceChildren(errorBlock(err));
-      }
-    });
-    peopleCard.replaceChildren(
-      h('h2', {}, 'People and their machines'),
-      h('p', { class: 'hint' },
-        'A person here is a tag plus a proxy, so tagging an account with that tag sends its traffic through that machine — no per-account proxy to keep in step. An account\u2019s own proxy still wins, and a proxy that cannot be reached falls back to a direct connection.'),
-      list,
-      h('div', { class: 'dialog-actions' }, add, save), status,
-    );
-  }
-
   // --------------------------------------------------------------- quota display
 
-  async function renderQuotaDisplay() {
-    let config;
-    try {
-      config = await readConfig();
-    } catch (err) {
-      quotaDisplayCard.replaceChildren(h('h2', {}, 'Quota display'), errorBlock(err));
-      return;
-    }
+  function renderQuotaDisplay(config) {
+
     const display = config.quota?.display && typeof config.quota.display === 'object' ? config.quota.display : {};
     const mode = h('select', { class: 'input', 'aria-label': 'Quota display mode' },
       h('option', { value: 'chunks', selected: (display.mode ?? 'chunks') === 'chunks' }, 'Chunks'),
@@ -731,14 +455,7 @@ export async function renderSettings(mount, ctx) {
 
   // ---------------------------------------------------------------- quota probing
 
-  async function renderQuotaProbe() {
-    let config;
-    try {
-      config = await readConfig();
-    } catch (err) {
-      quotaProbeCard.replaceChildren(h('h2', {}, 'Quota probing'), errorBlock(err));
-      return;
-    }
+  function renderQuotaProbe(config) {
 
     const section = config.quotaProbe && typeof config.quotaProbe === 'object' && !Array.isArray(config.quotaProbe)
       ? config.quotaProbe
@@ -923,26 +640,6 @@ export async function renderSettings(mount, ctx) {
   }
 
   // --------------------------------------------------------------- config helpers
-
-  async function readConfig() {
-    const raw = await api.getRaw('/api/config/raw');
-    const config = JSON.parse(raw);
-    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Configuration must be an object.');
-    return config;
-  }
-
-  async function renderValidation(target) {
-    const validation = await api.get('/api/config/validate');
-    const problems = Array.isArray(validation.problems) ? validation.problems : [];
-    if (!problems.length) {
-      target.replaceChildren(h('div', { class: 'form-ok', role: 'status' }, 'Configuration validated with no problems.'));
-      return true;
-    }
-    target.replaceChildren(h('div', { class: 'form-errors', role: 'alert' },
-      h('strong', {}, `${problems.length} configuration problem${problems.length === 1 ? '' : 's'} found:`),
-      h('ul', {}, ...problems.map((problem) => h('li', {}, typeof problem === 'string' ? problem : (problem?.message ?? JSON.stringify(problem)))))));
-    return false;
-  }
 
   // ------------------------------------------------------------------ raw config
 

@@ -243,7 +243,7 @@ test('the account table carries a Plan column that renders the plan id', async (
   const { body } = await mountPlans(plansProvider({ accountOverrides: { model_plan: 'pro' } }));
   const heads = queryAll(body, 'th').map((th) => textOf(th).trim());
   assert.ok(heads.includes('Plan'), `expected a Plan column, got ${JSON.stringify(heads)}`);
-  assert.match(textOf(body), /\bpro\b/, 'the plan id renders in the row');
+  assert.ok(queryAll(body, '.chip').some((el) => textOf(el) === 'pro'), 'the plan id renders in the row');
 });
 
 test('an account with no plan shows the subtle hint', async () => {
@@ -365,141 +365,71 @@ test('a planless provider shows the no-plan-only editor', async () => {
 
 // ------------------------------------------------------------------ provider plans section
 
-test('the Model plans section lists the provider plans as editable rows', async () => {
+function plansSection(body) {
+  return queryAll(body, 'summary').find((el) => textOf(el) === 'Plans').parent;
+}
+
+function modelPickers(section) {
+  return queryAll(section, 'input').filter((el) => String(el.getAttribute('aria-label')).startsWith('Model for plan'));
+}
+
+test('Plans shows exact selected model IDs and the searchable catalogue picker', async () => {
   const { body } = await mountPlans(plansProvider({}));
-  assert.match(textOf(body), /Model plans/, 'the section is titled');
-  const sectionHeads = queryAll(body, 'h3').map((h3) => textOf(h3).trim());
-  assert.ok(sectionHeads.includes('Model plans'), `expected a Model plans heading, got ${JSON.stringify(sectionHeads)}`);
-
-  const idInputs = queryAll(body, 'input').filter((el) => String(el.getAttribute('aria-label')).startsWith('Model plan id'));
-  assert.equal(idInputs.length, 2, 'one row per plan');
-  assert.equal(idInputs[0].value, 'free');
-  assert.equal(idInputs[1].value, 'pro');
-
-  const modelsInputs = queryAll(body, 'input').filter((el) => String(el.getAttribute('aria-label')).startsWith('Models in plan'));
-  assert.equal(modelsInputs[0].value, 'claude-haiku-*, gpt-5-mini', 'models are comma-separated');
+  const section = plansSection(body);
+  assert.match(textOf(section), /claude-haiku-\* ×/);
+  assert.equal(modelPickers(section).length, 2);
 });
 
-test('saving the plans section PUTs the whole provider with model_plans', async () => {
+test('a selected model is added to the provider plan without changing the model name', async () => {
   const { body, calls, toasts } = await mountPlans(plansProvider({}));
-  const save = queryAll(body, 'button').find((el) => textOf(el).trim() === 'Save' && el.parent?.parent?.classList?.contains?.('dialog-actions'));
-  // Simpler and stable: the Save button inside the Model plans section is the one whose section
-  // heading precedes it. Find by walking from the heading.
-  const heading = queryAll(body, 'h3').find((h3) => textOf(h3).trim() === 'Model plans');
-  assert.ok(heading, 'the section heading exists');
-  const section = heading.parent;
-  const plansSave = queryAll(section, 'button').find((el) => textOf(el).trim() === 'Save');
-  assert.ok(plansSave, 'the section has a Save button');
-
-  const modelsInputs = queryAll(section, 'input').filter((el) => String(el.getAttribute('aria-label')).startsWith('Models in plan'));
-  modelsInputs[1].value = ' claude-* , gpt-5 , claude-opus-4-7 ';
-  plansSave.listeners.click[0]();
-  await flush();
-
-  const put = providerPuts(calls);
-  assert.equal(put.length, 1, 'one provider PUT');
-  const sent = JSON.parse(put[0].body);
-  assert.deepEqual(sent.model_plans, [
-    { id: 'free', label: 'Free tier', models: ['claude-haiku-*', 'gpt-5-mini'] },
-    { id: 'pro', label: null, models: ['claude-*', 'gpt-5', 'claude-opus-4-7'] },
-  ], 'parsed and trimmed, absent label sent as null');
-  assert.equal(sent.id, 'acme', 'the whole provider is echoed back');
-  assert.equal(sent.label, 'acme label');
+  const section = plansSection(body);
+  modelPickers(section)[1].value = ' model-a ';
+  queryAll(section, 'button').filter((el) => textOf(el) === 'Add model')[1].listeners.click[0]();
+  await buttonText(section, 'Save plans').listeners.click[0]();
+  const sent = JSON.parse(providerPuts(calls)[0].body);
+  assert.deepEqual(sent.model_plans[1], { id: 'pro', label: null, models: ['claude-*', 'gpt-5', 'model-a'] });
+  assert.equal(sent.label, undefined, 'saving plans leaves unrelated provider fields alone');
   assert.deepEqual(toasts.error, []);
-  assert.deepEqual(toasts.success, ['Model plans saved.']);
 });
 
-test('adding a plan row and saving includes the new plan', async () => {
+test('earlier edits survive adding another plan, and a duplicate ID cannot be saved', async () => {
   const { body, calls } = await mountPlans(plansProvider({}));
-  const heading = queryAll(body, 'h3').find((h3) => textOf(h3).trim() === 'Model plans');
-  const section = heading.parent;
-  const add = queryAll(section, 'button').find((el) => textOf(el).trim() === 'Add plan');
-  assert.ok(add, 'the section has an Add plan button');
-  add.listeners.click[0]();
-
-  const idInputs = queryAll(section, 'input').filter((el) => String(el.getAttribute('aria-label')).startsWith('Model plan id'));
-  assert.equal(idInputs.length, 3, 'a third row appeared');
-  idInputs[2].value = 'ultra';
-  const labelInputs = queryAll(section, 'input').filter((el) => String(el.getAttribute('aria-label')).startsWith('Model plan label'));
-  labelInputs[2].value = 'Ultra';
-  const modelsInputs = queryAll(section, 'input').filter((el) => String(el.getAttribute('aria-label')).startsWith('Models in plan'));
-  modelsInputs[2].value = '*';
-
-  const plansSave = queryAll(section, 'button').find((el) => textOf(el).trim() === 'Save');
-  plansSave.listeners.click[0]();
-  await flush();
-
-  const sent = JSON.parse(providerPuts(calls)[0].body);
-  assert.equal(sent.model_plans.length, 3);
-  assert.deepEqual(sent.model_plans[2], { id: 'ultra', label: 'Ultra', models: ['*'] });
+  const section = plansSection(body);
+  const ids = () => queryAll(section, 'input').filter((el) => String(el.getAttribute('aria-label')).startsWith('Model plan id'));
+  ids()[0].value = 'basic';
+  ids()[0].listeners.input[0]();
+  buttonText(section, 'Add plan').listeners.click[0]();
+  assert.equal(ids()[0].value, 'basic');
+  await buttonText(section, 'Save plans').listeners.click[0]();
+  assert.match(textOf(section), /Every plan needs a non-empty id/);
+  ids()[2].value = 'pro';
+  ids()[2].listeners.input[0]();
+  await buttonText(section, 'Save plans').listeners.click[0]();
+  assert.match(textOf(section), /Duplicate plan id/);
+  assert.equal(providerPuts(calls).length, 0);
 });
 
 test('removing a plan row drops it from the saved list', async () => {
   const { body, calls } = await mountPlans(plansProvider({}));
-  const heading = queryAll(body, 'h3').find((h3) => textOf(h3).trim() === 'Model plans');
-  const section = heading.parent;
-  const removeButtons = queryAll(section, 'button').filter((el) => textOf(el).trim() === 'Remove');
-  assert.equal(removeButtons.length, 2, 'one Remove per plan row');
-  removeButtons[0].listeners.click[0]();
-
-  const plansSave = queryAll(section, 'button').find((el) => textOf(el).trim() === 'Save');
-  plansSave.listeners.click[0]();
-  await flush();
-
+  const section = plansSection(body);
+  buttonText(section, 'Remove plan').listeners.click[0]();
+  await buttonText(section, 'Save plans').listeners.click[0]();
   const sent = JSON.parse(providerPuts(calls)[0].body);
-  assert.deepEqual(sent.model_plans.map((plan) => plan.id), ['pro'], 'the removed plan is gone');
+  assert.deepEqual(sent.model_plans.map((plan) => plan.id), ['pro']);
 });
 
-test('an empty plan id is refused with an inline error and no request', async () => {
-  const { body, calls, toasts } = await mountPlans(plansProvider({}));
-  const heading = queryAll(body, 'h3').find((h3) => textOf(h3).trim() === 'Model plans');
-  const section = heading.parent;
-  const add = queryAll(section, 'button').find((el) => textOf(el).trim() === 'Add plan');
-  add.listeners.click[0]();
-  const idInputs = queryAll(section, 'input').filter((el) => String(el.getAttribute('aria-label')).startsWith('Model plan id'));
-  idInputs[2].value = '   ';
-  const plansSave = queryAll(section, 'button').find((el) => textOf(el).trim() === 'Save');
-  plansSave.listeners.click[0]();
-  await flush();
-
-  assert.equal(providerPuts(calls).length, 0, 'nothing is sent');
-  assert.match(textOf(section), /Every plan needs a non-empty id\./);
-  assert.deepEqual(toasts.error, []);
-});
-
-test('a duplicate plan id is refused with an inline error and no request', async () => {
-  const { body, calls } = await mountPlans(plansProvider({}));
-  const heading = queryAll(body, 'h3').find((h3) => textOf(h3).trim() === 'Model plans');
-  const section = heading.parent;
-  const add = queryAll(section, 'button').find((el) => textOf(el).trim() === 'Add plan');
-  add.listeners.click[0]();
-  const idInputs = queryAll(section, 'input').filter((el) => String(el.getAttribute('aria-label')).startsWith('Model plan id'));
-  idInputs[2].value = 'pro';
-  const plansSave = queryAll(section, 'button').find((el) => textOf(el).trim() === 'Save');
-  plansSave.listeners.click[0]();
-  await flush();
-
-  assert.equal(providerPuts(calls).length, 0, 'nothing is sent');
-  assert.match(textOf(section), /Duplicate plan id "pro"/);
-});
-
-test('a failed provider PUT keeps the plans editor usable and reports the message', async () => {
+test('a failed provider PUT leaves the plans editor usable', async () => {
   const { body, toasts } = await mountPlans(plansProvider({}), () => ({
     ok: false,
     status: 400,
     json: async () => ({ error: { code: 'config_parse', message: 'the provider could not be read' } }),
   }));
-  const heading = queryAll(body, 'h3').find((h3) => textOf(h3).trim() === 'Model plans');
-  const section = heading.parent;
-  const plansSave = queryAll(section, 'button').find((el) => textOf(el).trim() === 'Save');
-  plansSave.listeners.click[0]();
-  await flush();
-
+  const section = plansSection(body);
+  const save = buttonText(section, 'Save plans');
+  await save.listeners.click[0]();
   assert.equal(toasts.error.length, 1);
-  assert.match(String(toasts.error[0]), /could not save the model plans/i);
-  assert.equal(plansSave.disabled, false, 'the Save button is usable again');
-  const idInputs = queryAll(section, 'input').filter((el) => String(el.getAttribute('aria-label')).startsWith('Model plan id'));
-  assert.equal(idInputs[0].value, 'free', 'the rows keep their text');
+  assert.equal(save.disabled, false);
+  assert.match(textOf(section), /claude-haiku-\* ×/);
 });
 
 // ------------------------------------------------------------------ add-account form
@@ -534,7 +464,7 @@ test('adding an account sends the chosen plan; the no-plan option sends null', a
   assert.ok(form, 'the add-account form exists');
   const select = queryAll(form, 'select').find((el) => el.getAttribute('data-field') === 'model_plan');
   const secret = queryAll(form, 'input').find((el) => el.getAttribute('data-field') === 'secret');
-  secret.value = 'sk-test-not-a-real-key';
+  secret.value = 'local-test-fixture';
 
   select.value = 'pro';
   form.listeners.submit[0]({ preventDefault() {} });
@@ -546,7 +476,7 @@ test('adding an account sends the chosen plan; the no-plan option sends null', a
   assert.equal(sent.model_plan, 'pro', 'the chosen plan is sent with the new account');
 
   // Second submit with the no-plan option picked.
-  secret.value = 'sk-test-not-a-real-key-2';
+  secret.value = 'local-test-fixture';
   select.value = '';
   form.listeners.submit[0]({ preventDefault() {} });
   await flush();

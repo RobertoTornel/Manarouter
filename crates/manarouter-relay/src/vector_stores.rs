@@ -57,7 +57,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body as AxumBody;
 use axum::extract::{Path as RoutePath, Query, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -67,6 +67,7 @@ use serde_json::{json, Map, Value};
 use mr_core::dialect::Capability;
 
 use crate::batch::Refusal;
+use crate::local_api::Authorized;
 use crate::local_api::{read_bytes, read_json_body};
 use crate::server::AppState;
 
@@ -386,182 +387,89 @@ fn snapshot_state(store: &Store) -> Result<AttachState, Refusal> {
 
 // --- HTTP handlers --------------------------------------------------------------------------
 
-async fn create_store(State(app): State<AppState>, headers: HeaderMap, body: AxumBody) -> Response {
-    // A store created with files embeds them at create time — model calls made as this client.
-    let auth = match authorize_kept(&app, &headers) {
-        Ok(auth) => auth,
-        Err(denied) => return denied,
-    };
-    match create_store_inner(&app, &auth, body).await {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
-}
-
-async fn list_stores(
+async fn create_store(
     State(app): State<AppState>,
-    headers: HeaderMap,
-    Query(params): Query<ListParams>,
-) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match list_stores_inner(&params) {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
-}
-
-async fn retrieve_store(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    RoutePath(id): RoutePath<String>,
-) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match retrieve_store_inner(&id) {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
-}
-
-async fn update_store(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    RoutePath(id): RoutePath<String>,
+    Authorized(auth): Authorized,
     body: AxumBody,
 ) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match update_store_inner(&id, body).await {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
+    // A store created with files embeds them at create time — model calls made as this client.
+    crate::local_api::json_result(create_store_inner(&app, &auth, body).await)
 }
 
-async fn delete_store(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    RoutePath(id): RoutePath<String>,
-) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match delete_store_inner(&id).await {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
+async fn list_stores(Query(params): Query<ListParams>, _: Authorized) -> Response {
+    crate::local_api::json_result(list_stores_inner(&params))
+}
+
+async fn retrieve_store(RoutePath(id): RoutePath<String>, _: Authorized) -> Response {
+    crate::local_api::json_result(retrieve_store_inner(&id))
+}
+
+async fn update_store(RoutePath(id): RoutePath<String>, _: Authorized, body: AxumBody) -> Response {
+    crate::local_api::json_result(update_store_inner(&id, body).await)
+}
+
+async fn delete_store(RoutePath(id): RoutePath<String>, _: Authorized) -> Response {
+    crate::local_api::json_result(delete_store_inner(&id).await)
 }
 
 async fn list_files(
-    State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
     Query(params): Query<FileListParams>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match list_files_inner(&id, &params) {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(list_files_inner(&id, &params))
 }
 
 async fn attach_file(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    Authorized(auth): Authorized,
     body: AxumBody,
 ) -> Response {
     // Attaching a file embeds its chunks through the relay's own embeddings route — one model
     // call per batch, made as this client. The key's scopes and quota apply to those calls.
-    let auth = match authorize_kept(&app, &headers) {
-        Ok(auth) => auth,
-        Err(denied) => return denied,
-    };
-    match attach_file_inner(&app, &auth, &id, body).await {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(attach_file_inner(&app, &auth, &id, body).await)
 }
 
 async fn retrieve_file(
-    State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath((id, file_id)): RoutePath<(String, String)>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match retrieve_file_inner(&id, &file_id) {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(retrieve_file_inner(&id, &file_id))
 }
 
 async fn delete_file(
-    State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath((id, file_id)): RoutePath<(String, String)>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match detach_file_inner(&id, &file_id) {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(detach_file_inner(&id, &file_id))
 }
 
 async fn create_file_batch(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    Authorized(auth): Authorized,
     body: AxumBody,
 ) -> Response {
     // Attaching a batch embeds every file in it — model calls made as this client.
-    let auth = match authorize_kept(&app, &headers) {
-        Ok(auth) => auth,
-        Err(denied) => return denied,
-    };
-    match create_file_batch_inner(&app, &auth, &id, body).await {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(create_file_batch_inner(&app, &auth, &id, body).await)
 }
 
 async fn retrieve_batch(
-    State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath((id, batch_id)): RoutePath<(String, String)>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = authorize(&app, &headers) {
-        return denied;
-    }
-    match retrieve_batch_inner(&id, &batch_id) {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(retrieve_batch_inner(&id, &batch_id))
 }
 
 async fn search(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    Authorized(auth): Authorized,
     body: AxumBody,
 ) -> Response {
     // A text query is embedded before the search — a model call made as this client.
-    let auth = match authorize_kept(&app, &headers) {
-        Ok(auth) => auth,
-        Err(denied) => return denied,
-    };
-    match search_inner(&app, &auth, &id, body).await {
-        Ok(value) => Json(value).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(search_inner(&app, &auth, &id, body).await)
 }
 
 /// `POST /v1/search`: a provider search when the body names a model, local retrieval otherwise.
@@ -579,15 +487,11 @@ async fn search(
 /// handler for this path: the relay's router mounts this one.
 async fn search_anywhere(
     State(app): State<AppState>,
-    headers: HeaderMap,
+    Authorized(auth): Authorized,
     body: AxumBody,
 ) -> Response {
     // The local branch of this route embeds the query — a model call made as this client — and
     // the provider branch forwards the body to a model route, where the outcome matters again.
-    let auth = match authorize_kept(&app, &headers) {
-        Ok(auth) => auth,
-        Err(denied) => return denied,
-    };
     match search_anywhere_inner(&app, &auth, body).await {
         Ok(response) => response,
         Err(refusal) => refusal.into_response(),
@@ -2632,20 +2536,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn authorize(app: &AppState, headers: &HeaderMap) -> Option<Response> {
-    crate::server::authorize_batch_request(app, headers)
-}
-
-/// The same key check, keeping the outcome: the handlers whose work embeds text make model calls
-/// as the authenticated client, so its scopes and quota must reach the dispatch path.
-#[allow(clippy::result_large_err)] // the Err is the Response the caller returns untouched
-fn authorize_kept(
-    app: &AppState,
-    headers: &HeaderMap,
-) -> Result<crate::state::AuthOutcome, Response> {
-    crate::server::authorize_request(app, headers)
-}
-
 // `read_json` and `read_bytes` are the shared [`crate::local_api::read_json_body`] and
 // [`crate::local_api::read_bytes`]: this surface's copies were where that envelope came from, byte
 // for byte. The one caller that needs the raw bytes (`search_anywhere`, to forward them to
@@ -3117,6 +3007,7 @@ mod tests {
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             pricing: None,
+            pricing_model: None,
             request_overrides: None,
             synced_at: None,
             hidden: false,
@@ -3734,6 +3625,7 @@ mod tests {
         let env = TestEnv::new_with_key(
             vec![Capability::Chat, Capability::Models, Capability::Embeddings],
             Some(mr_core::model::ClientKey {
+                owner: None,
                 id: mr_core::ids::ClientKeyId::from_raw("scoped-key"),
                 label: "scoped".to_owned(),
                 key_hash,
@@ -3805,6 +3697,7 @@ mod tests {
         let env = TestEnv::new_with_key(
             vec![Capability::Chat, Capability::Models, Capability::Embeddings],
             Some(mr_core::model::ClientKey {
+                owner: None,
                 id: mr_core::ids::ClientKeyId::from_raw("embed-key"),
                 label: "embed".to_owned(),
                 key_hash,

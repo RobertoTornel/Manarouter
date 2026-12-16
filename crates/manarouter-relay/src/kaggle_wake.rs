@@ -26,10 +26,6 @@ use std::time::{Duration, Instant};
 
 use crate::modal_wake::{WakeOutcome, MIN_DEPLOY_INTERVAL};
 
-/// Where the conductor accepts a wake. Loopback only: the conductor's control plane is not
-/// authenticated, and this process runs beside it.
-pub const WAKE_URL: &str = "http://127.0.0.1:20901/api/gpu/lanes/kaggle/serve/wake";
-
 /// How long one wake request may take. A wake submits a notebook and starts a session, which the
 /// conductor answers once the submit has been accepted - it does not wait for the kernel to boot.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -43,15 +39,29 @@ struct ProviderState {
 }
 
 /// The process's Kaggle waker.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct KaggleWaker {
+    control_port: u16,
     providers: Mutex<HashMap<String, Arc<ProviderState>>>,
+}
+
+impl Default for KaggleWaker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl KaggleWaker {
     /// A waker with no state. Cheap; one per process is the intent.
     pub fn new() -> Self {
-        Self::default()
+        Self::on_port(mr_core::DEFAULT_CONTROL_PORT)
+    }
+
+    pub(crate) fn on_port(control_port: u16) -> Self {
+        Self {
+            control_port,
+            providers: Mutex::default(),
+        }
     }
 
     fn provider_state(&self, provider_id: &str) -> Arc<ProviderState> {
@@ -88,7 +98,7 @@ impl KaggleWaker {
         }
 
         let body = serde_json::json!({ "provider_id": provider_id }).to_string();
-        match wake_request(&body).await {
+        match wake_request(self.control_port, body).await {
             Ok(()) => WakeOutcome::Waking,
             Err(reason) => {
                 tracing::info!(
@@ -107,16 +117,16 @@ impl KaggleWaker {
 }
 
 /// One POST to the conductor's wake endpoint.
-async fn wake_request(body: &str) -> Result<(), String> {
+async fn wake_request(port: u16, body: String) -> Result<(), String> {
     use http_body_util::BodyExt;
     let client = crate::jobs::rental_client()?;
     let request = hyper::Request::builder()
         .method(hyper::Method::POST)
-        .uri(WAKE_URL)
+        .uri(format!(
+            "http://127.0.0.1:{port}/api/gpu/lanes/kaggle/serve/wake"
+        ))
         .header(hyper::header::CONTENT_TYPE, "application/json")
-        .body(http_body_util::Full::new(hyper::body::Bytes::from(
-            body.to_owned(),
-        )))
+        .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))
         .map_err(|e| format!("the wake request could not be built: {e}"))?;
     let response = tokio::time::timeout(WAKE_TIMEOUT, client.request(request))
         .await
@@ -128,15 +138,15 @@ async fn wake_request(body: &str) -> Result<(), String> {
         })?
         .map_err(|e| format!("the conductor could not be reached: {e}"))?;
     let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
     let collected = response
         .into_body()
         .collect()
         .await
         .map_err(|e| format!("the conductor's answer could not be read: {e}"))?
         .to_bytes();
-    if status.is_success() {
-        return Ok(());
-    }
     let text = String::from_utf8_lossy(&collected);
     Err(format!(
         "the conductor answered {status}: {}",

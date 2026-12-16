@@ -1617,7 +1617,7 @@ export function applySizing(draft, probe, catalog) {
     assumptions,
     warnings,
     formula: 'kv_bytes_per_token = 2 * full_attention_layers * num_key_value_heads * head_dim * kv_dtype_bytes',
-    source: 'docs/research/vllm-sizing-and-quant.md',
+    source: 'https://github.com/RobertoTornel/Manarouter/blob/7a6621ba71bedffcd101d1e0d97fafbeb7d03890/docs/research/vllm-sizing-and-quant.md',
   });
 
   const finish = (sizing) => {
@@ -2851,7 +2851,7 @@ export function deploymentBundle(draft, sizing, catalog) {
   notes.push(...[
     'Modal publishes no deployment REST API, so this file is the deployment: run `modal deploy modal_app.py` yourself (or `app.deploy()` from the SDK). Manarouter does not run it for you.',
     `The KV budget Manarouter derived (${asObject(sizing ?? d.sizing).kv_pool_tokens ?? 'not estimated'} tokens) is an analytic estimate. vLLM's own startup line "GPU KV cache size: N tokens" is authoritative — read it back and override the provider's kv_pool_tokens with it.`,
-    `The image pins vllm==${version} (provenance: the operator's own deployment, docs/research/issue-4-spec.md). Change the pin deliberately, not silently.`,
+    `The image pins vllm==${version} (provenance: the deployment described in the GPU rentals manual). Change the pin deliberately, not silently.`,
     `\`modal deploy\` takes --strategy [rolling|recreate] (and -e/--env, --name, --tag, --stream-logs); rolling is the default and keeps the old container serving while the new one boots. There is no --detach: the command stays attached to the deploy, so run it in your own terminal.`,
   ]);
 

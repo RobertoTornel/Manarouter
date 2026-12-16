@@ -112,7 +112,7 @@ pub struct Entry {
 /// # Visibility of other processes' writes
 ///
 /// A handle is not frozen at open time. [`Vault::get`] is bounded by at most one `stat` of the
-/// vault file: when the file's `(mtime, length)` signature has changed since this handle last
+/// vault file: when the file's file signature has changed since this handle last
 /// read or wrote it — because the panel, the CLI or the conductor stored, rotated or deleted a
 /// credential — the handle transparently re-reads the file before answering. A rotation by
 /// another process is therefore visible on the next `get`, without restarting the relay or
@@ -136,22 +136,22 @@ pub struct Vault {
     /// The vault file's text as of this handle's last load or write. `flush` compares against
     /// this to detect another process's write before publishing its own view.
     observed_file: String,
-    /// The `(mtime, length)` of the vault file as of the last load or write, so a read can tell
+    /// The signature of the vault file as of the last load or write, so a read can tell
     /// — for one `stat` — whether another process has written since.
     ///
     /// `None` when the file did not exist at the last load (fresh install, in-memory vault).
     /// Updated only by the `&mut` paths (`open`, `reload_from_disk`, `flush`), which own the
     /// file's content; the read path consults it and caches what it finds in `rotated_view`.
-    observed_sig: Option<(std::time::SystemTime, u64)>,
+    observed_sig: Option<FileSignature>,
     /// Content read fresh from disk after a signature change, cached against the signature it
-    /// was read at: `(mtime, length, file)`.
+    /// was read at.
     ///
     /// Interior mutability is what lets [`Vault::get`] stay `&self` while still serving the
     /// current on-disk value. This is deliberately *beside* `file`, not a replacement for it:
     /// `fingerprint_of` hands out a borrow into `file`, which interior mutability on `file`
     /// itself could not honour. `Some` only ever holds content at least as fresh as `file`;
     /// the write paths clear it so the next read re-derives it.
-    rotated_view: std::sync::Mutex<Option<(std::time::SystemTime, u64, VaultFile)>>,
+    rotated_view: std::sync::Mutex<Option<(FileSignature, VaultFile)>>,
 }
 
 impl Vault {
@@ -503,15 +503,15 @@ impl Vault {
                 .rotated_view
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((mtime, len, fresh)) = view.as_ref() {
-                if Some((*mtime, *len)) == current {
+            if let Some((signature, fresh)) = view.as_ref() {
+                if Some(*signature) == current {
                     return Ok(fresh.clone());
                 }
             }
             if current != self.observed_sig {
                 let fresh = self.read_file_from_disk()?;
-                if let Some((mtime, len)) = current {
-                    *view = Some((mtime, len, fresh.clone()));
+                if let Some(signature) = current {
+                    *view = Some((signature, fresh.clone()));
                 }
                 return Ok(fresh);
             }
@@ -875,15 +875,27 @@ impl Drop for Vault {
     }
 }
 
-/// The `(mtime, length)` of a file, or `None` when it does not exist or cannot be stat'ed.
-///
-/// The rotation-detection signature shared by [`Vault::get`] and the write paths. A missing file
-/// maps to `None` — a fresh install has no vault yet, and "absent" is a stable state, not an
-/// error — while any other `stat` failure also reads as `None`, which degrades to "serve the
-/// cache" rather than failing reads on a filesystem that will not report timestamps.
-fn current_sig(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileSignature {
+    modified: std::time::SystemTime,
+    length: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+/// Include the inode because flush atomically replaces the vault. Rapid writes can preserve both
+/// the timestamp and file length on a filesystem with coarse timestamps.
+fn current_sig(path: &Path) -> Option<FileSignature> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+    Some(FileSignature {
+        modified: meta.modified().ok()?,
+        length: meta.len(),
+        #[cfg(unix)]
+        inode: meta.ino(),
+    })
 }
 
 /// Atomically create `vault.key` with `O_CREAT | O_EXCL` (`0600`) when absent, returning
@@ -1233,9 +1245,18 @@ mod tests {
         writer.flush().unwrap();
         assert_eq!(reader.get("a").unwrap().as_deref(), Some("version-one"));
 
+        #[cfg(unix)]
+        let original = std::fs::metadata(&reader.path).unwrap().modified().unwrap();
+
         // Rotate the credential through a second handle, as the conductor would.
         writer.put("a", "version-two").unwrap();
         writer.flush().unwrap();
+
+        #[cfg(unix)]
+        std::fs::File::open(&reader.path)
+            .unwrap()
+            .set_modified(original)
+            .unwrap();
 
         assert_eq!(
             reader.get("a").unwrap().as_deref(),

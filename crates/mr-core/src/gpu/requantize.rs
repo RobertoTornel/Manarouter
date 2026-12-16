@@ -35,7 +35,7 @@ use super::sizing::GIB;
 use crate::rental::FactSource;
 
 /// Where the recipe itself is documented. Every constant below is traceable to it.
-pub const RECIPES_URL: &str = "docs/research/requantize-recipes.md";
+pub const RECIPES_URL: &str = "https://github.com/RobertoTornel/Manarouter/blob/7a6621ba71bedffcd101d1e0d97fafbeb7d03890/docs/research/requantize-recipes.md";
 
 /// The tool that performs the job. Named, because "quantise it" is not a recipe.
 pub const TOOL: &str = "llm-compressor";

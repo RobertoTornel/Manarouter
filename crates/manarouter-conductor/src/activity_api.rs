@@ -45,7 +45,7 @@ pub fn routes() -> Router<AppState> {
 
 /// `GET /api/activity` — the relay's combo activity, proxied.
 async fn activity(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let port = state.current_config().await.relay.port;
+    let port = state.running_relay_port();
     let url = format!("http://127.0.0.1:{port}/control/activity");
     let client = sync_client().map_err(ApiError::internal)?;
     let request = Request::builder()

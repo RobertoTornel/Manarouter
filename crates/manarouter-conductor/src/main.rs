@@ -39,33 +39,8 @@ async fn main() -> anyhow::Result<()> {
         dirs: dirs.clone(),
     };
 
-    // A one-run override of the panel port, used by `mr serve --control-port`.
-    //
-    // This binary parses no command-line arguments, so an environment variable is the channel a
-    // parent process can use without a flag surface here that could drift from the panel's own
-    // Settings view. It is read before anything binds, so a port change cannot arrive after the
-    // listener exists.
-    //
-    // An unparseable value is an error rather than a silent fallback: silently binding the configured
-    // port instead would make `mr serve --control-port 3000` appear to work while the panel listened
-    // somewhere else.
-    //
-    // Resolved *before* the configuration is loaded, because the degraded path needs it too. A
-    // second instance started against a broken config must not fall back to the default port and
-    // collide with the one that is already listening — which is exactly what it did when this was
-    // applied only on the healthy path: the override was read after the early return below, so a
-    // degraded start ignored `--control-port` and tried to bind the default 20901.
-    let port_override = match std::env::var_os("MANAROUTER_CONTROL_PORT") {
-        Some(raw) => {
-            let text = raw.to_string_lossy().to_string();
-            Some(text.parse::<u16>().map_err(|_| {
-                anyhow::anyhow!(
-                    "MANAROUTER_CONTROL_PORT is not a valid port: {text:?} (expected 0-65535)"
-                )
-            })?)
-        }
-        None => None,
-    };
+    let port_override = port_override_env("MANAROUTER_CONTROL_PORT")?;
+    let relay_override = port_override_env("MANAROUTER_RELAY_PORT")?;
 
     // A configuration that will not load is degraded, not fatal: the panel is the tool the
     // operator uses to fix it, so it has to come up even when the file is broken.
@@ -75,9 +50,8 @@ async fn main() -> anyhow::Result<()> {
             // The degraded config is the defaults, so the override has to be applied to *it* as
             // well; otherwise the panel binds the default port and a second instance cannot start.
             let mut fallback = mr_core::config::Config::default();
-            if let Some(port) = port_override {
-                fallback.control.port = port;
-            }
+            fallback.control.port = port_override.unwrap_or(fallback.control.port);
+            fallback.relay.port = relay_override.unwrap_or(fallback.relay.port);
             return degraded_serve(
                 files(),
                 format!("could not load the configuration: {e}"),
@@ -118,17 +92,16 @@ async fn main() -> anyhow::Result<()> {
             // never exposed on a non-loopback address.
             let mut degraded = config.clone();
             degraded.control.host = "127.0.0.1".to_owned();
-            if let Some(port) = port_override {
-                degraded.control.port = port;
-            }
+            degraded.relay.port = relay_override.unwrap_or(degraded.relay.port);
             return degraded_serve(files(), msg, degraded).await;
         }
     };
 
-    let running_relay_port = config.relay.port;
+    let running_relay_port = relay_override.unwrap_or(config.relay.port);
     // Kept for the degraded fallback below: `AppState::new` takes ownership, but a failure there
     // still has to serve a panel, and that panel needs the resolved bind port.
-    let bind_config = config.clone();
+    let mut bind_config = config.clone();
+    bind_config.relay.port = running_relay_port;
 
     let state = match AppState::new(config, files(), auth, running_relay_port, 0) {
         Ok(s) => s,
@@ -161,6 +134,17 @@ async fn main() -> anyhow::Result<()> {
     // supervisor (systemd `Restart=`, docker `--restart`, an init script) starts us again.
     tracing::info!("restart requested; exiting cleanly for the supervisor to restart the process");
     Ok(())
+}
+
+fn port_override_env(name: &str) -> anyhow::Result<Option<u16>> {
+    std::env::var_os(name)
+        .map(|raw| {
+            let text = raw.to_string_lossy();
+            text.parse::<u16>().map_err(|_| {
+                anyhow::anyhow!("{name} is not a valid port: {text:?} (expected 0–65535)")
+            })
+        })
+        .transpose()
 }
 
 /// Build degraded state, serve it, and exit cleanly after a restart request.

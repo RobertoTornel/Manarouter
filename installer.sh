@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Install Manarouter from its public GitHub source checkout.
+# Install a verified Manarouter release archive.
 set -Eeuo pipefail
 
-REPO_URL="${MANAROUTER_REPO_URL:-https://github.com/RobertoTornel/Manarouter.git}"
-INSTALL_DIR="${MANAROUTER_INSTALL_DIR:-${HOME:?HOME must be set}/.local/share/manarouter/source}"
+RELEASE_URL="${MANAROUTER_RELEASE_URL:-https://github.com/RobertoTornel/Manarouter/releases/latest/download}"
+INSTALL_DIR="${MANAROUTER_INSTALL_DIR:-${HOME:?HOME must be set}/.local/share/manarouter}"
 BIN_DIR="${MANAROUTER_BIN_DIR:-${HOME:?HOME must be set}/.local/bin}"
 INSTALL_USER_SERVICES="${MANAROUTER_SYSTEMD_USER:-0}"
 INSTALL_TAILNET="${MANAROUTER_TAILNET:-0}"
@@ -17,14 +17,14 @@ Usage: installer.sh [--systemd-user] [--tailnet] [--no-start]
                           install Tailscale Serve HTTPS routes for the relay and panel, and
                           accept only loopback or 100.64.0.0/10 control callers.
   --no-start              Install/reload units but do not enable or start them.
-  --from-checkout         Build from the script's directory instead of cloning/updating the install checkout.
+  --from-checkout         Build from the local checkout instead of downloading a release.
   --relay-host ADDRESS    Bind the relay to ADDRESS (default 0.0.0.0 when --tailnet is used).
   --control-host ADDRESS  Bind the panel to ADDRESS (default 0.0.0.0 when --tailnet is used).
   --tailscale-name NAME   Tailscale hostname for Serve rules (default: this machine's name).
   --preserve-config       Do not edit an existing config's relay/control bind hosts.
   --no-systemd-user       Compatibility spelling for older callers; ignored.
 
-Environment overrides: MANAROUTER_INSTALL_DIR, MANAROUTER_BIN_DIR, MANAROUTER_REPO_URL,
+Environment overrides: MANAROUTER_INSTALL_DIR, MANAROUTER_BIN_DIR, MANAROUTER_RELEASE_URL,
 MANAROUTER_SYSTEMD_USER=1, MANAROUTER_TAILNET=1.
 USAGE
 }
@@ -33,6 +33,7 @@ RELAY_HOST=""
 CONTROL_HOST=""
 TAILSCALE_NAME=""
 PRESERVE_CONFIG=0
+CHECKOUT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --systemd-user) INSTALL_USER_SERVICES=1; shift ;;
@@ -49,7 +50,7 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1" >&2; usage >&2; exit 2; }
       TAILSCALE_NAME="$2"; shift 2 ;;
     --no-start) START_USER_SERVICES=0; shift ;;
-    --from-checkout) INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; shift ;;
+    --from-checkout) CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; shift ;;
     --help|-h) usage; exit 0 ;;
     *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -58,42 +59,57 @@ done
 log() { printf 'Manarouter installer: %s\n' "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
 
-for tool in git; do
-  command -v "$tool" >/dev/null 2>&1 || die "$tool is required. Install it and run this installer again."
-done
-
-if ! command -v cargo >/dev/null 2>&1; then
-  if command -v rustup >/dev/null 2>&1; then
-    export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-  else
-    die "Rust is required. Install rustup from https://rustup.rs, then run this installer again."
-  fi
-fi
-command -v cargo >/dev/null 2>&1 || die "cargo was not found in PATH. Install Rust from https://rustup.rs and open a new terminal."
-command -v rustup >/dev/null 2>&1 || log "rustup was not found; using the cargo toolchain already installed."
-
-if [[ -e "$INSTALL_DIR" && ! -e "$INSTALL_DIR/.git" ]]; then
-  die "install path exists and is not a Git checkout: $INSTALL_DIR (set MANAROUTER_INSTALL_DIR to choose another path)"
-fi
-mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
-if [[ -e "$INSTALL_DIR/.git" ]]; then
-  log "Updating source in $INSTALL_DIR"
-  git -C "$INSTALL_DIR" pull --ff-only || die "could not fast-forward existing checkout; resolve it manually or choose a fresh MANAROUTER_INSTALL_DIR"
+mkdir -p "$BIN_DIR"
+BIN_DIR="$(cd "$BIN_DIR" && pwd)"
+binaries=(manarouter-relay manarouter-conductor mr)
+if [[ -n "$CHECKOUT" ]]; then
+  command -v cargo >/dev/null 2>&1 || die "cargo is required with --from-checkout"
+  (cd "$CHECKOUT" && cargo build --release --locked)
+  WORK_DIR="$CHECKOUT"
+  SOURCE_BIN="$CHECKOUT/target/release"
 else
-  log "Downloading source from $REPO_URL"
-  git clone --depth 1 "$REPO_URL" "$INSTALL_DIR" || die "download failed"
+  [[ "$(uname -s)" == Linux ]] || die "precompiled releases are available for Linux"
+  case "$(uname -m)" in
+    x86_64|aarch64) arch="$(uname -m)" ;;
+    *) die "no release for $(uname -m); use --from-checkout to build on a supported Rust target" ;;
+  esac
+  for tool in curl sha256sum tar; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool is required to install a release"
+  done
+  mkdir -p "$INSTALL_DIR/releases"
+  INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
+  stage="$(mktemp -d "$INSTALL_DIR/releases/.download.XXXXXXXX")"
+  trap 'rm -rf -- "$stage"' EXIT
+  asset="manarouter-linux-$arch.tar.gz"
+  for file in "$asset" "$asset.sha256"; do
+    curl -fsSL --retry 3 "$RELEASE_URL/$file" -o "$stage/$file" ||
+      die "could not download $file from $RELEASE_URL"
+  done
+  read -r checksum _ < "$stage/$asset.sha256"
+  [[ "$checksum" =~ ^[0-9a-fA-F]{64}$ ]] || die "invalid checksum for $asset"
+  (cd "$stage" && printf '%s  %s\n' "$checksum" "$asset" | sha256sum --check --status) ||
+    die "$asset failed checksum verification"
+  mkdir "$stage/package"
+  tar -xzf "$stage/$asset" --no-same-owner --no-same-permissions -C "$stage/package"
+  for binary in "${binaries[@]}"; do
+    [[ -x "$stage/package/bin/$binary" ]] || die "release is missing $binary"
+  done
+  [[ -f "$stage/package/panel/index.html" && -f "$stage/package/docs/index.md" ]] ||
+    die "release is missing the panel or manual"
+
+  release="releases/$checksum"
+  if [[ ! -d "$INSTALL_DIR/$release" ]]; then
+    mv -T -- "$stage/package" "$INSTALL_DIR/$release"
+  fi
+  ln -s "$release" "$stage/current"
+  mv -Tf -- "$stage/current" "$INSTALL_DIR/current"
+  WORK_DIR="$INSTALL_DIR/current"
+  SOURCE_BIN="$WORK_DIR/bin"
 fi
 
-log "Building optimized binaries (this can take a few minutes)"
-(
-  cd "$INSTALL_DIR"
-  cargo build --release --locked
-) || die "build failed; see the Rust/Cargo error above"
-
-for binary in manarouter-relay manarouter-conductor mr; do
-  source="$INSTALL_DIR/target/release/$binary"
-  [[ -x "$source" ]] || die "expected build output is missing: $source"
-  ln -sfn "$source" "$BIN_DIR/$binary"
+for binary in "${binaries[@]}"; do
+  [[ -x "$SOURCE_BIN/$binary" ]] || die "expected binary is missing: $SOURCE_BIN/$binary"
+  ln -sfn "$SOURCE_BIN/$binary" "$BIN_DIR/$binary"
 done
 
 log "Installed binaries into $BIN_DIR"
@@ -135,7 +151,7 @@ PY
   command -v tailscale >/dev/null 2>&1 || die "tailscale is required with --tailnet. Install and run tailscale up first, then rerun installer.sh."
   TS_NAME="${TAILSCALE_NAME:-$(hostname -s 2>/dev/null || hostname)}"
   TS_DNS="$(tailscale status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("Self",{}).get("DNSName","").rstrip("."))' 2>/dev/null || true)"
-  if [[ -z "$TS_DNS" ]]; then TS_DNS="${TS_NAME}.nutria-ordinal.ts.net"; fi
+  if [[ -z "$TS_DNS" ]]; then TS_DNS="$TS_NAME"; fi
   TS_FQDN="$TS_DNS"
 
   # Port forms that exist on current tailscaled: `--http=<port>` publishes an HTTP route on the
@@ -151,18 +167,12 @@ if [[ "$INSTALL_USER_SERVICES" == "1" ]]; then
     die "systemd unit paths cannot currently contain spaces; set MANAROUTER_BIN_DIR and HOME to whitespace-free paths"
   fi
   command -v systemctl >/dev/null 2>&1 || die "systemctl is required for --systemd-user"
-  [[ "$INSTALL_DIR" != *" "* ]] || die "systemd WorkingDirectory cannot contain spaces; set MANAROUTER_INSTALL_DIR to a whitespace-free path"
+  [[ "$WORK_DIR" != *" "* ]] || die "systemd WorkingDirectory cannot contain spaces; set MANAROUTER_INSTALL_DIR to a whitespace-free path"
   systemctl --user show-environment >/dev/null 2>&1 || die "systemd user manager is unavailable; run from a logged-in systemd session (or enable lingering with loginctl enable-linger ${USER:-$(id -un)})"
   UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   mkdir -p "$UNIT_DIR" "$HOME/.config/manarouter" "$HOME/.local/state/manarouter"
   chmod 0700 "$HOME/.config/manarouter" "$HOME/.local/state/manarouter"
-  # Ordering note, because this exact mistake cost a boot: the conductor must NOT be ordered
-  # `After=default.target`. `default.target` is what pulls these units in via `WantedBy`, so a unit
-  # that is both wanted-by and ordered-after it forms a cycle with anything that waits for that unit
-  # — which is precisely what the relay does. systemd breaks the cycle by *deleting a start job*,
-  # and the deletion is silent from the outside: the relay simply never starts, `systemctl is-active`
-  # says inactive, and there is no failed unit to notice. It reproduces only on a real boot, since
-  # starting a unit by hand does not re-evaluate `default.target`'s ordering.
+  # Both units order against the network and can start independently.
   cat >"$UNIT_DIR/manarouter-conductor.service" <<EOF
 [Unit]
 Description=Manarouter control plane and web panel
@@ -172,7 +182,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-WorkingDirectory=$INSTALL_DIR
+WorkingDirectory=$WORK_DIR
 ExecStart=$BIN_DIR/manarouter-conductor
 Restart=always
 RestartSec=3
@@ -191,8 +201,7 @@ EOF
   cat >"$UNIT_DIR/manarouter-relay.service" <<EOF
 [Unit]
 Description=Manarouter data plane relay
-After=manarouter-conductor.service
-Wants=manarouter-conductor.service
+After=network.target
 # Default systemd start limits are 5 starts in 10s, after which the unit is abandoned for
 # good: a single bad config or a transient port clash would leave the router dead with no
 # automatic recovery. A wide burst over a long window keeps crash-looping visible in the
@@ -201,7 +210,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-WorkingDirectory=$INSTALL_DIR
+WorkingDirectory=$WORK_DIR
 ExecStart=$BIN_DIR/manarouter-relay
 Restart=always
 RestartSec=3

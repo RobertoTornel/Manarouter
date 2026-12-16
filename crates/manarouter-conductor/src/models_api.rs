@@ -6,14 +6,13 @@
 //! `routes()` returns an empty router until the handlers land, which keeps the module list and the
 //! merge site in `api.rs` stable while the handlers are written.
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::Request;
-use mr_core::model::{PricingPlan, PricingSource};
 use serde_json::{json, Value};
 
 use crate::api::{sync_client, ApiError, ApiResult, JsonBody};
@@ -57,6 +56,10 @@ fn transport_message(url: &str, refused: bool, error: &str) -> String {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/pricing/sync", post(sync_pricing))
+        .route(
+            "/api/providers/{id}/pricing/sync",
+            post(sync_provider_pricing),
+        )
         .route("/api/models/test", post(test_model))
 }
 
@@ -112,7 +115,10 @@ async fn test_model(
     // — the exact routes an operator most wants to check (Codex, Antigravity, Command Code). The
     // relay's loopback probe runs the ordinary dispatch path instead: same routing table, same
     // dialect translation, same account selection and cooldowns a real request gets.
-    let relay = format!("http://127.0.0.1:{}/control/probe", config.relay.port);
+    let relay = format!(
+        "http://127.0.0.1:{}/control/probe",
+        state.running_relay_port()
+    );
     let payload = serde_json::to_vec(&json!({
         "model": format!("{}/{}", request.provider, request.model),
         "prompt": request.prompt,
@@ -343,54 +349,47 @@ async fn send_json(
 }
 
 async fn sync_pricing(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    // `commit` replaces the whole config, so hold the mutation lock across the read-modify-write;
-    // otherwise a concurrent panel edit landing between the read and the commit is reverted.
+    refresh_reference_prices(state, None).await
+}
+
+async fn sync_provider_pricing(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    refresh_reference_prices(state, Some(&id)).await
+}
+
+async fn refresh_reference_prices(state: AppState, id: Option<&str>) -> ApiResult<Json<Value>> {
     let _mutation = state.mutation_lock.lock().await;
     let mut config = state.current_config().await;
-    let bundled: Value = serde_json::from_str(include_str!("../../../catalog/pricing.json"))
-        .map_err(|e| ApiError::internal(format!("bundled pricing table is invalid: {e}")))?;
-    let table = bundled
-        .get("models")
-        .and_then(Value::as_object)
-        .ok_or_else(|| ApiError::internal("bundled pricing table has no models map"))?;
-    let mut updated = 0usize;
-    let mut preserved = 0usize;
-    for provider in &mut config.providers {
+    if id.is_some_and(|id| {
+        !config
+            .providers
+            .iter()
+            .any(|provider| provider.id.as_str() == id)
+    }) {
+        return Err(ApiError::not_found("no such provider"));
+    }
+    let mut updated = 0;
+    for provider in config
+        .providers
+        .iter_mut()
+        .filter(|p| id.is_none_or(|id| p.id.as_str() == id))
+    {
         for model in &mut provider.models {
-            if model
-                .pricing
-                .as_ref()
-                .is_some_and(|p| p.source == PricingSource::Manual)
-            {
-                preserved += 1;
-                continue;
-            }
-            let qualified = format!("{}/{}", provider.id.as_str(), model.id);
-            let candidate = table.get(&qualified).or_else(|| table.get(&model.id));
-            let Some(candidate) = candidate else {
-                continue;
-            };
-            let input = candidate.get("input").and_then(Value::as_f64);
-            let output = candidate.get("output").and_then(Value::as_f64);
-            if input.is_none() && output.is_none() {
-                continue;
-            }
-            let plan = PricingPlan {
-                input_per_mtok: input,
-                output_per_mtok: output,
-                cache_read_per_mtok: candidate.get("cache_read").and_then(Value::as_f64),
-                cache_write_per_mtok: candidate.get("cache_write").and_then(Value::as_f64),
-                source: PricingSource::Bundled,
-            };
-            model.input_price_per_mtok = input;
-            model.output_price_per_mtok = output;
-            model.pricing = Some(plan);
-            updated += 1;
+            updated += usize::from(mr_core::pricing::apply_reference_price(
+                provider.id.as_str(),
+                model,
+            ));
         }
     }
-    state.commit_locked(config).await?;
+    if updated != 0 {
+        state.commit_locked(config).await?;
+    }
     Ok(Json(
-        json!({"updated": updated, "manual_overrides_preserved": true, "preserved": preserved, "message": format!("Updated {updated} models; preserved {preserved} manual overrides.")}),
+        json!({"updated": updated, "manual_overrides_preserved": true,
+            "message": format!("Updated reference prices for {updated} models.")
+        }),
     ))
 }
 

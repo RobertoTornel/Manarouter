@@ -54,18 +54,14 @@
 //!   dies with the process. Both are undercounts of one request, never overcounts.
 
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 
-use bytes::Bytes;
-use http_body::Frame;
 use mr_core::ids::Millis;
 use mr_core::model::KeyLimits;
 use mr_core::store::{KeyUsageRecord, Store};
 
-use crate::usage_tap::{GenerationUsage, UsageTap};
+use crate::usage_tap::{GenerationUsage, ObservedBody, UsageSink};
 
 /// The rolling five-hour window, in milliseconds.
 const SESSION_5H_MS: i64 = 5 * 60 * 60 * 1000;
@@ -474,103 +470,18 @@ impl Drop for QuotaTicket {
     }
 }
 
-/// A response body that reports what it carried.
-///
-/// The tap observes the bytes the upstream sent and never changes them: the client receives the
-/// upstream's own bytes, and the tap only reads them. That is what makes it safe to put on the
-/// path — the alternative, parsing the body for its usage field, would mean reading a body the
-/// relay is supposed to be shuttling rather than interpreting.
-pub struct TapBody<B> {
-    /// The body being observed.
-    inner: B,
-    /// The tap, fed with the bytes as they pass.
-    tap: UsageTap,
-    /// The ticket the usage is published to.
-    ///
-    /// The body holds the ticket, not just its slot, because the settlement has to wait for the
-    /// body: a stream that is still being sent has not finished spending the request's budget.
-    ticket: Arc<QuotaTicket>,
-    /// How many bytes of the response have gone past.
-    ///
-    /// A counter, not a parse: the raw size of what the upstream sent is the fact the panel needs,
-    /// and adding up the lengths of the frames is all it costs.
-    response_bytes: u64,
-    /// Whether the tap has been finished, so the usage is published exactly once.
-    finished: bool,
-}
+/// A response body that reports observed usage and byte counts to its client-key ticket.
+pub type TapBody<B> = ObservedBody<B, Arc<QuotaTicket>>;
 
-impl<B> TapBody<B> {
-    /// Wrap a body so that the usage it carries is published to its ticket.
-    pub fn new(inner: B, ticket: Arc<QuotaTicket>) -> Self {
-        Self {
-            inner,
-            tap: UsageTap::new(),
-            ticket,
-            response_bytes: 0,
-            finished: false,
+impl UsageSink for Arc<QuotaTicket> {
+    fn publish(&self, bytes: u64, usage: GenerationUsage) {
+        if let Ok(mut slot) = self.response_bytes.lock() {
+            *slot = Some(bytes);
         }
-    }
-
-    /// Publish whatever the tap has seen.
-    fn publish(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        // The byte count is published whatever the usage says: a response that carried no usage
-        // still carried bytes, and their size is what the panel estimates from.
-        if let Ok(mut slot) = self.ticket.response_bytes.lock() {
-            *slot = Some(self.response_bytes);
-        }
-        // `finish` consumes the tap and drains the partial tail it was holding, which is where a
-        // final fragment — often the usage report — ends up.
-        let tap = std::mem::replace(&mut self.tap, UsageTap::new());
-        let observed = tap.finish();
-        if observed.is_empty() {
-            return;
-        }
-        if let Ok(mut slot) = self.ticket.usage.lock() {
-            *slot = Some(observed);
-        }
-    }
-}
-
-impl<B> Drop for TapBody<B> {
-    fn drop(&mut self) {
-        // A body that was dropped before it ended — a client that hung up — still publishes what
-        // it saw, so a partial stream is accounted for as the partial stream it was.
-        self.publish();
-    }
-}
-
-impl<B> http_body::Body for TapBody<B>
-where
-    B: http_body::Body<Data = Bytes> + Unpin,
-{
-    type Data = Bytes;
-    type Error = B::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let this = &mut *self;
-        match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    // One addition per chunk: the raw size of the response, counted as it goes
-                    // past. This is the whole of the relay's share of the estimate — no arithmetic,
-                    // no parsing, nothing that could slow the request down.
-                    this.response_bytes += data.len() as u64;
-                    this.tap.observe_chunk(data);
-                }
-                Poll::Ready(Some(Ok(frame)))
+        if !usage.is_empty() {
+            if let Ok(mut slot) = self.usage.lock() {
+                *slot = Some(usage);
             }
-            Poll::Ready(None) => {
-                this.publish();
-                Poll::Ready(None)
-            }
-            other => other,
         }
     }
 }
@@ -665,6 +576,9 @@ impl From<PromptEstimate> for PromptSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::{Context, Poll};
+
+    use bytes::Bytes;
     use http_body::Body;
     use mr_core::model::KeyLimit;
     use mr_core::usage::TokenUsage;

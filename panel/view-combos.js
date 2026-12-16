@@ -694,11 +694,6 @@ export async function renderCombos(mount, ctx, selectedId) {
     return `Priority route across ${count} enabled step${count === 1 ? '' : 's'}, starting with ${first ? stepLabel(first) : '—'}. Each later step is a fallback when the ones above it fail.`;
   }
 
-  /** One step's outcome, as the checker left it. */
-  function stepStatus(comboId, index) {
-    return checked.get(comboId)?.get(index);
-  }
-
   function statusChip(status) {
     if (!status) return chip('not checked', 'chip-neutral', 'never probed in this session');
     if (status.state === 'checking') return chip('checking…', 'chip-neutral');
@@ -1416,12 +1411,12 @@ export async function renderCombos(mount, ctx, selectedId) {
             }
             drawAccounts();
           });
-          const tags = Array.isArray(account.tags) ? account.tags.filter(Boolean) : [];
+          const owner = account.owner;
           return h('label', { class: 'checkbox-row' },
             box,
             h('span', {}, account.label || account.identity || account.id),
             h('span', { class: 'hint mono' }, account.id ?? ''),
-            ...(tags.length ? [chip(tags.join(', '), 'chip-neutral', `tags: ${tags.join(', ')}`)] : []));
+            owner ? chip(owner, 'chip-neutral') : null);
         });
         const clear = h('button', { class: 'btn btn-sm', type: 'button' }, 'Use every account');
         clear.disabled = chosen.length === 0;

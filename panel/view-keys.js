@@ -5,10 +5,12 @@ import { api } from './api.js';
 import {
   h, chip, field, toggle, emptyState, errorBlock, applyFieldErrors, clearFieldErrors,
 } from './dom.js';
+import { profileSelect } from './view-accounts.js';
 import { extractList, linesToList, listToLines, formatCompact } from './format.js';
 
 export async function renderKeys(mount, ctx) {
   let keys = [];
+  let profiles = [];
   let editingId = null; // null = closed, 'new' = creating, id string = editing
 
   const tableWrap = h('div', { class: 'table-scroll' });
@@ -33,7 +35,9 @@ export async function renderKeys(mount, ctx) {
 
   async function reload() {
     try {
-      keys = extractList(await api.get('/api/keys'), 'keys', 'client_keys');
+      const response = await api.get('/api/keys');
+      keys = extractList(response, 'keys', 'client_keys');
+      profiles = response.profiles ?? [];
     } catch (err) {
       tableWrap.replaceChildren(errorBlock(err));
       return;
@@ -72,6 +76,7 @@ export async function renderKeys(mount, ctx) {
         h('td', { class: 'keys-label' }, k.label ?? ''),
         h('td', { class: 'mono keys-prefix' }, k.prefix ?? '(prefix unavailable)'),
         h('td', {}, k.enabled === false ? chip('disabled', 'chip-neutral') : chip('enabled', 'chip-green')),
+        h('td', {}, profiles?.find((profile) => profile.tag === k.owner)?.label || k.owner || '—'),
         allowCell(k.allow_models),
         allowCell(k.allow_routes),
         allowCell(k.allow_combos),
@@ -87,6 +92,7 @@ export async function renderKeys(mount, ctx) {
           h('th', { scope: 'col' }, 'Label'),
           h('th', { scope: 'col' }, 'Prefix'),
           h('th', { scope: 'col' }, 'State'),
+          h('th', { scope: 'col' }, 'Account'),
           h('th', { scope: 'col' }, 'Allowed models'),
           h('th', { scope: 'col' }, 'Allowed routes'),
           h('th', { scope: 'col' }, 'Allowed combos'),
@@ -171,6 +177,7 @@ export async function renderKeys(mount, ctx) {
   function renderForm(k) {
     const isEdit = Boolean(k);
     const label = h('input', { class: 'input', type: 'text', 'data-field': 'label', value: k?.label ?? '' });
+    const owner = profiles && profileSelect(profiles, k?.owner);
     const models = h('textarea', { class: 'input', 'data-field': 'allow_models', rows: '4', 'aria-label': 'Allowed models, one per line' });
     models.value = listToLines(k?.allow_models);
     const routes = h('textarea', { class: 'input', 'data-field': 'allow_routes', rows: '3', 'aria-label': 'Allowed routes, one per line' });
@@ -199,6 +206,7 @@ export async function renderKeys(mount, ctx) {
       field('Allowed models (one per line, empty = all models)', models, { hint: 'Empty list means no restriction.' }),
       field('Allowed routes (one per line, empty = all routes)', routes),
       field('Allowed combos (one per line, empty = all combos)', combos, { hint: 'Combo names or ids. A combo-scoped key can only call those combos, and sees only their models in the model list.' }),
+      owner ? field('Account owner', owner, { hint: 'Optional attribution for this client key.' }) : null,
       field('Note', note),
       enabled.row,
       h('div', { class: 'dialog-actions' }, cancel, save));
@@ -219,6 +227,7 @@ export async function renderKeys(mount, ctx) {
       }
       const payload = {
         label: label.value || 'unnamed key',
+        ...(owner ? { owner: owner.value || null } : {}),
         allow_models: linesToList(models.value),
         allow_routes: linesToList(routes.value),
         allow_combos: linesToList(combos.value),
