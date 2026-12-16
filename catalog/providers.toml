@@ -777,10 +777,8 @@ note = "Go-plan tier; the host also serves /messages and /responses, which a sin
 # ---------------------------------------------------------------------------------------------
 # Imported from the reference router registry (OmniRoute)
 # ---------------------------------------------------------------------------------------------
-# Every entry below exists in that install and speaks a dialect this build has. Each one is
-# marked UNCERTAIN in docs/providers/catalog.md: the base URL and auth shape come from that
-# registry, not from the vendor, and the capabilities are the conservative set the dialect can
-# serve rather than a per-provider claim the research did not record.
+# These templates use the base URL and auth shape from that registry. Their capability sets
+# describe what the selected dialect can serve. Verify individual upstream support separately.
 
 [[providers]]
 id = "agentrouter"

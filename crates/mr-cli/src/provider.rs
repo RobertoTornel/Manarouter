@@ -1065,7 +1065,7 @@ pub(crate) fn credential(ctx: &Ctx, p: &Provider) -> Result<String, CliError> {
              cannot mint an OAuth session — sign in through the panel instead",
             p.id
         ))
-        .with_detail("see docs/10-oauth-overview.md for the login flow"));
+        .with_detail("see docs/providers.md for the login flow"));
     }
     Err(
         CliError::not_found(format!("provider `{}` has no usable credential", p.id))

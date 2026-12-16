@@ -53,7 +53,7 @@ use mr_core::snapshot::{AccountPlan, ProviderPlan, Resolution, StepPlan};
 use mr_dialects::{translate_request, TranslateCtx};
 
 use crate::model_scan::{multipart_boundary, scan_multipart_model, scan_request_head, RequestHead};
-use crate::proxy::{self, ProxyEndpoint};
+use crate::proxy::ProxyEndpoint;
 use crate::recovery::RerunFactory;
 use crate::select::{self, Health};
 use crate::state::{AuthOutcome, ProxyLease, RelayState, RouteTable};
@@ -194,7 +194,8 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        .route("/api/hello", any(gateway_hello))
+        // Claude Code checks this unauthenticated endpoint before sending messages.
+        .route("/api/hello", any(healthz))
         .route("/v1/chat/completions", any(dispatch_openai))
         .route("/v1/responses", any(dispatch_openai))
         .route("/v1/embeddings", any(dispatch_openai))
@@ -280,20 +281,7 @@ pub fn router(state: AppState) -> Router {
 /// Answers without consulting any provider. A health check that a model provider can fail is a health
 /// check that reports the *provider's* health, and when that provider is down the router looks down
 /// while it is working perfectly.
-async fn healthz() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        [("content-type", "application/json")],
-        r#"{"status":"ok"}"#,
-    )
-}
-
-/// Claude Code's gateway probe. Pointed at a custom base URL, the shipped CLI first sends
-/// `HEAD /api/hello` and refuses to issue any message request until it answers 200 — the same
-/// reachability check its own claude.ai origin passes. Without this route the CLI aborts
-/// client-side with a misleading "model may not exist" error and the relay never logs anything.
-/// The probe carries no credential and expects no body.
-async fn gateway_hello() -> impl IntoResponse {
+pub(crate) async fn healthz() -> impl IntoResponse {
     (
         StatusCode::OK,
         [("content-type", "application/json")],
@@ -642,14 +630,6 @@ async fn dispatch_openai(
     headers: HeaderMap,
     body: AxumBody,
 ) -> Response {
-    if let Some(message) = degraded_message(&app) {
-        let presented = presented_key(&headers);
-        let auth = authenticate_request(&app.relay, app.no_key_required, presented.as_deref());
-        if !auth.is_allowed() {
-            return auth_error(&auth, Dialect::OpenAi);
-        }
-        return startup_error_response(&message);
-    }
     dispatch(app, Dialect::OpenAi, method, uri, headers, body).await
 }
 
@@ -661,14 +641,6 @@ async fn dispatch_anthropic(
     headers: HeaderMap,
     body: AxumBody,
 ) -> Response {
-    if let Some(message) = degraded_message(&app) {
-        let presented = presented_key(&headers);
-        let auth = authenticate_request(&app.relay, app.no_key_required, presented.as_deref());
-        if !auth.is_allowed() {
-            return auth_error(&auth, Dialect::Anthropic);
-        }
-        return startup_error_response(&message);
-    }
     dispatch(app, Dialect::Anthropic, method, uri, headers, body).await
 }
 
@@ -700,84 +672,77 @@ fn model_listing_with_learning(
     snapshot: &mr_core::snapshot::RoutingSnapshot,
     relay: Option<&RelayState>,
 ) -> Vec<serde_json::Value> {
-    let mut data: Vec<serde_json::Value> = Vec::new();
-
+    let mut data = Vec::new();
     for combo in snapshot.combos() {
-        data.push(serde_json::json!({
-            "id": combo.name,
-            "object": "model",
-            "created": 0,
-            "owned_by": "manarouter",
-            "manarouter": {
-                "kind": "combo",
-                "strategy": combo.strategy.as_str(),
-                "steps": combo.steps.len(),
-            },
-        }));
-        // The levels a combo can be pinned to. Deduplicated across steps: a two-step combo offers
-        // `coding-high` **once**, not once per step, and the suffix attaches to the combo name, so
-        // it is the *name* that must not already end in a level word — not the step's model.
+        data.push(combo_model_row(combo, &combo.name, None));
         for level in combo_listed_levels(combo) {
-            data.push(serde_json::json!({
-                "id": format!("{}-{}", combo.name, level.as_str()),
-                "object": "model",
-                "created": 0,
-                "owned_by": "manarouter",
-                "manarouter": {
-                    "kind": "combo",
-                    "strategy": combo.strategy.as_str(),
-                    "steps": combo.steps.len(),
-                    "reasoning_level": level.as_str(),
-                },
-            }));
+            let id = format!("{}-{}", combo.name, level.as_str());
+            data.push(combo_model_row(combo, &id, Some(level)));
         }
     }
 
     for provider in snapshot.providers() {
         for step in &provider.steps {
             let base = format!("{}/{}", provider.id, step.model);
-            data.push(serde_json::json!({
-                "id": base,
-                "object": "model",
-                "created": 0,
-                "owned_by": provider.id.as_str(),
-                "manarouter": {
-                    "kind": "provider",
-                    "dialect": provider.dialect.as_str(),
-                    "default_reasoning_level": ReasoningLevel::from_u8(step.default_level)
-                        .map(|l| l.as_str())
-                        .unwrap_or("none"),
-                    "reasoning_levels": step
-                        .levels()
-                        .iter()
-                        .map(|l| l.as_str())
-                        .collect::<Vec<_>>(),
-                    "input_modalities": match relay {
-                        Some(relay) => listed_modalities_live(step, relay),
-                        None => listed_modalities(step),
-                    },
-                },
-            }));
-            // Only levels this model genuinely offers, and never for a model whose own id already
-            // ends in a level word: there, `-low` is part of the name, so listing
-            // `...-low-high` would offer a name nothing resolves.
+            data.push(provider_model_row(provider, step, relay, &base, None));
             for level in listed_levels(step) {
-                data.push(serde_json::json!({
-                    "id": format!("{base}-{}", level.as_str()),
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": provider.id.as_str(),
-                    "manarouter": {
-                        "kind": "provider",
-                        "dialect": provider.dialect.as_str(),
-                        "reasoning_level": level.as_str(),
-                    },
-                }));
+                let id = format!("{base}-{}", level.as_str());
+                data.push(provider_model_row(provider, step, relay, &id, Some(level)));
             }
         }
     }
-
     data
+}
+
+fn model_row(id: &str, owner: &str, metadata: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "object": "model", "created": 0, "owned_by": owner,
+        "manarouter": metadata,
+    })
+}
+
+fn combo_model_row(
+    combo: &mr_core::snapshot::ComboPlan,
+    id: &str,
+    level: Option<ReasoningLevel>,
+) -> serde_json::Value {
+    let mut metadata = serde_json::json!({
+        "kind": "combo", "strategy": combo.strategy.as_str(), "steps": combo.steps.len(),
+    });
+    if let Some(level) = level {
+        metadata["reasoning_level"] = level.as_str().into();
+    }
+    model_row(id, "manarouter", metadata)
+}
+
+fn provider_model_row(
+    provider: &mr_core::snapshot::ProviderPlan,
+    step: &StepPlan,
+    relay: Option<&RelayState>,
+    id: &str,
+    level: Option<ReasoningLevel>,
+) -> serde_json::Value {
+    let mut metadata = serde_json::json!({
+        "kind": "provider", "dialect": provider.dialect.as_str(),
+    });
+    if let Some(level) = level {
+        metadata["reasoning_level"] = level.as_str().into();
+    } else {
+        let default = ReasoningLevel::from_u8(step.default_level).unwrap_or(ReasoningLevel::None);
+        metadata["default_reasoning_level"] = default.as_str().into();
+        metadata["reasoning_levels"] = step.levels().iter().map(|l| l.as_str()).collect();
+        metadata["input_modalities"] = InputModality::ALL
+            .into_iter()
+            .filter(|&modality| {
+                step.accepts_modality(modality)
+                    && relay.is_none_or(|relay| {
+                        !relay.modality_failed(step.provider_id.as_str(), &step.model, modality)
+                    })
+            })
+            .map(InputModality::as_str)
+            .collect();
+    }
+    model_row(id, provider.id.as_str(), metadata)
 }
 
 /// The reasoning levels to advertise as `-<level>` suffixes for a step.
@@ -851,111 +816,43 @@ fn listed_model_row(
     relay: Option<&RelayState>,
     name: &str,
 ) -> Option<serde_json::Value> {
-    // A combo, exactly.
     for combo in snapshot.combos() {
-        if combo.name == name {
-            return Some(serde_json::json!({
-                "id": combo.name,
-                "object": "model",
-                "created": 0,
-                "owned_by": "manarouter",
-                "manarouter": {
-                    "kind": "combo",
-                    "strategy": combo.strategy.as_str(),
-                    "steps": combo.steps.len(),
-                },
-            }));
-        }
-        // A combo pinned to a level: the suffix must be one this combo advertises, which is the
-        // same `combo_listed_levels` set the listing draws from.
-        for level in combo_listed_levels(combo) {
-            if format!("{}-{}", combo.name, level.as_str()) == name {
-                return Some(serde_json::json!({
-                    "id": name,
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": "manarouter",
-                    "manarouter": {
-                        "kind": "combo",
-                        "strategy": combo.strategy.as_str(),
-                        "steps": combo.steps.len(),
-                        "reasoning_level": level.as_str(),
-                    },
-                }));
-            }
+        if let Some(level) = listed_model_match(name, &combo.name, || combo_listed_levels(combo)) {
+            return Some(combo_model_row(combo, name, level));
         }
     }
 
     for provider in snapshot.providers() {
+        let Some(model) = name
+            .strip_prefix(provider.id.as_str())
+            .and_then(|tail| tail.strip_prefix('/'))
+        else {
+            continue;
+        };
         for step in &provider.steps {
-            let base = format!("{}/{}", provider.id, step.model);
-            if base == name {
-                return Some(serde_json::json!({
-                    "id": base,
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": provider.id.as_str(),
-                    "manarouter": {
-                        "kind": "provider",
-                        "dialect": provider.dialect.as_str(),
-                        "default_reasoning_level": ReasoningLevel::from_u8(step.default_level)
-                            .map(|l| l.as_str())
-                            .unwrap_or("none"),
-                        "reasoning_levels": step
-                            .levels()
-                            .iter()
-                            .map(|l| l.as_str())
-                            .collect::<Vec<_>>(),
-                        "input_modalities": match relay {
-                            Some(relay) => listed_modalities_live(step, relay),
-                            None => listed_modalities(step),
-                        },
-                    },
-                }));
-            }
-            for level in listed_levels(step) {
-                if format!("{base}-{}", level.as_str()) == name {
-                    return Some(serde_json::json!({
-                        "id": name,
-                        "object": "model",
-                        "created": 0,
-                        "owned_by": provider.id.as_str(),
-                        "manarouter": {
-                            "kind": "provider",
-                            "dialect": provider.dialect.as_str(),
-                            "reasoning_level": level.as_str(),
-                        },
-                    }));
-                }
+            if let Some(level) = listed_model_match(model, &step.model, || listed_levels(step)) {
+                return Some(provider_model_row(provider, step, relay, name, level));
             }
         }
     }
     None
 }
 
-/// The input modalities a step accepts, for the listing's metadata.
-fn listed_modalities(step: &StepPlan) -> Vec<&'static str> {
-    InputModality::ALL
+/// A present match carries a tier only when the name uses an advertised suffix.
+fn listed_model_match(
+    name: &str,
+    base: &str,
+    levels: impl FnOnce() -> Vec<ReasoningLevel>,
+) -> Option<Option<ReasoningLevel>> {
+    let tail = name.strip_prefix(base)?;
+    if tail.is_empty() {
+        return Some(None);
+    }
+    let suffix = tail.strip_prefix('-')?;
+    levels()
         .into_iter()
-        .filter(|modality| step.accepts_modality(*modality))
-        .map(|modality| modality.as_str())
-        .collect()
-}
-
-/// [`listed_modalities`], minus the modalities this model is known to have failed upstream.
-///
-/// The listing is a client's contract about what will work: a modality that was tried and
-/// refused must stop being advertised, or the client keeps sending images to a model that has
-/// already said no.
-fn listed_modalities_live(step: &StepPlan, relay: &RelayState) -> Vec<&'static str> {
-    InputModality::ALL
-        .into_iter()
-        .filter(|modality| {
-            step.accepts_modality(*modality)
-                && !relay.modality_failed(step.provider_id.as_str(), &step.model, *modality)
-        })
-        .map(|modality| modality.as_str())
-        .collect()
+        .find(|level| level.as_str() == suffix)
+        .map(Some)
 }
 
 async fn list_models(State(app): State<AppState>, headers: HeaderMap) -> Response {
@@ -963,9 +860,6 @@ async fn list_models(State(app): State<AppState>, headers: HeaderMap) -> Respons
     let auth = authenticate_request(&app.relay, app.no_key_required, presented.as_deref());
     if !auth.is_allowed() {
         return auth_error(&auth, Dialect::OpenAi);
-    }
-    if let Some(message) = degraded_message(&app) {
-        return startup_error_response(&message);
     }
 
     let table = app.relay.table();
@@ -1832,7 +1726,17 @@ async fn forward_with_bytes(
                     continue;
                 }
             };
-            let proxy = resolve_proxy(&app, &table.snapshot, provider, account);
+            let proxy = match resolve_proxy(&app, &table.snapshot, provider, account) {
+                Ok(proxy) => proxy,
+                Err(message) => {
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        Dialect::OpenAi,
+                        "proxy_error",
+                        message,
+                    )
+                }
+            };
             // Shaped before the request is built, because a shaper may itself dial the provider
             // (staging a file) and the body it returns is what this attempt sends.
             let shaped = shape(
@@ -2974,97 +2878,35 @@ struct ProxyChoice {
     _lease: ProxyLease,
 }
 
-/// Resolve the proxy for one upstream attempt.
-///
-/// The precedence is: the account's override, then the provider's, then the configured strategy
-/// over the enabled pool. `Ok(None)` means a direct connection.
-///
-/// # Why a named proxy that is not in the pool is not an error
-///
-/// A proxy the operator *disabled* is one they said not to use, and the request goes out directly
-/// — the same answer [`mr_core::config::Config::effective_proxy`] documents. A proxy that does not
-/// exist at all cannot reach this point: the configuration names an unknown proxy id as a
-/// validation problem, and the relay refuses to start on an invalid configuration.
-///
-/// # Why the credential is read here
-///
-/// The password lives in the vault, and the vault is the only place it can come from. It is read
-/// per attempt rather than cached, for the same reason the provider credential is: the vault is
-/// the authority on what the current password is, and a cached copy would keep dialling with a
-/// password the operator has already rotated.
-/// The proxy this attempt should dial, or `None` for a direct connection.
-///
-/// A proxy that cannot be used at all — a missing vault secret, an unreadable credential, an
-/// endpoint the relay cannot dial — is a configuration problem, and the answer is a **direct
-/// connection with a warning**, not a failed request. The operator's intent is that traffic leaves
-/// through the proxy; their stronger intent is that the request is served. A typo in a secret
-/// reference must not take a provider offline, and a person's laptop being asleep must not stop
-/// their accounts from working.
-///
-/// This is the *configuration* half of the downgrade, and the only half: once a request is
-/// pinned to a proxy, the transport half ([`crate::upstream`]) fails loudly instead of
-/// retrying directly — a request that reached the wire pinned to an egress never leaves by
-/// another (decision D4). The split is deliberate: a *misconfiguration* discovered before the
-/// request is sent should not take a provider offline, but a *tunnel that broke mid-flight*
-/// must not silently change the egress the operator chose.
+/// Resolve an assigned egress before sending any upstream data.
 fn resolve_proxy(
     app: &AppState,
     snapshot: &mr_core::snapshot::RoutingSnapshot,
     provider: &mr_core::snapshot::ProviderPlan,
     account: &mr_core::snapshot::AccountPlan,
-) -> Option<ProxyChoice> {
-    let wanted = account.proxy.as_deref().or(provider.proxy.as_deref());
-    let plan = match wanted {
-        // Disabled: a direct connection, as `Config::effective_proxy` documents.
-        Some(id) => snapshot.proxy(id)?,
-        None => {
-            let pool = snapshot.proxies();
-            if pool.is_empty() {
-                return None;
-            }
-            proxy::choose(pool, snapshot.proxy_strategy(), app.relay.proxy_selection())?
-        }
+) -> Result<Option<ProxyChoice>, &'static str> {
+    let Some(wanted) = account.proxy.as_deref().or(provider.proxy.as_deref()) else {
+        return Ok(None);
     };
-
-    let password = match plan.secret_ref.as_deref() {
-        Some(secret_ref) => match app.vault.get(secret_ref) {
-            Ok(Some(password)) => Some(password),
-            Ok(None) => {
-                tracing::warn!(
-                    proxy = %plan.id,
-                    secret_ref,
-                    "the proxy names a vault secret that does not exist; connecting directly"
-                );
-                return None;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    proxy = %plan.id,
-                    error = %e,
-                    "the proxy credential could not be read; connecting directly"
-                );
-                return None;
-            }
-        },
-        None => None,
-    };
-
-    let endpoint = match ProxyEndpoint::from_plan(plan, password.as_deref()) {
-        Ok(endpoint) => endpoint,
-        Err(e) => {
-            tracing::warn!(
-                proxy = %plan.id,
-                error = %e,
-                "the proxy is not usable; connecting directly"
-            );
-            return None;
-        }
-    };
-    let lease = app.relay.proxy_selection().lease(&plan.id);
-    Some(ProxyChoice {
+    let plan = snapshot
+        .proxy(wanted)
+        .ok_or("the assigned proxy is disabled or unavailable")?;
+    let password = plan
+        .secret_ref
+        .as_deref()
+        .map(|reference| {
+            app.vault
+                .get(reference)
+                .map_err(|_| "the proxy password could not be read")?
+                .ok_or("the assigned proxy has no stored password")
+        })
+        .transpose()?;
+    let endpoint = ProxyEndpoint::from_plan(plan, password.as_deref())
+        .map_err(|_| "the assigned proxy configuration is invalid")?;
+    Ok(Some(ProxyChoice {
         endpoint,
-        _lease: lease,
-    })
+        _lease: app.relay.proxy_selection().lease(&plan.id),
+    }))
 }
 
 /// The request path, with the modality-fallback budget and the snapshot generation it may use.
@@ -3376,40 +3218,35 @@ async fn dispatch_routed(
 
     // --- Step order. ---
     let mut sticky_index = None;
-    let steps: Vec<&StepPlan> = match (combo, direct) {
-        (_, Some(step)) => vec![step],
+    let providers = table.snapshot.providers();
+    let mut steps: smallvec::SmallVec<[&StepPlan; 8]> = match (combo, direct) {
+        (_, Some(step)) => smallvec::smallvec![step],
         (Some(combo), None) => {
             let counter = table.advance_combo_rr(&combo.id);
-            // Ordering uses the same availability an attempt will accept — cooldowns, the step's
-            // account selection, the model allowlist and the declared-quota ledger — so a step
-            // whose usable accounts are all spent is ordered into the unavailable group instead of
-            // being attempted first and skipped on every request.
-            let order = select::order_steps_with(
+            // Many steps can share an account. Take one quota reading per account for this
+            // ordering decision. Each actual attempt will check the current quota again.
+            let mut reports = std::collections::HashMap::new();
+            let mut indices = select::order_steps_with(
                 combo,
-                table.snapshot.providers(),
+                providers,
                 &health,
                 counter,
                 now_ms,
-                &|step, account| {
-                    crate::account_spend::exhaustion_for(
-                        &app.quota_store,
-                        account,
-                        Some(&step.model),
-                        now_ms,
-                    )
-                    .is_none()
-                        && crate::account_spend::model_spent_until(
-                            &app.quota_store,
-                            step.provider_id.as_str(),
-                            account,
-                            &step.model,
-                            now_ms,
-                        )
-                        .is_none()
+                |step, account| {
+                    reports
+                        .entry((&step.provider_id, std::ptr::from_ref(account).addr()))
+                        .or_insert_with(|| {
+                            crate::account_spend::OrderingQuota::load(
+                                &app.quota_store,
+                                step.provider_id.as_str(),
+                                account,
+                                now_ms,
+                            )
+                        })
+                        .permits(&step.model, now_ms)
                 },
             );
-            let sticky_enabled = sticky_applies(combo);
-            if sticky_enabled {
+            if sticky_applies(combo) {
                 sticky_index = app.sticky_success.preferred_index(
                     &combo.id,
                     client_session_hint(&headers),
@@ -3417,41 +3254,27 @@ async fn dispatch_routed(
                     |step| step_can_serve(&app, &table, step, now_ms),
                     std::time::Instant::now(),
                 );
-            }
-            let mut indices = order;
-            if let Some(index) = sticky_index {
-                indices.retain(|i| *i != index);
-                indices.insert(0, index);
+                if let Some(index) = sticky_index {
+                    indices.retain(|i| *i != index);
+                    indices.insert(0, index);
+                }
             }
             indices
                 .into_iter()
-                .filter_map(|i| combo.steps.get(i))
+                .map(|index| &combo.steps[index])
                 .collect()
         }
-        (None, None) => Vec::new(),
+        (None, None) => smallvec::SmallVec::new(),
     };
 
-    // --- The capability gate. ---
-    //
-    // A provider declares which client surfaces it serves, and a model it hosts is only reachable
-    // through those surfaces. A route whose capability no step's provider declares is not dialled:
-    // the upstream would answer with a 404 that blames the model for a feature the operator never
-    // configured, and falling back to chat would answer in a shape the client cannot read. The
-    // honest answer is that this endpoint is unsupported here.
-    //
-    // A step whose provider is missing from the snapshot is kept, so the mid-flight skip can report
-    // the stale snapshot instead of disguising it as a missing capability.
+    // Missing providers reach the attempt so it can report a stale snapshot.
     let declared_steps = steps.len();
-    let steps: Vec<&StepPlan> = steps
-        .into_iter()
-        .filter(|step| {
-            table
-                .snapshot
-                .providers()
-                .get(step.provider_index as usize)
-                .is_none_or(|provider| provider.capabilities.contains(&route.capability()))
-        })
-        .collect();
+    let capability = route.capability();
+    steps.retain(|step| {
+        providers
+            .get(step.provider_index as usize)
+            .is_none_or(|provider| provider.capabilities.contains(&capability))
+    });
     if steps.is_empty() && declared_steps > 0 {
         if let Some(guard) = direct_guard.take() {
             guard.finish_failed();
@@ -4277,6 +4100,7 @@ async fn dispatch_routed(
                 // The retry goes through a boxed call: an async function that calls itself has an
                 // infinitely recursive future type, so the one re-entry point is made through a
                 // `BoxFuture`. The allocation happens only on the rare fallback path.
+                drop(steps);
                 return dispatch_routed_boxed(
                     DispatchRequest {
                         app,
@@ -5060,37 +4884,30 @@ async fn attempt_step_across_accounts(
     ignore_cooldowns: bool,
 ) -> Attempt {
     let app = actx.app;
-    let table = actx.table.clone();
-    let account_retries = table
+    let table = &actx.table;
+    let mut retries_left = table
         .snapshot
         .providers()
         .get(step.provider_index as usize)
-        .map(|provider| provider.accounts.len().saturating_sub(1).min(64))
-        .unwrap_or(0);
-    let mut retries_left = account_retries;
-    let mut tried_accounts = Vec::with_capacity(account_retries + 1);
-    let mut attempt = attempt_step(actx, step, is_sticky, ignore_cooldowns, &tried_accounts).await;
-    loop {
-        let retry_account = match &attempt {
-            // A body to hand the client means the upstream answered and refused. Retry on another
-            // account only for an account-local failure; malformed requests are identical on all.
-            Attempt::Failed {
-                retry_accounts: true,
-                account: Some(account),
-                ..
-            } => Some(account.clone()),
-            _ => None,
+        .map_or(0, |provider| {
+            provider.accounts.len().saturating_sub(1).min(64)
+        });
+    let mut tried_accounts = Vec::new();
+    let mut attempt = attempt_step(actx, step, is_sticky, ignore_cooldowns, &[]).await;
+    while retries_left > 0 {
+        let Attempt::Failed {
+            retry_accounts: true,
+            account: Some(account),
+            ..
+        } = &attempt
+        else {
+            break;
         };
-        let retry = retry_account.is_some()
-            && retries_left > 0
-            && (ignore_cooldowns || step_has_a_live_account(app, &table, step, actx.now_ms));
-        if !retry {
+        if !ignore_cooldowns && !step_has_a_live_account(app, table, step, actx.now_ms) {
             break;
         }
         retries_left -= 1;
-        if let Some(account) = retry_account {
-            tried_accounts.push(account);
-        }
+        tried_accounts.push(account.clone());
         tracing::debug!(
             provider = %step.provider_id,
             model = %step.model,
@@ -5190,7 +5007,11 @@ async fn attempt_step(
     }
 
     let account_counter = table.advance_account_rr(step);
-    let load = app.account_inflight.snapshot();
+    let load = if provider.accounts.len() > 1 {
+        app.account_inflight.snapshot()
+    } else {
+        std::collections::HashMap::new()
+    };
     let candidates = if ignore_cooldowns {
         select::account_candidates_ignoring_cooldowns_with_load(
             provider,
@@ -5823,17 +5644,19 @@ async fn attempt_step(
         }
     };
 
-    // --- The proxy this attempt must egress through. ---
-    //
-    // Resolved here, after the account is known and before anything is sent, because the proxy
-    // is a property of the *account*: two accounts of one provider can egress differently, and
-    // that is the whole reason the override exists.
-    //
-    // A proxy that cannot be used at all — a missing vault secret, an unusable URL — is a
-    // configuration problem, and the attempt goes out directly with a warning rather than failing.
-    // The operator's intent is that traffic leaves through the proxy; their stronger intent is that
-    // the request is served, and a typo in a secret reference must not take a provider offline.
-    let proxy = resolve_proxy(app, &table.snapshot, provider, account);
+    let proxy = match resolve_proxy(app, &table.snapshot, provider, account) {
+        Ok(proxy) => proxy,
+        Err(message) => {
+            return Attempt::Fatal {
+                response: error_response(
+                    StatusCode::BAD_GATEWAY,
+                    client_dialect,
+                    "proxy_error",
+                    message,
+                ),
+            }
+        }
+    };
     let proxy_endpoint = proxy.as_ref().map(|choice| choice.endpoint.clone());
     // Does this attempt's provider already hold a reservation made on its behalf?
     //
@@ -7685,23 +7508,32 @@ fn request_with_model(body: &Bytes, model: &str) -> Option<Bytes> {
 /// arrives rather than after it has already been held in memory.
 pub(crate) async fn read_body(mut body: AxumBody, max: usize) -> Result<Bytes, BodyError> {
     use http_body_util::BodyExt as _;
-    // The limit is enforced while the body arrives, not after it has been buffered in full: a
-    // client must not be able to make the relay hold an arbitrarily large upload before it is told
-    // the request is too big.
-    let mut buf: Vec<u8> = Vec::new();
+    let mut first = Bytes::new();
+    let mut joined = Vec::new();
     while let Some(frame) = body.frame().await {
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(e) => return Err(BodyError::Read(e.to_string())),
+        let frame = frame.map_err(|error| BodyError::Read(error.to_string()))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
         };
-        if let Some(data) = frame.data_ref() {
-            if buf.len() + data.len() > max {
-                return Err(BodyError::TooLarge);
-            }
-            buf.extend_from_slice(data);
+        if data.is_empty() {
+            continue;
+        }
+        if data.len() > max - first.len() - joined.len() {
+            return Err(BodyError::TooLarge);
+        }
+        if joined.is_empty() && first.is_empty() {
+            first = data;
+        } else {
+            joined.reserve(first.len() + data.len());
+            joined.extend_from_slice(&std::mem::take(&mut first));
+            joined.extend_from_slice(&data);
         }
     }
-    Ok(Bytes::from(buf))
+    Ok(if joined.is_empty() {
+        first
+    } else {
+        joined.into()
+    })
 }
 
 /// The model name from a scanned head.
@@ -7746,22 +7578,21 @@ pub(crate) fn presented_key(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-/// Degraded-mode response, when the relay started with a rejected configuration.
-///
-/// Every route answers 503 with the startup error so the operator sees *why* routing is off
-/// instead of an empty model list that looks like a working-but-idle router.
-pub(crate) fn startup_error_response(message: &str) -> Response {
+pub(crate) fn recovery_response(headers: &HeaderMap, uri: &Uri, message: &str) -> Response {
+    if presented_key(headers).is_some() {
+        let dialect = if uri.path().starts_with("/v1/messages") {
+            Dialect::Anthropic
+        } else {
+            Dialect::OpenAi
+        };
+        return auth_error(&AuthOutcome::Rejected, dialect);
+    }
     error_response(
         StatusCode::SERVICE_UNAVAILABLE,
         Dialect::OpenAi,
         "configuration_error",
         message,
     )
-}
-
-/// Whether the relay is in degraded mode and what it should answer with.
-pub(crate) fn degraded_message(app: &AppState) -> Option<String> {
-    app.relay.startup_error()
 }
 
 /// Authenticate through the relay, allowing only genuinely absent credentials through open mode.
@@ -9579,39 +9410,20 @@ fn apply_auth(headers: &mut HeaderMap, auth: &AuthKind, credential: Option<&str>
     }
 }
 
-/// Turn an upstream response into a client response.
-///
-/// The body is streamed through as it arrives. Buffering would defeat streaming entirely, and
-/// re-encoding would risk altering bytes the provider chose deliberately.
-/// Wrap an upstream body in the usage taps that are present, if any.
-///
-/// The quota tap reads the bytes the client is about to receive and changes none of them; it only
-/// notices what the upstream said it spent, which is what the key's window is charged. The spend
-/// ticket does the same for the account's balance. Both are optional and independent, so the
-/// wrapping is a four-way match — and it appeared four times, identically, before this helper
-/// collected it: a fifth site that wrapped in a different order would have spent one tap's
-/// observation on the other's copy.
+/// Share one upstream-body observation between the key and account ledgers.
 fn wrap_usage_taps(
     body: crate::upstream::Body,
-    ticket: Option<&std::sync::Arc<crate::quota::QuotaTicket>>,
-    spend: Option<&std::sync::Arc<crate::account_spend::AccountSpendTicket>>,
+    ticket: Option<&Arc<crate::quota::QuotaTicket>>,
+    spend: Option<&Arc<crate::account_spend::AccountSpendTicket>>,
 ) -> http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error> {
     use http_body_util::combinators::UnsyncBoxBody;
-    match (ticket, spend) {
-        (Some(ticket), Some(spend)) => UnsyncBoxBody::new(crate::account_spend::SpendBody::new(
-            crate::quota::TapBody::new(body, std::sync::Arc::clone(ticket)),
-            std::sync::Arc::clone(spend),
-        )),
-        (Some(ticket), None) => UnsyncBoxBody::new(crate::quota::TapBody::new(
-            body,
-            std::sync::Arc::clone(ticket),
-        )),
-        (None, Some(spend)) => UnsyncBoxBody::new(crate::account_spend::SpendBody::new(
-            body,
-            std::sync::Arc::clone(spend),
-        )),
-        (None, None) => UnsyncBoxBody::new(body),
+    if ticket.is_none() && spend.is_none() {
+        return UnsyncBoxBody::new(body);
     }
+    UnsyncBoxBody::new(crate::usage_tap::ObservedBody::new(
+        body,
+        (ticket.cloned(), spend.cloned()),
+    ))
 }
 
 /// Build the client-facing response, translating the body back when the request was translated.
@@ -9629,163 +9441,133 @@ async fn build_client_response(
     ticket: Option<std::sync::Arc<crate::quota::QuotaTicket>>,
     spend_ticket: Option<std::sync::Arc<crate::account_spend::AccountSpendTicket>>,
 ) -> Result<Response, String> {
-    if !translated {
-        // The purely-shaped passthrough pairs still owe the client one normalization: an
-        // OpenAI-wire upstream that answers `content` as an array of typed parts (Mistral's
-        // platform) hands a string-reading client an answer it cannot read — "answered with no
-        // text". Everything else keeps the byte-honest fast path.
-        if matches!(ctx.client_dialect, Dialect::OpenAi)
-            && matches!(
-                ctx.upstream_dialect,
-                Dialect::OpenAi | Dialect::MistralVibeApi
-            )
-            && ctx.route == RouteKind::ChatCompletions
-        {
-            return build_response_with_content_normalization(ctx, upstream, ticket, spend_ticket)
-                .await;
-        }
+    let normalize_openai = ctx.client_dialect == Dialect::OpenAi
+        && matches!(
+            ctx.upstream_dialect,
+            Dialect::OpenAi | Dialect::MistralVibeApi
+        )
+        && ctx.route == RouteKind::ChatCompletions;
+    if !translated && !normalize_openai {
         return Ok(build_response_with_spend(upstream, ticket, spend_ticket));
     }
 
-    let status = upstream.status;
-    let headers = upstream.headers.clone();
-
-    // A streaming client gets a streaming answer, frame by frame. A non-streaming client gets a
-    // single document, which means an upstream that always streams has to be folded — that is the
-    // ordinary case for Command Code, whose every answer is an event stream.
-    let body = if ctx.client_streaming {
-        // `axum::body::Body` requires `'static`, so nothing that borrows this function's `ctx` can
-        // be captured. The scalars are lifted out and the model id is owned here, and a fresh
-        // context is built per frame from the owned id — which is why only the id needs copying.
-        let route = ctx.route;
-        let client_dialect = ctx.client_dialect;
-        let upstream_dialect = ctx.upstream_dialect;
-        let client_streaming = ctx.client_streaming;
-        let model = ctx.upstream_model.to_owned();
-
-        let frames = BodyStream::new(wrap_usage_taps(
-            upstream.body,
-            ticket.as_ref(),
-            spend_ticket.as_ref(),
-        ));
-        // The buffer is carried across frames because a `data:` line has no obligation to arrive in
-        // one piece; translating a half-line would corrupt the stream in a way that looks like an
-        // upstream fault. `scan` is what makes the carry-over expressible without a mutex.
-        //
-        // `started` is what makes the *stream* boundary real for the dialects that still accumulate
-        // in per-thread state. A stream that ended without translating a terminal frame — upstream
-        // died, client hung up, this attempt was abandoned — leaves partial state behind, and the
-        // next stream translated on this thread would inherit it. Clearing on the first frame of
-        // every stream is what stops that; it cannot be done once around the whole stream, because
-        // the body is polled on whichever worker the task happens to be scheduled on.
-        //
-        // Command Code does **not** rely on this, and must not: a reset keyed on a worker thread
-        // cannot separate two answers in flight on that thread — it wipes the *other* live stream's
-        // state instead, which is the same corruption seen from the other side. Its state is
-        // `commandcode` below, owned per stream and dropped with the body.
-        // The remaining dialects used to accumulate in thread-locals, which cannot separate two
-        // answers in flight on one worker. These are that state, owned by this stream and
-        // dropped with the body, so a stream only ever sees its own bookkeeping.
-        let mut stream = StreamState::default();
+    let tapped = wrap_usage_taps(upstream.body, ticket.as_ref(), spend_ticket.as_ref());
+    let body = if !ctx.client_streaming {
+        let raw = tapped
+            .collect()
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "the upstream body did not finish");
+                format!("the upstream body did not finish: {error}")
+            })?
+            .to_bytes();
+        let output = if translated {
+            mr_dialects::translate_response_body(&ctx, &raw).unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not translate the upstream response");
+                raw
+            })
+        } else {
+            mr_dialects::normalize_openai_content(&raw).unwrap_or(raw)
+        };
+        AxumBody::from(output)
+    } else if translated {
+        let mut state = StreamState::default();
         let mut commandcode = mr_dialects::commandcode::Translator::new();
-        // Codex is the other dialect whose stream state is per answer, and for the same reason: a
-        // thread-local cannot tell two answers in flight on one worker apart.
         let mut responses = mr_dialects::responses::Translator::new();
-        // A `None` marker closes the stream: it is how the last partial line in `pending` and any
-        // closing frame the translator still owes the client get written before the body ends.
-        let frames = frames
-            .map(Some)
-            .chain(futures_util::stream::once(async { None }));
-        let stream = frames.scan(
-            (Vec::<u8>::new(), false, false),
-            move |(pending, started, failed), frame| {
-                if !*started {
-                    *started = true;
-                    // Per-stream states above are the whole of the reset: nothing is shared with
-                    // another stream on this worker, so there is no thread-local to clear.
-                }
-                let ctx = TranslateCtx {
-                    route,
-                    client_dialect,
-                    upstream_dialect,
-                    upstream_model: &model,
-                    client_streaming,
-                    session_id: None,
-                };
-                let out = match frame {
-                    Some(Ok(frame)) => frame.into_data().ok().map(|chunk| {
-                        translate_stream_chunk(
-                            &ctx,
-                            &mut commandcode,
-                            &mut responses,
-                            &mut stream,
-                            pending,
-                            &chunk,
-                        )
-                    }),
-                    Some(Err(e)) => {
-                        *failed = true;
-                        Some(vec![Err(e)])
-                    }
-                    None => Some(flush_stream_chunk(
-                        &ctx,
-                        &mut commandcode,
-                        &mut responses,
-                        &mut stream,
-                        pending,
-                        *failed,
-                    )),
-                };
-                async move { Some(out) }
-            },
-        );
-        let stream = stream.filter_map(|item| async move { item });
-        let stream = stream.flat_map(|chunks| {
-            futures_util::stream::iter(chunks.into_iter().map(|c| c.map(http_body::Frame::data)))
-        });
-        AxumBody::new(StreamBody::new(stream))
+        let model = ctx.upstream_model.to_owned();
+        let TranslateCtx {
+            route,
+            client_dialect,
+            upstream_dialect,
+            client_streaming,
+            ..
+        } = ctx;
+        map_response_stream(tapped, move |pending, chunk, failed| {
+            let ctx = TranslateCtx {
+                route,
+                client_dialect,
+                upstream_dialect,
+                upstream_model: &model,
+                client_streaming,
+                session_id: None,
+            };
+            match chunk {
+                Some(chunk) => translate_stream_chunk(
+                    &ctx,
+                    &mut commandcode,
+                    &mut responses,
+                    &mut state,
+                    pending,
+                    &chunk,
+                ),
+                None => flush_stream_chunk(
+                    &ctx,
+                    &mut commandcode,
+                    &mut responses,
+                    &mut state,
+                    pending,
+                    failed,
+                ),
+            }
+        })
     } else {
-        // The non-streaming answer still passes through the taps: tokens the upstream reported are
-        // the spend the account is charged for, whether the client asked for a stream or not.
-        let tapped = wrap_usage_taps(upstream.body, ticket.as_ref(), spend_ticket.as_ref());
-        let collected = tapped.collect().await;
-        match collected {
-            Ok(collected) => {
-                let raw = collected.to_bytes();
-                match mr_dialects::translate_response_body(&ctx, &raw) {
-                    Ok(out) => AxumBody::from(out),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not translate the upstream response");
-                        AxumBody::from(raw)
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "the upstream body did not finish");
-                return Err(format!("the upstream body did not finish: {e}"));
-            }
-        }
+        map_response_stream(tapped, |pending, chunk, _| {
+            chunk.map_or_else(Vec::new, |chunk| {
+                normalize_stream_chunk(pending, &chunk)
+                    .into_iter()
+                    .map(Ok)
+                    .collect()
+            })
+        })
     };
 
     let mut response = Response::new(body);
-    *response.status_mut() = status;
-    // The content type describes the body *this* function produced, not the one the upstream sent,
-    // and the two disagree whenever the request was translated. A non-streaming client gets a
-    // single folded JSON document no matter that the upstream only ever streams; forwarding
-    // `text/event-stream` alongside it was actively harmful, because the recovery layer keys its
-    // event framing on that type and would hold the document waiting for a blank-line-terminated
-    // event that never comes, then drop the whole answer at end of stream. Codex and Command Code
-    // both stream unconditionally, so both produced an empty 200 for every non-streaming client.
-    let translated_content_type = if ctx.client_streaming {
+    *response.status_mut() = upstream.status;
+    copy_non_hop_headers(&mut response, &upstream.headers);
+    let content_type = if ctx.client_streaming {
         "text/event-stream; charset=utf-8"
     } else {
         "application/json; charset=utf-8"
     };
-    copy_non_hop_headers(&mut response, &headers);
-    if let Ok(value) = HeaderValue::from_str(translated_content_type) {
-        response.headers_mut().insert("content-type", value);
-    }
+    response
+        .headers_mut()
+        .insert("content-type", HeaderValue::from_static(content_type));
     Ok(response)
+}
+
+/// Keep framing and failure state with the body that owns it. The terminal marker lets a
+/// translator emit its closing frames after a clean EOF or report a truncated answer.
+fn map_response_stream(
+    body: http_body_util::combinators::UnsyncBoxBody<Bytes, hyper::Error>,
+    mut map: impl FnMut(&mut Vec<u8>, Option<Bytes>, bool) -> Vec<Result<Bytes, hyper::Error>>
+        + Send
+        + 'static,
+) -> AxumBody {
+    let chunks = BodyStream::new(body)
+        .map(Some)
+        .chain(futures_util::stream::once(std::future::ready(None)))
+        .scan((Vec::new(), false), move |(pending, failed), frame| {
+            let output = match frame {
+                Some(Ok(frame)) => frame
+                    .into_data()
+                    .ok()
+                    .map_or_else(Vec::new, |chunk| map(pending, Some(chunk), *failed)),
+                Some(Err(error)) => {
+                    *failed = true;
+                    vec![Err(error)]
+                }
+                None => map(pending, None, *failed),
+            };
+            std::future::ready(Some(output))
+        })
+        .flat_map(|chunks| {
+            futures_util::stream::iter(
+                chunks
+                    .into_iter()
+                    .map(|chunk| chunk.map(http_body::Frame::data)),
+            )
+        });
+    AxumBody::new(StreamBody::new(chunks))
 }
 
 /// Per-stream translation state for the dialects that used to keep it in a `thread_local!`.
@@ -9826,10 +9608,10 @@ fn translate_stream_chunk(
     let pass_through = ctx.upstream_dialect == ctx.client_dialect;
 
     let mut out = Vec::new();
-    while let Some(idx) = pending.iter().position(|b| *b == b'\n') {
-        let line = String::from_utf8_lossy(&pending[..=idx]).into_owned();
-        pending.drain(..=idx);
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+    let end = memchr::memrchr(b'\n', pending).map_or(0, |index| index + 1);
+    for line in pending[..end].split_inclusive(|&byte| byte == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let trimmed = text.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             // The blank line that ends an upstream event. Translated frames already end with their
             // own separator, so forwarding this one dispatches an extra, empty event between them,
@@ -9887,6 +9669,7 @@ fn translate_stream_chunk(
             None => {}
         }
     }
+    pending.drain(..end);
     out
 }
 
@@ -10065,157 +9848,34 @@ fn build_response(
     build_response_with_spend(upstream, ticket, None)
 }
 
-/// A passthrough response body that still gets its `content` arrays normalized.
-///
-/// Mistral's platform answers chat completions with `content` as an **array** of typed parts —
-/// `{"type":"text","text":…}` for text, `{"type":"thinking",…}` for reasoning — where the OpenAI
-/// contract promises a string. A client reading `delta.content` as a string sees an answer with
-/// no text at all. `mr_dialects::normalize_openai_content` is the fix as a function; this wraps a
-/// passthrough body so it is applied frame by frame without disturbing anything else the upstream
-/// chose: non-JSON lines, `[DONE]`, keep-alive comments, blank-line framing, and every field but
-/// the content arrays ride through byte-for-byte. The usage taps stay between the upstream and
-/// the client, so what is spent is measured exactly as before.
-async fn build_response_with_content_normalization(
-    ctx: TranslateCtx<'_>,
-    upstream: crate::upstream::UpstreamResponse,
-    ticket: Option<std::sync::Arc<crate::quota::QuotaTicket>>,
-    spend_ticket: Option<std::sync::Arc<crate::account_spend::AccountSpendTicket>>,
-) -> Result<Response, String> {
-    let status = upstream.status;
-    let tapped = wrap_usage_taps(upstream.body, ticket.as_ref(), spend_ticket.as_ref());
-
-    let body = if !ctx.client_streaming {
-        // One JSON document: normalize its content arrays, or forward the body untouched when
-        // there is nothing of the shape to fix.
-        match http_body_util::BodyExt::collect(tapped).await {
-            Ok(collected) => {
-                let raw = collected.to_bytes();
-                AxumBody::from(mr_dialects::normalize_openai_content(&raw).unwrap_or(raw))
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "the upstream body did not finish");
-                return Err(format!("the upstream body did not finish: {e}"));
-            }
-        }
-    } else {
-        // Streaming: buffer to line boundaries (a `data:` line may arrive in pieces), normalize
-        // each complete frame's payload, and forward it with its newline. An upstream **error**
-        // frame must reach the client as an error — the recovery layer sits downstream of this
-        // body and needs to see a death as a death, not as a clean end-of-stream, or it will
-        // never splice the replacement in. `futures`' scan ends the stream when the callback's
-        // future resolves to `None`; the callback never does, because only the upstream's own end
-        // may end this stream.
-        //
-        // That end still owes the client whatever the last frame left behind: an upstream that
-        // closes without a trailing newline (common for the final `data: [DONE]`) has its last
-        // line sitting in the buffer, and the final chunk of an answer — the one carrying
-        // `finish_reason` and `usage` — must not vanish with it. The buffer and the error flag
-        // are shared so the flush closure can drain the one and read the other once the frames
-        // end; an upstream **error** is different, and a broken body's partial line is dropped
-        // rather than forwarded as a whole frame.
-        let pending = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let saw_error = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let frames = BodyStream::new(tapped);
-        let saw_error_in_scan = std::sync::Arc::clone(&saw_error);
-        let stream = frames.scan(
-            Arc::clone(&pending),
-            move |pending, frame: Result<http_body::Frame<Bytes>, hyper::Error>| {
-                let out: Vec<Result<Bytes, hyper::Error>> = match frame {
-                    Ok(frame) => match frame.into_data() {
-                        Ok(data) => match pending.lock() {
-                            Ok(mut pending) => normalize_stream_chunk(&mut pending, &data)
-                                .into_iter()
-                                .map(Ok)
-                                .collect(),
-                            // A poisoned lock means the flush task died mid-stream; forwarding
-                            // nothing keeps the client's stream alive until the frames end.
-                            Err(_) => Vec::new(),
-                        },
-                        // A trailers-only frame carries no payload lines and keeps the
-                        // stream alive.
-                        Err(_) => Vec::new(),
-                    },
-                    Err(err) => {
-                        saw_error_in_scan.store(true, std::sync::atomic::Ordering::Release);
-                        vec![Err(err)]
-                    }
-                };
-                async move { Some(out) }
-            },
-        );
-        // `scan` over a shared buffer cannot hand the buffer back at end-of-stream, so the tail
-        // flush is a chained stream that runs once the frames have ended and drains whatever the
-        // upstream left unfinished. Only a clean end flushes: the error arm above forwards the
-        // death downstream and the flush must not turn a broken body into a well-formed frame.
-        let tail = futures_util::stream::once({
-            let pending = Arc::clone(&pending);
-            let saw_error = Arc::clone(&saw_error);
-            async move {
-                // A broken body's half-line is not a frame and must not be dressed up as one:
-                // forwarding it would hand the recovery layer a well-formed chunk after the death
-                // it already saw, hiding the break. Only the upstream's own clean end owes the
-                // client its unfinished line.
-                if saw_error.load(std::sync::atomic::Ordering::Acquire) {
-                    return Vec::<Result<Bytes, hyper::Error>>::new();
-                }
-                let drained = match pending.lock() {
-                    Ok(mut pending) => std::mem::take(&mut *pending),
-                    Err(_) => Vec::new(),
-                };
-                if drained.is_empty() {
-                    Vec::<Result<Bytes, hyper::Error>>::new()
-                } else {
-                    normalize_stream_chunk(&mut Vec::new(), &drained)
-                        .into_iter()
-                        .map(Ok)
-                        .collect()
-                }
-            }
-        });
-        let stream = stream.chain(tail).flat_map(|chunks| {
-            futures_util::stream::iter(chunks.into_iter().map(|c| c.map(http_body::Frame::data)))
-        });
-        AxumBody::new(StreamBody::new(stream))
-    };
-
-    let mut response = Response::new(body);
-    *response.status_mut() = status;
-    let content_type = if ctx.client_streaming {
-        "text/event-stream; charset=utf-8"
-    } else {
-        "application/json; charset=utf-8"
-    };
-    copy_non_hop_headers(&mut response, &upstream.headers);
-    if let Ok(value) = HeaderValue::from_str(content_type) {
-        response.headers_mut().insert("content-type", value);
-    }
-    Ok(response)
-}
-
 /// Normalize one stream chunk's complete lines, in order, preserving framing.
 ///
-/// A chunk may end mid-line; the partial tail stays in `pending` until the next chunk or the
-/// stream's end completes it. A `data: ` line whose payload carries array `content` is
+/// A chunk may end mid-line; the partial tail stays in `pending` until another chunk completes it. A `data: ` line whose payload carries array `content` is
 /// re-emitted with the normalized payload; a payload of any other shape (including `[DONE]` and
 /// frames with no choices) is re-emitted exactly as it arrived, newline included.
 fn normalize_stream_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> Vec<Bytes> {
-    let mut out = Vec::new();
     pending.extend_from_slice(chunk);
-    while let Some(idx) = pending.iter().position(|&b| b == b'\n') {
-        let line: Vec<u8> = pending.drain(..=idx).collect();
-        let text = String::from_utf8_lossy(&line[..line.len().saturating_sub(1)]).into_owned();
-        let trimmed = text.trim_end_matches('\r');
-        let payload = trimmed
+    let end = memchr::memrchr(b'\n', pending).map_or(0, |index| index + 1);
+    let mut out = Vec::new();
+    for line in pending[..end].split_inclusive(|&byte| byte == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        let changed = trimmed
             .strip_prefix("data: ")
-            .or_else(|| trimmed.strip_prefix("data:"));
-        let changed = payload
-            .and_then(|payload| mr_dialects::normalize_openai_content(payload.as_bytes()))
-            .and_then(|normalized| String::from_utf8(normalized.to_vec()).ok());
-        match changed {
-            Some(normalized) => out.push(Bytes::from(format!("data: {normalized}\n"))),
-            None => out.push(Bytes::from(line)),
-        }
+            .or_else(|| trimmed.strip_prefix("data:"))
+            .and_then(|payload| mr_dialects::normalize_openai_content(payload.as_bytes()));
+        out.push(match changed {
+            Some(normalized) => {
+                let mut frame = Vec::with_capacity(normalized.len() + 7);
+                frame.extend_from_slice(b"data: ");
+                frame.extend_from_slice(&normalized);
+                frame.push(b'\n');
+                Bytes::from(frame)
+            }
+            None => Bytes::copy_from_slice(line),
+        });
     }
+    pending.drain(..end);
     out
 }
 
@@ -10377,53 +10037,27 @@ fn quota_error(denial: &crate::quota::Denial, dialect: Dialect) -> Response {
 /// as a serialisation point: each worker gets its own queue and connections are hashed across them, so
 /// a burst does not queue behind one thread's `accept`.
 #[cfg(unix)]
-fn bind_reuseport(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let domain = if addr.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_reuse_address(true)?;
-    socket.set_reuse_port(true)?;
-    socket.set_nonblocking(true)?;
-    socket.bind(&addr.into())?;
-    socket.listen(1024)?;
-    Ok(socket.into())
+pub(crate) fn tls_acceptor(
+    files: &mr_core::config::TlsFiles,
+) -> std::io::Result<tokio_rustls::TlsAcceptor> {
+    let config = mr_core::tls::server_config(
+        std::path::Path::new(&files.cert),
+        std::path::Path::new(&files.key),
+    )
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 
-/// Bind without `SO_REUSEPORT`, for platforms that do not have it.
-#[cfg(not(unix))]
-fn bind_reuseport(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    let listener = std::net::TcpListener::bind(addr)?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
-}
-
-/// Serve until the process is asked to stop.
-///
-/// `tls` is the optional certificate/key pair; when present the listener speaks HTTPS by wrapping
-/// every accepted connection in TLS before handing it to the router (see [`crate::tls`] via
-/// `mr_core::tls`). Without it, the listener is plain HTTP.
 pub async fn serve(
     state: AppState,
     addr: SocketAddr,
-    tls: Option<mr_core::config::TlsFiles>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> std::io::Result<()> {
-    let listener = bind_reuseport(addr)?;
-    let listener = tokio::net::TcpListener::from_std(listener)?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     match tls {
-        Some(files) => {
-            let config = mr_core::tls::server_config(
-                std::path::Path::new(&files.cert),
-                std::path::Path::new(&files.key),
-            )
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        Some(acceptor) => {
             tracing::info!(%addr, "relay listening with TLS");
-            let app = router(state);
-            serve_tls(listener, app, acceptor).await
+            serve_tls(listener, router(state), acceptor).await
         }
         None => {
             tracing::info!(%addr, "relay listening");
@@ -10495,7 +10129,7 @@ async fn serve_tls(
 /// Graceful shutdown earns its place here for a specific reason: a completion in flight is a request
 /// the client is waiting on and, on a metered provider, one that has already been billed. Cutting it
 /// off to save a second of shutdown time spends the operator's money.
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -10715,34 +10349,8 @@ pub(crate) async fn dispatch_batch_item(
     .await
 }
 
-/// Authenticate a batch-surface request, returning the refusal to send when it may not run.
-///
-/// The batch surface is OpenAI-shaped, so its refusals are too — including the shape of a 401, which
-/// is what a client that has the wrong key needs to see rather than a routing error.
-///
-/// Most callers only need the refusal. The ones whose work *is* model calls — an eval run, a
-/// vector-store attach, a realtime socket — should call [`authorize_request`] instead and keep the
-/// outcome: the key's scopes and its quota must apply to the model calls made on the client's
-/// behalf, and an outcome discarded at the handler's door is the bypass.
-pub(crate) fn authorize_batch_request(app: &AppState, headers: &HeaderMap) -> Option<Response> {
-    let presented = presented_key(headers);
-    let outcome = authenticate_request(&app.relay, app.no_key_required, presented.as_deref());
-    if outcome.is_allowed() {
-        None
-    } else {
-        Some(auth_error(&outcome, Dialect::OpenAi))
-    }
-}
-
-/// Authenticate a side-surface request and hand back the outcome, not just the refusal.
-///
-/// Same key check as [`authorize_batch_request`]; the difference is what the caller can do with an
-/// accepted key. The handlers that then make model calls on the client's behalf pass the outcome
-/// into [`dispatch_internal`], where its scopes and quota are enforced. A `Missing`/`Rejected`/
-/// `Open` outcome is allowed through as `Ok`, matching every other surface: `Open` is the
-/// no-key-required instance, and the internal dispatch treats it as unmetered.
-///
-/// The refusal, when there is one, is shaped for the OpenAI-like surfaces these handlers serve.
+/// Authenticate an OpenAI-shaped side surface. Keep the outcome when that surface dispatches
+/// model calls, so it can enforce the same key scopes and quota as the interactive endpoint.
 #[allow(clippy::result_large_err)] // the Err is the Response the caller returns untouched
 pub(crate) fn authorize_request(
     app: &AppState,
@@ -11637,6 +11245,7 @@ mod tests {
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             pricing: None,
+            pricing_model: None,
             request_overrides: None,
             synced_at: None,
             hidden: false,
@@ -11676,6 +11285,7 @@ mod tests {
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             pricing: None,
+            pricing_model: None,
             request_overrides: None,
             synced_at: None,
             hidden: false,
@@ -16174,6 +15784,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let config = mr_core::config::Config {
             providers: vec![provider],
             client_keys: vec![mr_core::model::ClientKey {
+                owner: None,
                 id: mr_core::ids::ClientKeyId::from_raw("key-1"),
                 label: "quota-test".to_owned(),
                 key_hash,
@@ -16613,7 +16224,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
     }
 
     #[tokio::test]
-    async fn a_provider_with_no_override_uses_the_configured_strategy() {
+    async fn an_unassigned_account_does_not_use_another_proxy() {
         let (proxy_url, proxy_seen) = fake_connect_proxy(false).await;
         let (state, upstream_seen) = proxy_state(&proxy_url, None, true).await;
         let response = dispatch(
@@ -16633,12 +16244,12 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         .await;
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(proxy_seen.lock().unwrap().len(), 1);
+        assert!(proxy_seen.lock().unwrap().is_empty());
         assert_eq!(upstream_seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn a_disabled_proxy_is_not_dialed_and_the_request_goes_out_directly() {
+    async fn a_disabled_assigned_proxy_fails_closed() {
         let (proxy_url, proxy_seen) = fake_connect_proxy(false).await;
         let (state, upstream_seen) = proxy_state(&proxy_url, Some("edge"), false).await;
         let response = dispatch(
@@ -16657,12 +16268,12 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         )
         .await;
 
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert!(
             proxy_seen.lock().unwrap().is_empty(),
             "a disabled proxy was dialled"
         );
-        assert_eq!(upstream_seen.lock().unwrap().len(), 1);
+        assert!(upstream_seen.lock().unwrap().is_empty());
     }
 
     // -----------------------------------------------------------------------------------------
@@ -17368,6 +16979,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let config = mr_core::config::Config {
             providers: vec![provider],
             client_keys: vec![mr_core::model::ClientKey {
+                owner: None,
                 id: mr_core::ids::ClientKeyId::from_raw("key-1"),
                 label: "test".to_owned(),
                 key_hash,
@@ -20458,6 +20070,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let config = mr_core::config::Config {
             providers: vec![provider],
             client_keys: vec![mr_core::model::ClientKey {
+                owner: None,
                 id: mr_core::ids::ClientKeyId::from_raw("key-1"),
                 label: "usage-test".to_owned(),
                 key_hash,
@@ -20596,6 +20209,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         let config = mr_core::config::Config {
             providers: vec![provider],
             client_keys: vec![mr_core::model::ClientKey {
+                owner: None,
                 id: mr_core::ids::ClientKeyId::from_raw("key-1"),
                 label: "window-test".to_owned(),
                 key_hash,
@@ -23553,7 +23167,8 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
 
     #[tokio::test]
     async fn a_combo_scoped_key_sees_only_its_combo_and_is_refused_beyond_it() {
-        let (url, _seen) = auth_recording_upstream().await;
+        use tower::ServiceExt;
+        let (url, seen) = auth_recording_upstream().await;
 
         let mut alpha = mr_core::model::Provider::new("alpha", Dialect::OpenAi, &url);
         let mut account = mr_core::model::Account::new("a");
@@ -23587,6 +23202,7 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
             providers: vec![alpha, beta],
             combos: vec![combo],
             client_keys: vec![mr_core::model::ClientKey {
+                owner: None,
                 id: mr_core::ids::ClientKeyId::from_raw("key-scoped"),
                 label: "combo-scoped".to_owned(),
                 key_hash,
@@ -23647,6 +23263,26 @@ response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"out
         assert!(key_can_see_model(&snapshot, &key, "shared-model"));
         assert!(key_can_see_model(&snapshot, &key, "alpha/shared-model"));
         assert!(!key_can_see_model(&snapshot, &key, "beta/other"));
+
+        // Exercise the mounted HTTP entry point, including authentication and admission.
+        for (model, expected) in [
+            ("beta/other", StatusCode::FORBIDDEN),
+            ("chain", StatusCode::OK),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer mr-test-key")
+                .header("content-type", "application/json")
+                .body(AxumBody::from(chat_body(model)))
+                .unwrap();
+            let response = router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "model {model}");
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                usize::from(expected == StatusCode::OK)
+            );
+        }
 
         // A direct, out-of-scope model is refused for this key.
         let refused = dispatch(

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise installer source acquisition/build/install and generated systemd user units in isolation.
+# Exercise release archive download/install and generated systemd user units in isolation.
 # Never call the host's git/cargo/systemctl or write outside a disposable HOME.
 set -Eeuo pipefail
 
@@ -25,33 +25,39 @@ fail() { printf 'installer test: %s\n' "$*" >&2; exit 1; }
 assert_file() { [[ -f "$1" ]] || fail "expected file: $1"; }
 assert_contains() { grep -Fq -- "$2" "$1" || fail "expected '$2' in $1"; }
 
-cat >"$TMP/bin/git" <<'MOCK_GIT'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-printf 'git %s\n' "$*" >>"$MOCK_LOG"
-case "$1" in
-  clone)
-    dest="${@: -1}"
-    mkdir -p "$dest/.git"
-    ;;
-  -C)
-    # The update flow only needs a successful `git pull --ff-only`.
-    ;;
-  *) exit 9 ;;
-esac
-MOCK_GIT
-
-cat >"$TMP/bin/cargo" <<'MOCK_CARGO'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-printf 'cargo %s\n' "$*" >>"$MOCK_LOG"
-[[ "$1" == build && "$2" == --release && "$3" == --locked ]] || exit 8
-mkdir -p target/release
-for binary in manarouter-relay manarouter-conductor mr; do
-  printf '#!/bin/sh\nexit 0\n' >"target/release/$binary"
-  chmod 0755 "target/release/$binary"
+mkdir -p "$TMP/assets" "$TMP/package"/{bin,panel,docs}
+for binary in mr manarouter-conductor manarouter-relay; do
+  printf '#!/bin/sh\nexit 0\n' >"$TMP/package/bin/$binary"
+  chmod 0755 "$TMP/package/bin/$binary"
 done
-MOCK_CARGO
+touch "$TMP/package/panel/index.html" "$TMP/package/docs/index.md"
+asset="manarouter-linux-$(uname -m).tar.gz"
+pack() {
+  tar -czf "$TMP/assets/$asset" -C "$TMP/package" bin panel docs
+  (cd "$TMP/assets" && sha256sum "$asset" > "$asset.sha256")
+}
+pack
+export MOCK_ASSETS="$TMP/assets"
+cat >"$TMP/bin/curl" <<'MOCK_CURL'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+out=""
+url=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    https://*) url="$1"; shift ;;
+    -o) out="$2"; shift 2 ;;
+    --retry) shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ -n "$url" && -n "$out" ]]
+printf 'download %s\n' "$url" >>"$MOCK_LOG"
+cp -- "$MOCK_ASSETS/${url##*/}" "$out"
+MOCK_CURL
+for forbidden in git cargo; do
+  printf '#!/bin/sh\necho unexpected build command >&2\nexit 99\n' >"$TMP/bin/$forbidden"
+done
 
 cat >"$TMP/bin/systemctl" <<'MOCK_SYSTEMCTL'
 #!/usr/bin/env bash
@@ -63,12 +69,12 @@ case "$*" in
   *) printf 'unexpected systemctl invocation: %s\n' "$*" >&2; exit 7 ;;
 esac
 MOCK_SYSTEMCTL
-chmod 0755 "$TMP/bin/git" "$TMP/bin/cargo" "$TMP/bin/systemctl"
+chmod 0755 "$TMP/bin/curl" "$TMP/bin/git" "$TMP/bin/cargo" "$TMP/bin/systemctl"
 
-# Install path is isolated. A fake clone gives the fake build a valid cwd.
+# Install directories and the release source are isolated.
 export MANAROUTER_INSTALL_DIR="$HOME/.local/share/manarouter/source"
 export MANAROUTER_BIN_DIR="$HOME/.local/bin"
-export MANAROUTER_REPO_URL=https://example.invalid/manarouter.git
+export MANAROUTER_RELEASE_URL=https://example.invalid/releases/latest/download
 
 "$ROOT/installer.sh" --systemd-user >"$TMP/install.log"
 
@@ -84,15 +90,17 @@ assert_file "$HOME/.local/bin/manarouter-relay"
 # Unit semantics: both launched, restart policy, correct ordering, and writable config/state paths.
 assert_contains "$CONDUCTOR" 'Description=Manarouter control plane and web panel'
 assert_contains "$CONDUCTOR" "ExecStart=$HOME/.local/bin/manarouter-conductor"
-assert_contains "$CONDUCTOR" "WorkingDirectory=$MANAROUTER_INSTALL_DIR"
-assert_contains "$CONDUCTOR" 'Restart=on-failure'
+assert_contains "$CONDUCTOR" "WorkingDirectory=$MANAROUTER_INSTALL_DIR/current"
+assert_contains "$CONDUCTOR" 'Restart=always'
 assert_contains "$CONDUCTOR" "ReadWritePaths=$HOME/.config/manarouter $HOME/.local/state/manarouter"
 assert_contains "$RELAY" 'Description=Manarouter data plane relay'
 assert_contains "$RELAY" "ExecStart=$HOME/.local/bin/manarouter-relay"
-assert_contains "$RELAY" "WorkingDirectory=$MANAROUTER_INSTALL_DIR"
-assert_contains "$RELAY" 'After=manarouter-conductor.service'
-assert_contains "$RELAY" 'Wants=manarouter-conductor.service'
-assert_contains "$RELAY" 'Restart=on-failure'
+assert_contains "$RELAY" "WorkingDirectory=$MANAROUTER_INSTALL_DIR/current"
+assert_contains "$RELAY" 'After=network.target'
+if grep -q 'manarouter-conductor\.service' "$RELAY" || grep -q 'manarouter-relay\.service' "$CONDUCTOR"; then
+  fail 'each service must start without pulling in the other'
+fi
+assert_contains "$RELAY" 'Restart=always'
 
 # The generated units must not form an ordering cycle.
 #
@@ -113,14 +121,26 @@ fi
 assert_contains "$MOCK_LOG" 'systemctl --user daemon-reload'
 assert_contains "$MOCK_LOG" 'systemctl --user enable manarouter-conductor.service manarouter-relay.service'
 assert_contains "$MOCK_LOG" 'systemctl --user restart manarouter-conductor.service manarouter-relay.service'
-assert_contains "$MOCK_LOG" 'cargo build --release --locked'
-assert_contains "$MOCK_LOG" "git clone --depth 1 $MANAROUTER_REPO_URL $MANAROUTER_INSTALL_DIR"
+assert_contains "$MOCK_LOG" "download $MANAROUTER_RELEASE_URL/$asset"
+assert_file "$MANAROUTER_INSTALL_DIR/current/panel/index.html"
+assert_file "$MANAROUTER_INSTALL_DIR/current/docs/index.md"
+first="$(readlink "$MANAROUTER_INSTALL_DIR/current")"
 
-# Updating reuses the checkout (pull --ff-only), rebuilds, and restarts both services.
+# A corrupt download must leave the active version in place.
+printf 'corrupt\n' >> "$TMP/assets/$asset"
+if "$ROOT/installer.sh" --systemd-user >"$TMP/corrupt.log" 2>&1; then
+  fail 'corrupt archive was accepted'
+fi
+assert_contains "$TMP/corrupt.log" 'failed checksum verification'
+[[ "$(readlink "$MANAROUTER_INSTALL_DIR/current")" == "$first" ]] || fail 'failed upgrade changed current'
+
+# A new bundle with a matching checksum selects a new release, leaving the old archive installation intact.
+printf 'next release\n' > "$TMP/package/docs/index.md"
+pack
 : >"$MOCK_LOG"
 "$ROOT/installer.sh" --systemd-user >"$TMP/update.log"
-assert_contains "$MOCK_LOG" "git -C $MANAROUTER_INSTALL_DIR pull --ff-only"
-assert_contains "$MOCK_LOG" 'cargo build --release --locked'
+[[ "$(readlink "$MANAROUTER_INSTALL_DIR/current")" != "$first" ]] || fail 'upgrade did not swap current'
+assert_file "$MANAROUTER_INSTALL_DIR/$first/bin/mr"
 assert_contains "$MOCK_LOG" 'systemctl --user restart manarouter-conductor.service manarouter-relay.service'
 
 # --no-start writes units but must not enable/start them.

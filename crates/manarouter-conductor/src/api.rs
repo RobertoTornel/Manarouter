@@ -160,6 +160,14 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
             "/api/providers/{id}",
             put(update_provider).delete(delete_provider),
         )
+        .route(
+            "/api/account-profiles",
+            get(account_profiles).put(save_account_profiles),
+        )
+        .route(
+            "/api/providers/{id}/accounts/{account_id}/assignment",
+            put(assign_account),
+        )
         .route("/api/providers/{id}/accounts", post(create_account))
         .route(
             "/api/providers/{id}/accounts/{account_id}",
@@ -179,7 +187,7 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         .route("/api/keys/{id}/regenerate", post(rotate_key))
         // --- documentation ---
         .route("/api/docs", get(list_docs))
-        .route("/api/docs/{name}", get(get_doc))
+        .route("/api/docs/{*name}", get(get_doc))
         // --- module-owned route groups ---
         //
         // Merged here, ahead of the catch-all, so each of these files owns its own routes and the
@@ -1212,6 +1220,47 @@ async fn prepare_config(
         }
     }
 
+    if let Some(proxies) = obj.get_mut("proxies").and_then(Value::as_array_mut) {
+        for proxy in proxies {
+            let Some(proxy) = proxy.as_object_mut() else {
+                continue;
+            };
+            let Some(password) = proxy.remove("password") else {
+                continue;
+            };
+            if password.is_null() {
+                proxy.remove("secret_ref");
+                continue;
+            }
+            let password = password
+                .as_str()
+                .filter(|password| !password.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad(
+                        "invalid_proxy_password",
+                        "enter a proxy password or leave it unchanged",
+                    )
+                })?;
+            if !proxy
+                .get("username")
+                .and_then(Value::as_str)
+                .is_some_and(|username| !username.trim().is_empty())
+            {
+                return Err(ApiError::bad(
+                    "missing_proxy_username",
+                    "enter a username for this proxy password",
+                ));
+            }
+            // A new reference keeps this edit isolated from any existing proxy credentials.
+            let reference = format!("proxy/{}", AccountId::generate());
+            state
+                .tx_put(tx, &reference, password)
+                .await
+                .map_err(|_| ApiError::internal("could not save proxy password"))?;
+            proxy.insert("secret_ref".into(), json!(reference));
+        }
+    }
+
     if let Some(keys) = obj.get_mut("client_keys").and_then(Value::as_array_mut) {
         for key in keys.iter_mut() {
             prepare_client_key(key, &current.client_keys).await?;
@@ -1255,7 +1304,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
             "hint": "This panel started with a configuration error instead of exiting, so you can see what to fix. Edit config.json, then restart the control plane (POST /api/restart or restart the service).",
         }));
     }
-    let config = state.current_config().await;
+    let config = state.config.read().await;
     let snapshot = state.snapshot.current();
     let accounts: usize = config.providers.iter().map(|p| p.accounts.len()).sum();
     Json(json!({
@@ -1627,7 +1676,7 @@ fn with_warnings(mut body: Value, warnings: &[String]) -> Value {
 // ---------------------------------------------------------------------------
 
 async fn get_ports(State(state): State<AppState>) -> Json<Value> {
-    let config = state.current_config().await;
+    let config = state.config.read().await;
     Json(ports_view(
         &config,
         state.running_relay_port(),
@@ -2277,6 +2326,7 @@ async fn persist_oauth_account(
         id: account_id.clone(),
         label: Some(identity.label.clone()),
         identity: identity.email.clone(),
+        owner: None,
         secret_ref: None,
         oauth_ref: Some(oauth_ref.clone()),
         priority: 0,
@@ -2365,7 +2415,8 @@ async fn create_provider(
 
     let mut tx = VaultTx::default();
     let mut provider_value = Value::Object(provider_body);
-    let prepared = match prepare_provider(&state, &mut tx, &mut provider_value, &current).await {
+    let mut prepared = match prepare_provider(&state, &mut tx, &mut provider_value, &current).await
+    {
         Ok(provider) => provider,
         Err(err) => {
             state.tx_rollback(tx).await;
@@ -2380,6 +2431,9 @@ async fn create_provider(
 
     // Keep the pre-edit configuration: the validator tolerates problems that were already there,
     // so a second provider can be created while the first still has no account.
+    for model in &mut prepared.models {
+        mr_core::pricing::apply_reference_price(prepared.id.as_str(), model);
+    }
     let previous = current.clone();
     let mut next = current;
     next.providers.push(prepared.clone());
@@ -2560,6 +2614,97 @@ async fn delete_provider(
 // Accounts
 // ---------------------------------------------------------------------------
 
+async fn account_profiles(State(state): State<AppState>) -> Json<Value> {
+    let config = state.current_config().await;
+    let proxies: Vec<_> = config
+        .proxies
+        .iter()
+        .map(|proxy| json!({"id": proxy.id, "label": proxy.label, "enabled": proxy.enabled}))
+        .collect();
+    let credentials: Vec<_> = config.providers.iter().flat_map(|provider| {
+        provider.accounts.iter().map(|account| {
+            let profile = config.person_for_account(account);
+            json!({
+                "provider": provider.id,
+                "id": account.id,
+                "label": account.label.as_ref().or(account.identity.as_ref()),
+                "owner": account.owner,
+                "effective_owner": profile.map(|p| &p.tag),
+                "proxy": account.proxy,
+                "assigned_proxy": config.assigned_proxy(provider, Some(account)),
+                "effective_proxy": config.effective_proxy(provider, Some(account)).map(|proxy| &proxy.id)
+            })
+        })
+    }).collect();
+    Json(json!({"profiles": config.people, "proxies": proxies, "credentials": credentials}))
+}
+
+#[derive(serde::Deserialize)]
+struct ProfileEdit {
+    previous: Vec<mr_core::config::PersonConfig>,
+    profiles: Vec<mr_core::config::PersonConfig>,
+}
+
+async fn save_account_profiles(
+    State(state): State<AppState>,
+    JsonBody(value): JsonBody,
+) -> ApiResult<Json<Value>> {
+    let edit: ProfileEdit = serde_json::from_value(value)
+        .map_err(|e| ApiError::bad("invalid_profiles", format!("invalid account profiles: {e}")))?;
+    let _mutation = state.mutation_lock.lock().await;
+    let mut next = state.current_config().await;
+    if edit.previous != next.people {
+        return Err(ApiError::conflict(
+            "account profiles changed since you opened this page",
+        ));
+    }
+    next.people = edit.profiles;
+    state.commit_locked(next).await?;
+    Ok(Json(json!({"saved": true})))
+}
+
+#[derive(serde::Deserialize)]
+struct AccountAssignment {
+    owner: Option<String>,
+    proxy: Option<String>,
+}
+
+async fn assign_account(
+    State(state): State<AppState>,
+    Path((provider_id, account_id)): Path<(String, String)>,
+    JsonBody(value): JsonBody,
+) -> ApiResult<Json<Value>> {
+    let set_owner = value.get("owner").is_some();
+    let set_proxy = value.get("proxy").is_some();
+    let assignment: AccountAssignment = serde_json::from_value(value).map_err(|e| {
+        ApiError::bad(
+            "invalid_assignment",
+            format!("invalid account assignment: {e}"),
+        )
+    })?;
+    let _mutation = state.mutation_lock.lock().await;
+    let mut next = state.current_config().await;
+    let account = next
+        .providers
+        .iter_mut()
+        .find(|provider| provider.id.as_str() == provider_id)
+        .and_then(|provider| {
+            provider
+                .accounts
+                .iter_mut()
+                .find(|account| account.id.as_str() == account_id)
+        })
+        .ok_or_else(|| ApiError::not_found("no such provider account"))?;
+    if set_owner {
+        account.owner = assignment.owner;
+    }
+    if set_proxy {
+        account.proxy = assignment.proxy;
+    }
+    state.commit_locked(next).await?;
+    Ok(Json(json!({"saved": true})))
+}
+
 async fn create_account(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2630,6 +2775,10 @@ async fn update_account(
     // break every account edit, and honouring them would let a caller repoint the credential.
     account_body.remove("secret_ref");
     account_body.remove("oauth_ref");
+    let replacing_secret = account_body
+        .get("secret")
+        .and_then(Value::as_str)
+        .is_some_and(|secret| !secret.trim().is_empty());
     account_body.insert("id".to_owned(), Value::String(account_id.clone()));
 
     // Serialize the read-modify-write against every other configuration mutation.
@@ -2664,7 +2813,9 @@ async fn update_account(
 
     // An edit that re-points the credential (a new secret) is a new account as far as quota is
     // concerned, so re-probe it rather than leaving the old row in place.
-    spawn_account_quota_refresh(state.clone(), id.clone(), account_id.clone());
+    if replacing_secret {
+        spawn_account_quota_refresh(state.clone(), id.clone(), account_id.clone());
+    }
 
     // Answer from the committed value; a re-read can race another mutation and 500 a success.
     Ok(Json(serde_json::to_value(&parsed).map_err(|e| {
@@ -2800,7 +2951,7 @@ async fn upsert_model(
                 "a model entry needs a non-empty `id` field",
             )
         })?;
-    let entry: ModelEntry = serde_json::from_value(Value::Object(model_body)).map_err(|e| {
+    let mut entry: ModelEntry = serde_json::from_value(Value::Object(model_body)).map_err(|e| {
         ApiError::bad(
             "config_parse",
             format!("the model entry could not be read: {e}"),
@@ -2817,6 +2968,18 @@ async fn upsert_model(
         .models
         .iter()
         .position(|m| m.id.as_str() == model_id);
+    if existed
+        .is_some_and(|position| provider.models[position].pricing_model != entry.pricing_model)
+        && entry
+            .pricing
+            .as_ref()
+            .is_some_and(|price| price.source == mr_core::model::PricingSource::Bundled)
+    {
+        entry.pricing = None;
+        entry.input_price_per_mtok = None;
+        entry.output_price_per_mtok = None;
+    }
+    mr_core::pricing::apply_reference_price(&id, &mut entry);
     let status = match existed {
         Some(position) => {
             provider.models[position] = entry;
@@ -2989,7 +3152,13 @@ async fn sync_models(
     let mut updated = 0usize;
     let mut kept = 0usize;
 
-    for (model_id, discovered_context, max_output_tokens) in discovered {
+    for ModelSummary {
+        id: model_id,
+        context: discovered_context,
+        max_output: max_output_tokens,
+        pricing,
+    } in discovered
+    {
         let override_context = provider
             .max_context
             .and_then(|context| u32::try_from(context).ok());
@@ -3000,8 +3169,14 @@ async fn sync_models(
             .find(|m| m.id.as_str() == model_id)
         {
             Some(entry) => {
+                let price_changed = pricing
+                    .as_ref()
+                    .is_some_and(|price| mr_core::pricing::apply(entry, price))
+                    || (entry.pricing.is_none()
+                        && mr_core::pricing::apply_reference_price(&id, entry));
                 if entry.source == ModelSource::Manual {
-                    kept += 1;
+                    updated += usize::from(price_changed);
+                    kept += usize::from(!price_changed);
                     continue;
                 }
                 let changed = entry.context_length != context_length
@@ -3010,14 +3185,14 @@ async fn sync_models(
                 entry.max_output_tokens = max_output_tokens.or(entry.max_output_tokens);
                 entry.source = ModelSource::Synced;
                 entry.synced_at = Some(now);
-                if changed {
+                if changed || price_changed {
                     updated += 1;
                 } else {
                     kept += 1;
                 }
             }
             None => {
-                provider.models.push(ModelEntry {
+                let mut entry = ModelEntry {
                     id: model_id.clone(),
                     source: ModelSource::Synced,
                     label: None,
@@ -3031,10 +3206,17 @@ async fn sync_models(
                     input_price_per_mtok: None,
                     output_price_per_mtok: None,
                     pricing: None,
+                    pricing_model: None,
                     request_overrides: None,
                     synced_at: Some(now),
                     hidden: false,
-                });
+                };
+                if let Some(price) = pricing {
+                    mr_core::pricing::apply(&mut entry, &price);
+                } else {
+                    mr_core::pricing::apply_reference_price(&id, &mut entry);
+                }
+                provider.models.push(entry);
                 added += 1;
             }
         }
@@ -3095,7 +3277,7 @@ pub(crate) fn sync_client() -> Result<SyncClient, String> {
 async fn fetch_model_list(
     url: &str,
     request_headers: &[(String, String)],
-) -> ApiResult<Vec<(String, Option<u32>, Option<u32>)>> {
+) -> ApiResult<Vec<ModelSummary>> {
     // A query-string credential lives in `url`. Anything echoed back to the operator must not,
     // so messages use the scheme+host+path only — the panel shows these strings in a toast.
     let shown_url = url.split('?').next().unwrap_or(url).to_owned();
@@ -3131,7 +3313,12 @@ async fn fetch_model_list(
         }
     };
     let status = response.status();
-    let collected = match tokio::time::timeout(SYNC_TIMEOUT, response.into_body().collect()).await {
+    let collected = match tokio::time::timeout(
+        SYNC_TIMEOUT,
+        http_body_util::Limited::new(response.into_body(), 8 * 1024 * 1024).collect(),
+    )
+    .await
+    {
         Ok(Ok(collected)) => collected,
         Ok(Err(e)) => {
             return Err(ApiError::upstream(
@@ -3174,11 +3361,12 @@ async fn fetch_model_list(
     })
 }
 
-/// One discoverable model as its provider described it: `(id, context_length, max_output_tokens)`.
-///
-/// A named alias rather than the tuple inline, because the tuple appears in the signature, in
-/// the push sites below, and in the caller that merges it into the catalogue.
-type ModelSummary = (String, Option<u32>, Option<u32>);
+struct ModelSummary {
+    id: String,
+    context: Option<u32>,
+    max_output: Option<u32>,
+    pricing: Option<mr_core::model::PricingPlan>,
+}
 
 /// One `ModelSummary` per discoverable model.
 fn parse_model_list(bytes: &[u8]) -> Option<Vec<ModelSummary>> {
@@ -3194,11 +3382,14 @@ fn parse_model_list(bytes: &[u8]) -> Option<Vec<ModelSummary>> {
             let Some(id) = model.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            out.push((
-                id.to_owned(),
-                as_u32(model.get("context_length")),
-                as_u32(model.get("max_output_tokens")),
-            ));
+            out.push(ModelSummary {
+                id: id.to_owned(),
+                context: as_u32(model.get("context_length")),
+                max_output: as_u32(model.get("max_output_tokens")),
+                pricing: model
+                    .get("pricing")
+                    .and_then(mr_core::pricing::provider_price),
+            });
         }
         return Some(out);
     }
@@ -3209,11 +3400,12 @@ fn parse_model_list(bytes: &[u8]) -> Option<Vec<ModelSummary>> {
             };
             // Google returns `models/gemini-…`; the router's model ids carry no prefix.
             let id = raw.strip_prefix("models/").unwrap_or(raw);
-            out.push((
-                id.to_owned(),
-                as_u32(model.get("inputTokenLimit")),
-                as_u32(model.get("outputTokenLimit")),
-            ));
+            out.push(ModelSummary {
+                id: id.to_owned(),
+                context: as_u32(model.get("inputTokenLimit")),
+                max_output: as_u32(model.get("outputTokenLimit")),
+                pricing: None,
+            });
         }
         return Some(out);
     }
@@ -3423,7 +3615,9 @@ async fn list_keys(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         .iter()
         .map(key_view)
         .collect::<ApiResult<Vec<Value>>>()?;
-    Ok(Json(json!({"keys": keys})))
+    Ok(Json(json!({"keys": keys, "profiles": config.people.iter()
+        .map(|profile| json!({"tag": profile.tag, "label": profile.label}))
+        .collect::<Vec<_>>()})))
 }
 
 async fn create_key(
@@ -3588,52 +3782,37 @@ async fn delete_key(
 // Documentation
 // ---------------------------------------------------------------------------
 
-async fn list_docs(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    Ok(Json(
-        json!({"docs": list_doc_files(state.dirs.docs.as_deref())?}),
-    ))
-}
-
-/// Enumerate `*.md` one level under the docs directory as `{name, title}`.
-///
-/// `name` is the file stem (what `GET /api/docs/{name}` takes); `title` is the first markdown
-/// heading, falling back to the name. A missing directory is an empty list, not an error: the
-/// panel renders an honest "no documentation installed" state.
-fn list_doc_files(dir: Option<&FsPath>) -> ApiResult<Vec<Value>> {
-    let Some(dir) = dir else {
-        return Ok(Vec::new());
-    };
-    let dir = dir.join("user");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(Vec::new()),
-    };
-    let mut docs: Vec<(String, String)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("md") {
-            continue;
+async fn list_docs(State(state): State<AppState>) -> Json<Value> {
+    let dir = state.dirs.docs.as_deref();
+    let mut docs = Vec::new();
+    if let Some(dir) = dir {
+        for prefix in ["", "guides/"] {
+            let Ok(entries) = std::fs::read_dir(dir.join(prefix)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".md")) else {
+                    continue;
+                };
+                let name = format!("{prefix}{stem}");
+                let Ok(path) = resolve_doc(Some(dir), &name) else {
+                    continue;
+                };
+                let Ok(markdown) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                let title = markdown
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("# "));
+                docs.push((name.clone(), title.unwrap_or(&name).to_owned()));
+            }
         }
-        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let title = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| {
-                text.lines().find_map(|line| {
-                    let line = line.trim();
-                    line.strip_prefix("# ")
-                        .map(|heading| heading.trim().to_owned())
-                })
-            })
-            .unwrap_or_else(|| name.to_owned());
-        docs.push((name.to_owned(), title));
     }
-    docs.sort();
-    Ok(docs
-        .into_iter()
-        .map(|(name, title)| json!({"name": name, "title": title}))
-        .collect())
+    docs.sort_by(|a, b| (a.0 != "index", &a.0).cmp(&(b.0 != "index", &b.0)));
+    Json(json!({"docs": docs.into_iter().map(|(name, title)| {
+        json!({"name": name, "title": title})
+    }).collect::<Vec<_>>()}))
 }
 
 async fn get_doc(
@@ -3652,47 +3831,25 @@ async fn get_doc(
     ))
 }
 
-/// Turn a request's `{name}` capture into a file **inside** the docs directory, or refuse.
-///
-/// Refusals are all a bare 404 with no detail: a 403-vs-404 difference would tell an attacker
-/// which probe got them closest. The capture arrives already percent-decoded from axum's `Path`
-/// extractor, so `..%2f..%2fetc` is seen here as `../../etc` — the `..` check is what catches it.
-/// Symlinks are covered too: both the candidate and its parent are canonicalised and must stay
-/// under the canonicalised docs root, so a `docs/evil.md -> /etc/shadow` link cannot read
-/// anything.
+/// Serve only Markdown in the manual root and its guides directory.
 fn resolve_doc(dir: Option<&FsPath>, name: &str) -> ApiResult<std::path::PathBuf> {
-    fn refuse() -> ApiError {
-        ApiError::not_found("no such document")
-    }
-
-    let dir = dir.ok_or_else(refuse)?.join("user");
-    if name.is_empty()
-        || name.starts_with('/')
-        || name.starts_with('\\')
-        || name.contains("..")
-        || name.contains('\\')
-        || name.contains('\0')
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    let missing = || ApiError::not_found("no such document");
+    let (parent, name) = name
+        .strip_prefix("guides/")
+        .map_or(("", name), |name| ("guides", name));
+    let stem = name.strip_suffix(".md").unwrap_or(name);
+    if stem.is_empty()
+        || !stem
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
     {
-        return Err(refuse());
+        return Err(missing());
     }
-
-    let file_name = if name.ends_with(".md") {
-        name.to_owned()
-    } else {
-        format!("{name}.md")
-    };
-    let candidate = dir.join(&file_name);
-    let root = std::fs::canonicalize(dir).map_err(|_| refuse())?;
-    let resolved = std::fs::canonicalize(&candidate).map_err(|_| refuse())?;
-    let parent = resolved.parent().ok_or_else(refuse)?;
-    if !resolved.starts_with(&root) || !parent.starts_with(&root) {
-        return Err(refuse());
-    }
-    if !resolved.is_file() {
-        return Err(refuse());
+    let root = std::fs::canonicalize(dir.ok_or_else(missing)?).map_err(|_| missing())?;
+    let path = root.join(parent).join(format!("{stem}.md"));
+    let resolved = std::fs::canonicalize(&path).map_err(|_| missing())?;
+    if resolved != path || !resolved.is_file() {
+        return Err(missing());
     }
     Ok(resolved)
 }

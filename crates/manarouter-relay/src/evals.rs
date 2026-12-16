@@ -1617,6 +1617,7 @@ mod tests {
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             pricing: None,
+            pricing_model: None,
             request_overrides: None,
             synced_at: None,
             hidden: false,
@@ -1654,6 +1655,7 @@ mod tests {
             config.client_keys.push(mr_core::model::ClientKey {
                 id: mr_core::ids::ClientKeyId::from_raw("test-key"),
                 label: "test".to_owned(),
+                owner: None,
                 key_hash: "0".repeat(64),
                 prefix: None,
                 enabled: true,
@@ -1687,6 +1689,7 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         config.client_keys.push(mr_core::model::ClientKey {
+            owner: None,
             id: mr_core::ids::ClientKeyId::from_raw("scoped-key"),
             label: "scoped".to_owned(),
             key_hash,

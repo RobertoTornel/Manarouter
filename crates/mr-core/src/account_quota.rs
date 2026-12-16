@@ -236,10 +236,8 @@ pub fn measure_pools(
     now_ms: u64,
 ) -> Vec<WindowSpend> {
     let slice = events_for_pool(pool, events);
-    windows
-        .iter()
-        .filter(|window| window.pool == Some(pool) && window.constrains())
-        .map(|window| measure_one(window, &slice, now_ms))
+    measure_matching(windows, Some(pool), slice.iter().copied(), now_ms)
+        .map(|(_, spend)| spend)
         .collect()
 }
 
@@ -254,27 +252,12 @@ pub fn pools_exhaustion(
     now_ms: u64,
 ) -> Option<Exhaustion> {
     let slice = events_for_pool(pool, events);
-    let mut worst: Option<Exhaustion> = None;
-    for (window_index, window) in windows.iter().enumerate() {
-        if window.pool != Some(pool) || !window.constrains() {
-            continue;
-        }
-        let measured = measure_one(window, &slice, now_ms);
-        if !measured.spent {
-            continue;
-        }
-        let Some(reset_at_ms) = measured.reset_at_ms else {
-            continue;
-        };
-        worst = match worst {
-            Some(current) if current.reset_at_ms >= reset_at_ms => Some(current),
-            _ => Some(Exhaustion {
-                window_index,
-                reset_at_ms,
-            }),
-        };
-    }
-    worst
+    latest_reset(measure_matching(
+        windows,
+        Some(pool),
+        slice.iter().copied(),
+        now_ms,
+    ))
 }
 
 /// Whether the pool `model` draws from has a full window, and when it recovers.
@@ -382,56 +365,49 @@ pub struct Exhaustion {
 /// The returned vector is in declaration order so a reader can line it up with the authored
 /// configuration without a second lookup.
 pub fn measure(windows: &[QuotaWindow], events: &[SpendEvent], now_ms: u64) -> Vec<WindowSpend> {
-    let all: Vec<&SpendEvent> = events.iter().collect();
-    windows
-        .iter()
-        .filter(|window| window.pool.is_none() && window.constrains())
-        .map(|window| measure_one(window, &all, now_ms))
+    measure_matching(windows, None, events.iter(), now_ms)
+        .map(|(_, spend)| spend)
         .collect()
 }
 
-/// Whether any declared window is full, and when the last one of them recovers.
-///
-/// The *latest* reset among the full windows is what matters: parking an account until the first
-/// window recovers would let the request through while a second window is still full, which is
-/// exactly the over-spend the declaration exists to prevent.
+/// Whether any declared window is full, and when the last one recovers.
 pub fn exhaustion(
     windows: &[QuotaWindow],
     events: &[SpendEvent],
     now_ms: u64,
 ) -> Option<Exhaustion> {
-    let all: Vec<&SpendEvent> = events.iter().collect();
-    let mut worst: Option<Exhaustion> = None;
-    for (window_index, window) in windows.iter().enumerate() {
-        // A pooled window is invisible here: measured over every event it would read the whole
-        // account's traffic as one pool's spend, which is the misattribution the pools exist to
-        // prevent. The pool functions are its only correct readers.
-        if window.pool.is_some() || !window.constrains() {
-            continue;
-        }
-        let measured = measure_one(window, &all, now_ms);
-        if !measured.spent {
-            continue;
-        }
-        let Some(reset_at_ms) = measured.reset_at_ms else {
-            continue;
-        };
-        worst = match worst {
-            Some(current) if current.reset_at_ms >= reset_at_ms => Some(current),
-            _ => Some(Exhaustion {
-                window_index,
-                reset_at_ms,
-            }),
-        };
-    }
-    worst
+    latest_reset(measure_matching(windows, None, events.iter(), now_ms))
 }
 
-/// Measure one window, whatever it declares.
-///
-/// The events arrive borrowed so the pooled callers can hand a filtered slice without copying:
-/// a generic caller passes every event, a pooled one only its pool's.
-fn measure_one(window: &QuotaWindow, events: &[&SpendEvent], now_ms: u64) -> WindowSpend {
+fn measure_matching<'a>(
+    windows: &'a [QuotaWindow],
+    pool: Option<SpendPool>,
+    events: impl Iterator<Item = &'a SpendEvent> + Clone + 'a,
+    now_ms: u64,
+) -> impl Iterator<Item = (usize, WindowSpend)> + 'a {
+    windows
+        .iter()
+        .enumerate()
+        .filter(move |(_, window)| window.pool == pool && window.constrains())
+        .map(move |(index, window)| (index, measure_one(window, events.clone(), now_ms)))
+}
+
+fn latest_reset(measured: impl Iterator<Item = (usize, WindowSpend)>) -> Option<Exhaustion> {
+    measured
+        .filter_map(|(window_index, spend)| {
+            spend.reset_at_ms.map(|reset_at_ms| Exhaustion {
+                window_index,
+                reset_at_ms,
+            })
+        })
+        .max_by_key(|hit| (hit.reset_at_ms, std::cmp::Reverse(hit.window_index)))
+}
+
+fn measure_one<'a>(
+    window: &QuotaWindow,
+    events: impl Iterator<Item = &'a SpendEvent> + Clone,
+    now_ms: u64,
+) -> WindowSpend {
     let mut spend = WindowSpend {
         name: window_name(window),
         seconds: window.seconds,
@@ -474,71 +450,39 @@ fn measure_one(window: &QuotaWindow, events: &[&SpendEvent], now_ms: u64) -> Win
         WindowKind::ProviderDeclared => return spend,
     };
 
-    let in_window: Vec<&SpendEvent> = events
-        .iter()
-        .copied()
-        .filter(|event| event.at_ms >= start_ms && event.at_ms <= now_ms)
-        .collect();
+    let in_window = events.filter(|event| event.at_ms >= start_ms && event.at_ms <= now_ms);
     spend.measured = true;
-    spend.requests = in_window.len() as u64;
-    spend.input_tokens = in_window.iter().filter_map(|e| e.input_tokens).sum();
-    spend.output_tokens = in_window.iter().filter_map(|e| e.output_tokens).sum();
-    spend.cost_cents = in_window.iter().filter_map(|e| e.cost_cents).sum();
-    spend.tokens = in_window.iter().map(|e| e.tokens()).sum();
-
-    // Each limited dimension is checked against the same events; the window is spent on the first
-    // one that is reached, and recovery is the latest instant any of them frees up.
-    let mut resets: Vec<u64> = Vec::new();
-    if window.limit_requests > 0 && spend.requests >= window.limit_requests {
-        resets.extend(recovery(
-            &in_window,
-            window.limit_requests,
-            span_ms,
-            boundary_end_ms,
-            |_| 1,
-        ));
-    }
-    if window.limit_tokens > 0 && spend.tokens >= window.limit_tokens {
-        resets.extend(recovery(
-            &in_window,
-            window.limit_tokens,
-            span_ms,
-            boundary_end_ms,
-            SpendEvent::tokens,
-        ));
-    }
-    if window.limit_input_tokens > 0 && spend.input_tokens >= window.limit_input_tokens {
-        resets.extend(recovery(
-            &in_window,
-            window.limit_input_tokens,
-            span_ms,
-            boundary_end_ms,
-            |event| event.input_tokens.unwrap_or(0),
-        ));
-    }
-    if window.limit_output_tokens > 0 && spend.output_tokens >= window.limit_output_tokens {
-        resets.extend(recovery(
-            &in_window,
-            window.limit_output_tokens,
-            span_ms,
-            boundary_end_ms,
-            |event| event.output_tokens.unwrap_or(0),
-        ));
-    }
-    if window.limit_usd_cents > 0 && spend.cost_cents >= window.limit_usd_cents {
-        resets.extend(recovery(
-            &in_window,
-            window.limit_usd_cents,
-            span_ms,
-            boundary_end_ms,
-            |event| event.cost_cents.unwrap_or(0),
-        ));
+    for event in in_window.clone() {
+        spend.requests += 1;
+        spend.input_tokens += event.input_tokens.unwrap_or(0);
+        spend.output_tokens += event.output_tokens.unwrap_or(0);
+        spend.cost_cents += event.cost_cents.unwrap_or(0);
+        spend.tokens += event.tokens();
     }
 
-    if let Some(reset_at_ms) = resets.into_iter().max() {
-        spend.spent = true;
-        spend.reset_at_ms = Some(reset_at_ms);
-    }
+    // Every dimension is a separate allowance. The window opens at the latest recovery instant.
+    type EventValue = fn(&SpendEvent) -> u64;
+    let dimensions: [(u64, u64, EventValue); 5] = [
+        (window.limit_requests, spend.requests, |_| 1),
+        (window.limit_tokens, spend.tokens, SpendEvent::tokens),
+        (window.limit_input_tokens, spend.input_tokens, |event| {
+            event.input_tokens.unwrap_or(0)
+        }),
+        (window.limit_output_tokens, spend.output_tokens, |event| {
+            event.output_tokens.unwrap_or(0)
+        }),
+        (window.limit_usd_cents, spend.cost_cents, |event| {
+            event.cost_cents.unwrap_or(0)
+        }),
+    ];
+    spend.reset_at_ms = dimensions
+        .into_iter()
+        .filter(|&(limit, used, _)| limit > 0 && used >= limit)
+        .filter_map(|(limit, used, value)| {
+            boundary_end_ms.or_else(|| recovery(in_window.clone(), used, limit, span_ms, value))
+        })
+        .max();
+    spend.spent = spend.reset_at_ms.is_some();
     spend
 }
 
@@ -548,31 +492,20 @@ fn measure_one(window: &QuotaWindow, events: &[&SpendEvent], now_ms: u64) -> Win
 /// spend has aged out: for a count, when the oldest `used - limit + 1` requests have expired; for a
 /// sum, when the oldest events whose total exceeds the overrun have. The result is the instant the
 /// *last of those* expires, which is the earliest moment the window is under its limit again.
-fn recovery(
-    in_window: &[&SpendEvent],
+fn recovery<'a>(
+    in_window: impl Iterator<Item = &'a SpendEvent>,
+    mut remaining: u64,
     limit: u64,
     span_ms: u64,
-    boundary_end_ms: Option<u64>,
-    value_of: impl Fn(&SpendEvent) -> u64,
+    value_of: fn(&SpendEvent) -> u64,
 ) -> Option<u64> {
-    if let Some(end) = boundary_end_ms {
-        return Some(end);
+    for event in in_window {
+        remaining -= value_of(event);
+        if remaining < limit {
+            return Some(event.at_ms.saturating_add(span_ms));
+        }
     }
-    let total: u64 = in_window.iter().map(|event| value_of(event)).sum();
-    let mut remaining = total;
-    let mut dropped = 0usize;
-    while remaining >= limit && dropped < in_window.len() {
-        remaining -= value_of(in_window[dropped]);
-        dropped += 1;
-    }
-    if remaining >= limit || dropped == 0 {
-        return None;
-    }
-    // The event at `dropped - 1` is the last that had to age out; the window is under its limit the
-    // moment it expires.
-    in_window
-        .get(dropped - 1)
-        .map(|event| event.at_ms.saturating_add(span_ms))
+    None
 }
 
 /// The name to report a window under, generated when the operator wrote none.

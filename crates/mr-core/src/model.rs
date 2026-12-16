@@ -95,6 +95,9 @@ pub struct ModelEntry {
     /// rates a cost estimate needs and the provenance that decides which source wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<PricingPlan>,
+    /// Optional reference model ID used only for looking up bundled pricing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_model: Option<String>,
     /// Hand-authored fields to merge into the outgoing request body for this model.
     ///
     /// The escape hatch for a provider-specific knob the relay does not model: `background`, a
@@ -340,6 +343,9 @@ pub struct Account {
     /// Email or login associated with the credential, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    /// Assigned local account profile. Empty means explicitly unassigned; absent means automatic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// Reference into the secret vault. The secret itself is **never** in the config file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_ref: Option<String>,
@@ -458,6 +464,7 @@ impl Account {
             id: AccountId::generate(),
             label: Some(label.into()),
             identity: None,
+            owner: None,
             secret_ref: None,
             oauth_ref: None,
             priority: 0,
@@ -2067,6 +2074,9 @@ pub struct ClientKey {
     pub id: crate::ids::ClientKeyId,
     /// Human label, for example `claude-code`.
     pub label: String,
+    /// Optional local account profile for operator attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// A hash of the key, never the key itself.
     ///
     /// The relay compares hashes, so a leaked config file does not leak a usable credential.
@@ -2200,6 +2210,7 @@ mod tests {
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             pricing: None,
+            pricing_model: None,
             request_overrides: None,
             synced_at: None,
             hidden: false,
@@ -3088,6 +3099,7 @@ mod tests {
         let mut k = ClientKey {
             id: crate::ids::ClientKeyId::generate(),
             label: "claude-code".into(),
+            owner: None,
             key_hash: "h".into(),
             prefix: None,
             enabled: true,
@@ -3328,6 +3340,7 @@ mod tests {
         let key = ClientKey {
             id: crate::ids::ClientKeyId::from_raw("k1"),
             label: "k".into(),
+            owner: None,
             key_hash: "h".into(),
             prefix: None,
             enabled: true,

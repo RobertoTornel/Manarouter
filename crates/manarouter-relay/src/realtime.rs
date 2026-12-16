@@ -1575,6 +1575,7 @@ mod tests {
             key_hash.push_str(&format!("{byte:02x}"));
         }
         mr_core::model::ClientKey {
+            owner: None,
             id: mr_core::ids::ClientKeyId::from_raw("scoped"),
             label: "scoped".to_owned(),
             key_hash,

@@ -34,13 +34,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use axum::body::Body as AxumBody;
 use axum::extract::{Path as RoutePath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::batch::Refusal;
+use crate::local_api::Authorized;
 use crate::server::AppState;
 
 /// The most bytes an accepted job body may occupy.
@@ -898,14 +899,7 @@ pub struct JobListParams {
 }
 
 /// `POST /v1/jobs`.
-pub async fn create_job(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    body: AxumBody,
-) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
+pub async fn create_job(State(app): State<AppState>, _: Authorized, body: AxumBody) -> Response {
     let bytes = match crate::server::read_body(body, MAX_JOB_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(error) => return error.into_response(),
@@ -930,12 +924,9 @@ pub async fn create_job(
 /// `GET /v1/jobs`.
 pub async fn list_jobs(
     State(app): State<AppState>,
-    headers: HeaderMap,
     Query(params): Query<JobListParams>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     let limit = params.limit.unwrap_or(20).min(200);
     let jobs = app.jobs.list(limit, params.after.as_deref());
     crate::server::json_response(StatusCode::OK, json!({"jobs": jobs}))
@@ -944,42 +935,27 @@ pub async fn list_jobs(
 /// `GET /v1/jobs/{id}`.
 pub async fn retrieve_job(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
-    match app.jobs.view(&id) {
-        Ok(view) => crate::server::json_response(StatusCode::OK, view),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(app.jobs.view(&id))
 }
 
 /// `POST /v1/jobs/{id}/cancel`.
 pub async fn cancel_job(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
-    match app.jobs.cancel(&id).await {
-        Ok(view) => crate::server::json_response(StatusCode::OK, view),
-        Err(refusal) => refusal.into_response(),
-    }
+    crate::local_api::json_result(app.jobs.cancel(&id).await)
 }
 
 /// `GET /v1/jobs/{id}/artifacts/{name}`.
 pub async fn artifact_download(
     State(app): State<AppState>,
-    headers: HeaderMap,
     RoutePath((id, name)): RoutePath<(String, String)>,
+    _: Authorized,
 ) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
     match app.jobs.artifact_bytes(&id, &name) {
         Ok((bytes, mime)) => Response::builder()
             .status(StatusCode::OK)

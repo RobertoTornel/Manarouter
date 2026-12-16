@@ -364,7 +364,7 @@ impl AppState {
         // vault now yields the non-persistent in-memory handle.
         let vault = Vault::open(&dir).unwrap_or_else(|_| Vault::in_memory());
         let store = mr_core::store::Store::open(&database_path).unwrap_or_else(|_| {
-            mr_core::store::Store::open(&dir.join(".degraded-state.sqlite"))
+            mr_core::store::Store::open_in_memory()
                 .expect("an ephemeral store can always be opened")
         });
         let auth = PanelAuth::resolve(

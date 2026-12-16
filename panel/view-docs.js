@@ -13,7 +13,7 @@ import { h, emptyState, errorBlock } from './dom.js';
 import { extractList } from './format.js';
 import { renderMarkdown } from './markdown.js';
 
-export async function renderDocs(mount, ctx, selected) {
+export async function renderDocs(mount, _ctx, selected) {
   const listEl = h('ul', { class: 'docs-nav' });
   const content = h('div', { class: 'card' });
   mount.replaceChildren(h('div', { class: 'docs-view' },
@@ -37,13 +37,11 @@ export async function renderDocs(mount, ctx, selected) {
     return;
   }
 
-  // Selection: URL param, else the first document — the pane is never silently empty.
-  const wanted = selected && docs.find((d) => docName(d) === selected) ? selected : docName(docs[0]);
-  if (wanted !== selected) history.replaceState(null, '', `#/docs/${encodeURIComponent(wanted)}`);
-  // After `wanted`: renderList() reads it to mark aria-current, and calling it before the
-  // const would throw a ReferenceError (temporal dead zone) and kill the whole docs view.
+  const [name, section] = (selected ?? '').split('#', 2);
+  const wanted = docs.some((d) => docName(d) === name) ? name : docName(docs[0]);
+  if (wanted !== name) history.replaceState(null, '', docsHash(wanted));
   renderList();
-  await load(wanted);
+  await load(wanted, section);
 
   function docName(d) {
     return d.name ?? d.path ?? d.title ?? '';
@@ -56,17 +54,14 @@ export async function renderDocs(mount, ctx, selected) {
         h('div', { class: 'dtitle' }, d.title ?? docName(d)),
         d.purpose ? h('div', { class: 'dpurpose' }, d.purpose) : null);
       btn.addEventListener('click', () => {
-        history.replaceState(null, '', `#/docs/${encodeURIComponent(docName(d))}`);
-        [...listEl.querySelectorAll('button')].forEach((b) => b.removeAttribute('aria-current'));
-        btn.setAttribute('aria-current', 'true');
-        load(docName(d));
+        location.hash = docsHash(docName(d));
       });
       if (docName(d) === wanted) btn.setAttribute('aria-current', 'true');
       listEl.append(h('li', {}, btn));
     }
   }
 
-  async function load(name) {
+  async function load(name, section) {
     const seq = ++loadSeq;
     content.replaceChildren(h('p', { class: 'hint' }, 'loading…'));
     let text;
@@ -83,6 +78,21 @@ export async function renderDocs(mount, ctx, selected) {
     // decides what goes in the pane.
     const body = h('div', { class: 'md-body' });
     body.innerHTML = renderMarkdown(text); // safe — see the SECURITY NOTE at the top of this file
+
+    const manual = new URL(`https://manual.invalid/docs/${name}.md`);
+    for (const link of body.querySelectorAll('a[href]')) {
+      const href = link.getAttribute('href');
+      let target;
+      try { target = new URL(href, manual); } catch { continue; }
+      if (target.origin !== manual.origin) continue;
+      const path = target.pathname;
+      const doc = path.slice('/docs/'.length).replace(/\.md$/, '');
+      if (path.startsWith('/docs/') && docs.some((d) => docName(d) === doc)) {
+        link.href = docsHash(doc, target.hash.slice(1));
+      } else {
+        link.href = new URL(path.slice(1), 'https://github.com/RobertoTornel/Manarouter/blob/main/').href + target.hash;
+      }
+    }
 
     // Most documents open with their own H1, which repeats the title already stated by the card
     // header above the body. Drop that one duplicate so the pane does not say the same thing twice;
@@ -102,7 +112,12 @@ export async function renderDocs(mount, ctx, selected) {
         downloadBtn),
       body,
     );
+    if (section) document.getElementById(section)?.scrollIntoView();
   }
+}
+
+function docsHash(name, section) {
+  return `#/docs/${encodeURIComponent(section ? `${name}#${section}` : name)}`;
 }
 
 /** Save the RAW markdown (never the rendered HTML) as `<name>.md` via a Blob object URL. */
@@ -119,5 +134,5 @@ function downloadRaw(rawText, name) {
 
 /** `/api/docs` names are file stems, but never write `x.md.md` if one ever arrives with a suffix. */
 function fileName(name) {
-  return `${String(name).replace(/\.md$/i, '')}.md`;
+  return `${String(name).split('/').at(-1).replace(/\.md$/i, '')}.md`;
 }

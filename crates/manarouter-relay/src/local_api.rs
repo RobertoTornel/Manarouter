@@ -18,6 +18,27 @@ use serde_json::Value;
 
 use crate::batch::Refusal;
 
+/// Authenticates a local API request before its handler starts reading the body.
+pub struct Authorized(pub(crate) crate::state::AuthOutcome);
+
+impl axum::extract::FromRequestParts<crate::server::AppState> for Authorized {
+    type Rejection = axum::response::Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        app: &crate::server::AppState,
+    ) -> Result<Self, Self::Rejection> {
+        crate::server::authorize_request(app, &parts.headers).map(Self)
+    }
+}
+
+pub(crate) fn json_result(result: Result<Value, Refusal>) -> axum::response::Response {
+    match result {
+        Ok(value) => crate::server::json_response(StatusCode::OK, value),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
 /// The longest id any local surface will turn into a file name.
 ///
 /// Every surface that validates ids uses the same bound, so the bound lives here rather than being

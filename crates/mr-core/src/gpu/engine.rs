@@ -288,7 +288,7 @@ const VLLM: EngineSpec = EngineSpec {
     image: Some(VLLM_IMAGE),
     notes: "The engine every pre-v0.4.1 deployment used, and the serde default. Sizing, the KV \
             formula and the quantisation matrix all describe this engine; see \
-            docs/research/vllm-sizing-and-quant.md. The bundle sets \
+            docs/gpu-rentals.md. The bundle sets \
             VLLM_USE_FLASHINFER_SAMPLER/VLLM_USE_DEEP_GEMM as environment variables, not flags, \
             so they are deliberately absent from the argv built here.",
     sources: &[VLLM_SERVE_DOCS_URL, crate::gpu::catalog::VLLM_KV_CACHE_URL],

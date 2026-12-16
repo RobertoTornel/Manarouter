@@ -9,7 +9,6 @@
 /* A provider is a group, not another card: one hairline box around its accounts. */
 .quota-provider {
   border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
   background: var(--bg1);
   padding: 0;
   margin-bottom: 14px;
@@ -42,7 +41,6 @@
   height: 18px;
   padding: 0 8px;
   border: 1px solid var(--line2);
-  border-radius: 999px;
   background: var(--bg2);
   color: var(--tx3);
   font-size: 11px;
@@ -58,7 +56,6 @@
 .quota-cards .quota-account {
   border: 0;
   border-bottom: 1px solid rgba(255, 255, 255, 0.045);
-  border-radius: 0;
   background: transparent;
   box-shadow: none;
   margin: 0;
@@ -85,7 +82,7 @@
 .quota-account [data-quota-account] { font-family: var(--mono); }
 
 .quota-window-name { font-size: 11.5px; color: var(--tx2); }
-.quota-window-reset, .quota-chip-reset { color: var(--tx3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.quota-chip-reset { color: var(--tx3); font-size: 11px; font-variant-numeric: tabular-nums; }
 
 /* At a glance: a summary is a list of numbers, not a second wall of cards. */
 .quota-glance { display: grid; gap: 2px; }
@@ -103,7 +100,6 @@
   align-items: center;
   gap: 12px;
   padding: 5px 6px;
-  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 .quota-glance-account:hover { background: rgba(255, 255, 255, 0.035); }

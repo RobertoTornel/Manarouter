@@ -44,8 +44,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use axum::body::Body as AxumBody;
-use axum::extract::{Path as RoutePath, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::extract::Path as RoutePath;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
@@ -54,7 +54,7 @@ use futures_util::Stream;
 use mr_core::dialect::Dialect;
 use serde_json::Value;
 
-use crate::local_api::{valid_id, write_atomic_async};
+use crate::local_api::{valid_id, write_atomic_async, Authorized};
 use crate::server::AppState;
 
 /// The largest upstream response this module will record, in bytes.
@@ -276,41 +276,18 @@ pub async fn record(
 ///
 /// Returns the stored upstream object byte-for-byte. Anything that was not stored — including an id
 /// this module would never have written — is a 404 that says why, never an empty object.
-async fn retrieve(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    RoutePath(id): RoutePath<String>,
-) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
-    if !valid_id(&id) {
-        return not_stored(&id);
-    }
-    let bytes = match read_record(&id).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return not_stored(&id),
-        Err(error) => return internal_error(&error),
-    };
-    let record = match parse_record(&bytes) {
-        Ok(record) => record,
-        Err(error) => return internal_error(&error),
-    };
-    raw_json_response(StatusCode::OK, record.response.get().as_bytes())
+async fn retrieve(RoutePath(id): RoutePath<String>, _: Authorized) -> Response {
+    with_record(&id, |record| {
+        raw_json_response(StatusCode::OK, record.response.get().as_bytes())
+    })
+    .await
 }
 
 /// `DELETE /v1/responses/{id}`.
 ///
 /// Removing the file is the deletion; a second delete has nothing to remove and answers 404, which
 /// is what a client that retries a delete should see.
-async fn delete(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    RoutePath(id): RoutePath<String>,
-) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
+async fn delete(RoutePath(id): RoutePath<String>, _: Authorized) -> Response {
     if !valid_id(&id) {
         return not_stored(&id);
     }
@@ -335,26 +312,8 @@ async fn delete(
 /// itself. A record that is somehow not terminal is returned untouched — the relay has no handle to
 /// cancel anything with, and claiming a cancellation it did not perform would be worse than saying
 /// nothing.
-async fn cancel(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    RoutePath(id): RoutePath<String>,
-) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
-    if !valid_id(&id) {
-        return not_stored(&id);
-    }
-    let bytes = match read_record(&id).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return not_stored(&id),
-        Err(error) => return internal_error(&error),
-    };
-    let record = match parse_record(&bytes) {
-        Ok(record) => record,
-        Err(error) => return internal_error(&error),
-    };
+async fn cancel(RoutePath(id): RoutePath<String>, _: Authorized) -> Response {
+    with_record(&id, |record| {
     let status = serde_json::from_str::<Value>(record.response.get())
         .ok()
         .and_then(|value| {
@@ -374,6 +333,7 @@ async fn cancel(
         );
     }
     raw_json_response(StatusCode::OK, record.response.get().as_bytes())
+    }).await
 }
 
 /// `GET /v1/responses/{id}/input_items`.
@@ -381,28 +341,12 @@ async fn cancel(
 /// The items are the request's `input`, given ids this module mints. A string input is the single
 /// user message the API's own rule says it is, not an empty list; a request that could not be read
 /// back (an old or hand-repaired record) has no items, and says so with an empty list.
-async fn input_items(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    RoutePath(id): RoutePath<String>,
-) -> Response {
-    if let Some(denied) = crate::server::authorize_batch_request(&app, &headers) {
-        return denied;
-    }
-    if !valid_id(&id) {
-        return not_stored(&id);
-    }
-    let bytes = match read_record(&id).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return not_stored(&id),
-        Err(error) => return internal_error(&error),
-    };
-    let record = match parse_record(&bytes) {
-        Ok(record) => record,
-        Err(error) => return internal_error(&error),
-    };
-    let items = items_from_request(record.request.as_ref());
-    crate::server::json_response(StatusCode::OK, list_envelope(items))
+async fn input_items(RoutePath(id): RoutePath<String>, _: Authorized) -> Response {
+    with_record(&id, |record| {
+        let items = items_from_request(record.request.as_ref());
+        crate::server::json_response(StatusCode::OK, list_envelope(items))
+    })
+    .await
 }
 
 // --- The record on disk ---------------------------------------------------------------------
@@ -604,6 +548,21 @@ fn raw_json_response(status: StatusCode, bytes: &[u8]) -> Response {
 /// `Ok(None)` is "no such record", which is a 404; every other failure is an `Err`, which is a 500.
 /// The distinction matters: a permissions problem must not look like a response that was never
 /// stored.
+async fn with_record(id: &str, respond: impl FnOnce(StoredRecord<'_>) -> Response) -> Response {
+    if !valid_id(id) {
+        return not_stored(id);
+    }
+    let bytes = match read_record(id).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return not_stored(id),
+        Err(error) => return internal_error(&error),
+    };
+    match parse_record(&bytes) {
+        Ok(record) => respond(record),
+        Err(error) => internal_error(&error),
+    }
+}
+
 async fn read_record(id: &str) -> Result<Option<Vec<u8>>, String> {
     let path = record_path(id);
     match tokio::task::spawn_blocking(move || std::fs::read(&path)).await {
@@ -680,6 +639,7 @@ mod tests {
             config.client_keys.push(mr_core::model::ClientKey {
                 id: mr_core::ids::ClientKeyId::from_raw("test-key"),
                 label: "test".to_owned(),
+                owner: None,
                 key_hash: "0".repeat(64),
                 prefix: None,
                 enabled: true,

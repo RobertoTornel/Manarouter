@@ -10,13 +10,14 @@
 // deliberately no innerHTML anywhere in this file.
 
 import { api, ApiError } from './api.js';
+import { createSearchSelect } from './search-select.js';
 import {
   h, icon, chip, field, toggle, kv, emptyState, errorBlock, applyFieldErrors, clearFieldErrors,
   copyButton, copyText,
 } from './dom.js';
 import {
   deriveProviderHealth, accountState, formatAge, formatCompact, providerLevels, declaredLevels,
-  parseTagList, tagListText,
+  parseTagList,
 } from './format.js';
 import {
   placeholderNamesIn, NAME_PATTERN as PLACEHOLDER_NAME, VALUE_PATTERN as PLACEHOLDER_VALUE,
@@ -623,83 +624,52 @@ export function buildOAuthAccountForm(p, ctx, onConnected, isDrawerOpen = () => 
     }
   }
 
-  /// Open the provider's page, then wait for the loopback callback.
-  ///
-  /// The completion call is issued *after* the tab is opened and blocks until the browser comes
-  /// back, which is what makes this a single click: the operator approves in the tab and this
-  /// resolves on its own. The window is opened before the await so the browser does not treat it
-  /// as a popup triggered by nothing.
-  async function runBrowser(platformId) {
-    const start = await api.post(`/api/oauth/${encodeURIComponent(platformId)}/authorize`, { provider_id: p.id });
-    session.id = start.session_id;
-    const authorizeUrl = httpUrl(start.authorization_url);
-    if (!authorizeUrl) {
-      // No URL to open means the browser flow cannot proceed. Fail fast instead of waiting
-      // forever for a /complete that will never arrive.
-      session.id = null;
-      throw new Error('The provider did not return a sign-in URL. Try again, or use a device code if available.');
-    }
-    window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
-    // Immediate, not after a timeout: the person who knows the capture failed can act now. The
-    // /complete call below is already queued and will resolve once the pasted URL is accepted.
-    let redirectUri = null;
-    try {
-      redirectUri = new URL(authorizeUrl).searchParams.get('redirect_uri');
-    } catch { redirectUri = null; }
-    redirectPaste.show(redirectUri);
-    const urlBox = h('input', {
-      class: 'input mono', type: 'text', readonly: true,
-      value: authorizeUrl, spellcheck: 'false',
-      'aria-label': 'Authorization URL (for troubleshooting)',
-      title: 'Full authorization URL — copy this if login fails so it can be diagnosed',
-    });
-    urlBox.addEventListener('focus', () => urlBox.select());
-    const copyUrl = h('button', { class: 'btn btn-sm btn-ghost', type: 'button' }, 'Copy URL');
-    copyUrl.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(authorizeUrl);
-        copyUrl.textContent = 'Copied';
-      } catch { urlBox.select(); }
-    });
-    progress.replaceChildren(
-      h('span', {}, 'Waiting for you to finish signing in… '),
-      h('a', { href: authorizeUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Reopen the page'),
-      h('div', { class: 'toolbar', style: 'margin-top:8px;gap:6px;' }, urlBox, copyUrl),
-    );
-    try {
-      const done = await api.post(`/api/oauth/sessions/${encodeURIComponent(start.session_id)}/complete`, { provider_id: p.id });
-      await reportConnected(done);
-    } finally {
-      // Success, failure or a flow abandoned by closing the drawer: no stale paste form is left
-      // behind, and a later attempt starts from a clean block.
-      session.id = null;
-      redirectPaste.hide();
-    }
+  function runBrowser(platform) {
+    return runRedirect(platform, false);
   }
 
-  /// Open the provider's page and wait for the human to paste the code the page displays.
-  ///
-  /// This is the `paste` flow: the platform's redirect is a page on the *provider's* origin (for
-  /// Claude, console.anthropic.com), so nothing can ever reach this machine. `/paste` therefore
-  /// binds no port; it opens a session in the same shape as `/authorize`, and `/complete` blocks on
-  /// it exactly as it does for a loopback callback — the code arrives through `/redirect` instead
-  /// of a query string.
-  async function runPaste(platformId) {
-    const start = await api.post(`/api/oauth/${encodeURIComponent(platformId)}/paste`, { provider_id: p.id });
+  function runPaste(platform) {
+    return runRedirect(platform, true);
+  }
+
+  async function runRedirect(platformId, pasteCode) {
+    const action = pasteCode ? 'paste' : 'authorize';
+    const start = await api.post(`/api/oauth/${encodeURIComponent(platformId)}/${action}`, { provider_id: p.id });
     session.id = start.session_id;
     const authorizeUrl = httpUrl(start.authorization_url);
     if (!authorizeUrl) {
       session.id = null;
-      throw new Error('The provider did not return a sign-in URL. Try again.');
+      throw new Error(pasteCode
+        ? 'The provider did not return a sign-in URL. Try again.'
+        : 'The provider did not return a sign-in URL. Try again, or use a device code if available.');
     }
     window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
-    // The code lives on that page, so the box is the instruction — shown before the first await
-    // so it is on screen while /complete is still pending.
-    redirectPaste.show(null, { codeOnly: true, acceptAnyPaste: platformId === 'antigravity' });
-    progress.replaceChildren(
-      h('span', {}, 'Waiting for you to paste the code… '),
-      h('a', { href: authorizeUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Reopen the page'),
-    );
+    const reopen = h('a', { href: authorizeUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Reopen the page');
+    if (pasteCode) {
+      redirectPaste.show(null, { codeOnly: true, acceptAnyPaste: platformId === 'antigravity' });
+      progress.replaceChildren(h('span', {}, 'Waiting for you to paste the code… '), reopen);
+    } else {
+      redirectPaste.show(new URL(authorizeUrl).searchParams.get('redirect_uri'));
+      const urlBox = h('input', {
+        class: 'input mono', type: 'text', readonly: true,
+        value: authorizeUrl, spellcheck: 'false',
+        'aria-label': 'Authorization URL (for troubleshooting)',
+        title: 'Full authorization URL — copy this if login fails so it can be diagnosed',
+      });
+      urlBox.addEventListener('focus', () => urlBox.select());
+      const copyUrl = h('button', { class: 'btn btn-sm btn-ghost', type: 'button' }, 'Copy URL');
+      copyUrl.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(authorizeUrl);
+          copyUrl.textContent = 'Copied';
+        } catch { urlBox.select(); }
+      });
+      progress.replaceChildren(
+        h('span', {}, 'Waiting for you to finish signing in… '),
+        reopen,
+        h('div', { class: 'toolbar', style: 'margin-top:8px;gap:6px;' }, urlBox, copyUrl),
+      );
+    }
     try {
       const done = await api.post(`/api/oauth/sessions/${encodeURIComponent(start.session_id)}/complete`, { provider_id: p.id });
       await reportConnected(done);
@@ -1562,6 +1532,67 @@ export async function renderProviders(mount, ctx) {
     return b;
   }
 
+  const openSections = new Set();
+
+  function providerDisclosure(providerId, title, ...content) {
+    const key = `${providerId}/${title}`;
+    const details = h('details', {
+      class: 'provider-section',
+      open: openSections.has(key),
+      ontoggle: () => {
+        if (details.open) openSections.add(key);
+        else openSections.delete(key);
+      },
+    }, h('summary', {}, title), h('div', { class: 'stack provider-section-content' }, ...content));
+    return details;
+  }
+
+  async function editAccountProfile(slot, provider, account, trigger) {
+    const editor = h('div', { class: 'card stack' }, h('p', { role: 'status' }, 'Loading profiles…'));
+    slot.replaceChildren(editor);
+    const cancel = h('button', { type: 'button', class: 'btn btn-sm', onclick: () => {
+      slot.replaceChildren();
+      trigger.focus();
+    } }, 'Cancel');
+    const status = h('div', { role: 'status' });
+    try {
+      const { profiles } = await api.get('/api/account-profiles');
+      if (slot.firstElementChild !== editor || !slot.isConnected) return;
+      const picker = createSearchSelect({
+        ariaLabel: 'Search account profiles',
+        placeholder: 'Search account profiles…',
+        async onChoose({ value }) {
+          picker.input.disabled = true;
+          cancel.disabled = true;
+          try {
+            await api.put(`/api/providers/${encodeURIComponent(provider.id)}/accounts/${encodeURIComponent(account.id)}/assignment`, {
+              owner: value === 'auto' ? null : value === 'none' ? '' : value.slice('profile:'.length),
+            });
+            ctx.toast.success('Account profile saved.');
+            await reload(true);
+          } catch (error) {
+            status.replaceChildren(errorBlock(error));
+            picker.input.disabled = false;
+            cancel.disabled = false;
+            picker.setValue('');
+          }
+        },
+      });
+      picker.setOptions([
+        { value: 'auto', label: 'Match by identity' },
+        { value: 'none', label: 'Unassigned' },
+        ...profiles.map((profile) => ({ value: `profile:${profile.tag}`, label: profile.label || profile.tag })),
+      ]);
+      editor.replaceChildren(
+        h('strong', {}, `Account profile for ${account.label || account.identity || account.id}`),
+        picker.el, status, cancel,
+      );
+      picker.input.focus();
+    } catch (error) {
+      editor.replaceChildren(errorBlock(error), cancel);
+    }
+  }
+
   async function renderDetail(body, p) {
     const health = deriveProviderHealth(p);
 
@@ -1648,6 +1679,7 @@ export async function renderProviders(mount, ctx) {
     await loadQuota();
     const accounts = orderedAccounts(Array.isArray(p.accounts) ? p.accounts : []);
     const drawerAccountsTitle = `Accounts (${accounts.length})`;
+    const profileEditor = h('div');
     const accSection = h('section', {},
       h('div', { class: 'provider-accounts-head' },
         h('h3', {}, drawerAccountsTitle),
@@ -1717,11 +1749,16 @@ export async function renderProviders(mount, ctx) {
           class: 'icon-btn provider-grip', 'aria-hidden': 'true',
           title: 'Drag to reorder',
         }, icon('grip'));
+        const profile = h('button', { class: 'btn btn-sm', type: 'button',
+          'aria-label': `Edit account profile for ${a.label || a.id}`,
+          onclick: () => void editAccountProfile(profileEditor, p, a, profile),
+        }, a.owner ?? 'Match by identity');
+        if (a.owner === '') profile.textContent = 'Unassigned';
         const tr = h('tr', { class: 'row-draggable', 'data-account-id': a.id ?? '' },
           h('td', { class: 'provider-grip-cell' }, grip),
           h('td', { class: 'mono' }, a.id ?? ''),
           h('td', {}, a.label ?? a.identity ?? ''),
-          buildInlineAccountTags(p, a),
+          h('td', {}, profile),
           buildInlineAccountModels(p, a),
           buildInlineAccountPlan(p, a),
           h('td', {}, chip(s.label, s.cls, `state: ${s.key}`), quotaChip),
@@ -1781,7 +1818,7 @@ export async function renderProviders(mount, ctx) {
           h('thead', {}, h('tr', {},
             h('th', { scope: 'col', class: 'provider-grip-cell' }, h('span', { class: 'sr-only' }, 'Order')),
             h('th', { scope: 'col' }, 'ID'), h('th', { scope: 'col' }, 'Label'),
-            h('th', { scope: 'col', title: 'Free-text notes. A tag that names a person in Settings sends this account through that person\u2019s proxy.' }, 'Tags'),
+            h('th', { scope: 'col' }, 'Account profile'),
             h('th', { scope: 'col', title: 'Model access for this account. Allowed patterns are shown green; blocked patterns are shown red. Blocked patterns win.' }, 'Models'),
             h('th', { scope: 'col', title: 'The provider plan this account serves. A plan is a named catalogue tier defined in Model plans below; an account on a plan serves only that plan’s models, and a blocked model still wins.' }, 'Plan'),
             h('th', { scope: 'col' }, 'State'), h('th', { scope: 'col' }, 'Pri'),
@@ -1796,6 +1833,7 @@ export async function renderProviders(mount, ctx) {
           ? 'Connect an account below to let this provider serve requests.'
           : 'Add an account to give this provider credentials.'));
     }
+    accSection.append(profileEditor);
     accSection.append(buildAccountForm(p, () => afterAccountConnected(p.id)));
     body.append(accSection);
 
@@ -1986,6 +2024,18 @@ export async function renderProviders(mount, ctx) {
       }
       searchInput.addEventListener('input', () => filterProviderModels(searchInput.value));
 
+    const prices = h('button', { type: 'button', class: 'btn btn-sm' }, 'Refresh reference prices');
+    prices.addEventListener('click', async () => {
+      prices.disabled = true;
+      try {
+        const result = await api.post(`/api/providers/${encodeURIComponent(p.id)}/pricing/sync`, {});
+        ctx.toast.success(result.message);
+        await reload(true);
+      } catch (error) {
+        ctx.toast.error('Could not refresh prices', error);
+      } finally { prices.disabled = false; }
+    });
+    modelSection.append(prices);
     modelSection.append(buildModelForm(p));
     body.append(modelSection);
 
@@ -1994,7 +2044,8 @@ export async function renderProviders(mount, ctx) {
     const declaredCapabilities = Array.isArray(p.capabilities) && p.capabilities.length
       ? p.capabilities
       : DEFAULT_CAPABILITIES;
-    body.append(h('section', {}, h('h3', {}, 'Connection details'), kv([
+    body.append(buildModelPlansEditor(p));
+    body.append(providerDisclosure(p.id, 'Connection details', kv([
       ['base URL', h('span', { class: 'mono' }, p.base_url ?? '—')],
       ['capabilities', h('span', { class: 'mono' }, declaredCapabilities.join(', '))],
       ['auth', authLabel(p.auth)],
@@ -2009,23 +2060,22 @@ export async function renderProviders(mount, ctx) {
     ])));
 
     // --- timeouts / headers / overrides ---
-    const timeoutSection = h('section', {}, h('h3', {}, 'Timeouts'));
+    const timeoutContent = h('div', { class: 'stack' });
     const timeoutFields = [
       ['connect_timeout_ms', 'connect'], ['ttfb_timeout_ms', 'TTFB'],
       ['idle_timeout_ms', 'idle'], ['total_timeout_ms', 'total'],
       ['cold_start_ttfb_timeout_ms', 'cold-start TTFB'],
     ];
-    for (const [key, label] of timeoutFields) timeoutSection.append(buildInlineNumber(p, key, label, 'Provider timeout in milliseconds.'));
-    timeoutSection.append(h('p', { class: 'hint' }, 'Blank values inherit the configured timeout defaults.'));
+    for (const [key, label] of timeoutFields) timeoutContent.append(buildInlineNumber(p, key, label, 'Provider timeout in milliseconds.'));
+    timeoutContent.append(h('p', { class: 'hint' }, 'Blank values inherit the configured timeout defaults.'));
     const prewarmState = chip(p.prewarm ? 'on' : 'off', 'chip-neutral', 'per-provider prewarm override');
-    timeoutSection.append(kv([
+    timeoutContent.append(kv([
       ['prewarm override', h('span', {}, prewarmState, ' ', h('span', { class: 'hint' }, 'Global latency.prewarm also applies server-side.'))],
     ]));
     body.append(
-      timeoutSection,
-      buildModelPlansEditor(p),
-      buildKvEditor('Headers', p.headers ?? {}, (next) => updateProviderField(p, { headers: next })),
-      buildKvEditor('Route overrides', p.route_overrides ?? {}, (next) => updateProviderField(p, { route_overrides: next })),
+      providerDisclosure(p.id, 'Timeouts', timeoutContent),
+      buildKvEditor(p.id, 'Headers', p.headers ?? {}, (next) => updateProviderField(p, { headers: next })),
+      buildKvEditor(p.id, 'Route overrides', p.route_overrides ?? {}, (next) => updateProviderField(p, { route_overrides: next })),
     );
   }
 
@@ -2067,6 +2117,7 @@ export async function renderProviders(mount, ctx) {
       class: 'input', type: 'number', min: '0', step: '1',
       value: m.max_output_tokens ?? '', placeholder: 'provider default',
     });
+    const pricingModel = h('input', { class: 'input mono', value: m.pricing_model ?? '', placeholder: 'Use model ID' });
     const oldInputPrice = m.pricing?.input_per_mtok ?? m.input_price_per_mtok ?? null;
     const oldOutputPrice = m.pricing?.output_per_mtok ?? m.output_price_per_mtok ?? null;
     const inputPrice = h('input', {
@@ -2163,7 +2214,7 @@ export async function renderProviders(mount, ctx) {
       const parsedOverrides = overrides.read();
       if (!parsedOverrides.ok) return;
 
-      const next = { ...m };
+      const next = { ...m, pricing_model: pricingModel.value.trim() || null };
       const label = labelInput.value.trim();
       if (label) next.label = label; else delete next.label;
       put(next, 'context_length', context.value);
@@ -2193,7 +2244,7 @@ export async function renderProviders(mount, ctx) {
           output_per_mtok: outPrice.value,
           source: 'manual',
         };
-        if (inPrice.value === null && outPrice.value === null && !m.pricing) delete next.pricing;
+        if (inPrice.value === null && outPrice.value === null) delete next.pricing;
       }
 
       save.disabled = true;
@@ -2219,6 +2270,7 @@ export async function renderProviders(mount, ctx) {
         field('Default reasoning level', defaultSel, { hint: 'Requests without a level suffix use this.' }),
         field('Context length', contextInput, { hint: 'Tokens. Blank inherits discovery metadata.' }),
         field('Maximum output tokens', outputInput, { hint: 'Blank means the provider default.' }),
+        field('Reference pricing model (optional)', pricingModel),
         field('Input price / Mtok', inputPrice, { hint: 'USD per million input tokens.' }),
         field('Output price / Mtok', outputPrice, { hint: 'USD per million output tokens.' })),
       h('div', { class: 'model-editor-group' },
@@ -2514,12 +2566,66 @@ export async function renderProviders(mount, ctx) {
 
   function buildInlineAccountNumber(p, account, key, label) {
     const slot = `account:${p.id}:${account.id}:${key}`;
-    return buildInlineNumericCell(account[key], label, slot, async (value) => {
-      await api.put(`/api/providers/${encodeURIComponent(p.id)}/accounts/${encodeURIComponent(account.id)}`,
-        { ...account, [key]: value });
-      await reload(true);
-    }, (err) => ctx.toast.error(`Could not update account ${label}`, err),
-    { allowNegative: key === 'priority', iconOnly: true });
+    const value = account[key];
+    const allowNegative = key === 'priority';
+    const cell = h('td', { class: 'num' });
+    const edit = h('button', {
+      class: 'icon-btn', type: 'button', 'aria-label': `Edit ${label}`, title: `Edit ${label}`,
+    }, icon('pencil'));
+    const renderView = () => cell.replaceChildren(h('span', { class: 'mono' }, value ?? '—'), edit);
+    const draft = inlineDrafts.get(slot);
+    if (draft !== undefined) renderEditor(draft);
+    else renderView();
+
+    function renderEditor(initial) {
+      const input = h('input', { class: 'input', type: 'number', min: allowNegative ? '-2147483648' : '0', step: '1', value: initial, 'aria-label': label });
+      const save = h('button', { class: 'btn btn-sm btn-primary', type: 'button' }, 'Save');
+      const cancel = h('button', { class: 'btn btn-sm', type: 'button' }, 'Cancel');
+      cell.replaceChildren(h('div', { style: 'display:flex;gap:4px;align-items:center;min-width:140px;' }, input, save, cancel));
+      input.addEventListener('input', () => inlineDrafts.set(slot, input.value));
+      const restore = () => {
+        inlineDrafts.delete(slot);
+        renderView();
+      };
+      const finish = async () => {
+        if (!input.value.trim()) {
+          ctx.toast.warning(`Enter a value for ${label}.`);
+          return;
+        }
+        const number = Number(input.value);
+        if (!Number.isSafeInteger(number) || (!allowNegative && number < 0) || (allowNegative && number < -2147483648) || number > (allowNegative ? 2147483647 : 4294967295)) {
+          ctx.toast.warning(`${label} must be a whole number in the supported range.`);
+          return;
+        }
+        inlineDrafts.set(slot, input.value);
+        save.disabled = true;
+        try {
+          await api.put(`/api/providers/${encodeURIComponent(p.id)}/accounts/${encodeURIComponent(account.id)}`,
+            { ...account, [key]: number });
+          await reload(true);
+          inlineDrafts.delete(slot);
+          refreshInlineDrawer(p.id);
+        } catch (err) {
+          save.disabled = false;
+          ctx.toast.error(`Could not update account ${label}`, err);
+        }
+      };
+      save.addEventListener('click', finish);
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') { event.preventDefault(); finish(); }
+        if (event.key === 'Escape') { event.preventDefault(); restore(); }
+      });
+      cancel.addEventListener('click', restore);
+      input.addEventListener('blur', () => {
+        // Blur keeps a valid draft for later editing; save is explicit to avoid losing intent.
+        inlineDrafts.set(slot, input.value);
+      });
+    }
+
+    edit.addEventListener('click', () => {
+      renderEditor(inlineDrafts.get(slot) ?? value ?? '');
+    });
+    return cell;
   }
 
   /// The account's **declared** credit, in US dollars.
@@ -2631,66 +2737,6 @@ export async function renderProviders(mount, ctx) {
       });
     }
     return out;
-  }
-
-  function buildInlineAccountTags(p, account) {
-    const slot = `account:${p.id}:${account.id}:tags`;
-    const tags = Array.isArray(account.tags) ? account.tags.map(String) : [];
-    const cell = h('td', { class: 'tags-cell' });
-    const edit = h('button', {
-      class: 'icon-btn', type: 'button',
-      'aria-label': `Edit tags for account ${account.id ?? ''}`,
-      title: 'Tags for this account',
-    }, icon('pencil'));
-    edit.addEventListener('click', () => renderEditor(inlineDrafts.get(slot) ?? tags.join(', ')));
-
-    function renderView() {
-      cell.replaceChildren(h('div', { class: 'tags-view' },
-        ...(tags.length
-          ? tags.map((tag) => chip(tag, 'chip-neutral', `tag: ${tag}`))
-          : [h('span', { class: 'hint' }, 'no tags')]),
-        edit));
-    }
-
-    function renderEditor(initial) {
-      const input = h('input', {
-        class: 'input mono', type: 'text', value: initial, placeholder: 'alice, work',
-        'aria-label': `Tags for account ${account.id ?? ''}`, style: 'min-width:150px',
-      });
-      const save = h('button', { class: 'btn btn-sm btn-primary', type: 'button' }, 'Save');
-      const cancel = h('button', { class: 'btn btn-sm', type: 'button' }, 'Cancel');
-      cell.replaceChildren(h('div', { class: 'tags-edit' }, input, save, cancel));
-      input.addEventListener('input', () => inlineDrafts.set(slot, input.value));
-      const restore = () => { inlineDrafts.delete(slot); renderView(); };
-      const persist = async () => {
-        const next = parseTagList(input.value);
-        save.disabled = true;
-        save.textContent = 'Saving…';
-        try {
-          await api.put(`/api/providers/${encodeURIComponent(p.id)}/accounts/${encodeURIComponent(account.id)}`,
-            { ...account, tags: next });
-          inlineDrafts.delete(slot);
-          ctx.toast.success(next.length ? 'Tags saved.' : 'Tags cleared.');
-          await reload(true);
-        } catch (err) {
-          save.disabled = false;
-          save.textContent = 'Save';
-          ctx.toast.error('Could not save the account tags', err);
-        }
-      };
-      save.addEventListener('click', persist);
-      cancel.addEventListener('click', restore);
-      input.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); persist(); }
-        if (e.key === 'Escape') { e.preventDefault(); restore(); }
-      });
-      input.focus();
-      input.select();
-    }
-
-    if (inlineDrafts.has(slot)) renderEditor(inlineDrafts.get(slot));
-    else renderView();
-    return cell;
   }
 
   /// An account's model-access patterns: which models this credential may serve.
@@ -2961,292 +3007,6 @@ export async function renderProviders(mount, ctx) {
     else renderView();
     return cell;
   }
-  function buildInlineModelNumber(p, model, key, label) {
-    const slot = `model:${p.id}:${model.id}:${key}`;
-    return buildInlineNumericCell(model[key], label, slot, async (value) => {
-      await api.post(`/api/providers/${encodeURIComponent(p.id)}/models`, { ...model, [key]: value });
-      await reload(true);
-    }, (err) => ctx.toast.error(`Could not update model ${label}`, err), { compact: true });
-  }
-
-  function buildInlineNumericCell(value, label, slot, persist, reportError, { compact = false, suffix = '', allowNegative = false, iconOnly = false } = {}) {
-    const cell = h('td', { class: compact || iconOnly ? 'num' : '' });
-    const showValue = (n) => n == null ? '—' : `${compact ? formatCompact(Number(n)) : n}${suffix}`;
-    // Two full "Edit" buttons per account row read as four identical actions. A quiet pencil keeps
-    // the number as the thing being scanned; its aria-label and title still name the field.
-    const edit = compact || iconOnly
-      ? h('button', { class: 'icon-btn', type: 'button', 'aria-label': `Edit ${label}`, title: `Edit ${label}` }, icon('pencil'))
-      : h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Edit ${label}` }, 'Edit');
-    const renderView = () => cell.replaceChildren(h('span', { class: 'mono' }, showValue(value)), edit);
-    const draft = inlineDrafts.get(slot);
-    if (draft !== undefined) renderEditor(draft);
-    else renderView();
-
-    function renderEditor(initial) {
-      const input = h('input', { class: 'input', type: 'number', min: allowNegative ? '-2147483648' : '0', step: '1', value: initial, 'aria-label': label });
-      const save = h('button', { class: 'btn btn-sm btn-primary', type: 'button' }, 'Save');
-      const cancel = h('button', { class: 'btn btn-sm', type: 'button' }, 'Cancel');
-      cell.replaceChildren(h('div', { style: 'display:flex;gap:4px;align-items:center;min-width:140px;' }, input, save, cancel));
-      input.addEventListener('input', () => inlineDrafts.set(slot, input.value));
-      const restore = () => {
-        inlineDrafts.delete(slot);
-        renderView();
-      };
-      const finish = async () => {
-        if (!input.value.trim()) {
-          ctx.toast.warning(`Enter a value for ${label}.`);
-          return;
-        }
-        const number = Number(input.value);
-        if (!Number.isSafeInteger(number) || (!allowNegative && number < 0) || (allowNegative && number < -2147483648) || number > (allowNegative ? 2147483647 : 4294967295)) {
-          ctx.toast.warning(`${label} must be a whole number in the supported range.`);
-          return;
-        }
-        inlineDrafts.set(slot, input.value);
-        save.disabled = true;
-        try {
-          await persist(number);
-          inlineDrafts.delete(slot);
-          refreshInlineDrawer(p.id);
-        } catch (err) {
-          save.disabled = false;
-          reportError(err);
-        }
-      };
-      save.addEventListener('click', finish);
-      input.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') { event.preventDefault(); finish(); }
-        if (event.key === 'Escape') { event.preventDefault(); restore(); }
-      });
-      cancel.addEventListener('click', restore);
-      input.addEventListener('blur', () => {
-        // Blur keeps a valid draft for later editing; save is explicit to avoid losing intent.
-        inlineDrafts.set(slot, input.value);
-      });
-    }
-
-    edit.addEventListener('click', () => {
-      renderEditor(inlineDrafts.get(slot) ?? value ?? '');
-    });
-    return cell;
-  }
-
-  // --------------------------------------------------------------------------- Per-model overrides
-
-  /// Inline select for a model's `default_reasoning_level`.
-  ///
-  /// Blank means *inherit global* — the tier falls through to `routing.default_reasoning_level`
-  /// in the configuration (default `high`). Picking a level writes an explicit per-model default.
-  function buildInlineModelReasoning(p, model) {
-    const key = 'default_reasoning_level';
-    const slot = `model:${p.id}:${model.id}:${key}`;
-    const cell = h('td', { class: 'num' });
-    const value = model[key] ?? null;
-    const edit = h('button', { class: 'icon-btn', type: 'button', 'aria-label': `Edit default reasoning level for ${model.id}`, title: `Edit default reasoning level` }, icon('pencil'));
-    const renderView = () => cell.replaceChildren(h('span', { class: 'mono' }, value ?? 'inherit global'), edit);
-    const draft = inlineDrafts.get(slot);
-    if (draft !== undefined) renderEditor(draft);
-    else renderView();
-
-    function renderEditor(initial) {
-      // Only the levels this provider's dialect can send are offered: anything else would be
-      // refused when the filter is saved. A stored value outside the list is kept as an option so
-      // editing another field cannot silently rewrite it.
-      const levels = providerLevels(p, model);
-      const choices = !initial || levels.includes(initial) ? levels : [...levels, initial];
-      const select = h('select', { class: 'input', 'aria-label': 'Default reasoning level' },
-        h('option', { value: '', selected: !initial }, 'inherit global'),
-        ...choices.map((level) => h('option', { value: level, selected: initial === level }, level)));
-      const save = h('button', { class: 'btn btn-sm btn-primary', type: 'button' }, 'Save');
-      const cancel = h('button', { class: 'btn btn-sm', type: 'button' }, 'Cancel');
-      cell.replaceChildren(h('div', { style: 'display:flex;gap:4px;align-items:center;' }, select, save, cancel));
-      select.value = initial ?? '';
-      const restore = () => {
-        inlineDrafts.delete(slot);
-        renderView();
-      };
-      const finish = async () => {
-        const next = select.value || null;
-        inlineDrafts.set(slot, next);
-        save.disabled = true;
-        try {
-          await persist(next);
-          inlineDrafts.delete(slot);
-          refreshInlineDrawer(p.id);
-        } catch (err) {
-          save.disabled = false;
-          ctx.toast.error(`Could not update default reasoning level for ${model.id}`, err);
-        }
-      };
-      save.addEventListener('click', finish);
-      select.addEventListener('change', finish);
-      cancel.addEventListener('click', restore);
-    }
-
-    async function persist(next) {
-      const value = next instanceof Set ? Array.from(next) : next;
-      await api.post(`/api/providers/${encodeURIComponent(p.id)}/models`, { ...model, [key]: value });
-      await reload(true);
-    }
-
-    edit.addEventListener('click', () => renderEditor(value));
-    return cell;
-  }
-
-  /// Inline chips for a model's **declared** `reasoning_levels`.
-  ///
-  /// Separate from `buildInlineModelReasoning` on purpose: that one picks the *default* tier, this
-  /// one decides *which tiers the model offers at all*. The drawer previously exposed only the
-  /// former, so an operator could choose a default from the dialect's vocabulary but had no way to
-  /// grant or remove a level on a particular model — the declared list could only be edited on the
-  /// Models page, behind a collapsed "Configure" panel.
-  ///
-  /// Off means *derive* (the bundled capability table, then the dialect). On writes an explicit
-  /// list, which always wins over the derived one.
-  function buildInlineModelLevels(p, model) {
-    const key = 'reasoning_levels';
-    const slot = `model:${p.id}:${model.id}:${key}`;
-    const cell = h('td', {});
-    const offered = providerLevels(p, model);
-    const declared = declaredLevels(model);
-    const value = new Set(declared);
-    const edit = h('button', {
-      class: 'icon-btn', type: 'button',
-      'aria-label': `Edit supported reasoning levels for ${model.id}`,
-      title: 'Edit supported reasoning levels',
-    }, icon('pencil'));
-    const renderView = () => {
-      const chips = declared.length
-        ? declared.map((level) => chip(String(level), 'chip-neutral', 'reasoning level'))
-        : [h('span', { class: 'muted' }, 'automatic')];
-      cell.replaceChildren(h('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;' }, ...chips), edit);
-    };
-    const draft = inlineDrafts.get(slot);
-    if (draft !== undefined) renderEditor(draft);
-    else renderView();
-
-    function renderEditor(initial) {
-      const chips = offered.map((level) => {
-        // A declared level this dialect cannot send would be dropped on save. Keep it visible and
-        // marked rather than letting the checkbox imply it survives.
-        const unsendable = initial.has(level) && !offered.includes(level);
-        const btn = h('button', {
-          class: 'chip' + (initial.has(level) ? ' chip-active' : ''),
-          type: 'button',
-          'aria-pressed': initial.has(level) ? 'true' : 'false',
-          title: unsendable ? `${level} is not sendable on this provider` : level,
-        }, level);
-        btn.addEventListener('click', () => {
-          const next = new Set(initial);
-          if (next.has(level)) next.delete(level); else next.add(level);
-          inlineDrafts.set(slot, next);
-          renderEditor(next);
-        });
-        return btn;
-      });
-      const save = h('button', { class: 'btn btn-sm btn-primary', type: 'button' }, 'Save');
-      const cancel = h('button', { class: 'btn btn-sm', type: 'button' }, 'Cancel');
-      cell.replaceChildren(h('div', {},
-        h('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;align-items:center;' }, chips, save, cancel),
-        h('p', { class: 'hint', style: 'margin:4px 0 0;' }, `None checked means automatic (${offered.join(', ')}).`)));
-      const restore = () => {
-        inlineDrafts.delete(slot);
-        renderView();
-      };
-      const finish = async () => {
-        const next = inlineDrafts.get(slot) ?? new Set();
-        save.disabled = true;
-        inlineDrafts.delete(slot);
-        try {
-          await persist(next);
-        } catch (err) {
-          save.disabled = false;
-          ctx.toast.error(`Could not update reasoning levels for ${model.id}`, err);
-        }
-      };
-      save.addEventListener('click', finish);
-      cancel.addEventListener('click', restore);
-    }
-
-    async function persist(next) {
-      const list = Array.from(next);
-      await api.post(`/api/providers/${encodeURIComponent(p.id)}/models`, { ...model, [key]: list });
-      await reload(true);
-    }
-
-    edit.addEventListener('click', () => renderEditor(value));
-    return cell;
-  }
-
-  /// Inline chips for a model's `input_modalities`.
-  ///
-  /// Empty means every modality is on by default. Toggling a chip writes an explicit per-model
-  /// list (which is also how a modality gets turned off).
-  function buildInlineModelModalities(p, model) {
-    const key = 'input_modalities';
-    const slot = `model:${p.id}:${model.id}:${key}`;
-    const cell = h('td', {});
-    const value = new Set(model[key] ?? []);
-    const edit = h('button', { class: 'icon-btn', type: 'button', 'aria-label': `Edit input modalities for ${model.id}`, title: `Edit input modalities` }, icon('pencil'));
-    const renderView = () => {
-      const chips = model[key]?.length
-        ? model[key].map((mod) => chip(String(mod), 'chip-neutral', 'input modality'))
-        : [h('span', { class: 'muted' }, 'all on (default)')];
-      cell.replaceChildren(h('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;' }, ...chips), edit);
-    };
-    const draft = inlineDrafts.get(slot);
-    if (draft !== undefined) renderEditor(draft);
-    else renderView();
-
-    function renderEditor(initial) {
-      const chips = INPUT_MODALITIES.map((mod) => {
-        const btn = h('button', {
-          class: 'chip' + (initial.has(mod) ? ' chip-active' : ''),
-          type: 'button',
-          'aria-pressed': initial.has(mod) ? 'true' : 'false',
-        }, mod);
-        btn.addEventListener('click', () => {
-          const next = new Set(initial);
-          if (next.has(mod)) next.delete(mod); else next.add(mod);
-          inlineDrafts.set(slot, next);
-          renderEditor(next);
-        });
-        return btn;
-      });
-      const save = h('button', { class: 'btn btn-sm btn-primary', type: 'button' }, 'Save');
-      const cancel = h('button', { class: 'btn btn-sm', type: 'button' }, 'Cancel');
-      cell.replaceChildren(h('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;align-items:center;' }, chips, save, cancel));
-      const restore = () => {
-        inlineDrafts.delete(slot);
-        renderView();
-      };
-      const finish = async () => {
-        const next = inlineDrafts.get(slot) ?? new Set();
-        save.disabled = true;
-        // Clear the draft before saving so the re-render after persist renders the view,
-        // not the editor.
-        inlineDrafts.delete(slot);
-        try {
-          await persist(next);
-        } catch (err) {
-          save.disabled = false;
-          ctx.toast.error(`Could not update input modalities for ${model.id}`, err);
-        }
-      };
-      save.addEventListener('click', finish);
-      cancel.addEventListener('click', restore);
-    }
-
-    async function persist(next) {
-      const value = next instanceof Set ? Array.from(next) : next;
-      await api.post(`/api/providers/${encodeURIComponent(p.id)}/models`, { ...model, [key]: value });
-      await reload(true);
-    }
-
-    edit.addEventListener('click', () => renderEditor(value));
-    return cell;
-  }
-
   function buildInlineNumber(p, key, label, hint) {
     const slot = `provider:${p.id}:${key}`;
     const row = h('div', { class: 'field' });
@@ -3310,103 +3070,94 @@ export async function renderProviders(mount, ctx) {
   // Inline-editable key/value section (headers, route overrides).
   // Each entry is a key + value input with a delete button; "Add entry" appends a blank row.
   // Saves the whole map back to the provider via PUT /api/providers/{id}.
-  /// The provider's named catalogue tiers: model_plans, edited in place.
-  ///
-  /// A plan is the id an account's `model_plan` names, an optional label for the panel, and the
-  /// model ids or single-trailing-* patterns the plan may serve. The whole list is saved through
-  /// the same provider PUT every other provider field uses (`updateProviderField`), so one Save
-  /// writes `model_plans` alongside the rest of the provider. An empty id or a duplicate id is
-  /// refused here rather than sent: the backend rejects both, and naming the row keeps the reason
-  /// visible where it was typed. Plans are filters, not exclusive assignments: two plans may
-  /// share a model, and removing a plan does not touch the accounts naming it — the backend
-  /// reports the dangling reference on save.
-  function buildModelPlansEditor(p) {
-    const entries = providerModelPlans(p).map((plan) => ({
-      id: plan.id,
-      label: plan.label ?? '',
-      models: plan.models.join(', '),
-    }));
+  function planFields(provider, onChange = () => {}) {
+    const entries = providerModelPlans(provider).map((plan) => ({ ...plan, models: [...plan.models] }));
+    const catalogue = (provider?.models ?? []).map((model) => ({ value: model.id, label: model.label || model.id }));
     const list = h('div', { class: 'stack' });
-    const status = h('div');
-
+    const add = h('button', { class: 'btn btn-sm', type: 'button' }, 'Add plan');
+    add.addEventListener('click', () => {
+      entries.push({ id: '', label: '', models: [] });
+      draw();
+      onChange();
+    });
     function draw() {
-      list.replaceChildren();
-      if (!entries.length) {
-        list.append(h('p', { class: 'hint' }, 'none'));
-      }
-      for (const [index, entry] of entries.entries()) {
-        const idIn = h('input', {
-          class: 'input mono', type: 'text', value: entry.id, placeholder: 'free',
-          'aria-label': `Model plan id ${index + 1}`,
+      list.replaceChildren(...entries.map((entry, index) => {
+        const id = h('input', { class: 'input mono', value: entry.id, 'aria-label': `Model plan id ${index + 1}` });
+        const label = h('input', { class: 'input', value: entry.label ?? '', 'aria-label': `Model plan label ${index + 1}` });
+        const selected = h('div');
+        const picker = createSearchSelect({
+          ariaLabel: `Model for plan ${index + 1}`,
+          placeholder: catalogue.length ? 'Search provider models…' : 'Enter a model ID or pattern…',
+          onChoose: (option) => addModel(option.value),
         });
-        const labelIn = h('input', {
-          class: 'input', type: 'text', value: entry.label, placeholder: 'Free tier',
-          'aria-label': `Model plan label ${index + 1}`,
+        function addModel(value) {
+          const model = String(value).trim();
+          if (!model || entry.models.includes(model)) return;
+          entry.models.push(model);
+          picker.setValue('');
+          drawModels();
+          onChange();
+        }
+        function drawModels() {
+          picker.setOptions(catalogue.filter((option) => !entry.models.includes(option.value)));
+          selected.replaceChildren(...entry.models.map((model) =>
+            h('button', { class: 'btn btn-sm', type: 'button', title: `Remove ${model}`,
+              onclick: () => { entry.models = entry.models.filter((id) => id !== model); drawModels(); onChange(); } },
+            `${model} ×`)));
+        }
+        picker.input.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' && !event.defaultPrevented) {
+            event.preventDefault();
+            addModel(picker.value());
+          }
         });
-        const modelsIn = h('input', {
-          class: 'input mono', type: 'text', value: entry.models, placeholder: 'claude-*, gpt-5-mini',
-          'aria-label': `Models in plan ${index + 1}`,
-        });
-        const remove = h('button', { class: 'btn btn-sm', type: 'button' }, 'Remove');
-        remove.addEventListener('click', () => { entries.splice(index, 1); draw(); });
-        const row = h('div', { class: 'card', style: 'margin:8px 0;padding:10px;' },
-          h('div', { class: 'grid-2' },
-            field('Plan id', idIn),
-            field('Label (optional)', labelIn)),
-          field('Models', modelsIn, { hint: 'Comma-separated model ids or single-trailing-* patterns. Empty means the plan serves nothing.' }),
-          remove);
-        list.append(row);
-      }
+        drawModels();
+        const include = h('button', { type: 'button', class: 'btn btn-sm', onclick: () => addModel(picker.value()) }, 'Add model');
+        id.addEventListener('input', () => { entry.id = id.value.trim(); onChange(); });
+        label.addEventListener('input', () => { entry.label = label.value.trim() || null; onChange(); });
+        const remove = h('button', { type: 'button', class: 'btn btn-sm',
+          onclick: () => { entries.splice(index, 1); draw(); onChange(); } }, 'Remove plan');
+        return h('div', { class: 'card stack' },
+          h('div', { class: 'grid-2' }, field('Plan ID', id), field('Display name', label)),
+          h('div', { class: 'row' }, picker.el, include), selected, remove);
+      }));
     }
     draw();
-
-    const add = h('button', { class: 'btn', type: 'button' }, 'Add plan');
-    add.addEventListener('click', () => { entries.push({ id: '', label: '', models: '' }); draw(); });
-
-    const save = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save');
-    save.addEventListener('click', async () => {
-      const next = [];
-      const seen = new Set();
-      for (const row of list.querySelectorAll('.card')) {
-        const [idIn, labelIn, modelsIn] = row.querySelectorAll('input');
-        const id = idIn.value.trim();
-        if (!id) {
-          status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' }, 'Every plan needs a non-empty id.'));
-          return;
+    const status = h('div', { role: 'status' });
+    function valid() {
+      const ids = new Set();
+      for (const { id } of entries) {
+        const problem = !id ? 'Every plan needs a non-empty id.'
+          : ids.has(id) ? `Duplicate plan id "${id}".` : '';
+        if (problem) {
+          status.replaceChildren(h('p', { class: 'form-errors', role: 'alert' }, problem));
+          return false;
         }
-        if (seen.has(id)) {
-          status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' }, `Duplicate plan id "${id}": plan ids must be unique.`));
-          return;
-        }
-        seen.add(id);
-        next.push({
-          id,
-          label: labelIn.value.trim() || null,
-          models: parseTagList(modelsIn.value),
-        });
+        ids.add(id);
       }
-      save.disabled = true;
-      save.textContent = 'Saving…';
-      const ok = await updateProviderField(p, { model_plans: next }, 'Could not save the model plans');
-      save.disabled = false;
-      save.textContent = 'Save';
-      if (ok) {
-        status.replaceChildren();
-        ctx.toast.success('Model plans saved.');
-      } else {
-        status.replaceChildren();
-      }
-    });
-
-    return h('section', {},
-      h('h3', {}, 'Model plans'),
-      h('p', { class: 'hint' }, 'Named catalogue tiers (free/pro/max…). An account on a plan serves only that plan’s models; an account naming no plan serves every model. Plans are filters: two plans may share a model.'),
-      list,
-      h('div', { class: 'dialog-actions', style: 'margin-top:8px;' }, add, save),
-      status);
+      status.replaceChildren();
+      return true;
+    }
+    return { entries, valid, el: h('div', { class: 'stack' }, list, add, status) };
   }
 
-  function buildKvEditor(title, currentMap, onSave) {
+  function buildModelPlansEditor(provider) {
+    const plans = planFields(provider);
+    const save = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save plans');
+    save.addEventListener('click', async () => {
+      if (!plans.valid()) return;
+      save.disabled = true;
+      if (await updateProviderField({ id: provider.id }, { model_plans: plans.entries }, 'Could not save the model plans')) {
+        ctx.toast.success('Model plans saved.');
+      }
+      save.disabled = false;
+    });
+    return h('details', { class: 'stack' }, h('summary', {}, 'Plans'),
+      h('p', { class: 'hint' }, 'Choose the models each plan can serve. Assign credentials to plans in the provider’s accounts table.'),
+      plans.el, save);
+  }
+
+  function buildKvEditor(providerId, title, currentMap, onSave) {
     const entries = Object.entries(currentMap ?? {});
     const list = h('div', { class: 'stack' });
     const status = h('div');
@@ -3456,27 +3207,21 @@ export async function renderProviders(mount, ctx) {
       }
       save.disabled = true;
       try {
-        await onSave(next);
+        if (!(await onSave(next))) return;
         status.replaceChildren();
         ctx.toast.success(`${title} saved.`);
       } catch (err) {
         status.replaceChildren(errorBlock(err));
+      } finally {
         save.disabled = false;
       }
     });
 
-    return h('section', {},
-      h('h3', {}, title),
+    return providerDisclosure(providerId, title,
       h('p', { class: 'hint' }, 'Add, edit, or remove entries. Empty keys are not allowed.'),
       list,
       h('div', { class: 'dialog-actions', style: 'margin-top:8px;' }, add, save),
       status);
-  }
-
-  function mapKvSection(map) {
-    const entries = Object.entries(map ?? {});
-    if (!entries.length) return h('p', { class: 'hint' }, 'none');
-    return kv(entries.map(([k, v]) => [k, h('span', { class: 'mono' }, String(v))]));
   }
 
   async function toggleAccount(p, a, btn) {
@@ -3579,7 +3324,6 @@ export async function renderProviders(mount, ctx) {
     }
     const label = h('input', { class: 'input', type: 'text', 'data-field': 'label' });
     const identity = h('input', { class: 'input mono', type: 'text', 'data-field': 'identity', placeholder: 'e.g. work@account' });
-    const tags = h('input', { class: 'input mono', type: 'text', 'data-field': 'tags', placeholder: 'alice, work' });
     const modelsAllow = h('input', { class: 'input mono', type: 'text', 'data-field': 'models_allow', placeholder: 'claude-*, gpt-5' });
     const modelsDeny = h('input', { class: 'input mono', type: 'text', 'data-field': 'models_deny', placeholder: 'claude-opus-4-7' });
     const secret = h('input', { class: 'input mono', type: 'password', 'data-field': 'secret', autocomplete: 'new-password', ...(describedBy ? { 'aria-describedby': describedBy } : {}) });
@@ -3644,7 +3388,6 @@ export async function renderProviders(mount, ctx) {
       h('div', { class: 'grid-fields' },
         field('Label', label),
         field('Identity (optional)', identity),
-        field('Tags (optional)', tags, { hint: 'Free-text notes, comma separated. A tag that names a person in Settings sends this account through that person\u2019s machine.' }),
         field('Models allowed (optional)', modelsAllow, { hint: 'Comma-separated model ids or prefix patterns such as claude-*. Blank allows every model.' }),
         field('Models blocked (optional)', modelsDeny, { hint: 'Comma-separated model ids or prefix patterns. A blocked model wins over an allowed pattern.' }),
         modelPlanBox,
@@ -3675,7 +3418,6 @@ export async function renderProviders(mount, ctx) {
           {
             label: label.value || null,
             identity: identity.value || null,
-            tags: parseTagList(tags.value),
             models_allow: parseTagList(modelsAllow.value),
             models_deny: parseTagList(modelsDeny.value),
             model_plan: modelPlan.value || null,
@@ -3826,6 +3568,7 @@ export async function renderProviders(mount, ctx) {
     const { head, body } = drawerShell(p ? `Edit provider ${p.id}` : 'New provider');
     head.append(closeButton(p ? 'Close edit provider form' : 'Close new provider form'));
 
+    const planDraft = planFields(p, markDirty);
     const isEdit = Boolean(p);
     const idIn = h('input', { class: 'input mono', type: 'text', 'data-field': 'id', value: p?.id ?? '', disabled: isEdit });
     const labelIn = h('input', { class: 'input', type: 'text', 'data-field': 'label', value: p?.label ?? '' });
@@ -4042,6 +3785,43 @@ export async function renderProviders(mount, ctx) {
     const cancel = h('button', { class: 'btn', type: 'button' }, 'Cancel');
     cancel.addEventListener('click', () => { void requestCloseDrawer(); });
 
+    const planPanel = h('div', { id: 'provider-form-plans', role: 'tabpanel', 'aria-labelledby': 'provider-plans-tab', hidden: true }, planDraft.el);
+    const connectionPanel = h('div', { id: 'provider-form-connection', role: 'tabpanel', class: 'stack', 'aria-labelledby': 'provider-connection-tab' },
+      field('Base URL', baseUrl),
+      baseUrlSuggestion,
+      capabilityFieldset,
+      h('fieldset', { class: 'plain' }, h('legend', {}, 'Auth'), authSel, authBox, authWarn),
+      h('fieldset', { class: 'plain' }, h('legend', {}, 'Timeouts'), timeouts),
+      budgetSettings,
+      prewarmToggle.row,
+      enabledToggle.row,
+      field('Note (optional)', note));
+    const connectionTab = h('button', { type: 'button', class: 'btn', id: 'provider-connection-tab', role: 'tab',
+      'aria-controls': connectionPanel.id }, 'Connection details');
+    const planTab = h('button', { type: 'button', class: 'btn', id: 'provider-plans-tab', role: 'tab',
+      'aria-controls': planPanel.id }, 'Plans');
+    const tabs = h('div', { class: 'dialog-actions', role: 'tablist', 'aria-label': 'Provider settings' }, planTab, connectionTab);
+    function showPlans(open) {
+      planPanel.hidden = !open;
+      connectionPanel.hidden = open;
+      planTab.setAttribute('aria-selected', String(open));
+      connectionTab.setAttribute('aria-selected', String(!open));
+      planTab.classList.toggle('btn-primary', open);
+      connectionTab.classList.toggle('btn-primary', !open);
+      planTab.tabIndex = open ? 0 : -1;
+      connectionTab.tabIndex = open ? -1 : 0;
+    }
+    planTab.addEventListener('click', () => showPlans(true));
+    connectionTab.addEventListener('click', () => showPlans(false));
+    tabs.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const open = event.key === 'Home' || (event.key !== 'End' && planPanel.hidden);
+      showPlans(open);
+      (open ? planTab : connectionTab).focus();
+    });
+    showPlans(false);
+
     const form = h('form', { novalidate: true },
       h('div', { class: 'grid-fields' },
         field('Provider ID', idIn, { hint: 'Used in combos as the provider reference; immutable once created.' }),
@@ -4055,15 +3835,7 @@ export async function renderProviders(mount, ctx) {
       h('div', { class: 'grid-fields' }, field('Cooldown scope', cooldownScope, {
         hint: 'What a refusal takes out of rotation: the account for every model, that model on that account, or that model on all of the provider’s accounts. Use model when the upstream meters each model separately (per-model quotas); use account when a spent quota means the credential itself is spent.',
       })),
-      field('Base URL', baseUrl),
-      baseUrlSuggestion,
-      capabilityFieldset,
-      h('fieldset', { class: 'plain' }, h('legend', {}, 'Auth'), authSel, authBox, authWarn),
-      h('fieldset', { class: 'plain' }, h('legend', {}, 'Timeouts'), timeouts),
-      budgetSettings,
-      prewarmToggle.row,
-      enabledToggle.row,
-      field('Note (optional)', note),
+      tabs, planPanel, connectionPanel,
       h('div', { class: 'dialog-actions provider-form-actions' }, cancel, save));
 
     // Mark dirty only on operator input. Programmatic preset/initial values above must not arm a
@@ -4074,6 +3846,8 @@ export async function renderProviders(mount, ctx) {
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       clearFieldErrors(form);
+      if (!planDraft.valid()) { showPlans(true); return; }
+      showPlans(false);
       const selectedCapabilities = capabilityIds(
         [...capabilityBoxes].filter(([, input]) => input.checked).map(([id]) => id),
       );
@@ -4117,9 +3891,8 @@ export async function renderProviders(mount, ctx) {
         ...PROVIDER_PRESETS.providers,
         ...PROVIDER_PRESETS.platforms,
       ].find((preset) => preset.name === presetSel.value);
-      const payload = isEdit
-        ? { ...p } // preserve everything the form does not show (headers, models, extra…)
-        : {};
+      const payload = isEdit ? { ...p } : {};
+      payload.model_plans = planDraft.entries;
       payload.id = idIn.value.trim();
       payload.label = labelIn.value || null;
       payload.dialect = dialectIn.value;

@@ -82,13 +82,7 @@ fn main() -> anyhow::Result<()> {
         .await
     });
 
-    // A startup refusal is **exit code 2**, and that is documented: `docs/23-implementation-status.md`
-    // says the keyless-bind refusal exits 2. It is also the code an operator's script can distinguish
-    // from a crash. Returning `Err` here would make it 1 through the `anyhow` path, which is why this
-    // is a return code rather than a propagated error.
-    //
-    // The prefix is added here rather than in the library so the message reads as coming from this
-    // binary, which is what it says in a log or a systemd journal.
+    // Listener failures use exit code 2 so service logs can distinguish them from a panic.
     match outcome {
         Ok(()) => Ok(()),
         Err(e) => {

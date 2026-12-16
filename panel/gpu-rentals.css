@@ -14,7 +14,7 @@
 /* Monthly cap bar */
 .gpu-capbar { display: flex; align-items: center; gap: 0.5rem; min-width: 12rem; }
 .gpu-capbar-track { flex: 1; height: 0.6rem; background: var(--surface-sunken, #eee);
-  border-radius: 0.3rem; overflow: hidden; }
+  overflow: hidden; }
 .gpu-capbar-fill { height: 100%; background: var(--ok, #2c8a3c); transition: width 0.2s; }
 .gpu-capbar-fill.is-near { background: var(--warn, #b8860b); }
 .gpu-capbar-fill.is-over { background: var(--danger, #c0392b); }
@@ -38,7 +38,7 @@ body.gpu-dragging { cursor: grabbing; }
 /* Model dialog */
 .gpu-card-picker, .gpu-mode-picker { display: flex; flex-wrap: wrap; gap: 0.4rem; }
 .gpu-card-choice { border: 1px solid var(--border, #ccc); background: var(--surface, #fff);
-  border-radius: 0.4rem; padding: 0.45rem 0.7rem; cursor: pointer; display: flex;
+  padding: 0.45rem 0.7rem; cursor: pointer; display: flex;
   flex-direction: column; align-items: flex-start; gap: 2px; }
 .gpu-card-choice.is-chosen { border-color: var(--accent, #36c);
   box-shadow: 0 0 0 1px var(--accent, #36c); }
@@ -48,14 +48,14 @@ body.gpu-dragging { cursor: grabbing; }
 .gpu-concurrency-value.is-unknown { color: var(--muted, #888); }
 
 .gpu-advanced { margin-top: 0.8rem; border: 1px solid var(--border, #ccc);
-  border-radius: 0.4rem; padding: 0.5rem 0.7rem; }
+  padding: 0.5rem 0.7rem; }
 .gpu-advanced summary { cursor: pointer; font-weight: 600; }
 .gpu-advanced-body { margin-top: 0.5rem; display: grid; gap: 0.6rem; }
 
 .gpu-nonapproved-n { color: var(--danger, #c0392b); font-weight: 600; margin: 0; }
 
 .gpu-command-preview { white-space: pre-wrap; word-break: break-all;
-  background: var(--surface-sunken, #f6f6f6); padding: 0.45rem; border-radius: 0.3rem;
+  background: var(--surface-sunken, #f6f6f6); padding: 0.45rem;
   margin: 0; }
 
 .gpu-review-footer { display: flex; flex-wrap: wrap; gap: 1.2rem; align-items: flex-end;
@@ -68,4 +68,4 @@ body.gpu-dragging { cursor: grabbing; }
 /* Colab sign-in */
 .gpu-signin-status { display: flex; align-items: center; gap: 0.5rem; min-height: 1.4rem; }
 .gpu-signin-note-text { background: var(--warn-bg, #fdf3d7); border: 1px solid
-  var(--warn, #b8860b); border-radius: 0.3rem; padding: 0.45rem 0.6rem; margin: 0.4rem 0 0; }
+  var(--warn, #b8860b); padding: 0.45rem 0.6rem; margin: 0.4rem 0 0; }

@@ -369,6 +369,8 @@ pub fn translate_response_body(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<By
 ///
 /// Returns the re-encoded body when anything changed, else `None`.
 pub fn normalize_openai_content(body: &[u8]) -> Option<Bytes> {
+    // A changed response requires both the choices array and a nested content array.
+    memchr::memchr_iter(b'[', body).nth(1)?;
     let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let mut changed = false;
     {
