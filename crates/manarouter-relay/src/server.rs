@@ -6026,7 +6026,7 @@ async fn attempt_step(
     let response = loop {
         let sent = match cursor_prepared.take() {
             // The ordinary path: one request, one response, through the pooled client.
-            None => {
+            None if step.dialect != Dialect::Freebuff => {
                 let request = UpstreamRequest {
                     method: method.clone(),
                     url: url.clone(),
@@ -6062,6 +6062,35 @@ async fn attempt_step(
                     }),
                 };
                 app.relay.upstream().send(request).await
+            }
+            // The Freebuff path: the transport owns the turn's CLI-shaped chain — the ad/streak
+            // prelude, the free session, the agent-run START — and envelops the body itself. The
+            // returned response is ordinary OpenAI SSE, so everything downstream (rendering, the
+            // usage tap, the quota lease, health and sticky bookkeeping) is the ordinary code, the
+            // same promise the Cursor arm makes.
+            //
+            // A failure is a connect-class error so the existing arms treat it as a provider
+            // failure: cool the account down, try the next step, clear the sticky preference.
+            None => {
+                let credential = credential.as_deref().unwrap_or("");
+                // The operator's privacy choice rides the provider row's `x-freebuff-data-collection`
+                // header (the catalogue ships `deny`); anything else is `deny` too — refusing to
+                // guess is the point of a default.
+                let data_collection = "deny";
+                crate::freebuff_transport::run_turn(
+                    crate::freebuff_transport::Turn {
+                        upstream: app.relay.upstream(),
+                        state: &crate::freebuff_transport::FreebuffState::shared(),
+                        credential,
+                        base_url: step.base_url.as_str(),
+                        model: step.model.as_str(),
+                        data_collection,
+                        proxy: proxy_endpoint.as_ref(),
+                    },
+                    current_body.clone(),
+                )
+                .await
+                .map_err(|error| UpstreamError::Connect(error.to_string()))
             }
             // The Cursor path: the transport owns the exchange and returns a response whose body
             // streams the rendered answer. Everything downstream — rendering, the usage tap, the
@@ -8987,6 +9016,10 @@ fn dialect_version(dialect: Dialect) -> Option<&'static str> {
         Dialect::Copilot => None,
         Dialect::CommandCodeGo => None,
         Dialect::ModalVllm => None,
+        // Freebuff's base URL ends in `/api/v1`: the version is already in the base, and the paths
+        // this dialect builds (`/chat/completions`, the session and run paths in
+        // `freebuff_transport`) are relative to it.
+        Dialect::Freebuff => None,
         // Cursor's base URL is an *origin*, not a path prefix, and the RPC path is absolute
         // (`/agent.v1.AgentService/Run`). Nothing is ever appended to it, so there is no version
         // segment to add — and adding one would produce a path the server does not serve.
@@ -9183,6 +9216,11 @@ fn default_path(dialect: Dialect, route: RouteKind) -> &'static str {
         },
         Dialect::CommandCodeGo => "/alpha/generate",
         Dialect::ModalVllm => "/v1/chat/completions",
+        // Freebuff's base URL already carries the API prefix (`https://www.codebuff.com/api/v1`),
+        // so the path is relative to it — the same shape as Copilot. The chat path is also where an
+        // unrecognised route lands: the transport wraps only chat turns, and this dialect serves
+        // nothing else.
+        Dialect::Freebuff => "/chat/completions",
         // Not reachable in practice: a Cursor attempt is opened by `cursor_transport`, which builds
         // its own request and never asks this function for a path. It is named here rather than
         // defaulted to a chat path because a chat path does not exist on that host, and a wrong

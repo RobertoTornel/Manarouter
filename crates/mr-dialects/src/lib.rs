@@ -37,6 +37,7 @@ pub mod anthropic;
 pub mod claudecli;
 pub mod commandcode;
 pub mod cursor;
+pub mod freebuff;
 pub mod google;
 pub mod openai;
 pub mod responses;
@@ -274,6 +275,16 @@ pub fn translate_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Option<T
         // socket opened, even though the transport would have accepted the body unchanged.
         (Dialect::OpenAi, Dialect::Cursor) => Ok(None),
 
+        // Freebuff's chat endpoint is OpenAI-shaped but session-gated: the transport (relay-side)
+        // wraps the turn in the CLI's session/run/ad prelude, and the body it sends needs the CLI's
+        // envelope. An OpenAI client's body is already the right pivot shape — the envelope is added
+        // by `freebuff::envelope` inside the transport, where the session id it needs lives. An
+        // Anthropic client is converted to that same OpenAI shape first, exactly as for Cursor.
+        (Dialect::Anthropic, Dialect::Freebuff) => {
+            openai::from_anthropic_request(ctx, body).map(Some)
+        }
+        (Dialect::OpenAi, Dialect::Freebuff) => Ok(None),
+
         (from, to) => Err(TranslateError::Unsupported {
             from: from.as_str(),
             to: to.as_str(),
@@ -325,6 +336,11 @@ pub fn translate_response_body(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<By
         (Dialect::OpenAi, Dialect::Codex) | (Dialect::Anthropic, Dialect::Codex) => {
             responses::to_pivot_response(ctx, body)
         }
+        // Freebuff answers in OpenAI Chat JSON and OpenAI SSE, rendered by the transport itself,
+        // so an OpenAI client's body is byte-identical and an Anthropic client takes the ordinary
+        // OpenAI-to-Anthropic adapters.
+        (Dialect::OpenAi, Dialect::Freebuff) => Ok(Bytes::copy_from_slice(body)),
+        (Dialect::Anthropic, Dialect::Freebuff) => openai::to_anthropic_response(ctx, body),
         // The OpenAI-wire passthroughs: Mistral's platform answers `content` as an array of
         // typed parts, which a string-reading client sees as no text at all. Array content is
         // nonstandard on every OpenAI-wire upstream, so normalizing it is meaning-preserving.
@@ -340,7 +356,7 @@ pub fn translate_response_body(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<By
     }
 }
 
-/// Join the text parts of Mistral's array `content` and park the thinking parts.
+/// Rewrite a complete (non-streaming) upstream response body into the client's dialect.
 ///
 /// Mistral's platform returns `message.content` and `delta.content` as an **array** of typed
 /// parts — `{"type":"text","text":…}` for text, `{"type":"thinking","thinking":[…]}` for
@@ -531,6 +547,17 @@ pub fn translate_sse_data_for(
         (Dialect::OpenAi, Dialect::Codex) | (Dialect::Anthropic, Dialect::Codex) => {
             responses::sse_to_pivot(ctx, data)
         }
+        // Freebuff streams OpenAI SSE rendered by the transport: the OpenAI client's frames ride
+        // through, the Anthropic client takes the ordinary adapter.
+        (Dialect::OpenAi, Dialect::Freebuff) => Ok(vec![data.to_owned()]),
+        (Dialect::Anthropic, Dialect::Freebuff) => openai::sse_to_anthropic_for(
+            ctx,
+            data,
+            state.as_mut().map(|s| {
+                s.anthropic
+                    .get_or_insert_with(|| openai::AnthropicStreamState::new(ctx.upstream_model))
+            }),
+        ),
         // The OpenAI-wire passthroughs: Mistral's platform streams `delta.content` as an array
         // of typed parts, which a string-reading client sees as no text at all. Normalize each
         // frame to the string shape; frames of any other shape ride through untouched.

@@ -44,17 +44,33 @@ function makeEl(tag) {
     dataset: {},
     listeners: {},
     className: '',
-    id: '',
-    // Real DOM: assigning textContent replaces every child. The plain property this stub used to
+    id: '',    // Real DOM: assigning textContent replaces every child. The plain property this stub used to
     // have hid the status line behind its initial text node, so the getter/setter below is
     // deliberate: a view that names the failing endpoint must be observably different from one
     // that does not.
     _text: '',
     value: undefined,
+    get value() {
+      if (el.tagName === 'SELECT') return el.selectValue;
+      // A real input's value defaults to '' — a view may read .value without ever writing it.
+      return el._value === undefined ? '' : el._value;
+    },
+    set value(v) {
+      el._value = v === null || v === undefined ? '' : String(v);
+      if (el.tagName === 'SELECT') el._selectValue = el._value;
+    },
     style: {},
     checked: false,
     disabled: false,
     isConnected: true,
+    // A real <select> reports its first option's value until one is chosen; the stub's plain
+    // `value` property would read undefined, and a view branching on the selection would test
+    // the stub instead of the view.
+    get selectValue() {
+      if (el._selectValue !== undefined) return el._selectValue;
+      const first = (el.children ?? []).find((kid) => kid.tagName === 'OPTION');
+      return first ? first.getAttribute('value') : undefined;
+    },
     get childNodes() { return el.children; },
     classList: {
       add(...names) {
@@ -381,7 +397,8 @@ function setInput(root, name, value) {
   const input = root.querySelector('[data-field="' + name + '"]');
   assert.ok(input, 'expected a control for ' + name);
   input.value = String(value);
-  fire(input, 'input');
+  // The plain inputs carry no `input` listeners (the view reads .value at save time), so firing
+  // one here would assert a listener that deliberately does not exist.
 }
 
 function handlersFor(rentalsReply = rentals()) {
@@ -859,19 +876,163 @@ test('Add account dialog opens with the sign-in button first', async () => {
   const allCards = document.body.querySelectorAll('.dialog');
   const card = allCards[allCards.length - 1];
   assert.ok(card, 'expected the add-account dialog');
-  const btn = descendants(card).find((el) => el.tagName === 'BUTTON' && textOf(el) === 'Sign in with Google');
-  assert.ok(btn, 'expected the Google sign-in button');
+  // The dialog opens on Modal (the platform the backend defaults to), so the Google sign-in
+  // button is hidden until Colab is selected — the selector, not the sign-in, is what is first.
+  const platformSel = card.querySelector('[data-field="platform"]');
+  assert.ok(platformSel, 'expected a platform selector');
+  assert.equal(platformSel.value, 'modal', 'the dialog opens on Modal');
+  const sign = descendants(card).find((el) => el.tagName === 'BUTTON' && textOf(el) === 'Sign in with Google');
+  assert.ok(sign, 'the Colab sign-in button exists in the dialog');
+  assert.equal(sign.style.display, 'none', 'the sign-in button is hidden while the platform is Modal');
 });
 
-test('manual paste-grant fields exist below the sign-in button', async () => {
+test('the platform selector offers every platform the backend serves', async () => {
   const { mount } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
   fire(findButton(mount, 'Add account'), 'click');
   await settle();
-  const allCards = document.body.querySelectorAll('.dialog');
-  const card = allCards[allCards.length - 1];
+  const card = lastDialog();
+  const platformSel = card.querySelector('[data-field="platform"]');
+  const values = platformSel.children.filter((el) => el.tagName === 'OPTION').map((el) => el.getAttribute('value'));
+  assert.deepEqual(values, ['modal', 'kaggle', 'colab', 'custom'],
+    'the selector must name every create-account platform, not just Colab');
+});
+
+test('selecting Colab reveals the Google sign-in and the grant fields', async () => {
+  const { mount } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add account'), 'click');
+  await settle();
+  const card = lastDialog();
+  const platformSel = card.querySelector('[data-field="platform"]');
+  platformSel.value = 'colab';
+  fire(platformSel, 'change');
+  const sign = descendants(card).find((el) => el.tagName === 'BUTTON' && textOf(el) === 'Sign in with Google');
+  assert.ok(sign, 'expected the Google sign-in button');
+  assert.equal(sign.style.display, '', 'the sign-in button is visible for Colab');
   for (const name of ['access_token', 'refresh_token', 'account_id', 'label']) {
     assert.ok(card.querySelector('[data-field="' + name + '"]'), 'expected field ' + name);
   }
+});
+
+test('each platform renders its own credential fields', async () => {
+  const { mount } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add account'), 'click');
+  await settle();
+  const card = lastDialog();
+  const platformSel = card.querySelector('[data-field="platform"]');
+  // Modal: workspace + the two token halves.
+  for (const name of ['workspace', 'token_id', 'token_secret']) {
+    assert.ok(card.querySelector('[data-field="' + name + '"]'), 'Modal expects ' + name);
+  }
+  // Kaggle: one opaque token, no workspace, no token halves.
+  platformSel.value = 'kaggle';
+  fire(platformSel, 'change');
+  assert.ok(card.querySelector('[data-field="token"]'), 'Kaggle expects a single token field');
+  assert.ok(!card.querySelector('[data-field="workspace"]'), 'Kaggle has no workspace');
+  assert.ok(!card.querySelector('[data-field="token_id"]'), 'Kaggle has no token halves');
+  // Custom: the slug box plus the token.
+  platformSel.value = 'custom';
+  fire(platformSel, 'change');
+  assert.ok(card.querySelector('[data-field="custom_platform"]'), 'custom expects a slug field');
+  assert.ok(card.querySelector('[data-field="token"]'), 'custom keeps the token field');
+});
+
+test('saving a Kaggle account posts the platform and its token', async () => {
+  const { mount, posts } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add account'), 'click');
+  await settle();
+  const card = lastDialog();
+  setInput(card, 'account_id', 'kaggle-mana');
+  setInput(card, 'label', 'Kaggle');
+  const platformSel = card.querySelector('[data-field="platform"]');
+  platformSel.value = 'kaggle';
+  fire(platformSel, 'change');
+  setInput(card, 'token', 'kaggle-token-value');
+  fire(findButton(card, 'Save account'), 'click');
+  await settle();
+  const apply = posts.find((p) => p.body.action === 'create-account');
+  assert.ok(apply, 'expected a create-account post');
+  assert.equal(apply.body.account.platform, 'kaggle');
+  assert.equal(apply.body.account.token, 'kaggle-token-value');
+  assert.equal(apply.body.account.workspace, undefined, 'no workspace leaks into a Kaggle account');
+});
+
+test('saving a custom platform posts the custom spelling with its token', async () => {
+  const { mount, posts } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add account'), 'click');
+  await settle();
+  const card = lastDialog();
+  setInput(card, 'account_id', 'runpod-mana');
+  const platformSel = card.querySelector('[data-field="platform"]');
+  platformSel.value = 'custom';
+  fire(platformSel, 'change');
+  setInput(card, 'custom_platform', 'runpod');
+  setInput(card, 'token', 'rp-token-value');
+  fire(findButton(card, 'Save account'), 'click');
+  await settle();
+  const apply = posts.find((p) => p.body.action === 'create-account');
+  assert.ok(apply, 'expected a create-account post');
+  assert.equal(apply.body.account.platform, 'custom:runpod');
+  assert.equal(apply.body.account.token, 'rp-token-value');
+});
+
+test('saving a Modal account posts workspace and the token pair', async () => {
+  const { mount, posts } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add account'), 'click');
+  await settle();
+  const card = lastDialog();
+  setInput(card, 'account_id', 'modal-mana');
+  setInput(card, 'workspace', 'mana');
+  setInput(card, 'token_id', 'wk-id-value');
+  setInput(card, 'token_secret', 'ws-secret-value');
+  fire(findButton(card, 'Save account'), 'click');
+  await settle();
+  const apply = posts.find((p) => p.body.action === 'create-account');
+  assert.ok(apply, 'expected a create-account post');
+  assert.equal(apply.body.account.platform, 'modal');
+  assert.equal(apply.body.account.workspace, 'mana');
+  assert.equal(apply.body.account.token_id, 'wk-id-value');
+  assert.equal(apply.body.account.token_secret, 'ws-secret-value');
+  assert.equal(apply.body.account.token, undefined, 'the pair spelling wins over a combined token');
+});
+
+test('a Colab save with a pasted grant posts it as oauth_grant, not flat fields', async () => {
+  const { mount, posts } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add account'), 'click');
+  await settle();
+  const card = lastDialog();
+  setInput(card, 'account_id', 'colab-mana');
+  const platformSel = card.querySelector('[data-field="platform"]');
+  platformSel.value = 'colab';
+  fire(platformSel, 'change');
+  setInput(card, 'access_token', 'ya29.access-value');
+  setInput(card, 'refresh_token', '1//refresh-value');
+  fire(findButton(card, 'Save account'), 'click');
+  await settle();
+  const apply = posts.find((p) => p.body.action === 'create-account');
+  assert.ok(apply, 'expected a create-account post');
+  assert.equal(apply.body.account.platform, 'colab');
+  assert.deepEqual(apply.body.account.oauth_grant,
+    { access_token: 'ya29.access-value', refresh_token: '1//refresh-value' },
+    'the grant travels as the oauth_grant object the backend reads');
+  assert.equal(apply.body.account.access_token, undefined,
+    'flat access_token is the field the backend refuses');
+});
+
+test('a Colab save with no grant fields posts no oauth_grant (sign-in already stored it)', async () => {
+  const { mount, posts } = await mountView({ handlers: handlersFor(), onPost: () => ({}) });
+  fire(findButton(mount, 'Add account'), 'click');
+  await settle();
+  const card = lastDialog();
+  setInput(card, 'account_id', 'colab-mana');
+  const platformSel = card.querySelector('[data-field="platform"]');
+  platformSel.value = 'colab';
+  fire(platformSel, 'change');
+  fire(findButton(card, 'Save account'), 'click');
+  await settle();
+  const apply = posts.find((p) => p.body.action === 'create-account');
+  assert.ok(apply, 'expected a create-account post');
+  assert.equal(apply.body.account.oauth_grant, undefined,
+    'an empty grant must fall through to the stored document, not be validated as tokenless');
 });
 const PROBE = {
   repo: 'Qwen/Qwen3-32B',

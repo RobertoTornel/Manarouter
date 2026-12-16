@@ -157,6 +157,13 @@ pub enum Dialect {
     /// `/v1/*` paths and bearer auth are then applied without any of the Vibe client's own
     /// fingerprint, and because a provider row can name this platform surface explicitly.
     MistralVibeApi = 13,
+    /// Freebuff / Codebuff's free coding-agent surface. OpenAI Chat Completions *shaped* — the
+    /// request body is translated on the way out and the answer comes back as OpenAI SSE — but a
+    /// bare turn is refused: every chat call must carry the CLI's `codebuff_metadata` envelope,
+    /// name the model's root agent, and ride on a free session the transport opens first. The
+    /// session lifecycle, the ad/streak prelude the real CLI runs, and the `model_locked` /
+    /// `session_model_mismatch` error mapping live in the relay's `freebuff_transport`.
+    Freebuff = 12,
 }
 
 impl Dialect {
@@ -182,6 +189,7 @@ impl Dialect {
             9 => Self::Cursor,
             10 => Self::Zcode,
             11 => Self::ClaudeCli,
+            12 => Self::Freebuff,
             13 => Self::MistralVibeApi,
             _ => return None,
         })
@@ -210,6 +218,7 @@ impl Dialect {
             Self::Cursor => "cursor",
             Self::Zcode => "zcode",
             Self::ClaudeCli => "claude-cli",
+            Self::Freebuff => "freebuff",
             Self::MistralVibeApi => "mistral-vibe-api",
         }
     }
@@ -259,6 +268,9 @@ impl Dialect {
             // copying from `cursor-agent --version` is most likely to write.
             "cursor" | "cursor-agent" | "cursoragent" => Self::Cursor,
             "zcode" | "z-code" | "zcode-plan" => Self::Zcode,
+            // `freebuff` names the free coding-agent surface; `codebuff` is accepted as the
+            // vendor's own spelling of the same backend.
+            "freebuff" | "codebuff" => Self::Freebuff,
             "mistral-vibe-api" | "vibe-api" | "mistralapi" | "mistral-api" => Self::MistralVibeApi,
             _ => return None,
         })
@@ -283,17 +295,19 @@ impl Dialect {
     /// Whether this dialect always answers with `text/event-stream` even when the client asked
     /// for a single JSON document.
     ///
-    /// Codex, Antigravity and Cursor do, so the relay must synthesize a non-streaming response for
-    /// a non-streaming client rather than forwarding the SSE body. Cursor is the extreme case: the
-    /// upstream exchange is a bidirectional frame stream with no request/response mode at all, so
-    /// the relay's own OpenAI-SSE rendering is always the source of the client's bytes.
+    /// Cursor is the extreme case: the upstream exchange is a bidirectional frame stream with no
+    /// request/response mode at all, so the relay's own OpenAI-SSE rendering is always the source
+    /// of the client's bytes.
     #[inline]
     pub const fn force_stream(self) -> bool {
-        matches!(self, Self::Codex | Self::Antigravity | Self::Cursor)
+        matches!(
+            self,
+            Self::Codex | Self::Antigravity | Self::Cursor | Self::Freebuff
+        )
     }
 
     /// Every dialect, in snapshot order. Useful for exhaustive tests.
-    pub const ALL: [Dialect; 13] = [
+    pub const ALL: [Dialect; 14] = [
         Self::OpenAi,
         Self::Anthropic,
         Self::Google,
@@ -306,6 +320,7 @@ impl Dialect {
         Self::Cursor,
         Self::Zcode,
         Self::ClaudeCli,
+        Self::Freebuff,
         Self::MistralVibeApi,
     ];
 
@@ -349,7 +364,13 @@ impl Dialect {
             // the compiler would happily advertise it. A model routed here keeps its default
             // behaviour; a request for a named tier is rerouted by the ordinary `-<level>` rule
             // rather than silently sent as something else.
-            Self::Cursor => &NO_REASONING_LEVELS,
+            // The agent wire format has no reasoning-effort field and no thinking budget: the model
+            // is chosen by id and the server decides how much to think. Offering `none` alone is
+            // the honest answer — every other tier would be a promise this dialect cannot keep, and
+            // the compiler would happily advertise it. A model routed here keeps its default
+            // behaviour; a request for a named tier is rerouted by the ordinary `-<level>` rule
+            // rather than silently sent as something else.
+            Self::Cursor | Self::Freebuff => &NO_REASONING_LEVELS,
         }
     }
 
@@ -1913,6 +1934,7 @@ mod tests {
             (Dialect::Cursor, "cursor"),
             (Dialect::Zcode, "zcode"),
             (Dialect::ClaudeCli, "claude-cli"),
+            (Dialect::Freebuff, "freebuff"),
             (Dialect::MistralVibeApi, "mistral-vibe-api"),
         ];
         assert_eq!(expected.len(), Dialect::ALL.len());

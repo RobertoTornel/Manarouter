@@ -1425,6 +1425,22 @@ impl Provider {
             | Dialect::Cursor => {
                 push_openai_only_mismatches(&mut out, self);
             }
+            // Freebuff's backend is an OpenAI-shaped chat endpoint with none of the surrounding
+            // families: no embeddings, no audio, no images, and no `/v1/models` to sync from — the
+            // picker's rows are hardcoded upstream, which is also why `models` is refused here.
+            Dialect::Freebuff => {
+                if wants(Capability::Embeddings) {
+                    out.push("the Freebuff dialect has no embeddings endpoint".to_string());
+                }
+                if wants(Capability::Models) {
+                    out.push(
+                        "the Freebuff dialect has no models endpoint: the upstream picker's rows \
+                         are hardcoded server-side, so name them by hand"
+                            .to_string(),
+                    );
+                }
+                push_openai_only_mismatches(&mut out, self);
+            }
         }
         out
     }
@@ -2805,6 +2821,13 @@ mod tests {
             (Dialect::Antigravity, with_new(&[])),
             (Dialect::Copilot, with_new(&[])),
             (Dialect::Cursor, with_new(&[])),
+            // Freebuff additionally refuses embeddings and models: no embeddings endpoint exists,
+            // and the upstream picker's rows are hardcoded server-side (no `/v1/models`), so a
+            // `models` capability would advertise a sync that can never answer.
+            (
+                Dialect::Freebuff,
+                with_new(&[Capability::Embeddings, Capability::Models]),
+            ),
         ];
 
         assert_eq!(

@@ -182,7 +182,7 @@ route override carries one.
 | `fish-audio` | Fish Audio | `open-ai` | `https://api.fish.audio` | `bearer` | audio-speech |
 | `free-ai` ⚠ | Free.ai | `open-ai` | `https://api.free.ai/v1` | `bearer` | chat, models |
 | `freeaiapikey` | FreeAIAPIKey | `open-ai` | `https://api.freeaiapikey.com/v1` | `bearer` | chat, models, tool-calling, reasoning |
-| `freebuff` ⚠ | Freebuff | `open-ai` | `https://www.codebuff.com/api/v1` | `bearer` | chat, models, tool-calling |
+| `freebuff` ⚠ | Freebuff | `freebuff` | `https://www.codebuff.com/api/v1` | `oauth` (freebuff) | chat, tool-calling |
 | `freeinference` ⚠ | FreeInference | `open-ai` | `https://freeinference.org/v1` | `bearer` | chat, models, tool-calling |
 | `freemodel-dev` | FreeModel.dev | `open-ai` | `https://api.freemodel.dev/v1` | `bearer` | chat, models, tool-calling, reasoning |
 | `freetheai` ⚠ | FreeTheAi | `open-ai` | `https://api.freetheai.xyz/v1` | `bearer` | chat, models, tool-calling |
