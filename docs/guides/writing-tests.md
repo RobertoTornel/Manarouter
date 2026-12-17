@@ -16,8 +16,10 @@ Review the assertions before counting a case as coverage. For example, checking 
 | Behavior | Where to test |
 | --- | --- |
 | Config, snapshots, vault and OAuth persistence, pricing, spend and GPU sizing | [Core Rust contracts](../../crates/mr-core/tests/contracts.rs) |
+| Concurrent credential refresh and failure to persist a rotation | [OAuth refresh contracts](../../crates/mr-core/tests/oauth_refresh.rs) |
 | Wire fields, translation and stream framing | [Dialect contracts](../../crates/mr-dialects/tests/protocol.rs) |
 | Pure relay selection and argument scanning | [Relay contracts](../../crates/manarouter-relay/tests/selection.rs) |
+| Output boundaries and tool-call safety after an upstream disconnect | [Stream recovery contracts](../../crates/manarouter-relay/tests/stream_recovery.rs) |
 | Authentication, config mutations and API response shape | [Mounted conductor router](../../crates/manarouter-conductor/tests/control.rs) |
 | Panel decisions that need no DOM or browser | [Panel Node contracts](../../panel/test/contracts.test.mjs) |
 | Forms, focus, layout, navigation and browser-only behavior | [Chromium workflows](../../panel/test/browser.e2e.mjs) through the gateway fixture |
