@@ -267,12 +267,22 @@ export function startComboLive({
   now = () => Date.now(),
 } = {}) {
   const mount = doc.getElementById('combo-live');
-  // Separate from `mount` on purpose: the block is repainted on every poll, and a live region that
-  // is rewritten every 1.5 s repeats itself to anyone listening. This span changes only when the
-  // state or the route changes, which is the thing worth announcing.
   const announcer = doc.getElementById('combo-live-announce');
-  let started = false;
   let announced = null;
+  const empty = doc.createElement('span');
+  empty.className = 'combo-live-empty';
+  const link = doc.createElement('a');
+  link.className = 'combo-live-link';
+  const head = doc.createElement('div');
+  head.className = 'combo-live-head';
+  const combo = doc.createElement('span');
+  combo.className = 'combo-live-combo';
+  const status = doc.createElement('span');
+  status.className = 'sr-only';
+  const route = doc.createElement('div');
+  route.className = 'combo-live-route';
+  head.append(combo, status);
+  link.append(head, route);
 
   /** Say the state out loud, once per actual change. */
   function announce(view) {
@@ -291,41 +301,26 @@ export function startComboLive({
     if (!mount) return;
     announce(view);
     mount.dataset.state = view.state;
-    mount.replaceChildren();
     if (view.state === 'empty' || view.state === 'unreachable') {
-      const line = doc.createElement('span');
-      line.className = 'combo-live-empty';
-      line.textContent = view.status;
-      line.title = view.title;
-      mount.append(line);
+      if (empty.textContent !== view.status) empty.textContent = view.status;
+      empty.title = view.title;
+      if (mount.children[0] !== empty) mount.replaceChildren(empty);
       return;
     }
-    // The whole block is the link to the combo it is describing. The state ("live", an age, or
-    // "control plane unreachable") stays in the live region instead of taking a visible slot: the
-    // two lines an operator reads at a glance are the combo and the route it actually chose.
-    const link = doc.createElement('a');
-    link.className = 'combo-live-link';
-    link.href = `#/combos/${encodeURIComponent(view.combo)}`;
+    if (combo.textContent !== view.combo) {
+      combo.textContent = view.combo;
+      combo.title = view.combo;
+      link.href = `#/combos/${encodeURIComponent(view.combo)}`;
+    }
     link.title = view.title;
     link.setAttribute('aria-label', view.state === 'live'
       ? `${view.combo}, live at ${view.route}. Open combo.`
       : `${view.combo}, last step ${view.route}, ${view.status}. Open combo.`);
-    const head = doc.createElement('div');
-    head.className = 'combo-live-head';
-    const combo = doc.createElement('span');
-    combo.className = 'combo-live-combo';
-    combo.textContent = view.combo;
-    combo.title = view.combo;
-    const status = doc.createElement('span');
-    status.className = 'sr-only';
-    status.textContent = view.status;
-    head.append(combo, status);
-    const route = doc.createElement('div');
-    route.className = 'combo-live-route';
-    route.textContent = view.route;
+    if (status.textContent !== view.status) status.textContent = view.status;
+    if (route.textContent !== view.route) route.textContent = view.route;
     route.title = `${view.combo}: ${view.route}`;
-    link.append(head, route);
-    mount.append(link);
+    // Keep the link mounted during status changes so a poll cannot steal keyboard focus.
+    if (mount.children[0] !== link) mount.replaceChildren(link);
   }
 
   async function tick() {
@@ -341,21 +336,9 @@ export function startComboLive({
   const poller = createPoller({ tick, intervalMs, doc, win });
 
   return {
-    start() {
-      if (started || !mount) return;
-      started = true;
-      poller.start();
-    },
-    stop() {
-      started = false;
-      poller.stop();
-    },
-    get running() {
-      return started;
-    },
-    /** Paint a known view, for a caller that already has the payload. */
-    paint(view) {
-      paint(view);
-    },
+    start() { if (mount) poller.start(); },
+    stop: poller.stop,
+    get running() { return poller.running; },
+    paint,
   };
 }

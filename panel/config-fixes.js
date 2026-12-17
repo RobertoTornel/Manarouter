@@ -24,9 +24,7 @@ const APPLYING = 'Applying…';
 /**
  * Ask the control plane what is wrong and what would fix it.
  *
- * Returns `{ problems, degraded, path }`. A transport failure is returned as a single
- * report-only problem rather than thrown: the banner has to render even when the endpoint
- * it is describing is the thing that is broken.
+ * Returns the server's report or a separate error if it could not be fetched.
  */
 export async function loadConfigProblems() {
   try {
@@ -37,19 +35,8 @@ export async function loadConfigProblems() {
       path: payload?.path ?? null,
       error: null,
     };
-  } catch (err) {
-    return {
-      problems: [{
-        code: 'unreachable',
-        detail: `the control plane did not answer when asked for the configuration problems: ${err?.message ?? err}`,
-        fix: null,
-        find: null,
-        value: null,
-      }],
-      degraded: true,
-      path: null,
-      error: err,
-    };
+  } catch (error) {
+    return { error };
   }
 }
 
@@ -76,6 +63,12 @@ export async function applyConfigFix(problem) {
  * `onEditRaw` (opens the raw editor for the "I'll fix it myself" path).
  */
 export function buildConfigFixes(state, ctx) {
+  if (state?.error) {
+    return h('section', { class: 'card config-fixes', role: 'status' },
+      h('h2', {}, 'Configuration check unavailable'),
+      h('p', { class: 'hint' }, state.error.message ?? String(state.error)),
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => ctx?.reload?.() }, 'Retry check'));
+  }
   const problems = state?.problems ?? [];
   if (problems.length === 0) return null;
 
@@ -94,8 +87,8 @@ export function buildConfigFixes(state, ctx) {
 
   box.append(h('p', { class: 'hint' },
     state.degraded
-      ? 'The control plane could not load this configuration, so it started anyway with an empty routing table — the panel is the tool for fixing it. Apply a repair below, or edit the file yourself.'
-      : 'The running configuration has problems that are worth fixing. Apply a repair below, or edit the file yourself.'));
+      ? 'The control plane started with an empty routing table. Apply a fix below or edit the configuration file.'
+      : 'Apply a fix below or edit the configuration file.'));
 
   if (state.path) {
     box.append(h('p', { class: 'config-fixes-path mono' }, state.path));

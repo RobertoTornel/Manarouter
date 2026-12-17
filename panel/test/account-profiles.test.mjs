@@ -269,16 +269,16 @@ test('saving profiles sends editable aliases and allows an omitted proxy', async
   } }]);
 });
 
-test('the accounts page displays matched profiles and can set a different proxy per credential', async () => {
+test('the accounts page assigns ownership and links to the proxy editor', async () => {
   const { mount, writes } = await mountAccounts([PROFILE]);
   assert.match(textOf(mount), /Example login · operator/);
   const form = queryAll(mount, 'form')[0];
-  const [owner, proxy] = queryAll(form, 'select');
+  const [owner] = queryAll(form, 'select');
+  assert.equal(queryAll(form, 'a')[0].getAttribute('href'), '#/proxies');
   owner.value = 'operator';
-  proxy.value = 'home';
   await form.listeners.submit[0]({ preventDefault() {} });
   assert.deepEqual(writes, [{ path: '/api/providers/example/accounts/credential/assignment',
-    data: { owner: 'operator', proxy: 'home' } }]);
+    data: { owner: 'operator' } }]);
 });
 
 test('unassigning a credential overrides automatic identity matching', async () => {
