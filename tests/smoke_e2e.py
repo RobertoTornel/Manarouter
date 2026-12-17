@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the shipped binaries, using only fixture state and loopback HTTP."""
 import contextlib
+from collections import deque
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -23,10 +24,29 @@ class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def do_CONNECT(self):
+        self.server.tunnels.append(self.path)
+        self.send_error(502, "Fixture proxy refused the tunnel")
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, body["model"], self.headers.get("Authorization")))
-        if body["model"] == "unavailable":
+        prompt = body["messages"][0]["content"]
+        self.server.prompts.append(prompt)
+        if self.server.hold is not None:
+            target, started, release = self.server.hold
+            if prompt == target:
+                self.server.hold = None
+                started.set()
+                if not release.wait(25):
+                    self.send_error(504, "Fixture release timed out")
+                    return
+        pending = self.server.replies.get(body["model"])
+        headers = {}
+        if pending:
+            status, response, headers = pending.popleft()
+            kind, output = "application/json", json.dumps(response).encode()
+        elif body["model"] == "unavailable":
             status, kind, output = 503, "application/json", b'{"error":{"message":"try another route"}}'
         elif body.get("stream"):
             status, kind, output = 200, "text/event-stream", b'data: {"choices":[{"delta":{"content":"local reply"}}]}\n\ndata: [DONE]\n\n'
@@ -34,8 +54,13 @@ class Upstream(BaseHTTPRequestHandler):
             status, kind, output = 200, "application/json", json.dumps(COMPLETION).encode()
         self.send_response(status)
         self.send_header("Content-Type", kind)
+        for name, value in headers.items():
+            self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(output)
+        try:
+            self.wfile.write(output)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 def reserve_service_ports():
@@ -66,6 +91,11 @@ class GatewayTests(unittest.TestCase):
         }
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
         upstream.calls = []
+        upstream.tunnels = []
+        upstream.replies = {}
+        upstream.prompts = []
+        upstream.hold = None
+        self.upstream = upstream
         self.calls = upstream.calls
         self.addCleanup(upstream.server_close)
         worker = threading.Thread(target=upstream.serve_forever, daemon=True)
@@ -144,7 +174,7 @@ class GatewayTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def wait(self, port, path, status=200, *, process=None, key=None):
+    def wait(self, port, path, status=200, *, process=None, key=None, ready=None):
         until = time.monotonic() + 30
         observed = "no reply"
         while time.monotonic() < until:
@@ -152,7 +182,7 @@ class GatewayTests(unittest.TestCase):
                 self.fail(f"process exited with {process.returncode} while waiting for {path}")
             try:
                 code, observed = self.call(port, path, key=key)
-                if code == status:
+                if code == status and (ready is None or ready(observed)):
                     return observed
             except OSError as error:
                 observed = str(error)
@@ -181,6 +211,144 @@ class GatewayTests(unittest.TestCase):
         frames = [line for line in stream.splitlines() if line.startswith(b"data: ")]
         self.assertIn(b"local reply", frames[0])
         self.assertEqual(frames[-1], b"data: [DONE]")
+
+    def test_spent_plan_advances_to_the_backup_without_retrying_the_account(self):
+        primary = self.config["providers"][0]
+        primary["models"].append({"id": "lite"})
+        self.config["combos"].append({
+            "id": "lite-route", "name": "lite-route", "steps": [
+                {"provider": "primary", "model": "lite"},
+                {"provider": "backup", "model": "healthy"},
+            ],
+        })
+        self.config_path.write_text(json.dumps(self.config))
+        lite_key = self.cli("key", "create", "--label", "Fixture lite key", "--allow-combos", "lite-route", "--print").strip()
+        self.upstream.replies["unavailable"] = deque([
+            (429, {
+                "type": "pro_tier_token_limit",
+                "message": "You've used this month's Pro model allowance on the free plan. Upgrade for more Pro requests.",
+            }, {"Retry-After": "1"}),
+            (200, {"choices": [{"message": {"content": "unexpected retry"}}]}, {}),
+        ])
+        self.launch("relay", self.relay_port, "/healthz")
+        status, reply = self.chat(key=self.key)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply["choices"][0]["message"]["content"], "local reply")
+        self.assertEqual([model for _, model, _ in self.calls], ["unavailable", "healthy"])
+        self.assertEqual(self.chat("lite-route", key=lite_key)[0], 200)
+        self.assertEqual([model for _, model, _ in self.calls], ["unavailable", "healthy", "lite"])
+
+    def test_transient_throttle_retries_the_only_step(self):
+        self.config["combos"][0]["steps"] = self.config["combos"][0]["steps"][:1]
+        self.config_path.write_text(json.dumps(self.config))
+        self.upstream.replies["unavailable"] = deque([
+            (429, {"error": {"message": "Temporarily rate limited"}}, {"Retry-After": "1"}),
+            (200, COMPLETION, {}),
+        ])
+        self.launch("relay", self.relay_port, "/healthz")
+        status, reply = self.chat(key=self.key)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply["choices"][0]["message"]["content"], "local reply")
+        self.assertEqual([model for _, model, _ in self.calls], ["unavailable", "unavailable"])
+
+    def test_assigned_proxy_failures_never_bypass_the_proxy(self):
+        self.config["combos"][0]["steps"] = self.config["combos"][0]["steps"][1:]
+        self.config["providers"][1]["accounts"][0]["proxy"] = "fixture"
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.config["proxies"] = [{
+                    "id": "fixture",
+                    "url": f"http://127.0.0.1:{self.upstream.server_port}",
+                    "enabled": enabled,
+                }]
+                self.config_path.write_text(json.dumps(self.config))
+                relay = self.launch("relay", self.relay_port, "/healthz")
+                try:
+                    status, reply = self.chat(key=self.key)
+                    self.assertEqual(status, 502, reply)
+                    self.assertEqual(self.calls, [])
+                    self.assertEqual(len(self.upstream.tunnels), int(enabled))
+                finally:
+                    self.stop(relay)
+
+    def test_account_plan_excludes_a_published_model_before_the_first_dial(self):
+        primary = self.config["providers"][0]
+        primary["models"].append({"id": "allowed"})
+        primary["model_plans"] = [{"id": "fixture-plan", "models": ["allowed"]}]
+        primary["accounts"][0]["model_plan"] = "fixture-plan"
+        self.config_path.write_text(json.dumps(self.config))
+        self.launch("relay", self.relay_port, "/healthz")
+        self.assertEqual(self.chat(key=self.key)[0], 200)
+        self.assertEqual([model for _, model, _ in self.calls], ["healthy"])
+
+    def test_keyless_relay_rejects_a_present_but_invalid_client_key(self):
+        self.config["no_key_required"] = True
+        self.config["combos"][0]["steps"] = self.config["combos"][0]["steps"][1:]
+        self.config_path.write_text(json.dumps(self.config))
+        self.launch("relay", self.relay_port, "/healthz")
+        self.assertEqual(self.chat(key="invalid fixture key")[0], 401)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.chat()[0], 200)
+        self.assertEqual([model for _, model, _ in self.calls], ["healthy"])
+
+    def test_rotated_client_key_replaces_the_old_key_in_the_running_relay(self):
+        relay = self.launch("relay", self.relay_port, "/healthz")
+        self.assertEqual(self.call(self.relay_port, "/v1/models", key=self.key)[0], 200)
+        key_id = self.config["client_keys"][0]["id"]
+        status, rotated = self.call(self.panel_port, f"/api/keys/{key_id}/rotate", {})
+        self.assertEqual(status, 200, rotated)
+        self.assertNotEqual(rotated["key"], self.key)
+        self.wait(self.relay_port, "/v1/models", process=relay, key=rotated["key"])
+        self.assertEqual(self.chat(key=self.key)[0], 401)
+        self.assertEqual(self.calls, [])
+
+    def test_batch_restart_retries_only_the_unsettled_item(self):
+        self.env["MANAROUTER_BATCH_WORKERS"] = "1"
+        self.config["combos"][0]["steps"] = self.config["combos"][0]["steps"][1:]
+        self.config_path.write_text(json.dumps(self.config))
+        batch_key = self.cli("key", "create", "--label", "Fixture batch key", "--print").strip()
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.upstream.hold = ("in-flight", started, release)
+
+        relay = self.launch("relay", self.relay_port, "/healthz")
+        route = "/v1/chat/completions"
+        items = [{
+            "custom_id": marker, "method": "POST", "url": route,
+            "body": {"model": "work", "messages": [{"role": "user", "content": marker}]},
+        } for marker in ("settled", "in-flight")]
+        data = "\n".join(map(json.dumps, items)).encode() + b"\n"
+        status, uploaded = self.call(
+            self.relay_port, "/v1/files?filename=batch.jsonl&purpose=batch", data, key=batch_key,
+        )
+        self.assertEqual(status, 200, uploaded)
+        request = {
+            "input_file_id": uploaded["id"], "endpoint": route, "completion_window": "24h",
+        }
+        self.assertEqual(self.call(self.relay_port, "/v1/batches", request, key=self.key)[0], 403)
+        status, batch = self.call(self.relay_port, "/v1/batches", request, key=batch_key)
+        self.assertEqual(status, 200, batch)
+        batch_path = "/v1/batches/" + batch["id"]
+        self.assertTrue(started.wait(15), "the second item was never dispatched")
+        self.wait(self.relay_port, batch_path, process=relay, key=batch_key,
+                  ready=lambda batch: batch["request_counts"]["completed"] == 1)
+
+        relay.kill()
+        relay.wait(timeout=5)
+        release.set()
+        relay = self.launch("relay", self.relay_port, "/healthz")
+        batch = self.wait(self.relay_port, batch_path, process=relay, key=batch_key,
+                          ready=lambda batch: batch["status"] in ("failed", "completed"))
+        self.assertEqual(batch["status"], "completed", batch)
+        self.assertEqual(batch["request_counts"], {"total": 2, "completed": 2, "failed": 0})
+        self.assertEqual(self.upstream.prompts, ["settled", "in-flight", "in-flight"])
+        status, output = self.call(
+            self.relay_port, f'/v1/files/{batch["output_file_id"]}/content', key=batch_key,
+        )
+        self.assertEqual(status, 200, output)
+        self.assertEqual([json.loads(line)["custom_id"] for line in output.splitlines()],
+                         ["settled", "in-flight"])
 
     @unittest.skipUnless(os.environ.get("MANAROUTER_TEST_BROWSER"), "set MANAROUTER_TEST_BROWSER=1 to run Chromium")
     def test_browser_workflows(self):

@@ -23,6 +23,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use crate::dialect::AccountState;
 use crate::error::{Error, Result};
 use crate::ids::Millis;
@@ -353,17 +355,19 @@ struct Cooldown {
     until: Millis,
     class: FailureClass,
     message: String,
-    /// The access-token head the failure was observed with. A sign-in stores a different
-    /// token set under the same credential; a cooldown that names the old token must not
-    /// condemn the new one, or a re-login would stay dead until the wait elapsed.
-    token_head: Option<String>,
+    /// The grant that failed. A sign-in can replace it under the same credential id.
+    grant_fingerprint: [u8; 32],
 }
 
-/// The first characters of an access token, enough to tell two token sets apart without
-/// keeping secret material in the cooldown map beyond what the token itself already is.
-fn token_head(tokens: &TokenSet) -> Option<String> {
-    let head = tokens.access_token.get(..12)?;
-    Some(head.to_owned())
+fn grant_fingerprint(tokens: &TokenSet) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(tokens.access_token.len().to_le_bytes());
+    digest.update(tokens.access_token.as_bytes());
+    if let Some(refresh_token) = &tokens.refresh_token {
+        digest.update([1]);
+        digest.update(refresh_token.as_bytes());
+    }
+    digest.finalize().into()
 }
 
 /// Refreshes credentials on behalf of the relay: proactive (before expiry), forced (after a
@@ -456,7 +460,7 @@ impl Refresher {
         credential: &str,
         failure: &RefreshFailure,
         now: Millis,
-        tokens: Option<&TokenSet>,
+        tokens: &TokenSet,
     ) {
         let wait = match failure.class {
             FailureClass::Transient => TRANSIENT_COOLDOWN,
@@ -468,7 +472,7 @@ impl Refresher {
                 until: now.plus_millis(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX)),
                 class: failure.class,
                 message: failure.message.clone(),
-                token_head: tokens.and_then(token_head),
+                grant_fingerprint: grant_fingerprint(tokens),
             },
         );
     }
@@ -538,11 +542,7 @@ impl Refresher {
         // against the *old* tokens; when the stored token no longer matches the one the failure
         // was observed with, the verdict is about a credential that no longer exists.
         let tokens = if let Some(cooldown) = self.cooldown(credential) {
-            let healed = cooldown
-                .token_head
-                .as_deref()
-                .is_some_and(|observed| token_head(&tokens).is_none_or(|head| head != observed));
-            if healed {
+            if cooldown.grant_fingerprint != grant_fingerprint(&tokens) {
                 lock_std(&self.cooldowns).remove(credential);
                 tokens
             } else if now.is_before(cooldown.until) {
@@ -575,7 +575,7 @@ impl Refresher {
                 platform: self.platform.id(),
                 message: format!("credential {credential} has no refresh token; log in again"),
             };
-            self.remember_failure(credential, &refresh_failure, now, Some(&tokens));
+            self.remember_failure(credential, &refresh_failure, now, &tokens);
             return Err(refresh_failure);
         };
 
@@ -592,7 +592,7 @@ impl Refresher {
                     platform: self.platform.id(),
                     message: error.to_string(),
                 };
-                self.remember_failure(credential, &refresh_failure, (self.now)(), Some(&tokens));
+                self.remember_failure(credential, &refresh_failure, (self.now)(), &tokens);
                 return Err(refresh_failure);
             }
         };
@@ -613,7 +613,7 @@ impl Refresher {
                      the stored token set may now be stale — log in again if this repeats"
                 ),
             };
-            self.remember_failure(credential, &refresh_failure, (self.now)(), Some(&tokens));
+            self.remember_failure(credential, &refresh_failure, (self.now)(), &tokens);
             return Err(refresh_failure);
         }
 

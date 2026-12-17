@@ -249,3 +249,81 @@ fn oauth_vault_store_persists_the_rotated_grant_for_another_handle() {
     assert_eq!(loaded.access_token, "rotated access");
     assert_eq!(loaded.refresh_token.as_deref(), Some("rotated refresh"));
 }
+
+#[test]
+fn vault_recovers_when_rotation_replaces_the_key_before_the_ciphertext() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path()).unwrap();
+    vault.put_and_flush("credential", "fixture value").unwrap();
+    drop(vault);
+
+    let key = dir.path().join("vault.key");
+    let backup = dir.path().join("vault.key.bak");
+    let old_key = fs::read(&key).unwrap();
+    fs::copy(&key, &backup).unwrap();
+    let mut new_key = old_key.clone();
+    new_key[0] ^= 1;
+    let pending = dir.path().join("key.pending");
+    mr_core::config::write_private(&pending, &new_key).unwrap();
+    fs::rename(pending, &key).unwrap();
+
+    let recovered = Vault::open(dir.path()).unwrap();
+    assert_eq!(
+        recovered.get("credential").unwrap().as_deref(),
+        Some("fixture value")
+    );
+    assert!(fs::read(&key).unwrap() == old_key);
+    assert!(!backup.exists());
+}
+
+#[test]
+fn a_malformed_vault_key_is_preserved_for_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path()).unwrap();
+    vault.put_and_flush("credential", "fixture value").unwrap();
+    drop(vault);
+
+    let key = dir.path().join("vault.key");
+    let encrypted = dir.path().join("vault.enc");
+    let before = fs::read(&encrypted).unwrap();
+    fs::write(&key, b"truncated").unwrap();
+    assert!(Vault::open(dir.path()).is_err());
+    assert!(fs::read(&key).unwrap() == b"truncated");
+    assert_eq!(fs::read(encrypted).unwrap(), before);
+}
+
+#[test]
+fn antigravity_quota_distinguishes_unmeasured_exhausted_and_unlimited_buckets() {
+    use mr_core::quota::antigravity::parse;
+    let reset = "2026-01-02T03:04:05Z";
+    let catalog = |quota| json!({"models":{"gemini-3-pro":{"quotaInfo":quota}}});
+    let live = |quota| json!({"buckets":[quota]});
+    let empty = json!({});
+    let unknown = live(json!({"modelId":"gemini-3-pro"}));
+    assert!(parse(&empty, Some(&unknown), None).is_none());
+    let unlimited = parse(&catalog(json!({"remainingFraction":1})), None, None).unwrap();
+    assert!(unlimited.unlimited);
+    assert!(!unlimited.is_exhausted());
+
+    let spent_catalog = catalog(json!({"resetTime":reset}));
+    let spent_live =
+        live(json!({"modelId":"gemini-3-pro","remainingFraction":0,"resetTime":reset}));
+    for quota in [
+        parse(&spent_catalog, None, None),
+        parse(&empty, Some(&spent_live), None),
+    ] {
+        let spent = quota.unwrap();
+        assert_eq!(spent.reported_percentage(), Some(0.0));
+        assert!(spent.is_exhausted());
+        assert_eq!(
+            spent.reset_at,
+            parse(&spent_catalog, None, None).unwrap().reset_at
+        );
+        assert!(spent.reset_at.is_some());
+    }
+
+    let stale = catalog(json!({"remainingFraction":0.75,"resetTime":reset}));
+    let measured = parse(&stale, Some(&spent_live), None).unwrap();
+    assert!(measured.is_exhausted());
+    assert_eq!(measured.source.as_deref(), Some("retrieveUserQuota"));
+}

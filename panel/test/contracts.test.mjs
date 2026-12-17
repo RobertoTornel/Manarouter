@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { request, onUnauthorized } from '../api.js';
 import { comboActivityView } from '../combo-live.js';
-import { moveStep, remapParticipants, relayProbeUrl, stepAccountSelection } from '../format.js';
+import { mergeQuotaRecord, moveStep, quotaAccountVisible, remapParticipants, relayProbeUrl, stepAccountSelection } from '../format.js';
 import { renderMarkdown } from '../markdown.js';
+import { parseRequestOverrides, requestOverridesText } from '../model-overrides.js';
 import { createPoller } from '../poll.js';
 
 test('a session-expired response returns to login unless the caller owns the flow', async (t) => {
@@ -38,6 +39,29 @@ test('moving a combo step preserves which models are hedged', () => {
 test('a scoped step stays scoped when its account was removed', () => {
   const result = stepAccountSelection(['deleted-operator'], [{ id: 'existing', tags: ['operator'] }]);
   assert.deepEqual(result, { selected: [], missing: ['deleted-operator'], all: false });
+});
+
+test('quota refresh distinguishes a provider error from a successful empty measurement', () => {
+  const previous = {
+    fetched_at: 100,
+    windows: [{ family: '5h', fraction_reported: true, remaining_percentage: 0, total: 100 }],
+  };
+  const failed = { fetched_at: null, windows: [], error: 'Provider unavailable' };
+  assert.equal(quotaAccountVisible(failed), false);
+  const merged = mergeQuotaRecord(previous, failed);
+  assert.equal(quotaAccountVisible(merged), true);
+  assert.deepEqual(merged, { ...previous, error: 'Provider unavailable' });
+  const empty = { fetched_at: 200, windows: [], error: null };
+  assert.deepEqual(mergeQuotaRecord(previous, empty), empty);
+});
+
+test('request override editing round-trips nested values and rejects invalid merges', () => {
+  const override = { stream: false, reasoning: { effort: 'low' }, priority: 0 };
+  assert.deepEqual(parseRequestOverrides(requestOverridesText(override)), { ok: true, value: override });
+  assert.deepEqual(parseRequestOverrides('  '), { ok: true, value: null });
+  for (const invalid of ['{}', 'null', '[]', '{"stream": null}', '{" ":false}', '{']) {
+    assert.equal(parseRequestOverrides(invalid).ok, false, invalid);
+  }
 });
 
 test('relay probes target the serving address for local and proxied panels', () => {
