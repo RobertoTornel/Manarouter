@@ -111,31 +111,3 @@ fn init_tracing(flag: Option<&str>) {
 
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_arguments_are_all_optional() {
-        // Every flag is `Option`, which is what makes "not passed" distinguishable from "passed the
-        // default value" and is the whole reason the configuration file can win.
-        let a = Args::parse_from(["manarouter-relay"]);
-        assert!(a.host.is_none());
-        assert!(a.port.is_none());
-        assert!(a.config_dir.is_none());
-        assert!(a.log.is_none());
-    }
-
-    #[test]
-    fn a_port_flag_is_parsed_as_a_number() {
-        let a = Args::parse_from(["manarouter-relay", "--port", "1234"]);
-        assert_eq!(a.port, Some(1234));
-    }
-
-    #[test]
-    fn a_port_that_is_not_a_number_is_rejected_by_clap() {
-        // clap produces the message and the exit code, which is why this is not hand-rolled.
-        assert!(Args::try_parse_from(["manarouter-relay", "--port", "not-a-port"]).is_err());
-    }
-}

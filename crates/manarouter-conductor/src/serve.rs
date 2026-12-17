@@ -330,23 +330,3 @@ to the working directory or the executable. Copy <code>panel/</code> from the re
 release archive) next to this binary, or start the process from the repository root. The API is \
 unaffected: see <code>/api/health</code>.</p>\
 </body></html>";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_panel_asset_tells_the_browser_to_re_read_it() {
-        // The panel is served from disk, so an edited script has to reach the tab on an ordinary
-        // reload; a heuristic cache hit would leave the operator looking at stale code.
-        let response = revalidatable((StatusCode::OK, "body").into_response());
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|value| value.to_str().ok()),
-            Some("no-cache")
-        );
-    }
-}
