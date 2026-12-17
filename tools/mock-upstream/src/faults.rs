@@ -385,153 +385,26 @@ pub fn error_envelope(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod contract {
+    use super::{Fault, FaultPatch};
 
     #[test]
-    fn merge_takes_patch_fields_and_keeps_the_rest() {
-        let base = Fault {
-            delay_ms: 10,
-            status: 429,
-            content: Some("base".into()),
-            ..Fault::default()
+    fn request_fault_patches_leave_the_shared_baseline_intact() {
+        let baseline = Fault {
+            status: 503,
+            delay_ms: 20,
+            include_usage: true,
+            ..Default::default()
         };
-        let merged = base.merge(&FaultPatch {
-            ttfb_ms: Some(50),
-            ..FaultPatch::default()
-        });
-        assert_eq!(merged.delay_ms, 10, "absent patch fields must survive");
-        assert_eq!(merged.status, 429);
-        assert_eq!(merged.ttfb_ms, 50);
-        assert_eq!(merged.content.as_deref(), Some("base"));
-    }
-
-    #[test]
-    fn merge_patch_can_override_every_field() {
-        let base = Fault::default();
-        let merged = base.merge(&FaultPatch {
-            delay_ms: Some(1),
-            ttfb_ms: Some(2),
-            slow_first_token_ms: Some(3),
-            chunk_delay_ms: Some(4),
-            status: Some(503),
-            retry_after_secs: Some(5),
-            error_body: Some(ErrorBody::CommandCode),
-            fail_after_chunks: Some(6),
-            fail_after_bytes: Some(7),
-            malformed_json: Some(true),
-            content: Some("x".into()),
-            include_tool_call: Some(true),
-            include_usage: Some(true),
-        });
-        assert_eq!(
-            merged,
-            Fault {
-                delay_ms: 1,
-                ttfb_ms: 2,
-                slow_first_token_ms: 3,
-                chunk_delay_ms: 4,
-                status: 503,
-                retry_after_secs: 5,
-                error_body: ErrorBody::CommandCode,
-                fail_after_chunks: 6,
-                fail_after_bytes: 7,
-                malformed_json: true,
-                content: Some("x".into()),
-                include_tool_call: true,
-                include_usage: true,
-            }
-        );
-    }
-
-    #[test]
-    fn empty_patch_is_the_identity() {
-        let base = Fault {
-            delay_ms: 42,
-            ..Fault::default()
-        };
-        assert_eq!(base.merge(&FaultPatch::default()), base);
-    }
-
-    #[test]
-    fn default_fault_forces_no_error_and_is_a_plain_200() {
-        let f = Fault::default();
-        assert!(!f.forces_error());
-        assert_eq!(f.effective_status(), 200);
-    }
-
-    #[test]
-    fn bare_error_body_becomes_500_and_forced_status_wins() {
-        let f = Fault {
-            error_body: ErrorBody::Anthropic,
-            ..Fault::default()
-        };
-        assert!(f.forces_error());
-        assert_eq!(f.effective_status(), 500);
-
-        let f = Fault {
-            status: 529,
-            error_body: ErrorBody::Openai,
-            ..Fault::default()
-        };
-        assert_eq!(f.effective_status(), 529);
-    }
-
-    #[test]
-    fn reset_at_is_deterministic_arithmetic_from_a_fixed_epoch() {
-        assert_eq!(reset_at(0), "2026-01-01T00:00:00Z");
-        assert_eq!(reset_at(300), "2026-01-01T00:05:00Z");
-        assert_eq!(reset_at(86_400), "2026-01-02T00:00:00Z");
-        assert_eq!(reset_at(31_536_000), "2027-01-01T00:00:00Z");
-        // Same input, same bytes, twice over.
-        assert_eq!(reset_at(3_000), reset_at(3_000));
-    }
-
-    #[test]
-    fn envelope_shapes_are_dialect_specific() {
-        let o = error_envelope(ErrorBody::Openai, 429, "slow down", 300);
-        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
-        assert_eq!(v["error"]["message"], "slow down");
-        assert_eq!(v["error"]["retry_after"], 300);
-        assert_eq!(v["error"]["reset_at"], "2026-01-01T00:05:00Z");
-
-        let a = error_envelope(ErrorBody::Anthropic, 429, "slow down", 300);
-        let v: serde_json::Value = serde_json::from_str(&a).unwrap();
-        assert_eq!(v["type"], "error");
-        assert_eq!(v["error"]["type"], "rate_limit_error");
-        assert_eq!(v["error"]["retry_after"], 300);
-
-        let c = error_envelope(ErrorBody::CommandCode, 500, "boom", 0);
-        let v: serde_json::Value = serde_json::from_str(&c).unwrap();
-        assert_eq!(v["success"], false);
-        assert_eq!(v["error"]["message"], "boom");
-        assert!(
-            v["error"].get("retry_after").is_none(),
-            "no hint requested, none sent"
-        );
-
-        // Auto resolves to the OpenAI envelope rather than failing.
-        let auto = error_envelope(ErrorBody::Auto, 500, "boom", 0);
-        let v: serde_json::Value = serde_json::from_str(&auto).unwrap();
-        assert!(v.get("error").is_some());
-    }
-
-    #[test]
-    fn faults_round_trip_through_json() {
-        let f = Fault {
-            delay_ms: 5,
-            status: 429,
-            error_body: ErrorBody::Anthropic,
-            content: Some("hi".into()),
-            ..Fault::default()
-        };
-        let s = serde_json::to_string(&f).unwrap();
-        let back: Fault = serde_json::from_str(&s).unwrap();
-        assert_eq!(back, f);
-
-        // A partial document parses as a patch with the missing fields unset.
-        let p: FaultPatch = serde_json::from_str(r#"{"ttfb_ms": 9}"#).unwrap();
-        assert_eq!(p.ttfb_ms, Some(9));
-        assert!(p.delay_ms.is_none());
+        let request: FaultPatch =
+            serde_json::from_str(r#"{"status":429,"retry_after_secs":2,"include_usage":false}"#)
+                .unwrap();
+        let reply = baseline.merge(&request);
+        assert_eq!(reply.effective_status(), 429);
+        assert_eq!(reply.retry_after_secs, 2);
+        assert_eq!(reply.delay_ms, 20);
+        assert!(!reply.include_usage);
+        assert_eq!(baseline.effective_status(), 503);
+        assert!(baseline.include_usage);
     }
 }

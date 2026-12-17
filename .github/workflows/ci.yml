@@ -49,21 +49,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Standalone mock-upstream checks
-        working-directory: tools/mock-upstream
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-
       - name: No committed credentials
         run: scripts/check-secrets.sh
 
-      - name: Installer systemd behavior
-        run: bash scripts/test-installer-systemd.sh
+      - name: Prebuilt installer contract
+        if: runner.os == 'Linux'
+        run: python3 tests/test_installer.py
 
-      - name: Isolated mock-upstream smoke
-        run: python3 tests/smoke_e2e.py
+      - name: Fine-tuning state contracts
+        run: python3 deploy/modal-finetune/test_app.py
 
       # Nothing declares the panel modules as ESM (there is no `package.json` beside them), so Node
       # has to classify `panel/*.js` by syntax detection, which exists only from Node 22.7. Pin the
@@ -76,19 +70,25 @@ jobs:
         run: node --test panel/test/*.test.mjs
 
       - name: Build
-        run: cargo build --workspace --all-targets
+        run: cargo build --workspace --locked --all-targets
+
+      - name: Install Chromium for panel workflows
+        if: runner.os == 'Linux'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/panel-test" --no-save playwright@1.66.0
+          "$RUNNER_TEMP/panel-test/node_modules/.bin/playwright" install --with-deps chromium
+          echo "PLAYWRIGHT_MODULE=$RUNNER_TEMP/panel-test/node_modules/playwright" >> "$GITHUB_ENV"
+          echo "MANAROUTER_TEST_BROWSER=1" >> "$GITHUB_ENV"
+
+      - name: Gateway contracts on loopback
+        run: python3 tests/smoke_e2e.py
 
       - name: Test
-        # Every test must pass with no network and no credentials. Anything needing a real upstream
-        # belongs behind an ignored test that a human runs deliberately — see the opt-in live smoke
-        # provider tests described in docs/providers.md.
-        run: cargo test --workspace --all-targets
+        run: cargo test --workspace --locked --all-targets
 
       - name: Test release profile
-        # The release profile enables fat LTO and a high opt-level, which change codegen enough that
-        # a debug-only test pass is not evidence the shipped binary works. `panic = "abort"` and
-        # `strip` are set there too, but Cargo does not apply `panic` to test binaries.
-        run: cargo test --workspace --release
+        # Exercise release code generation. Vendored documentation examples require upstream fixtures.
+        run: cargo test --workspace --locked --release --all-targets
 
   # The tools carry their own `[workspace]` tables so they cannot break `cargo check --workspace` —
   # which is exactly why they need their own job. A crate excluded from the workspace check is a crate

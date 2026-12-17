@@ -666,22 +666,3 @@ body.provider-account-dragging .providers-view .provider-accounts-scroll tr.row-
   font-size: 11px;
   color: var(--tx3);
 }
-
-.provider-section {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-
-.provider-section > summary {
-  cursor: pointer;
-  padding: .65rem .8rem;
-  font-weight: 600;
-}
-
-.provider-section > summary:hover {
-  background: var(--bg3);
-}
-
-.provider-section-content {
-  padding: .25rem .8rem .8rem;
-}

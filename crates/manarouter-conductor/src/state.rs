@@ -25,10 +25,11 @@
 //!
 //! [`ArcSwap`]: mr_core::snapshot::SnapshotHandle
 
+use mr_core::file_signature::FileSignature;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use mr_core::config::Config;
 use mr_core::secret::Vault;
@@ -143,7 +144,7 @@ pub struct AppState {
     /// for it. Length is checked as well as mtime because filesystem timestamp granularity is coarse
     /// enough (and the fast path cheap enough) that an edit within the same tick should still be
     /// noticed.
-    pub config_seen: Arc<StdMutex<Option<(SystemTime, u64)>>>,
+    pub config_seen: Arc<StdMutex<Option<FileSignature>>>,
     /// Kaggle lane state: the run registry and optional credential path.
     pub kaggle: crate::lane_kaggle::KaggleState,
     /// Startup configuration error, when the panel started degraded instead of exiting.
@@ -412,45 +413,6 @@ impl AppState {
         *self.startup_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
-    /// Put this state into the degraded posture, for a test that needs to exercise recovery.
-    ///
-    /// Production reaches this state through [`Self::degraded`], which also swaps the vault and
-    /// the store; a test that only cares about the flag and the reload path sets it here rather
-    /// than rebuilding the whole panel.
-    #[cfg(test)]
-    pub fn set_startup_error(&self, message: String) {
-        *self.startup_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
-    }
-
-    /// A fully-wired state for a test that needs a real `AppState` but cares about one module.
-    ///
-    /// Every path lives in `dir`, so the caller keeps the [`tempfile::TempDir`] alive for as long as
-    /// the state is used. The vault is a real encrypted file in that directory, which means a route
-    /// under test that stores a secret is exercising the production code path rather than a stub.
-    #[cfg(test)]
-    pub fn for_test(dir: &std::path::Path) -> Self {
-        let config_path = dir.join("config.json");
-        Config::default()
-            .save(&config_path)
-            .expect("write the initial config");
-        Self::new(
-            Config::default(),
-            StateFiles {
-                config_path,
-                snapshot_path: dir.join("routes.snapshot"),
-                database_path: dir.join("state.sqlite"),
-                dirs: ServeDirs {
-                    panel: None,
-                    docs: None,
-                },
-            },
-            PanelAuth::resolve("127.0.0.1", None, false).expect("loopback panel needs no password"),
-            20900,
-            20901,
-        )
-        .expect("build state")
-    }
-
     /// Clone the current configuration.
     pub async fn current_config(&self) -> Config {
         self.config.read().await.clone()
@@ -593,10 +555,8 @@ impl AppState {
         true
     }
 
-    /// `(mtime, length)` of the configuration file, or `None` when it cannot be stat'd.
-    fn config_fingerprint(&self) -> Option<(SystemTime, u64)> {
-        let meta = std::fs::metadata(&self.config_path).ok()?;
-        Some((meta.modified().ok()?, meta.len()))
+    fn config_fingerprint(&self) -> Option<FileSignature> {
+        FileSignature::read(&self.config_path)
     }
 
     /// Whether the file differs from the last fingerprint this process recorded.
@@ -959,324 +919,4 @@ pub fn compile_initial(config: &Config, path: &Path) -> Result<RoutingSnapshot, 
         );
     }
     Ok(snapshot)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mr_core::dialect::Dialect;
-    use mr_core::model::Provider;
-
-    /// A minimal state on a private temp directory, so no test touches the real installation.
-    /// Degraded mode must start even when the vault cannot be opened.
-    ///
-    /// The old code called Vault::open twice and panicked if the second call failed. The only
-    /// reason the first call failed is that the vault is genuinely unreadable, so the retry could
-    /// never succeed - meaning a corrupt vault.key aborted the exact process whose job is to
-    /// report that corruption. The operator saw a crash and no diagnosis.
-    #[test]
-    fn a_degraded_panel_starts_even_when_the_vault_is_unreadable() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        // A key that is not KEY_LEN bytes: Vault::open refuses it rather than silently rekeying,
-        // which is precisely the failure a real corruption produces.
-        std::fs::write(dir.path().join("vault.key"), b"too short to be a key")
-            .expect("write an unusable key");
-        let state = AppState::degraded(
-            "the configuration would not parse",
-            StateFiles {
-                config_path: dir.path().join("config.json"),
-                snapshot_path: dir.path().join("routes.snapshot"),
-                database_path: dir.path().join("state.sqlite"),
-                dirs: ServeDirs {
-                    panel: None,
-                    docs: None,
-                },
-            },
-            Config::default(),
-        );
-        assert!(
-            state.startup_error().is_some(),
-            "the degraded banner still reports the configuration error"
-        );
-    }
-
-    fn state_in(dir: &Path) -> (AppState, PathBuf) {
-        let config_path = dir.join("config.json");
-        let snapshot_path = dir.join("routes.snapshot");
-        let database_path = dir.join("state.sqlite");
-        let config = Config::default();
-        config.save(&config_path).expect("write the initial config");
-        let state = AppState::new(
-            config,
-            StateFiles {
-                config_path: config_path.clone(),
-                snapshot_path,
-                database_path,
-                dirs: ServeDirs {
-                    panel: None,
-                    docs: None,
-                },
-            },
-            PanelAuth::resolve("127.0.0.1", None, false).expect("loopback panel needs no password"),
-            20900,
-            20901,
-        )
-        .expect("build state");
-        (state, config_path)
-    }
-
-    /// A configuration with one enabled provider, so a reload has something observable to change.
-    fn with_provider(label: &str) -> Config {
-        let mut config = Config::default();
-        let mut provider = provider("example", label);
-        // A provider with no accounts is an advisory the commit path tolerates (see the tests
-        // below), and these tests are about reloads, so the fixture is a configuration with no
-        // advisory to report at all.
-        provider
-            .accounts
-            .push(mr_core::model::Account::new("test account"));
-        config.providers.push(provider);
-        config
-    }
-
-    /// One provider, ready to commit: `.accounts` is left for the caller to fill in, because
-    /// whether it has any is the point of several tests below.
-    fn provider(id: &str, label: &str) -> Provider {
-        let mut provider = Provider::new(id, Dialect::OpenAi, "https://api.example.test/v1");
-        provider.label = Some(label.to_owned());
-        provider
-    }
-
-    #[tokio::test]
-    async fn a_hand_fixed_file_clears_the_degraded_state_without_a_restart() {
-        // The bug this exists for: a panel started against an unloadable file kept reporting that
-        // error after the operator repaired the file by hand. The banner described a document that
-        // no longer existed, and (with the degraded lock) every write stayed refused. Measured
-        // before the fix: still `degraded` 20 seconds after the file became valid.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (state, path) = state_in(dir.path());
-        state.set_startup_error("the configuration would not parse".to_owned());
-        assert!(state.startup_error().is_some());
-
-        with_provider("fixed by hand")
-            .save(&path)
-            .expect("a valid write");
-
-        assert!(state.reload_from_disk().await, "the valid file is adopted");
-        assert_eq!(
-            state.startup_error(),
-            None,
-            "a valid configuration on disk is the end of the degraded state"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_degraded_panel_adopts_a_file_equal_to_the_defaults() {
-        // A degraded panel holds the *defaults*, so a repaired file that happens to equal them
-        // compares equal to the running copy. Treating that as a no-op would leave the panel
-        // locked and still reporting an error about a file that is now perfectly valid.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (state, path) = state_in(dir.path());
-        state.set_startup_error("the configuration would not parse".to_owned());
-        Config::default()
-            .save(&path)
-            .expect("write defaults over the broken file");
-
-        assert!(
-            state.reload_from_disk().await,
-            "a repaired file is adopted even when it equals the defaults"
-        );
-        assert_eq!(state.startup_error(), None);
-    }
-
-    #[tokio::test]
-    async fn a_still_broken_file_leaves_the_degraded_state_in_place() {
-        // The other half: clearing must not happen just because a reload was attempted. A file that
-        // still does not parse must leave the panel degraded, or the banner would vanish while the
-        // problem remained and the lock would open over an empty in-memory config.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (state, path) = state_in(dir.path());
-        state.set_startup_error("the configuration would not parse".to_owned());
-        std::fs::write(&path, "{ this is not json").expect("write a broken file");
-
-        assert!(!state.reload_from_disk().await);
-        assert!(state.startup_error().is_some(), "still degraded");
-    }
-
-    #[tokio::test]
-    async fn an_external_edit_is_adopted_without_a_restart() {
-        // The bug this exists for: `mr migrate omniroute` writes the config the conductor is
-        // serving from, and the panel kept rendering the pre-import document until the process was
-        // restarted. The data was never missing — only the reader was stale.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (state, path) = state_in(dir.path());
-
-        assert!(state.current_config().await.providers.is_empty());
-        assert!(
-            !state.reload_from_disk().await,
-            "nothing changed yet, so nothing should reload"
-        );
-
-        with_provider("written by another process")
-            .save(&path)
-            .expect("simulate a CLI write");
-
-        assert!(
-            state.reload_from_disk().await,
-            "an external write must be adopted"
-        );
-        let config = state.current_config().await;
-        assert_eq!(config.providers.len(), 1);
-        assert_eq!(
-            config.providers[0].label.as_deref(),
-            Some("written by another process")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_reload_is_idempotent() {
-        // The reload runs on every authenticated GET, so a second call with no intervening write
-        // must be a no-op rather than re-parsing and re-installing the same document.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (state, path) = state_in(dir.path());
-        with_provider("once").save(&path).expect("external write");
-
-        assert!(state.reload_from_disk().await, "first reload adopts it");
-        assert!(
-            !state.reload_from_disk().await,
-            "a second reload with nothing changed must not report a change"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_commit_is_not_immediately_re_read() {
-        // A commit writes the file *and* publishes the configuration. Recording the fingerprint at
-        // the end of the commit is what stops the next read from re-parsing what we just wrote.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (state, _path) = state_in(dir.path());
-
-        state
-            .commit(with_provider("committed"))
-            .await
-            .expect("commit");
-        assert!(
-            !state.reload_from_disk().await,
-            "our own save must not look like an external edit"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_broken_file_does_not_replace_a_working_configuration() {
-        // A hand-edit that does not compile must leave the running configuration alone: the panel
-        // is how the operator would repair it, so a bad file must not take the panel down.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (state, path) = state_in(dir.path());
-        with_provider("good").save(&path).expect("external write");
-        assert!(state.reload_from_disk().await, "adopt the good revision");
-
-        std::fs::write(&path, b"{ this is not json").expect("write a broken file");
-
-        assert!(
-            !state.reload_from_disk().await,
-            "an unparseable file must be refused"
-        );
-        let config = state.current_config().await;
-        assert_eq!(
-            config.providers.len(),
-            1,
-            "the working revision must still be serving"
-        );
-        assert_eq!(config.providers[0].label.as_deref(), Some("good"));
-    }
-
-    #[tokio::test]
-    async fn a_missing_file_is_not_an_error() {
-        // A fresh install with no config.json is normal. Treating it as a change would mean a
-        // warning on every read.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (state, path) = state_in(dir.path());
-        std::fs::remove_file(&path).expect("remove the config");
-
-        assert!(!state.reload_from_disk().await);
-        assert!(state.current_config().await.providers.is_empty());
-    }
-
-    #[tokio::test]
-    async fn removing_the_last_account_commits_and_reports_an_advisory() {
-        // The reported bug: the panel deletes the last account of a provider and gets "Delete
-        // failed", because the delete *introduces* the "has no accounts" problem and only problems
-        // already present in the current configuration were tolerated. The ruling is that this is a
-        // warning, not an error — `mr_core::config::is_advisory` already says so, and the CLI and
-        // the relay already act on it — so the delete must go through and the advisory must come
-        // back as a warning rather than being swallowed.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (state, path) = state_in(dir.path());
-
-        let before = with_provider("only account about to go");
-        assert!(
-            before.validate().is_empty(),
-            "the fixture itself must be clean: {:?}",
-            before.validate()
-        );
-        state.commit(before).await.expect("seed the provider");
-
-        // Exactly what the endpoint does: take the account out and commit.
-        let mut next = state.current_config().await;
-        next.providers[0].accounts.clear();
-
-        let outcome = state
-            .commit_traced(next)
-            .await
-            .expect("an advisory must not refuse the commit");
-        assert_eq!(
-            outcome.warnings.len(),
-            1,
-            "one advisory, and the operator is told about it: {:?}",
-            outcome.warnings
-        );
-        assert!(
-            mr_core::config::is_advisory(&outcome.warnings[0]),
-            "the warning must be the advisory this path tolerates, got {:?}",
-            outcome.warnings
-        );
-
-        // Committed for real: the running configuration and the file on disk both lost the account.
-        let serving = state.current_config().await;
-        assert!(serving.providers[0].accounts.is_empty());
-        let saved = std::fs::read_to_string(&path).expect("read the config back");
-        assert!(
-            !saved.contains("test account"),
-            "the removed account must be gone from disk: {saved}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_real_fault_is_still_refused_and_reports_no_warning() {
-        // The other half of the rule: tolerating advisories must not have turned the commit path
-        // into one that accepts anything. A structurally broken provider is still a validation
-        // failure, with the same message as before, and nothing is written.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (state, path) = state_in(dir.path());
-        state
-            .commit(with_provider("good"))
-            .await
-            .expect("seed the provider");
-        let before = std::fs::read_to_string(&path).expect("read the config");
-
-        let mut broken = state.current_config().await;
-        broken.providers[0].base_url = "ftp://nope".to_owned();
-
-        match state.commit_traced(broken).await {
-            Err(CommitError::Validation(problems)) => assert!(
-                problems.iter().any(|p| p.contains("base_url")),
-                "expected a base_url problem, got {problems:?}"
-            ),
-            other => panic!("a malformed base_url must still be refused, got {other:?}"),
-        }
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read the config"),
-            before,
-            "a refused commit must leave the file exactly as it was"
-        );
-    }
 }

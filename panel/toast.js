@@ -43,6 +43,7 @@ export function createToasts(container) {
     container.append(box);
     // Cap the stack so a burst of errors during an outage cannot bury the screen.
     while (container.children.length > 6) container.firstElementChild.remove();
+    container.scrollTop = container.scrollHeight;
 
     const timer = setTimeout(dismiss, TTL_MS[kind] ?? 6000);
     function dismiss() {

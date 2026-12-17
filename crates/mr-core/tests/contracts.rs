@@ -1,0 +1,251 @@
+use std::{fs, path::Path};
+
+use mr_core::{
+    config::Config,
+    file_signature::FileSignature,
+    model::ModelEntry,
+    pricing::apply_reference_price,
+    secret::Vault,
+    snapshot::{Resolution, RoutingSnapshot, SnapshotHandle},
+};
+use serde_json::{json, Value};
+
+fn catalog() -> Value {
+    json!({
+        "providers": [{
+            "id": "local", "base_url": "http://127.0.0.1:1", "dialect": "open-ai",
+            "auth": {"type": "bearer"}, "proxy": "provider",
+            "models": [{"id": "public"}, {"id": "hidden", "hidden": true}],
+            "accounts": [{"id": "fixture", "label": " Agent "}]
+        }],
+        "people": [{"tag": "operator", "aliases": ["agent"], "proxy": "home"}],
+        "proxies": [
+            {"id": "provider", "url": "http://127.0.0.1:2"},
+            {"id": "home", "url": "http://127.0.0.1:3"},
+            {"id": "disabled", "url": "http://127.0.0.1:4", "enabled": false}
+        ],
+        "combos": [{"id": "work", "name": "work", "steps": [{"provider": "local", "model": "public"}]}]
+    })
+}
+
+fn config(document: Value) -> Config {
+    Config::from_json(&document.to_string(), Path::new("fixture.json")).unwrap()
+}
+
+#[test]
+fn config_and_snapshot_round_trip_public_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let loaded = config(catalog());
+    loaded.save(&path).unwrap();
+    let snapshot = RoutingSnapshot::compile(&Config::load(path).unwrap()).unwrap();
+    let bytes = snapshot.encode().unwrap();
+    let restored = RoutingSnapshot::decode(&bytes).unwrap();
+    assert_eq!(restored.digest(), loaded.routing_digest());
+    assert!(matches!(restored.resolve("work"), Resolution::Combo { .. }));
+    assert!(matches!(
+        restored.resolve("local/public"),
+        Resolution::Direct { .. }
+    ));
+    for model in ["local/hidden", "unknown/public", "local/absent"] {
+        assert!(
+            matches!(restored.resolve(model), Resolution::NotFound { .. }),
+            "{model}"
+        );
+    }
+    let handle = SnapshotHandle::new(restored);
+    let broken = dir.path().join("broken.snapshot");
+    fs::write(&broken, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(handle.reload_from(&broken).is_err());
+    assert_eq!(handle.current().digest(), snapshot.digest());
+}
+
+#[test]
+fn ownership_and_proxy_precedence_keep_disabled_assignments_visible() {
+    for (owner, override_proxy, expected_owner, assigned, enabled) in [
+        (None, None, Some("operator"), "home", true),
+        (Some(""), None, None, "provider", true),
+        (None, Some("disabled"), Some("operator"), "disabled", false),
+        (Some(""), Some("home"), None, "home", true),
+    ] {
+        let mut document = catalog();
+        document["providers"][0]["accounts"][0]["owner"] = json!(owner);
+        document["providers"][0]["accounts"][0]["proxy"] = json!(override_proxy);
+        let config = config(document);
+        let provider = config.provider("local").unwrap();
+        let account = &provider.accounts[0];
+        assert_eq!(
+            config.person_for_account(account).map(|p| p.tag.as_str()),
+            expected_owner
+        );
+        assert_eq!(
+            config.assigned_proxy(provider, Some(account)),
+            Some(assigned)
+        );
+        assert_eq!(
+            config.effective_proxy(provider, Some(account)).is_some(),
+            enabled
+        );
+    }
+}
+
+#[test]
+fn pricing_alias_keeps_manual_overrides() {
+    let mut model: ModelEntry = serde_json::from_value(json!({
+        "id": "nickname", "pricing_model": "z-ai/glm-5.3-flash"
+    }))
+    .unwrap();
+    assert!(apply_reference_price("local", &mut model));
+    let mut manual: ModelEntry = serde_json::from_value(json!({
+        "id": "nickname", "pricing_model": "z-ai/glm-5.3-flash",
+        "pricing": {"source": "manual", "input_per_mtok": 0.125}
+    }))
+    .unwrap();
+    assert!(!apply_reference_price("local", &mut manual));
+    assert_eq!(
+        serde_json::to_value(manual).unwrap()["pricing"]["input_per_mtok"],
+        0.125
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_replacement_is_visible_even_with_equal_length_and_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let candidate = dir.path().join("candidate");
+    fs::write(&path, "old").unwrap();
+    let before = FileSignature::read(&path).unwrap();
+    fs::write(&candidate, "new").unwrap();
+    fs::File::open(&candidate)
+        .unwrap()
+        .set_modified(fs::metadata(&path).unwrap().modified().unwrap())
+        .unwrap();
+    fs::rename(candidate, &path).unwrap();
+    assert_ne!(FileSignature::read(&path), Some(before));
+}
+
+#[cfg(unix)]
+#[test]
+fn vault_merges_concurrent_writes_and_guards_key_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = Vault::open(dir.path()).unwrap();
+    let mut second = Vault::open(dir.path()).unwrap();
+    first.put("acct/a", "fixture α").unwrap();
+    second.put("acct/b", "fixture β").unwrap();
+    let ready = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            ready.wait();
+            first.flush().unwrap();
+        });
+        ready.wait();
+        second.flush().unwrap();
+        worker.join().unwrap();
+    });
+    let text = fs::read_to_string(dir.path().join("vault.enc")).unwrap();
+    assert!(!text.contains("fixture"));
+    assert_eq!(first.get("acct/b").unwrap().as_deref(), Some("fixture β"));
+    first.rekey(&[81; 32]).unwrap();
+    assert!(second.put_and_flush("acct/b", "stale").is_err());
+    let fresh = Vault::open(dir.path()).unwrap();
+    assert_eq!(fresh.get("acct/a").unwrap().as_deref(), Some("fixture α"));
+    assert_eq!(fresh.get("acct/b").unwrap().as_deref(), Some("fixture β"));
+}
+
+#[test]
+fn spend_windows_keep_accounts_and_models_separate_after_reopen() {
+    use mr_core::{
+        ids::Millis,
+        store::{AccountSpendRecord, Store},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let store = Store::open(&path).unwrap();
+    for (account, when, model) in [
+        ("primary", 100, "old"),
+        ("primary", 200, "new"),
+        ("other", 210, "new"),
+    ] {
+        store
+            .record_account_spend(
+                &AccountSpendRecord::new("local", account.into(), Millis(when))
+                    .with_model(Some(model.into()))
+                    .with_tokens(Some(7), Some(3)),
+            )
+            .unwrap();
+    }
+    drop(store);
+    let restored = Store::open(&path).unwrap();
+    let events = restored.account_spend_since("primary", 150).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].model.as_deref(), Some("new"));
+    assert_eq!(events[0].at_ms, 200);
+    assert_eq!(
+        (events[0].input_tokens, events[0].output_tokens),
+        (Some(7), Some(3))
+    );
+}
+
+#[test]
+fn oauth_refusals_distinguish_relogin_from_retry() {
+    use mr_core::oauth::refresh::{classify_token_endpoint, FailureClass};
+    for (status, code, expected) in [
+        (400, Some("invalid_grant"), FailureClass::Permanent),
+        (401, None, FailureClass::Permanent),
+        (400, Some("authorization_pending"), FailureClass::Transient),
+        (429, Some("slow_down"), FailureClass::Transient),
+        (503, None, FailureClass::Transient),
+    ] {
+        assert_eq!(
+            classify_token_endpoint(status, code),
+            expected,
+            "{status} {code:?}"
+        );
+    }
+}
+
+#[test]
+fn gpu_sizing_aligns_the_pool_and_refuses_an_impossible_deployment() {
+    use mr_core::gpu::sizing::{size_deployment, SizingRequest};
+    let mut request: SizingRequest = serde_json::from_value(json!({
+        "gpu_id": "L40S", "vram_bytes": 1024, "gpu_memory_utilization": 1.0,
+        "max_model_len": 32, "max_num_seqs": 2, "kv_cache_dtype": "auto",
+        "weights_bytes": 100, "overhead_bytes": 128, "kv_bytes_per_token": 8, "block_size": 16
+    }))
+    .unwrap();
+    let result = size_deployment(&request);
+    assert_eq!(result.kv_pool_tokens, Some(99));
+    assert_eq!(result.kv_pool_tokens_aligned, Some(96));
+    assert_eq!(result.simultaneous_sessions_at_max_len, Some(3));
+    assert_eq!(result.max_num_seqs_effective, Some(2));
+
+    request.weights_bytes = 1024;
+    let impossible = size_deployment(&request);
+    assert!(!impossible.is_usable());
+    assert!(impossible.kv_budget_bytes < 0);
+}
+
+#[test]
+fn oauth_vault_store_persists_the_rotated_grant_for_another_handle() {
+    use mr_core::oauth::{
+        refresh::{CredentialStore, VaultStore},
+        TokenSet,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let writer = VaultStore::new(Vault::open(dir.path()).unwrap());
+    let reader = VaultStore::new(Vault::open(dir.path()).unwrap());
+    assert!(reader.load("fixture").unwrap().is_none());
+
+    let mut grant = TokenSet::new("initial access");
+    grant.refresh_token = Some("initial refresh".into());
+    writer.save("fixture", &grant).unwrap();
+    grant.access_token = "rotated access".into();
+    grant.refresh_token = Some("rotated refresh".into());
+    writer.save("fixture", &grant).unwrap();
+
+    let loaded = reader.load("fixture").unwrap().unwrap();
+    assert_eq!(loaded.access_token, "rotated access");
+    assert_eq!(loaded.refresh_token.as_deref(), Some("rotated refresh"));
+}

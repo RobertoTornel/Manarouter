@@ -35,6 +35,7 @@ pub mod catalog;
 pub mod config;
 pub mod dialect;
 pub mod error;
+pub mod file_signature;
 pub mod gpu;
 pub mod ids;
 pub mod lane;

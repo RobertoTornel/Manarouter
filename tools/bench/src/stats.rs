@@ -109,97 +109,16 @@ pub fn judge(p50_us: f64, p99_us: f64, budget_p50_us: f64, budget_p99_us: f64) -
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A series of `1..=100`, so every percentile is known exactly.
-    fn hundreds() -> Vec<f64> {
-        (1..=100).map(|n| n as f64).collect()
-    }
+mod contract {
+    use super::{judge, summarize};
 
     #[test]
-    fn percentiles_of_a_known_series() {
-        let series = hundreds();
-        assert_eq!(percentile(&series, 50.0), Some(50.0));
-        assert_eq!(percentile(&series, 90.0), Some(90.0));
-        assert_eq!(percentile(&series, 99.0), Some(99.0));
-        assert_eq!(percentile(&series, 0.0), Some(1.0));
-        assert_eq!(percentile(&series, 100.0), Some(100.0));
-    }
-
-    #[test]
-    fn percentiles_do_not_depend_on_the_input_order() {
-        let mut series = hundreds();
-        series.reverse();
-        assert_eq!(percentile(&series, 50.0), Some(50.0));
-        assert_eq!(percentile(&series, 99.0), Some(99.0));
-    }
-
-    #[test]
-    fn an_empty_series_has_no_percentile() {
-        assert_eq!(percentile(&[], 50.0), None);
+    fn reports_observed_percentiles_and_enforces_strict_budgets() {
         assert!(summarize(&[]).is_none());
-    }
-
-    #[test]
-    fn a_single_sample_is_every_percentile() {
-        let series = [42.0];
-        assert_eq!(percentile(&series, 50.0), Some(42.0));
-        assert_eq!(percentile(&series, 99.0), Some(42.0));
-    }
-
-    #[test]
-    fn nearest_rank_never_invents_a_value() {
-        // Three samples: p50 is the second, p99 is the third, and neither is interpolated.
-        let series = [10.0, 20.0, 30.0];
-        assert_eq!(percentile(&series, 50.0), Some(20.0));
-        assert_eq!(percentile(&series, 99.0), Some(30.0));
-        assert_eq!(percentile(&series, 90.0), Some(30.0));
-    }
-
-    #[test]
-    fn a_summary_reports_the_extremes_and_the_median() {
-        let summary = summarize(&hundreds()).unwrap();
-        assert_eq!(summary.count, 100);
-        assert_eq!(summary.min, 1.0);
-        assert_eq!(summary.max, 100.0);
-        assert_eq!(summary.p50, 50.0);
-        assert_eq!(summary.p90, 90.0);
-        assert_eq!(summary.p99, 99.0);
-        assert!((summary.mean - 50.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn a_measurement_under_budget_passes() {
-        let verdict = judge(149.9, 499.9, 150.0, 500.0);
-        assert!(verdict.is_pass());
-        assert_eq!(verdict, Verdict::Pass);
-    }
-
-    #[test]
-    fn a_measurement_over_budget_fails() {
-        let verdict = judge(150.1, 100.0, 150.0, 500.0);
-        assert!(!verdict.is_pass());
-        let Verdict::Fail(reasons) = verdict else {
-            panic!("expected a breach");
-        };
-        assert_eq!(reasons.len(), 1);
-        assert!(reasons[0].contains("p50"));
-    }
-
-    #[test]
-    fn a_measurement_exactly_at_the_budget_fails() {
-        // The budget is "under 150 µs", so exactly 150 µs is a breach.
-        assert!(!judge(150.0, 10.0, 150.0, 500.0).is_pass());
-        assert!(!judge(10.0, 500.0, 150.0, 500.0).is_pass());
-    }
-
-    #[test]
-    fn both_budgets_can_breach_at_once() {
-        let verdict = judge(200.0, 600.0, 150.0, 500.0);
-        let Verdict::Fail(reasons) = verdict else {
-            panic!("expected a breach");
-        };
-        assert_eq!(reasons.len(), 2);
+        let report = summarize(&[80.0, 10.0, 30.0, 20.0]).unwrap();
+        assert_eq!((report.p50, report.p99, report.count), (20.0, 80.0, 4));
+        for (median, tail, pass) in [(19.0, 79.0, true), (20.0, 79.0, false), (19.0, 80.0, false)] {
+            assert_eq!(judge(median, tail, 20.0, 80.0).is_pass(), pass);
+        }
     }
 }

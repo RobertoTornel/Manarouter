@@ -86,4 +86,6 @@ Panel tests use Node's built-in test runner:
 node --test panel/test/*.test.mjs
 ```
 
-Run `python3 tests/smoke_e2e.py` for a disposable mock-backed check of inference, process isolation, and recovery. The repository also includes `tests/local_latency_bench.py`, `scripts/test-relay.sh`, and `scripts/test-installer-systemd.sh`. Read each script before running it: some test harnesses may copy credentials or start real services. Do not run live provider tests, model syncs, or generation requests without explicit cost/quota approval. `GET /healthz` and local fake-upstream responses are useful local checks; `mr doctor --live MODEL` is a real upstream completion and may be billed.
+Build the gateway with `cargo build --workspace --locked` before running `python3 tests/smoke_e2e.py`. The suite runs real binaries on ephemeral loopback ports with disposable config, state, and a scripted upstream. The [test guide](writing-tests.md) lists the optional Chromium check and the installer and deployment tests.
+
+`tests/local_latency_bench.py` measures inference on a local mock. Ask the operator before running model syncs, provider probes or live generation. For example, `mr doctor --live MODEL` sends a real upstream request and may be billed.
