@@ -20,6 +20,7 @@ Manarouter gives applications one local AI endpoint and gives operators control 
 ## Guides
 
 - [Stage and test on ports 20903 and 20904](guides/staging-and-testing.md)
+- [Decide when and how to add a test](guides/writing-tests.md)
 - [Add a custom provider](guides/custom-provider.md)
 - [Add a GPU rental platform](guides/gpu-rental-platform.md)
 - [Design philosophy](design-philosophy.md)

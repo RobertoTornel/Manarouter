@@ -142,6 +142,13 @@ impl Harness {
             // A lane with no disk state and no workers. The bench measures the request path, and a
             // lane that recovered an operator's real batches would be both slow and surprising.
             batch: manarouter_relay::batch::BatchLane::inert(),
+            jobs: Arc::new(manarouter_relay::jobs::JobLane::inert()),
+            auto_start_rentals: false,
+            waker: Arc::new(manarouter_relay::modal_wake::ModalWaker::new(
+                vault_dir.path(),
+            )),
+            kaggle_waker: Arc::new(manarouter_relay::kaggle_wake::KaggleWaker::new()),
+            rental_cooldown: config.rental_cooldown.clone(),
         };
 
         let router = router(state);
@@ -349,6 +356,8 @@ fn build_config(upstream_base: &str) -> mr_core::config::Config {
         input_price_per_mtok: None,
         output_price_per_mtok: None,
         pricing: None,
+        pricing_model: None,
+        request_overrides: Default::default(),
         synced_at: None,
         hidden: false,
     }];
@@ -417,5 +426,22 @@ impl Rng {
     /// A coin toss.
     fn next_bool(&mut self) -> bool {
         self.next_u64() & 1 == 1
+    }
+}
+
+#[cfg(test)]
+mod contract {
+    use super::{measure, Harness};
+
+    #[tokio::test]
+    async fn measures_one_verified_pair_after_warmup() {
+        let rig = Harness::start().await.unwrap();
+        let result = measure(&rig, 1, 1).await.unwrap();
+        assert_eq!(result.baseline_us.len(), 1);
+        assert_eq!(result.relay_us.len(), 1);
+        assert_eq!(
+            result.added_us,
+            [result.relay_us[0] - result.baseline_us[0]]
+        );
     }
 }

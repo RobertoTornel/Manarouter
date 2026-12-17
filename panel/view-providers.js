@@ -693,17 +693,28 @@ export function buildOAuthAccountForm(p, ctx, onConnected, isDrawerOpen = () => 
     if (verificationUrl) window.open(verificationUrl, '_blank', 'noopener,noreferrer');
     const ttl = Number(start.expires_in_seconds);
     const deadline = Date.now() + (Number.isFinite(ttl) && ttl > 0 ? ttl * 1000 : 300000);
-    let intervalMs = Math.max(1000, Number(start.interval_seconds) * 1000 || 1000);
+    await pollOAuth(start.session_id, deadline, Number(start.interval_seconds) * 1000,
+      'The device code expired before it was approved. Start again.');
+  }
+
+  async function pollOAuth(id, deadline, delay, expiryMessage) {
+    let intervalMs = Math.max(1000, delay || 0);
     while (Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, intervalMs));
-      const result = await api.post(`/api/oauth/sessions/${encodeURIComponent(start.session_id)}/poll`, { provider_id: p.id });
-      if (result.status === 'complete') {
-        await reportConnected(result);
-        return;
+      if (Date.now() >= deadline) break;
+      let result;
+      try {
+        result = await api.post(`/api/oauth/sessions/${encodeURIComponent(id)}/poll`, { provider_id: p.id });
+      } catch (error) {
+        const status = Number(error?.status) || 0;
+        if (status >= 400 && status < 500 && status !== 409 && status !== 429) throw error;
+        continue;
       }
+      if (result.status === 'complete') return reportConnected(result);
       if (result.status === 'failed') throw pollFailure(result);
+      intervalMs = Math.max(intervalMs, Number(result.interval_seconds) * 1000 || 0);
     }
-    throw new Error('The device code expired before it was approved. Start again.');
+    throw new Error(expiryMessage);
   }
 
   /// Open the provider's own page and watch it until the login is finished there.
@@ -729,30 +740,8 @@ export function buildOAuthAccountForm(p, ctx, onConnected, isDrawerOpen = () => 
     // The server owns the cadence and the deadline; this bound only stops a browser left open
     // overnight from polling forever. It is comfortably longer than the session it polls.
     const deadline = Date.now() + 15 * 60 * 1000;
-    let intervalMs = 1000;
     try {
-      while (Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, intervalMs));
-        let result;
-        try {
-          result = await api.post(`/api/oauth/sessions/${encodeURIComponent(start.session_id)}/poll`, { provider_id: p.id });
-        } catch (err) {
-          // The server splits these cleanly: a session that has expired or vanished (404/410) is
-          // gone, and a request it refuses (400) — or the right to poll it being denied (403) — is
-          // not going to start working. Both end the flow. A busy session (409), a rate limit (429)
-          // and any server-side fault are worth one more poll rather than a whole restart.
-          const status = Number(err?.status) || 0;
-          if (status >= 400 && status < 500 && status !== 409 && status !== 429) throw err;
-          continue;
-        }
-        if (result.status === 'complete') {
-          await reportConnected(result);
-          return;
-        }
-        if (result.status === 'failed') throw pollFailure(result);
-        if (result.interval_seconds) intervalMs = Math.max(intervalMs, Number(result.interval_seconds) * 1000 || 0);
-      }
-      throw new Error('The sign-in page expired before it was finished. Start again.');
+      await pollOAuth(start.session_id, deadline, 1000, 'The sign-in page expired before it was finished. Start again.');
     } finally {
       session.id = null;
     }
@@ -1537,13 +1526,13 @@ export async function renderProviders(mount, ctx) {
   function providerDisclosure(providerId, title, ...content) {
     const key = `${providerId}/${title}`;
     const details = h('details', {
-      class: 'provider-section',
+      class: 'disclosure',
       open: openSections.has(key),
       ontoggle: () => {
         if (details.open) openSections.add(key);
         else openSections.delete(key);
       },
-    }, h('summary', {}, title), h('div', { class: 'stack provider-section-content' }, ...content));
+    }, h('summary', {}, title), h('div', { class: 'stack disclosure-body' }, ...content));
     return details;
   }
 
@@ -2074,8 +2063,8 @@ export async function renderProviders(mount, ctx) {
     ]));
     body.append(
       providerDisclosure(p.id, 'Timeouts', timeoutContent),
-      buildKvEditor(p.id, 'Headers', p.headers ?? {}, (next) => updateProviderField(p, { headers: next })),
-      buildKvEditor(p.id, 'Route overrides', p.route_overrides ?? {}, (next) => updateProviderField(p, { route_overrides: next })),
+      buildKvEditor(p.id, 'Headers', p.headers ?? {}, (next) => updateProviderField(p.id, { headers: next })),
+      buildKvEditor(p.id, 'Route overrides', p.route_overrides ?? {}, (next) => updateProviderField(p.id, { route_overrides: next })),
     );
   }
 
@@ -2334,15 +2323,15 @@ export async function renderProviders(mount, ctx) {
     }
   }
 
-  async function updateProviderField(p, patch, errorTitle = 'Could not update the provider') {
+  async function updateProviderField(id, patch, errorTitle = 'Could not update the provider') {
     try {
-      await api.put(`/api/providers/${encodeURIComponent(p.id)}`, { ...p, ...patch });
-      await reload(true);
-      return true;
+      await api.put(`/api/providers/${encodeURIComponent(id)}`, patch);
     } catch (err) {
       ctx.toast.error(errorTitle, err);
       return false;
     }
+    await reload(true);
+    return true;
   }
 
   /// Replace an existing account's credential without deleting and re-adding it.
@@ -3038,7 +3027,7 @@ export async function renderProviders(mount, ctx) {
         if (!Number.isSafeInteger(number) || number < 0 || number > 18446744073709551615) { ctx.toast.warning('Timeout must be a non-negative whole number in the supported range.'); return; }
         inlineDrafts.set(slot, input.value);
         save.disabled = true;
-        if (await updateProviderField(p, { [key]: number })) {
+        if (await updateProviderField(p.id, { [key]: number })) {
           inlineDrafts.delete(slot);
           refreshInlineDrawer(p.id);
         } else save.disabled = false;
@@ -3147,63 +3136,51 @@ export async function renderProviders(mount, ctx) {
     save.addEventListener('click', async () => {
       if (!plans.valid()) return;
       save.disabled = true;
-      if (await updateProviderField({ id: provider.id }, { model_plans: plans.entries }, 'Could not save the model plans')) {
+      if (await updateProviderField(provider.id, { model_plans: plans.entries }, 'Could not save the model plans')) {
         ctx.toast.success('Model plans saved.');
       }
       save.disabled = false;
     });
-    return h('details', { class: 'stack' }, h('summary', {}, 'Plans'),
+    return providerDisclosure(provider.id, 'Plans',
       h('p', { class: 'hint' }, 'Choose the models each plan can serve. Assign credentials to plans in the provider’s accounts table.'),
       plans.el, save);
   }
 
   function buildKvEditor(providerId, title, currentMap, onSave) {
-    const entries = Object.entries(currentMap ?? {});
     const list = h('div', { class: 'stack' });
-    const status = h('div');
+    const status = h('div', { role: 'status' });
+    let rowId = 0;
 
-    function draw() {
-      list.replaceChildren();
-      if (!entries.length) {
-        list.append(h('p', { class: 'hint' }, 'none'));
-      }
-      for (const [index, [key, value]] of entries.entries()) {
-        const keyIn = h('input', { class: 'input mono', type: 'text', value: key, 'aria-label': `Key ${index + 1}` });
-        const valIn = h('input', { class: 'input mono', type: 'text', value: String(value ?? ''), 'aria-label': `Value ${index + 1}` });
-        const remove = h('button', { class: 'btn btn-sm', type: 'button' }, 'Remove');
-        remove.addEventListener('click', () => {
-          entries.splice(index, 1);
-          draw();
-        });
-        const row = h('div', { class: 'card', style: 'margin:8px 0;padding:10px;' },
-          h('div', { class: 'grid-2' },
-            field('Key', keyIn),
-            field('Value', valIn)),
-          remove);
-        list.append(row);
-      }
+    function appendEntry(key = '', value = '') {
+      const index = ++rowId;
+      const keyIn = h('input', { class: 'input mono', value: key, 'aria-label': `Key ${index}` });
+      const valueIn = h('input', { class: 'input mono', value: String(value ?? ''), 'aria-label': `Value ${index}` });
+      const remove = h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Remove entry ${index}` }, 'Remove');
+      const row = h('div', { class: 'editor-row kv-editor-row' },
+        h('div', { class: 'grid-2' }, field('Key', keyIn), field('Value', valueIn)), remove);
+      remove.addEventListener('click', () => { row.remove(); add.focus(); });
+      list.append(row);
+      return keyIn;
     }
-    draw();
 
     const add = h('button', { class: 'btn', type: 'button' }, 'Add entry');
-    add.addEventListener('click', () => {
-      entries.push(['', '']);
-      draw();
-    });
+    add.addEventListener('click', () => appendEntry().focus());
+    for (const [key, value] of Object.entries(currentMap ?? {})) appendEntry(key, value);
 
     const save = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save');
     save.addEventListener('click', async () => {
-      const next = {};
-      let invalid = false;
-      for (const row of list.querySelectorAll('.card')) {
+      const next = Object.create(null);
+      for (const row of list.querySelectorAll('.kv-editor-row')) {
         const [keyIn, valIn] = row.querySelectorAll('input');
         const k = keyIn.value.trim();
-        if (!k) { invalid = true; break; }
+        const problem = !k ? 'Every entry needs a key.'
+          : Object.hasOwn(next, k) ? `“${k}” appears more than once.` : '';
+        if (problem) {
+          status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' }, problem));
+          keyIn.focus();
+          return;
+        }
         next[k] = valIn.value;
-      }
-      if (invalid) {
-        status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' }, 'Every entry needs a non-empty key.'));
-        return;
       }
       save.disabled = true;
       try {
@@ -3217,11 +3194,7 @@ export async function renderProviders(mount, ctx) {
       }
     });
 
-    return providerDisclosure(providerId, title,
-      h('p', { class: 'hint' }, 'Add, edit, or remove entries. Empty keys are not allowed.'),
-      list,
-      h('div', { class: 'dialog-actions', style: 'margin-top:8px;' }, add, save),
-      status);
+    return providerDisclosure(providerId, title, list, h('div', { class: 'dialog-actions' }, add, save), status);
   }
 
   async function toggleAccount(p, a, btn) {

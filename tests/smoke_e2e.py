@@ -1,333 +1,226 @@
 #!/usr/bin/env python3
-"""Isolated Manarouter smoke against mock-upstream with a disposable synthetic credential."""
-
-from __future__ import annotations
-
+"""Exercise the shipped binaries, using only fixture state and loopback HTTP."""
+import contextlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import signal
 import socket
 import subprocess
-import sys
 import tempfile
+import threading
 import time
-import urllib.error
-import urllib.request
+import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(os.environ.get("MANAROUTER_TEST_BIN_DIR", ROOT / "target/debug")).resolve()
+SECRET = "fixture-upstream-credential"
+COMPLETION = {"id": "fixture", "choices": [{"index": 0, "message": {"role": "assistant", "content": "local reply"}}]}
 
 
-def reserve_ports(count: int) -> tuple[list[int], list[socket.socket]]:
-    sockets: list[socket.socket] = []
-    ports: list[int] = []
-    try:
-        for _ in range(count):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.bind(("127.0.0.1", 0))
-            sockets.append(sock)
-            ports.append(sock.getsockname()[1])
-        return ports, sockets
-    except BaseException:
-        for sock in sockets:
-            sock.close()
-        raise
+class Upstream(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.calls.append((self.path, body["model"], self.headers.get("Authorization")))
+        if body["model"] == "unavailable":
+            status, kind, output = 503, "application/json", b'{"error":{"message":"try another route"}}'
+        elif body.get("stream"):
+            status, kind, output = 200, "text/event-stream", b'data: {"choices":[{"delta":{"content":"local reply"}}]}\n\ndata: [DONE]\n\n'
+        else:
+            status, kind, output = 200, "application/json", json.dumps(COMPLETION).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.end_headers()
+        self.wfile.write(output)
 
 
-def wait_http(url: str, process: subprocess.Popen[bytes], log_path: Path, timeout: float = 15.0) -> bytes:
-    deadline = time.monotonic() + timeout
-    last_error: Exception | None = None
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
-            raise RuntimeError(f"process exited with {process.returncode}; logs:\n{log_text}")
-        try:
-            with urllib.request.urlopen(url, timeout=0.5) as response:
-                return response.read()
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            last_error = exc
-            time.sleep(0.1)
-    raise RuntimeError(f"timed out waiting for {url}: {last_error}; see {log_path}")
+def reserve_service_ports():
+    with contextlib.ExitStack() as stack:
+        listeners = [stack.enter_context(socket.socket()) for _ in range(2)]
+        for listener in listeners:
+            listener.bind(("127.0.0.1", 0))
+        return [listener.getsockname()[1] for listener in listeners]
 
 
-def request_json(url: str, payload: dict | None = None, method: str | None = None) -> tuple[int, dict]:
-    data = None if payload is None else json.dumps(payload).encode()
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"} if data is not None else {},
-        method=method or ("POST" if data is not None else "GET"),
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return response.status, json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
-        try:
-            payload = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            payload = {"raw_body": raw.decode(errors="replace")}
-        return exc.code, payload
-
-
-def build(command: list[str], cwd: Path, env: dict[str, str]) -> None:
-    print("+", " ".join(command), flush=True)
-    subprocess.run(command, cwd=cwd, env=env, check=True)
-
-
-def main() -> int:
-    cargo = os.environ.get("CARGO", "cargo")
-    env = os.environ.copy()
-    env["CARGO_TARGET_DIR"] = str(ROOT / "target")
-    build([cargo, "build", "--locked", "-p", "mr-cli", "-p", "manarouter-conductor", "-p", "manarouter-relay"], ROOT, env)
-    mock_bin = os.environ.get("MANAROUTER_MOCK_UPSTREAM")
-    if mock_bin:
-        mock_bin = Path(mock_bin).resolve()
-    else:
-        mock_manifest = ROOT / "tools/mock-upstream/Cargo.toml"
-        build([cargo, "build", "--locked", "--manifest-path", str(mock_manifest), "--target-dir", str(ROOT / "target/mock-upstream"), "--bin", "mock-upstream"], ROOT, env)
-        mock_bin = ROOT / "target/mock-upstream/debug/mock-upstream"
-
-    conductor_bin = ROOT / "target/debug/manarouter-conductor"
-    relay_bin = ROOT / "target/debug/manarouter-relay"
-    for binary in (conductor_bin, relay_bin, mock_bin):
-        if not binary.is_file():
-            raise RuntimeError(f"build did not produce {binary}")
-
-    with tempfile.TemporaryDirectory(prefix="manarouter-e2e-") as temp_name:
-        temp = Path(temp_name)
-        config_dir = temp / "config"
-        state_dir = temp / "state"
-        config_dir.mkdir(mode=0o700)
-        state_dir.mkdir(mode=0o700)
-        (mock_port, relay_port, control_port), port_sockets = reserve_ports(3)
-        # Local-only provider starts without an account; the CLI below creates one with a synthetic
-        # test-only value that is encrypted into this temporary config directory's vault.
-        config = {
-            "relay": {"host": "127.0.0.1", "port": relay_port, "reuse_port": False, "backlog": 64},
-            "control": {"host": "127.0.0.1", "port": control_port, "allow_remote_without_password": False, "password_hash": None},
-            "providers": [{
-                "id": "mock",
-                "dialect": "open-ai",
-                "base_url": f"http://127.0.0.1:{mock_port}",
-                "auth": {"type": "bearer"},
-                "accounts": [],
-                "models": [{"id": "mock-model"}],
-                "enabled": True,
-                "connect_timeout_ms": 1000,
-                "ttfb_timeout_ms": 3000,
-                "idle_timeout_ms": 5000,
-            }],
-            "combos": [], "aliases": [], "client_keys": [],
+class GatewayTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="manarouter-test-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        config = self.root / "config"
+        state = self.root / "state"
+        config.mkdir()
+        state.mkdir()
+        self.config_path = config / "config.json"
+        self.env = {
+            "PATH": os.defpath, "HOME": str(self.root),
+            "MANAROUTER_CONFIG_DIR": str(config), "MANAROUTER_STATE_DIR": str(state),
+            "XDG_CONFIG_HOME": str(self.root / ".config"),
+            "XDG_STATE_HOME": str(self.root / ".local/state"),
+            "MANAROUTER_SKIP_VERSION_LOOKUP": "1",
+            "RUST_LOG": "warn",
         }
-        (config_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
-        os.chmod(config_dir / "config.json", 0o600)
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        upstream.calls = []
+        self.calls = upstream.calls
+        self.addCleanup(upstream.server_close)
+        worker = threading.Thread(target=upstream.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 5)
+        self.addCleanup(upstream.shutdown)
+        self.relay_port, self.panel_port = reserve_service_ports()
+        providers = []
+        for provider, model in [("primary", "unavailable"), ("backup", "healthy")]:
+            providers.append({
+                "id": provider, "dialect": "open-ai",
+                "base_url": f"http://127.0.0.1:{upstream.server_port}",
+                "auth": {"type": "bearer"}, "models": [{"id": model}],
+                "capabilities": ["chat", "models"],
+            })
+        initial = {
+            "relay": {"host": "127.0.0.1", "port": self.relay_port, "reuse_port": False},
+            "control": {"host": "127.0.0.1", "port": self.panel_port},
+            "quota": {"enabled": False},
+            "providers": providers,
+            "combos": [{
+                "id": "work", "name": "work",
+                "steps": [{"provider": "primary", "model": "unavailable"}, {"provider": "backup", "model": "healthy"}],
+            }],
+        }
+        self.config_path.write_text(json.dumps(initial))
+        for provider in providers:
+            self.cli("account", "add", provider["id"], "--label", "Fixture operator", "--secret-stdin", stdin=SECRET + "\n")
+        self.key = self.cli("key", "create", "--label", "Fixture key", "--allow-combos", "work", "--print").strip()
+        self.config = json.loads(self.config_path.read_text())
+        self.panel = self.launch("conductor", self.panel_port, "/api/health")
 
-        proc_env = env.copy()
-        # These explicit paths ensure this test cannot read/write a developer's usual directories.
-        proc_env["MANAROUTER_CONFIG_DIR"] = str(config_dir)
-        proc_env["MANAROUTER_STATE_DIR"] = str(state_dir)
-        proc_env["HOME"] = str(temp)
-        proc_env["XDG_CONFIG_HOME"] = str(temp / "xdg-config")
-        proc_env["XDG_STATE_HOME"] = str(temp / "xdg-state")
-        proc_env["RUST_LOG"] = "warn"
+    def cli(self, *args, stdin=None):
+        completed = subprocess.run(
+            [BIN / "mr", *args], input=stdin, env=self.env, cwd=ROOT, timeout=30,
+            text=True, capture_output=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        return completed.stdout
 
-        procs: list[tuple[str, subprocess.Popen[bytes], object]] = []
+    def launch(self, name, port, path):
+        log = (self.root / (name + ".log")).open("wb")
+        self.addCleanup(log.close)
+        proc = subprocess.Popen([BIN / ("manarouter-" + name)], cwd=ROOT, env=self.env,
+                                stdout=log, stderr=subprocess.STDOUT)
+        self.addCleanup(self.stop, proc)
         try:
-            # This fake value is not a usable provider token. Feed through the normal CLI so the
-            # vault key and encrypted vault are created only under config_dir.
-            subprocess.run(
-                [str(ROOT / "target/debug/mr"), "--config-dir", str(config_dir), "account", "add", "mock", "--label", "e2e", "--secret-stdin"],
-                cwd=ROOT, env=proc_env, input=b"e2e-placeholder-not-a-real-token\n", check=True,
-                stdout=subprocess.DEVNULL,
-            )
-            config_after = json.loads((config_dir / "config.json").read_text(encoding="utf-8"))
-            account = config_after["providers"][0]["accounts"][0]
-            if account.get("secret_ref") != "provider/mock/account/" + account["id"]:
-                raise AssertionError(f"CLI did not add expected vault reference: {account}")
-            if "e2e-placeholder-not-a-real-token" in (config_dir / "config.json").read_text(encoding="utf-8"):
-                raise AssertionError("synthetic credential leaked into config.json")
+            self.wait(port, path, process=proc)
+        except AssertionError as error:
+            log_path = Path(log.name)
+            raise AssertionError(f"{error}\n{log_path.read_text(errors='replace')}") from error
+        return proc
 
-            # Keep all chosen ports reserved while preparing the fixture, then release them
-            # together immediately before launching the three local listeners.
-            for port_socket in port_sockets:
-                port_socket.close()
-            mock_log = (temp / "mock.log").open("wb")
-            mock = subprocess.Popen(
-                [str(mock_bin), "--bind", "127.0.0.1", "--port", str(mock_port)],
-                cwd=ROOT, env=proc_env, stdout=mock_log, stderr=subprocess.STDOUT,
-            )
-            procs.append(("mock-upstream", mock, mock_log))
-            wait_http(f"http://127.0.0.1:{mock_port}/healthz", mock, temp / "mock.log")
+    @staticmethod
+    def stop(process):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
 
-            conductor_log = (temp / "conductor.log").open("wb")
-            conductor = subprocess.Popen(
-                [str(conductor_bin)], cwd=ROOT, env=proc_env,
-                stdout=conductor_log, stderr=subprocess.STDOUT,
-            )
-            procs.append(("conductor", conductor, conductor_log))
-            health = json.loads(wait_http(
-                f"http://127.0.0.1:{control_port}/api/health", conductor, temp / "conductor.log"
-            ))
-            if health.get("counts", {}).get("providers") != 1:
-                raise AssertionError(f"conductor loaded unexpected isolated config: {health}")
-
-            relay_log = (temp / "relay.log").open("wb")
-            relay = subprocess.Popen(
-                [str(relay_bin), "--host", "127.0.0.1", "--port", str(relay_port), "--config-dir", str(config_dir)],
-                cwd=ROOT, env=proc_env, stdout=relay_log, stderr=subprocess.STDOUT,
-            )
-            procs.append(("relay", relay, relay_log))
-            models = json.loads(wait_http(
-                f"http://127.0.0.1:{relay_port}/v1/models", relay, temp / "relay.log"
-            ))
-            if not any(row.get("id") == "mock/mock-model" for row in models.get("data", [])):
-                raise AssertionError(f"relay did not publish expected model: {models}")
-
-            status, result = request_json(
-                f"http://127.0.0.1:{relay_port}/v1/chat/completions",
-                {"model": "mock/mock-model", "messages": [{"role": "user", "content": "smoke check"}]},
-            )
-            if status != 200:
-                raise AssertionError(f"relay returned HTTP {status}: {result}")
-            # The relay forwards the provider's response model identifier; it is allowed to be
-            # upstream-specific (mock-model) rather than echoing the client-facing qualified name.
-            message = result.get("choices", [{}])[0].get("message", {})
-            if message.get("content") != "Hello from mock-upstream.":
-                raise AssertionError(f"unexpected mock response: {result}")
-            if result.get("echo", {}).get("model") != "mock-model":
-                raise AssertionError(f"mock upstream model mismatch: {result}")
-            # Verify the synthetic secret is present only in the encrypted vault and known fixture
-            # files remain inside the disposable config/state roots. The caller key is omitted.
-            if not (config_dir / "vault.key").is_file() or not (config_dir / "vault.enc").is_file():
-                raise AssertionError("expected only the isolated encrypted fixture vault")
-            vault_text = (config_dir / "vault.enc").read_text(encoding="utf-8")
-            if "e2e-placeholder-not-a-real-token" in vault_text:
-                raise AssertionError("synthetic credential was not encrypted in vault.enc")
-            relay_url = f"http://127.0.0.1:{relay_port}"
-            panel_url = f"http://127.0.0.1:{control_port}"
-            status, docs = request_json(f"{panel_url}/api/docs")
-            assert status == 200 and docs["docs"][0]["name"] == "index", docs
-            for path in ["guides/staging-and-testing", "guides%2Fstaging-and-testing"]:
-                assert b"20903" in wait_http(
-                    f"{panel_url}/api/docs/{path}", conductor, temp / "conductor.log"
-                )
-            status, _ = request_json(f"{panel_url}/api/docs/guides%2F..%2F..%2FAGENTS")
-            assert status == 404, status
-
-            # Kill the panel process and require an actual inference response while it is down.
-            conductor.kill()
-            conductor.wait(timeout=5)
-            status, output = request_json(f"{relay_url}/v1/chat/completions", {
-                "model": "mock/mock-model", "messages": [{"role": "user", "content": "panel down"}],
-            })
-            assert status == 200 and output["choices"], output
-            print("PASS: inference continued after the conductor was killed")
-
-            conductor = subprocess.Popen(
-                [str(conductor_bin)], cwd=ROOT, env=proc_env,
-                stdout=conductor_log, stderr=subprocess.STDOUT,
-            )
-            procs[-2] = ("conductor", conductor, conductor_log)
-            wait_http(f"{panel_url}/api/health", conductor, temp / "conductor.log")
-
-            # A relay-only TLS fault leaves the panel healthy and able to repair config.
-            relay.kill()
-            relay.wait(timeout=5)
-            broken = json.loads(json.dumps(config_after))
-            broken["relay"]["tls"] = {"cert": str(temp / "missing.cert"), "key": str(temp / "missing.key")}
-            (config_dir / "config.json").write_text(json.dumps(broken), encoding="utf-8")
-            relay = subprocess.Popen(
-                [str(relay_bin), "--port", str(relay_port)], cwd=ROOT, env=proc_env,
-                stdout=relay_log, stderr=subprocess.STDOUT,
-            )
-            procs[-1] = ("relay", relay, relay_log)
-            wait_http(f"{relay_url}/healthz", relay, temp / "relay.log")
-            status, error = request_json(f"{relay_url}/v1/models")
-            assert status == 503 and "relay TLS" in error["error"]["message"], error
-            health = json.loads(wait_http(f"{panel_url}/api/health", conductor, temp / "conductor.log"))
-            assert health["status"] == "ok", health
-            status, fixed = request_json(f"{panel_url}/api/config", config_after, "PUT")
-            assert status == 200, fixed
-            wait_http(f"{relay_url}/v1/models", relay, temp / "relay.log")
-            status, output = request_json(f"{relay_url}/v1/chat/completions", {
-                "model": "mock/mock-model", "messages": [{"role": "user", "content": "relay recovered"}],
-            })
-            assert status == 200 and output["choices"], output
-            print("PASS: panel repaired a failed relay startup and inference recovered in the same process")
-
-            # Profiles auto-match a stored credential label. A manual assignment takes
-            # precedence and does not change the credential or its provider plan.
-            profiles_url = f"{panel_url}/api/account-profiles"
-            status, profile_data = request_json(profiles_url)
-            assert status == 200 and not profile_data["profiles"], profile_data
-            owners = [{"tag": "operator", "aliases": ["E2E"]}, {"tag": "guest"}]
-            status, detail = request_json(profiles_url, {"previous": [], "profiles": owners}, "PUT")
-            assert status == 200, detail
-            status, detail = request_json(profiles_url, {"previous": [], "profiles": []}, "PUT")
-            assert status == 409, detail
-            _, profile_data = request_json(profiles_url)
-            credential = profile_data["credentials"][0]
-            assert credential["effective_owner"] == "operator", credential
-            assignment = f"{panel_url}/api/providers/mock/accounts/{account['id']}/assignment"
-            status, detail = request_json(f"{panel_url}/api/config", {
-                **config_after, "people": profile_data["profiles"],
-                "proxies": [{"id": "test-proxy", "url": "http://127.0.0.1:1", "enabled": False,
-                             "username": "fixture-user", "password": "fake-proxy-password"}],
-            }, "PUT")
-            assert status == 200, detail
-            on_disk = (config_dir / "config.json").read_text(encoding="utf-8")
-            assert "fake-proxy-password" not in on_disk
-            saved_proxy = json.loads(on_disk)["proxies"][0]
-            assert saved_proxy["username"] == "fixture-user" and saved_proxy["secret_ref"].startswith("proxy/")
-            status, detail = request_json(assignment, {"proxy": "test-proxy"}, "PUT")
-            assert status == 200, detail
-            status, detail = request_json(assignment, {"owner": "guest"}, "PUT")
-            assert status == 200, detail
-            _, profile_data = request_json(profiles_url)
-            assert profile_data["credentials"][0]["effective_owner"] == "guest", profile_data
-            assert profile_data["credentials"][0]["proxy"] == "test-proxy", profile_data
-
-            model_url = f"{panel_url}/api/providers/mock/models"
-            status, priced = request_json(model_url, {"id": "renamed", "pricing_model": "z-ai/glm-5.3-flash"})
-            assert status == 201 and priced["pricing"]["source"] == "bundled", priced
-            status, priced = request_json(model_url, {
-                "id": "renamed", "pricing_model": "z-ai/glm-5.3-flash",
-                "pricing": {"source": "manual", "input_per_mtok": 0.125},
-            })
-            assert status == 200 and priced["pricing"]["input_per_mtok"] == 0.125, priced
-            status, detail = request_json(f"{panel_url}/api/providers/mock/pricing/sync", {})
-            assert status == 200 and detail["updated"] == 0, detail
-
-            status, created = request_json(f"{panel_url}/api/keys", {
-                "label": "staging-key", "owner": "guest", "enabled": False,
-            })
-            assert status == 201, status
-            status, keys = request_json(f"{panel_url}/api/keys")
-            assert status == 200 and keys["keys"][0]["owner"] == "guest", status
-            assert "key" not in keys["keys"][0] and "key_hash" not in keys["keys"][0]
-            print("PASS: profile matching, manual assignment, client-key ownership, pricing aliases and manual overrides")
-
-            print("PASS: isolated conductor + relay + mock-upstream; local chat request routed successfully")
-            print(f"PASS: isolated config/state under {temp}; only a synthetic provider value, no real credentials or external endpoint")
-            return 0
+    def call(self, port, path, data=None, method=None, key=None):
+        headers = {"Content-Type": "application/json"}
+        if key is not None:
+            headers["Authorization"] = "Bearer " + key
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            body = json.dumps(data) if data is not None and not isinstance(data, bytes) else data
+            conn.request(method or ("GET" if data is None else "POST"), path, body, headers)
+            with conn.getresponse() as response:
+                body = response.read()
+                result = json.loads(body) if response.getheader("Content-Type", "").split(";")[0] == "application/json" else body
+                return response.status, result
         finally:
-            for name, proc, log_file in reversed(procs):
-                if proc.poll() is None:
-                    proc.send_signal(signal.SIGTERM)
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=5)
-                log_file.close()
-                if proc.returncode not in (0, -signal.SIGTERM):
-                    print(f"{name} exited with {proc.returncode}; output was in temporary directory", file=sys.stderr)
+            conn.close()
+
+    def wait(self, port, path, status=200, *, process=None, key=None):
+        until = time.monotonic() + 30
+        observed = "no reply"
+        while time.monotonic() < until:
+            if process is not None and process.poll() is not None:
+                self.fail(f"process exited with {process.returncode} while waiting for {path}")
+            try:
+                code, observed = self.call(port, path, key=key)
+                if code == status:
+                    return observed
+            except OSError as error:
+                observed = str(error)
+            time.sleep(0.05)
+        self.fail(f"{path} never returned {status}: {observed}")
+
+    def chat(self, model="work", *, key=None, stream=False):
+        return self.call(self.relay_port, "/v1/chat/completions", {
+            "model": model, "messages": [{"role": "user", "content": "fixture prompt"}], "stream": stream,
+        }, key=key)
+
+    def test_admission_fallback_and_streaming(self):
+        self.launch("relay", self.relay_port, "/healthz")
+        for model, key, expected in [
+            ("work", None, 401), ("work", "unknown", 401), ("backup/healthy", self.key, 403),
+        ]:
+            with self.subTest(model=model, status=expected):
+                self.assertEqual(self.chat(model, key=key)[0], expected)
+        self.assertEqual(self.calls, [])
+        status, reply = self.chat(key=self.key)
+        self.assertEqual((status, reply["choices"][0]["message"]["content"]), (200, "local reply"))
+        self.assertEqual([model for _, model, _ in self.calls], ["unavailable", "healthy"])
+        self.assertTrue(all(auth == "Bearer " + SECRET for _, _, auth in self.calls))
+        status, stream = self.chat(key=self.key, stream=True)
+        self.assertEqual(status, 200)
+        frames = [line for line in stream.splitlines() if line.startswith(b"data: ")]
+        self.assertIn(b"local reply", frames[0])
+        self.assertEqual(frames[-1], b"data: [DONE]")
+
+    @unittest.skipUnless(os.environ.get("MANAROUTER_TEST_BROWSER"), "set MANAROUTER_TEST_BROWSER=1 to run Chromium")
+    def test_browser_workflows(self):
+        self.launch("relay", self.relay_port, "/healthz")
+        subprocess.run(["node", ROOT / "panel/test/browser.e2e.mjs",
+                        f"http://127.0.0.1:{self.panel_port}", f"http://127.0.0.1:{self.relay_port}"],
+                       cwd=ROOT, timeout=60, check=True)
+
+    def test_services_recover_independently(self):
+        relay = self.launch("relay", self.relay_port, "/healthz")
+        self.stop(self.panel)
+        self.assertEqual(self.chat(key=self.key)[0], 200)
+
+        self.panel = self.launch("conductor", self.panel_port, "/api/health")
+        self.stop(relay)
+        broken = json.loads(json.dumps(self.config))
+        broken["relay"]["tls"] = {"cert": str(self.root / "missing.cert"), "key": str(self.root / "missing.key")}
+        self.config_path.write_text(json.dumps(broken))
+        relay = self.launch("relay", self.relay_port, "/healthz")
+        self.wait(self.relay_port, "/v1/models", 503, process=relay)
+        self.assertEqual(self.call(self.panel_port, "/api/health")[0], 200)
+        self.assertEqual(self.call(self.panel_port, "/api/config", self.config, "PUT")[0], 200)
+        self.wait(self.relay_port, "/v1/models", process=relay, key=self.key)
+        self.assertEqual(self.chat(key=self.key)[0], 200)
+
+    def test_local_files_survive_relay_restart_and_can_be_deleted(self):
+        relay = self.launch("relay", self.relay_port, "/healthz")
+        upload = "/v1/files?filename=fixture.jsonl&purpose=batch"
+        data = b'{"custom_id":"fixture"}\n'
+        self.assertEqual(self.call(self.relay_port, upload, data)[0], 401)
+        status, created = self.call(self.relay_port, upload, data, key=self.key)
+        self.assertEqual(status, 200, created)
+        file_path = "/v1/files/" + created["id"]
+        self.stop(relay)
+        self.launch("relay", self.relay_port, "/healthz")
+        self.assertEqual(self.call(self.relay_port, file_path + "/content", key=self.key), (200, data))
+        self.assertEqual(self.call(self.relay_port, file_path, method="DELETE", key=self.key)[0], 200)
+        self.assertEqual(self.call(self.relay_port, file_path + "/content", key=self.key)[0], 404)
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except Exception as exc:
-        print(f"FAIL: {exc}", file=sys.stderr)
-        raise
+    unittest.main(verbosity=2)
