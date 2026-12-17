@@ -409,14 +409,8 @@ fn spawn_config_reloader(relay: Arc<RelayState>) {
     });
 }
 
-/// `(mtime, length)` of a file, or `None` when it cannot be read.
-///
-/// Length is included because filesystem timestamps can be coarse here: an edit landing in the same
-/// timestamp tick as the previous read would otherwise be invisible. A path is taken rather than read
-/// from the global config location so the rule can be tested against a temp file.
-fn config_fingerprint(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+fn config_fingerprint(path: &std::path::Path) -> Option<mr_core::file_signature::FileSignature> {
+    mr_core::file_signature::FileSignature::read(path)
 }
 
 #[cfg(test)]

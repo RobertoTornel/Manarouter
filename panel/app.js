@@ -233,22 +233,22 @@ async function enterApp() {
 // ---------------------------------------------------------------------------
 
 const ROUTES = [
-  { id: 'overview', re: /^#\/overview$/, title: 'Overview', navLabel: 'Overview', navTitle: 'See gateway health and configured resource counts.', render: renderOverview },
-  { id: 'providers', re: /^#\/providers$/, title: 'Providers', navLabel: 'Providers', navTitle: 'Manage upstream providers, accounts, and models.', load: () => import('./view-providers.js').then((view) => view.renderProviders) },
-  { id: 'accounts', re: /^#\/accounts$/, title: 'Accounts', navLabel: 'Accounts', navTitle: 'Assign provider credentials and proxies to account profiles.', load: () => import('./view-accounts.js').then((view) => view.renderAccounts) },
-  { id: 'combos', re: /^#\/combos(?:\/(.+))?$/, title: 'Combos', navLabel: 'Combos', navTitle: 'Combine models into reusable routing presets.', load: () => import('./view-combos.js').then((view) => view.renderCombos) },
-  { id: 'keys', re: /^#\/keys$/, title: 'Keys', navLabel: 'Keys', navTitle: 'Create and manage client API keys.', load: () => import('./view-keys.js').then((view) => view.renderKeys) },
-  { id: 'aliases', re: /^#\/aliases$/, title: 'Aliases', navLabel: 'Aliases', navTitle: 'Create operator-authored model-name rewrites.', load: () => import('./view-aliases.js').then((view) => view.renderAliases) },
-  { id: 'models', re: /^#\/models$/, title: 'Models', navLabel: 'Models', navTitle: 'Browse available models and their capabilities.', load: () => import('./view-models.js').then((view) => view.renderModels) },
-  { id: 'quota', re: /^#\/quota$/, title: 'Quota', navLabel: 'Quota', navTitle: 'Review declared limits and observed usage.', load: () => import('./view-quota.js').then((view) => view.renderQuota) },
-  { id: 'settings', re: /^#\/settings$/, title: 'Settings', navLabel: 'Settings', navTitle: 'Configure panel access, listen ports, and relay settings.', load: () => import('./view-settings.js').then((view) => view.renderSettings) },
-  { id: 'proxies', re: /^#\/proxies$/, title: 'Proxies', navLabel: 'Proxies', navTitle: 'Configure upstream proxies and their selection strategy.', load: () => import('./view-proxies.js').then((view) => view.renderProxies) },
-  { id: 'docs', re: /^#\/docs(?:\/(.+))?$/, title: 'Documentation', navLabel: 'Documentation', navTitle: 'Read and download Manarouter documentation.', load: () => import('./view-docs.js').then((view) => view.renderDocs) },
+  { id: 'overview', re: /^#\/overview$/, title: 'Overview', render: renderOverview },
+  { id: 'providers', re: /^#\/providers$/, title: 'Providers', load: () => import('./view-providers.js').then((view) => view.renderProviders) },
+  { id: 'accounts', re: /^#\/accounts$/, title: 'Accounts', load: () => import('./view-accounts.js').then((view) => view.renderAccounts) },
+  { id: 'combos', re: /^#\/combos(?:\/(.+))?$/, title: 'Combos', load: () => import('./view-combos.js').then((view) => view.renderCombos) },
+  { id: 'keys', re: /^#\/keys$/, title: 'Keys', load: () => import('./view-keys.js').then((view) => view.renderKeys) },
+  { id: 'aliases', re: /^#\/aliases$/, title: 'Aliases', load: () => import('./view-aliases.js').then((view) => view.renderAliases) },
+  { id: 'models', re: /^#\/models$/, title: 'Models', load: () => import('./view-models.js').then((view) => view.renderModels) },
+  { id: 'quota', re: /^#\/quota$/, title: 'Quota', load: () => import('./view-quota.js').then((view) => view.renderQuota) },
+  { id: 'settings', re: /^#\/settings$/, title: 'Settings', load: () => import('./view-settings.js').then((view) => view.renderSettings) },
+  { id: 'proxies', re: /^#\/proxies$/, title: 'Proxies', load: () => import('./view-proxies.js').then((view) => view.renderProxies) },
+  { id: 'docs', re: /^#\/docs(?:\/(.+))?$/, title: 'Documentation', load: () => import('./view-docs.js').then((view) => view.renderDocs) },
   // The setup flow lives on a sub-path of the same route (`#/gpu-rentals/new/<step>`), so the
   // regex captures the step — the same shape the combos and docs routes use.
   // The GPU lane workbench (Kaggle fine-tune runs, Colab runtimes and jobs, Modal deployment
   // records) lives on this one route; the setup wizard follows it under #/gpu-rentals/new/<step>.
-  { id: 'gpu-rentals', re: /^#\/gpu-rentals(?:\/(.+))?$/, title: 'GPU rentals', navLabel: 'GPU', navTitle: 'Rent GPUs: Modal deployments and their accounts.', load: () => import('./view-gpu-rentals.js').then((view) => view.render) }
+  { id: 'gpu-rentals', re: /^#\/gpu-rentals(?:\/(.+))?$/, title: 'GPU rentals', load: () => import('./view-gpu-rentals.js').then((view) => view.render) }
 ];
 
 // Bumped on every route render: a stale view's late rejection must not touch the current route.
@@ -290,12 +290,7 @@ function renderRoute() {
   }
 
   document.title = `Manarouter — ${route.title}`;
-  for (const a of document.querySelectorAll('#nav-list a')) {
-    const navRoute = ROUTES.find((r) => r.id === a.dataset.route);
-    if (navRoute) {
-      a.textContent = navRoute.navLabel;
-      a.title = navRoute.navTitle;
-    }
+  for (const a of navLinks) {
     if (a.dataset.route === route.id) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
@@ -306,8 +301,7 @@ function renderRoute() {
   // The page header is a sibling of the view, not a child: every view starts by clearing its own
   // wrapper, so a header inside it would be erased the moment the view painted.
   const head = h('header', { class: 'page-head' },
-    h('h1', { class: 'page-title' }, route.title),
-    route.navTitle ? h('p', { class: 'page-sub' }, route.navTitle) : null);
+    h('h1', { class: 'page-title' }, route.title));
   const view = h('div', { class: 'route-view' },
     h('div', { class: 'toolbar' }, spinner(), h('span', { class: 'count' }, 'Loading…')));
   mainEl.replaceChildren(head, view);
@@ -477,6 +471,24 @@ document.getElementById('topbar-health').addEventListener('click', () => {
   location.hash = '#/overview';
 });
 
+const navToggle = document.getElementById('nav-toggle');
+const primaryNav = document.getElementById('primary-nav');
+const navLinks = primaryNav.querySelectorAll('a');
+function closeMenu(focusTarget) {
+  if (navToggle.getAttribute('aria-expanded') !== 'true') return;
+  navToggle.setAttribute('aria-expanded', 'false');
+  if (navToggle.getClientRects().length) focusTarget.focus();
+}
+navToggle.addEventListener('click', () => {
+  navToggle.setAttribute('aria-expanded', String(navToggle.getAttribute('aria-expanded') !== 'true'));
+});
+primaryNav.addEventListener('click', (event) => {
+  if (event.target.closest('a')) closeMenu(mainEl);
+});
+navToggle.parentElement.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') closeMenu(navToggle);
+});
+
 // Sidebar and in-page links are plain anchors: the browser would move the URL before any guard
 // could run. Intercept them only when a view has unsaved work, and route them through navigate()
 // so the prompt happens first and a refusal leaves no stray history entry.
@@ -512,7 +524,6 @@ function showBootError(err) {
   retry.addEventListener('click', () => location.reload());
   box.append(h('div', { class: 'dialog-actions' }, retry));
   mainEl.append(box);
-  document.getElementById('topbar-title').textContent = 'Manarouter';
 }
 
 (async function boot() {

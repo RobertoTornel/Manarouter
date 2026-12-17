@@ -23,7 +23,7 @@ try {
 
 const panelRoot = fileURLToPath(repoRoot);
 const browserExecutable = process.env[browserName.toUpperCase() + '_EXECUTABLE'];
-const mime = { '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.html': 'text/html; charset=utf-8' };
+const mime = { '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml' };
 const accountProfiles = [];
 const providers = [{
   id: 'local', label: 'Local test provider', dialect: 'open-ai',
@@ -37,6 +37,7 @@ let nextKeyId = 1;
 let nextSecret = 1;
 let resetCalls = 0;
 let configReads = 0;
+let configCheckAvailable = false;
 let configRaw = JSON.stringify({ latency: { pool_idle_secs: 90, pool_max_idle_per_host: 4, hedge_width: 7, future_tuning: 'keep-me' }, providers: [] }, null, 2);
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
@@ -62,6 +63,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(status, { 'content-type': 'application/json', ...headers });
     res.end(JSON.stringify(body));
   };
+  if (url.pathname === '/healthz') return send(200, {});
   const readJson = async () => {
     let text = '';
     for await (const chunk of req) text += chunk;
@@ -82,7 +84,15 @@ const server = createServer(async (req, res) => {
   if (!req.headers.cookie?.includes(sessionCookie) || !authenticated) {
     return send(401, { error: { code: 'unauthorized', message: 'Sign in required.' } });
   }
-  if (url.pathname === '/api/health') return send(200, { version: 'e2e', uptime_secs: 1, snapshot: { digest: 'test' }, counts: { providers: 0, combos: 0, aliases: 0, keys: keyRecords.length, accounts: 0 } });
+  if (url.pathname === '/api/health') return send(200, { version: 'e2e', uptime_secs: 1, snapshot: { digest: 'test' }, counts: { providers: 1, combos: 0, aliases: 0, keys: keyRecords.length, accounts: 1 } });
+  if (url.pathname === '/api/combos') return send(200, { combos: [] });
+  if (url.pathname === '/api/activity') return send(200, { entries: [] });
+  if (url.pathname === '/api/config/problems') {
+    return configCheckAvailable
+      ? send(200, { problems: [], degraded: false })
+      : send(503, { error: { code: 'check_unavailable', message: 'Configuration check temporarily unavailable.' } });
+  }
+  if (url.pathname === '/api/config/validate') return send(200, { problems: [] });
   if (url.pathname === '/api/config/raw' && req.method === 'GET') {
     configReads++;
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
@@ -110,7 +120,12 @@ const server = createServer(async (req, res) => {
     return res.end(content);
   }
   if (url.pathname === '/api/account-profiles' && req.method === 'GET') {
-    return send(200, { profiles: accountProfiles, proxies: [], credentials: [] });
+    const account = providers[0].accounts[0];
+    return send(200, {
+      profiles: accountProfiles,
+      proxies: [{ id: 'existing', enabled: true }, { id: 'home', enabled: true }],
+      credentials: [{ ...account, provider: 'local', effective_owner: account.owner, effective_proxy: account.proxy }],
+    });
   }
   if (url.pathname === '/api/account-profiles' && req.method === 'PUT') {
     const { profiles } = await readJson();
@@ -120,15 +135,19 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/api/providers' && req.method === 'GET') return send(200, { providers });
   if (url.pathname === '/api/providers/local/accounts/local-account/assignment' && req.method === 'PUT') {
     const patch = await readJson();
-    assert.deepEqual(patch, { owner: 'local-operator' });
+    if ('owner' in patch) assert.deepEqual(patch, { owner: 'local-operator' });
+    else assert.deepEqual(patch, { proxy: 'home' });
     Object.assign(providers[0].accounts[0], patch);
     return send(200, { saved: true });
   }
   if (url.pathname === '/api/providers/local' && req.method === 'PUT') {
-    providers[0] = await readJson();
+    Object.assign(providers[0], await readJson());
     return send(200, providers[0]);
   }
-  if (url.pathname === '/api/ports') return send(200, { relay: { host: '127.0.0.1', port: 20900, running_port: 20900 }, control: { host: '127.0.0.1', port: 20901, running_port: 20901 } });
+  if (url.pathname === '/api/ports') {
+    const listener = { host: '127.0.0.1', port: server.address().port, running_port: server.address().port };
+    return send(200, { relay: listener, control: listener });
+  }
   if (url.pathname === '/api/keys' && req.method === 'GET') return send(200, { keys: keyRecords });
   if (url.pathname === '/api/keys' && req.method === 'POST') {
     const body = await readJson();
@@ -168,6 +187,13 @@ try {
   await page.getByRole('textbox', { name: 'Panel password' }).fill('test-only-password');
   await page.getByRole('button', { name: 'Sign in' }).click();
   await assertEventually(() => page.locator('#shell').evaluate((node) => !node.hidden));
+  await page.getByRole('region', { name: 'Relay' }).getByText('Online').waitFor();
+  const unavailable = page.getByRole('heading', { name: 'Configuration check unavailable' });
+  await unavailable.waitFor();
+  assert.equal(await page.getByText('Panel started degraded').count(), 0);
+  configCheckAvailable = true;
+  await page.getByRole('button', { name: 'Retry check' }).click();
+  await unavailable.waitFor({ state: 'hidden' });
   await page.getByRole('link', { name: 'Keys' }).click();
   await page.getByRole('button', { name: 'New key' }).click();
   await page.getByLabel('Label').fill('browser e2e key');
@@ -224,8 +250,24 @@ try {
     await summary.click();
     assert.equal(await summary.evaluate((node) => node.parentElement.open), false);
   }
+  const headers = drawer.locator('details').filter({ has: page.getByText('Headers', { exact: true }) });
+  await headers.locator('summary').click();
+  await headers.getByRole('button', { name: 'Add entry' }).click();
+  await headers.getByLabel('Key 1', { exact: true }).fill('X-Test-Header');
+  await headers.getByLabel('Value 1', { exact: true }).fill('draft');
+  await headers.getByRole('button', { name: 'Add entry' }).click();
+  await headers.getByRole('button', { name: 'Remove entry 2' }).click();
+  assert.equal(await headers.getByLabel('Key 1', { exact: true }).inputValue(), 'X-Test-Header');
+  assert.equal(await headers.getByLabel('Value 1', { exact: true }).inputValue(), 'draft');
+  await headers.getByRole('button', { name: 'Save', exact: true }).click();
+  await assertEventually(async () => providers[0].headers?.['X-Test-Header'] === 'draft');
   await page.locator('#nav-list [data-route="proxies"]').click();
   await page.getByRole('button', { name: 'Add proxy' }).waitFor();
+  await page.getByText('local / Local account · existing', { exact: true }).click();
+  await page.getByLabel('Proxy', { exact: true }).selectOption('home');
+  await page.getByRole('button', { name: 'Save assignment' }).click();
+  await page.getByText('local / Local account · home', { exact: true }).waitFor();
+  assert.equal(providers[0].accounts[0].owner, 'local-operator');
   await page.locator('#nav-list [data-route="providers"]').click();
   await page.locator('[data-provider-id="local"] .provider-open').click();
   await page.getByRole('button', { name: 'Edit', exact: true }).first().click();
@@ -237,11 +279,23 @@ try {
   await page.getByRole('option', { name: 'flash-model' }).click();
   await page.getByRole('button', { name: 'Save changes' }).click();
   await assertEventually(async () => providers[0].model_plans?.[0]?.models?.[0] === 'flash-model');
+  await page.setViewportSize({ width: 390, height: 844 });
+  const menu = page.getByRole('button', { name: 'Menu' });
+  const nav = page.getByRole('navigation', { name: 'Primary' });
+  assert.equal(await nav.isHidden(), true);
+  await menu.click();
+  await page.keyboard.press('Escape');
+  assert.equal(await menu.getAttribute('aria-expanded'), 'false');
+  await menu.click();
+  await nav.getByRole('link', { name: 'Proxies' }).click();
+  await page.getByRole('heading', { name: 'Proxy endpoints' }).waitFor();
+  assert.equal(await nav.isHidden(), true);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   authenticated = false;
   await page.evaluate(() => { location.hash = '#/keys'; });
   await page.getByRole('textbox', { name: 'Panel password' }).waitFor();
   assert.equal(await page.locator('#shell').isHidden(), true);
-  console.log('PASS: login, client-key lifecycle, settings load and save, proxy navigation, provider dropdowns, account profiles, model plans, manual navigation, and session expiry');
+  console.log('PASS: login, client keys, settings, proxies, provider disclosures, draft preservation, account profiles, model plans, documentation, mobile navigation, and session expiry');
 } finally {
   await browser.close();
   await new Promise((resolve) => server.close(resolve));

@@ -51,6 +51,7 @@
 //! entries. Without that, a write access to the vault file would let an attacker make the router
 //! use provider A's key against provider B.
 
+use crate::file_signature::FileSignature;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -112,7 +113,7 @@ pub struct Entry {
 /// # Visibility of other processes' writes
 ///
 /// A handle is not frozen at open time. [`Vault::get`] is bounded by at most one `stat` of the
-/// vault file: when the file's file signature has changed since this handle last
+/// vault file: when the signature has changed since this handle last
 /// read or wrote it — because the panel, the CLI or the conductor stored, rotated or deleted a
 /// credential — the handle transparently re-reads the file before answering. A rotation by
 /// another process is therefore visible on the next `get`, without restarting the relay or
@@ -133,9 +134,8 @@ pub struct Vault {
     /// delete). Applied to the freshest file on flush so two processes cannot silently erase each
     /// other's unflushed changes.
     staged: BTreeMap<String, Option<Entry>>,
-    /// The vault file's text as of this handle's last load or write. `flush` compares against
-    /// this to detect another process's write before publishing its own view.
-    observed_file: String,
+    /// Key generation held by this handle. A rekey invalidates pending writes from old handles.
+    key_sig: Option<FileSignature>,
     /// The signature of the vault file as of the last load or write, so a read can tell
     /// — for one `stat` — whether another process has written since.
     ///
@@ -188,6 +188,7 @@ impl Vault {
 
         let key_path = dir.join("vault.key");
         let path = dir.join("vault.enc");
+        let _lock = lock_vault(&path)?;
 
         let mut key_bytes = match write_key_exclusively(&key_path, &path)? {
             Some(created) => created,
@@ -212,37 +213,8 @@ impl Vault {
         // from a core dump.
         key_bytes.zeroize();
 
-        let file = if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|e| Error::Secret(format!("cannot read vault: {e}")))?;
-            if raw.trim().is_empty() {
-                VaultFile {
-                    version: 1,
-                    entries: BTreeMap::new(),
-                }
-            } else {
-                let parsed: VaultFile = serde_json::from_str(&raw).map_err(|e| {
-                    Error::Secret(format!("vault at {} is corrupt: {e}", path.display()))
-                })?;
-                if parsed.version > 1 {
-                    return Err(Error::Secret(format!(
-                        "vault at {} has container version {}, newer than this build reads (1); \
-                         upgrade Manarouter rather than risk misreading it",
-                        path.display(),
-                        parsed.version
-                    )));
-                }
-                parsed
-            }
-        } else {
-            VaultFile {
-                version: 1,
-                entries: BTreeMap::new(),
-            }
-        };
-        let observed_file = std::fs::read_to_string(&path).unwrap_or_default();
+        let (file, mut observed_sig) = read_vault(&path)?;
 
-        let mut dirty = false;
         // A rekey rotates `vault.key` and `vault.enc` with two renames; a crash between them
         // leaves a fresh key next to old ciphertext. The key that was live before the rotation
         // is parked at `vault.key.bak` until the rotation completes, so an open that finds the
@@ -281,7 +253,7 @@ impl Vault {
                                 })?;
                         }
                         cipher = bak_cipher;
-                        dirty = true;
+
                         let text = serde_json::to_string_pretty(&file).map_err(|e| {
                             Error::Secret(format!("cannot serialise recovered vault: {e}"))
                         })?;
@@ -293,6 +265,7 @@ impl Vault {
                         std::fs::rename(&enc_tmp, &path).map_err(|e| {
                             Error::Secret(format!("cannot rewrite recovered vault: {e}"))
                         })?;
+                        observed_sig = FileSignature::read(&path);
                         let _ = std::fs::remove_file(&bak_path);
                     }
                 }
@@ -300,12 +273,12 @@ impl Vault {
         }
         Ok(Self {
             cipher,
-            path: path.clone(),
+            path,
             file,
-            dirty,
+            dirty: false,
             staged: BTreeMap::new(),
-            observed_sig: current_sig(&path),
-            observed_file,
+            observed_sig,
+            key_sig: FileSignature::read(&key_path),
             rotated_view: std::sync::Mutex::new(None),
         })
     }
@@ -333,7 +306,7 @@ impl Vault {
             dirty: false,
             staged: BTreeMap::new(),
             observed_sig: None,
-            observed_file: String::new(),
+            key_sig: None,
             rotated_view: std::sync::Mutex::new(None),
         }
     }
@@ -413,6 +386,7 @@ impl Vault {
             self.reload_from_disk()?;
         }
         let prev_entry = self.file.entries.get(id).cloned();
+        let prev_staged = self.staged.get(id).cloned();
         let was_dirty = self.dirty;
         self.put(id, value)?;
         if let Err(err) = self.flush() {
@@ -423,6 +397,11 @@ impl Vault {
                 None => {
                     self.file.entries.remove(id);
                 }
+            }
+            if let Some(staged) = prev_staged {
+                self.staged.insert(id.to_string(), staged);
+            } else {
+                self.staged.remove(id);
             }
             self.dirty = was_dirty;
             return Err(err);
@@ -446,8 +425,7 @@ impl Vault {
     /// unflushed changes of its own keeps serving them — the reload never replaces staged
     /// entries.
     pub fn get(&self, id: &str) -> Result<Option<String>> {
-        let file = self.current_file()?;
-        let Some(entry) = file.entries.get(id) else {
+        let Some(entry) = self.current_entry(id)? else {
             return Ok(None);
         };
         let nonce_bytes = B64
@@ -483,69 +461,24 @@ impl Vault {
             .map_err(|e| Error::Secret(format!("entry {id} is not valid UTF-8: {e}")))
     }
 
-    /// The freshest view of the vault this handle can produce without mutating itself.
-    ///
-    /// Order of authority, cheapest first:
-    ///
-    /// 1. **A cached fresh view.** A previous `get` that already re-read the disk after a
-    ///    signature change stashed what it found here; when the signature still matches, that
-    ///    view is served again without a second parse.
-    /// 2. **The handle's own state.** A matching signature, or a `dirty` handle (whose staged
-    ///    entries must not be clobbered), or a vanished file: serve `file`.
-    /// 3. **A fresh read.** The signature changed, so another process wrote; read and parse the
-    ///    file, remember it under its signature, and serve it. A read or parse failure propagates
-    ///    — `get` reports vault problems rather than silently serving a stale credential — and a
-    ///    failed read leaves the previous view cached, so the next call retries the disk.
-    fn current_file(&self) -> Result<VaultFile> {
-        let current = current_sig(&self.path);
-        if !self.dirty {
-            let mut view = self
-                .rotated_view
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((signature, fresh)) = view.as_ref() {
-                if Some(*signature) == current {
-                    return Ok(fresh.clone());
-                }
-            }
-            if current != self.observed_sig {
-                let fresh = self.read_file_from_disk()?;
-                if let Some(signature) = current {
-                    *view = Some((signature, fresh.clone()));
-                }
-                return Ok(fresh);
-            }
-            *view = None;
+    fn current_entry(&self, id: &str) -> Result<Option<Entry>> {
+        let current = FileSignature::read(&self.path);
+        if self.dirty || current == self.observed_sig {
+            return Ok(self.file.entries.get(id).cloned());
         }
-        Ok(self.file.clone())
-    }
-
-    /// Read and parse the on-disk vault, without mutating this handle.
-    ///
-    /// The pure half of [`Vault::reload_from_disk`]: same read, same parse, same version gate,
-    /// same empty-file handling — just no assignment into `self`, so `&self` callers can use it.
-    fn read_file_from_disk(&self) -> Result<VaultFile> {
-        let file: VaultFile = if self.path.exists() {
-            let text = std::fs::read_to_string(&self.path)
-                .map_err(|e| Error::Secret(format!("cannot read {}: {e}", self.path.display())))?;
-            serde_json::from_str(&text)
-                .map_err(|e| Error::Secret(format!("cannot parse {}: {e}", self.path.display())))?
-        } else {
-            // The version `open` writes: `VaultFile::default()` is version 0, and treating an
-            // absent file as empty matches `reload_from_disk`.
-            VaultFile {
-                version: 1,
-                entries: BTreeMap::new(),
+        let mut view = self
+            .rotated_view
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((signature, fresh)) = &*view {
+            if Some(*signature) == current {
+                return Ok(fresh.entries.get(id).cloned());
             }
-        };
-        if file.version > 1 {
-            return Err(Error::Secret(format!(
-                "vault at {} has container version {}, newer than this build reads (1)",
-                self.path.display(),
-                file.version
-            )));
         }
-        Ok(file)
+        let (fresh, signature) = read_vault(&self.path)?;
+        let entry = fresh.entries.get(id).cloned();
+        *view = signature.map(|signature| (signature, fresh));
+        Ok(entry)
     }
 
     /// Remove a secret. Returns whether anything was removed.
@@ -568,29 +501,7 @@ impl Vault {
                 "refusing to reload a vault with unflushed changes".into(),
             ));
         }
-        let file: VaultFile = if self.path.exists() {
-            let text = std::fs::read_to_string(&self.path)
-                .map_err(|e| Error::Secret(format!("cannot read {}: {e}", self.path.display())))?;
-            serde_json::from_str(&text)
-                .map_err(|e| Error::Secret(format!("cannot parse {}: {e}", self.path.display())))?
-        } else {
-            // The version `open` writes: `VaultFile::default()` is version 0, and flushing that
-            // back would persist a container version no other path in this module produces.
-            VaultFile {
-                version: 1,
-                entries: BTreeMap::new(),
-            }
-        };
-        if file.version > 1 {
-            return Err(Error::Secret(format!(
-                "vault at {} has container version {}, newer than this build reads (1)",
-                self.path.display(),
-                file.version
-            )));
-        }
-        self.file = file;
-        self.observed_file = std::fs::read_to_string(&self.path).unwrap_or_default();
-        self.observed_sig = current_sig(&self.path);
+        (self.file, self.observed_sig) = read_vault(&self.path)?;
         // The rotation view is defined against `observed_sig`; a fresh reload makes it redundant.
         *self
             .rotated_view
@@ -643,49 +554,12 @@ impl Vault {
             return Ok(());
         }
 
-        // Publish this handle staged changes over the freshest on-disk content. The relay and
-        // the conductor each hold their own snapshot; if both go dirty before either flushes, the
-        // second flush must fold the first entries into its own view rather than rename its copy
-        // over the file the first just wrote. The merge re-reads immediately before publishing, so
-        // the window in which a third writer could slip in is the rename itself.
-        let fresh_raw = std::fs::read_to_string(&self.path).unwrap_or_default();
-        if fresh_raw != self.observed_file {
-            // Another process wrote since our last view. Fold our staged changes into its
-            // file so neither writer work is lost.
-            let mut merged = match serde_json::from_str::<VaultFile>(&fresh_raw) {
-                Ok(v) => v,
-                Err(_) if fresh_raw.trim().is_empty() => VaultFile {
-                    version: 1,
-                    entries: BTreeMap::new(),
-                },
-                Err(e) => {
-                    return Err(Error::Secret(format!(
-                        "cannot parse {}: {e}",
-                        self.path.display()
-                    )));
-                }
-            };
-            for (id, op) in &self.staged {
-                match op {
-                    Some(entry) => {
-                        merged.entries.insert(id.clone(), entry.clone());
-                    }
-                    None => {
-                        merged.entries.remove(id);
-                    }
-                }
-            }
-            self.file = merged;
-        }
-
-        let text = serde_json::to_string_pretty(&self.file)
+        let _lock = lock_vault(&self.path)?;
+        self.check_key_generation()?;
+        let (mut file, _) = read_vault(&self.path)?;
+        self.merge_staged(&mut file);
+        let text = serde_json::to_string_pretty(&file)
             .map_err(|e| Error::Secret(format!("cannot serialise vault: {e}")))?;
-        if text == self.observed_file {
-            // The freshest file already carries every staged change; nothing to write.
-            self.dirty = false;
-            self.staged.clear();
-            return Ok(());
-        }
 
         // A per-write temporary name: a shared tmp file would let one process truncate
         // the file the other is writing and then rename the mixture over a good vault.
@@ -697,8 +571,8 @@ impl Vault {
         write_private(&tmp, text.as_bytes())?;
         std::fs::rename(&tmp, &self.path)
             .map_err(|e| Error::Secret(format!("cannot replace vault: {e}")))?;
-        self.observed_file = text;
-        self.observed_sig = current_sig(&self.path);
+        self.file = file;
+        self.observed_sig = FileSignature::read(&self.path);
         // The rotation view predates this write; dropping it makes the next `get` serve `self.file`
         // (which now carries the staged change) until someone else writes.
         *self
@@ -710,19 +584,37 @@ impl Vault {
         Ok(())
     }
 
+    fn check_key_generation(&self) -> Result<()> {
+        if FileSignature::read(&self.path.with_file_name("vault.key")) != self.key_sig {
+            return Err(Error::Secret(
+                "the vault key changed; reopen the vault before writing".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn merge_staged(&self, file: &mut VaultFile) {
+        for (id, entry) in &self.staged {
+            if let Some(entry) = entry {
+                file.entries.insert(id.clone(), entry.clone());
+            } else {
+                file.entries.remove(id);
+            }
+        }
+    }
+
     /// Move the vault to a new key, re-encrypting every entry.
     ///
     /// Used when an operator suspects the key file has been copied. Every entry is decrypted with
     /// the old key and written under a fresh nonce with the new one, so a previously captured vault
     /// file is useless afterwards.
     pub fn rekey(&mut self, new_key: &[u8; KEY_LEN]) -> Result<()> {
-        // Every entry is decrypted under the old key and re-encrypted under `new_key` into a fresh
-        // `VaultFile` before touching `self` or disk. Both `vault.key` and `vault.enc` are written
-        // atomically so a failure never leaves `vault.enc` encrypted under a key that is not in
-        // `vault.key`.
-        let mut plain: Vec<(String, String)> = Vec::with_capacity(self.file.entries.len());
-        for id in self.file.entries.keys() {
-            let entry = &self.file.entries[id];
+        let _lock = lock_vault(&self.path)?;
+        self.check_key_generation()?;
+        let (mut file, _) = read_vault(&self.path)?;
+        self.merge_staged(&mut file);
+        let mut plain: Vec<(String, String)> = Vec::with_capacity(file.entries.len());
+        for (id, entry) in &file.entries {
             let nonce_bytes = B64
                 .decode(&entry.nonce)
                 .map_err(|e| Error::Secret(format!("entry {id} has a malformed nonce: {e}")))?;
@@ -768,7 +660,7 @@ impl Vault {
 
         let new_cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(new_key));
         let mut new_file = VaultFile {
-            version: self.file.version.max(1),
+            version: file.version.max(1),
             entries: BTreeMap::new(),
         };
         for (id, mut value) in plain {
@@ -836,7 +728,9 @@ impl Vault {
         let _ = std::fs::remove_file(&bak_path);
         self.cipher = new_cipher;
         self.file = new_file;
-        self.observed_sig = current_sig(&self.path);
+        self.observed_sig = FileSignature::read(&self.path);
+        self.key_sig = FileSignature::read(&key_path);
+        self.staged.clear();
         // The old view decrypts under a key this handle no longer holds; drop it.
         *self
             .rotated_view
@@ -875,27 +769,70 @@ impl Drop for Vault {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileSignature {
-    modified: std::time::SystemTime,
-    length: u64,
-    #[cfg(unix)]
-    inode: u64,
+fn read_vault(path: &Path) -> Result<(VaultFile, Option<FileSignature>)> {
+    use std::io::Read;
+
+    let empty = || VaultFile {
+        version: 1,
+        entries: BTreeMap::new(),
+    };
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((empty(), None)),
+        Err(error) => return Err(Error::Secret(format!("cannot open vault: {error}"))),
+    };
+    // Read the signature from the same descriptor as the bytes. A concurrent rename can change
+    // what the path points to without changing the generation this descriptor represents.
+    let signature = file
+        .metadata()
+        .ok()
+        .and_then(|meta| FileSignature::from_metadata(&meta));
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|error| Error::Secret(format!("cannot read vault: {error}")))?;
+    let file = if text.trim().is_empty() {
+        empty()
+    } else {
+        serde_json::from_str::<VaultFile>(&text).map_err(|error| {
+            Error::Secret(format!("vault at {} is corrupt: {error}", path.display()))
+        })?
+    };
+    if file.version > 1 {
+        return Err(Error::Secret(format!(
+            "vault at {} has container version {}, newer than this build reads (1)",
+            path.display(),
+            file.version
+        )));
+    }
+    Ok((file, signature))
 }
 
-/// Include the inode because flush atomically replaces the vault. Rapid writes can preserve both
-/// the timestamp and file length on a filesystem with coarse timestamps.
-fn current_sig(path: &Path) -> Option<FileSignature> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+fn lock_vault(path: &Path) -> Result<std::fs::File> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
 
-    let meta = std::fs::metadata(path).ok()?;
-    Some(FileSignature {
-        modified: meta.modified().ok()?,
-        length: meta.len(),
-        #[cfg(unix)]
-        inode: meta.ino(),
-    })
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path.with_extension("lock"))
+        .map_err(|error| Error::Secret(format!("cannot open vault lock: {error}")))?;
+    loop {
+        // The descriptor remains owned by `lock`, and closing it releases the advisory lock.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(lock);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(Error::Secret(format!("cannot lock vault: {error}")));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_vault(_: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// Atomically create `vault.key` with `O_CREAT | O_EXCL` (`0600`) when absent, returning
@@ -1200,6 +1137,44 @@ mod tests {
         );
         assert_eq!(fresh.get("acct/b").unwrap().as_deref(), Some("sk-bbbb"));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_flushes_keep_both_writes() {
+        let (dir, mut first) = vault();
+        let mut second = Vault::open(dir.path()).unwrap();
+        first.put("acct/a", "first").unwrap();
+        second.put("acct/b", "second").unwrap();
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                ready.wait();
+                first.flush().unwrap();
+            });
+            ready.wait();
+            second.flush().unwrap();
+            writer.join().unwrap();
+        });
+        let fresh = Vault::open(dir.path()).unwrap();
+        assert_eq!(fresh.get("acct/a").unwrap().as_deref(), Some("first"));
+        assert_eq!(fresh.get("acct/b").unwrap().as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn rekey_preserves_new_entries_and_refuses_old_key_writes() {
+        let (dir, mut rotating) = vault();
+        let mut other = Vault::open(dir.path()).unwrap();
+        other.put_and_flush("persisted", "keep me").unwrap();
+        other.put("stale", "old key").unwrap();
+
+        rotating.rekey(&[7; KEY_LEN]).unwrap();
+        assert!(other.flush().is_err());
+        drop(other);
+        let fresh = Vault::open(dir.path()).unwrap();
+        assert_eq!(fresh.get("persisted").unwrap().as_deref(), Some("keep me"));
+        assert_eq!(fresh.get("stale").unwrap(), None);
+    }
+
     #[test]
     fn a_secret_round_trips() {
         let (_d, mut v) = vault();

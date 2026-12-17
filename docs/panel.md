@@ -18,6 +18,12 @@ When a password is configured, the panel presents a password login and uses a se
 
 The interface reads conductor health and snapshot metadata. The overview checks whether the relay listener answers. Configuration changes are written by the control plane and update its snapshot; the relay observes changes through its own snapshot/recovery path. A panel reload refreshes browser state, not the relay process. Restarting the control plane is not the same operation as restarting the relay.
 
+## Account ownership and egress
+
+Use **Accounts** to define profiles, add matching identities, and set each profile's default proxy. In **Providers**, open a credential's account profile picker to check its match or assign a profile manually. Client key ownership is set in **Keys**.
+
+Use **Proxies** to save proxy endpoints, then open a credential under **Account egress** to see its active proxy or set an override. The override takes precedence over the account profile and provider defaults. Choose **Inherit profile or provider** to clear the override.
+
 ## Troubleshooting
 
 - If the page will not connect, verify the control listener address and port and inspect conductor logs.

@@ -1,14 +1,4 @@
-/* lab.css — the 20902 lab's design layer.
- *
- * Loaded after app.css. It keeps the original language (grey structure, one rose accent,
- * semantic colours only when they mean something) and tightens the things that made the
- * panel feel improvised: ad-hoc spacing, 6px radii, a 13px page with no typographic
- * hierarchy, toolbars that were a row of unrelated controls, and empty states the size of
- * a room.
- *
- * Rules here are overrides, never rewrites: a view's own stylesheet still wins for its
- * internals. Tokens are re-declared once so every existing var() picks them up.
- */
+/* Shared panel theme, components, and responsive layout. */
 
 :root {
   --bg0: #0c0f10;
@@ -21,7 +11,7 @@
 
   --tx1: #e9edee;
   --tx2: #a3adb1;
-  --tx3: #6f797d;
+  --tx3: #8b969a;
 
   --pink: #e0709b;
   --pink-dim: rgba(224, 112, 155, 0.12);
@@ -35,9 +25,9 @@
   --red: #ef6a6a;
   --red-dim: rgba(239, 106, 106, 0.12);
 
-  --radius: 0px;
-  --radius-sm: 0px;
-  --radius-lg: 0px;
+  --radius: 8px;
+  --radius-sm: 5px;
+  --radius-lg: 12px;
   --shadow-1: none;
   --shadow-2: 0 4px 16px rgba(0, 0, 0, 0.7);
   --ease: cubic-bezier(0.1, 0.9, 0.2, 1);
@@ -65,41 +55,45 @@ body {
 
 /* ---------- shell ---------- */
 
-#shell { grid-template-columns: 220px minmax(0, 1fr); }
+#shell {
+  grid-template-columns: 184px minmax(0, 1fr);
+  height: 100dvh;
+}
+.main-col { height: 100dvh; }
 
 .sidebar {
-  background: linear-gradient(180deg, #14191a 0%, #111516 100%);
+  background: var(--bg1);
   border-right: 1px solid var(--line);
   padding: 16px 0 12px;
 }
 
 .brand {
   gap: 10px;
-  padding: 2px 18px 16px;
-  font-size: 13.5px;
-  font-weight: 640;
-  letter-spacing: 0.005em;
+  padding: 2px 20px 20px;
+  font-size: 15px;
+  font-weight: 650;
 }
-.brand-mark { width: 24px; height: 24px; box-shadow: 0 1px 2px rgba(0,0,0,.4); }
+.brand-mark { width: 24px; height: 24px; }
+.nav-toggle.btn { display: none; }
 
 .sidebar nav ul { margin: 0; padding: 0 10px; }
 .sidebar nav li { margin: 1px 0; }
 .sidebar nav a {
   display: flex;
   align-items: center;
-  min-height: 32px;
+  min-height: 34px;
   padding: 6px 10px;
   color: var(--tx2);
   font-size: 13px;
   font-weight: 500;
   letter-spacing: 0;
+  border-radius: var(--radius-sm);
   transition: background 120ms var(--ease), color 120ms var(--ease);
 }
 .sidebar nav a:hover { background: rgba(255, 255, 255, 0.04); color: var(--tx1); }
 .sidebar nav a[aria-current="page"] {
   background: var(--pink-dim);
   color: #fff;
-  box-shadow: inset 2px 0 0 var(--pink);
 }
 .sidebar nav a[aria-current="page"]:hover { background: rgba(224, 112, 155, 0.17); }
 
@@ -160,13 +154,12 @@ body {
   min-height: 48px;
   padding: 8px 20px;
   gap: 14px;
-  background: #0e1112;
+  background: var(--bg0);
   border-bottom: 1px solid var(--line);
   backdrop-filter: none;
   position: relative;
   z-index: 3;
 }
-.topbar-title { display: none; }
 
 .health-pill {
   padding: 3px 9px;
@@ -175,31 +168,27 @@ body {
   font-weight: 600;
   background: var(--bg1);
   border: 1px solid var(--line2);
+  border-radius: var(--radius-sm);
   transition: border-color 80ms var(--ease), color 80ms var(--ease);
 }
 .health-text { white-space: nowrap; }
 
 /* ---------- page ---------- */
 
-#main { padding: 20px 24px 56px; }
-#main > .route-view, #main > .page-head { max-width: 1600px; }
+#main { padding: 24px clamp(16px, 3vw, 42px) 56px; }
+#main > .route-view, #main > .page-head { max-width: 1480px; margin-inline: auto; }
 
 .page-head {
   display: flex;
-  flex-direction: column;
-  gap: 3px;
-  margin: 0 0 18px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--line);
+  margin-bottom: 20px;
 }
 .page-title {
   margin: 0;
-  font-size: 21px;
-  font-weight: 620;
-  letter-spacing: -0.015em;
+  font-size: 27px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
   line-height: 1.25;
 }
-.page-sub { margin: 0; color: #8d979b; font-size: 12.5px; max-width: 88ch; }
 
 .toolbar { gap: 8px; margin-bottom: 14px; align-items: center; }
 .toolbar .count {
@@ -221,12 +210,13 @@ body {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 28px;
+  min-height: 32px;
   padding: 0 10px;
   border: 1px solid var(--line2);
   background: var(--bg2);
   color: var(--tx1);
-  font: 600 11.5px/1 var(--sans);
+  font: 600 12px/1.2 var(--sans);
+  border-radius: var(--radius-sm);
   white-space: nowrap;
   cursor: pointer;
   transition: background 80ms var(--ease), border-color 80ms var(--ease), color 80ms var(--ease);
@@ -250,7 +240,7 @@ body {
 .btn-danger:hover { background: var(--red-dim); border-color: var(--red); }
 .btn-ghost { background: transparent; border-color: transparent; color: var(--tx2); }
 .btn-ghost:hover { background: rgba(255, 255, 255, 0.05); border-color: transparent; color: var(--tx1); }
-.btn-sm { height: 24px; padding: 0 8px; font-size: 11.5px; }
+.btn-sm { min-height: 27px; padding: 0 8px; font-size: 11.5px; }
 
 /* Row-level icon buttons (pin, copy) are one square target everywhere, so a table row and a combo
  * tile keep the same rhythm. The "?" help dot is deliberately smaller: it is an affordance on a
@@ -320,19 +310,49 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--pink); width: 
   background: var(--bg1);
   border: 1px solid var(--line);
   box-shadow: none;
-  padding: 14px 16px;
+  border-radius: var(--radius);
+  padding: 16px 18px;
   margin-bottom: 14px;
 }
-.card > h2 {
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  color: var(--tx3);
+.card > h2, .infra-head h2, .overview-section-title h2 {
+  font-size: 15px;
+  color: var(--tx1);
   margin: 0 0 12px;
   font-weight: 650;
 }
+.infra-head h2, .overview-section-title h2 { margin: 0; }
 
-/* A card's title row. The section's own action belongs on the section's line, not floating under
- * its content where it reads as a second, equal verb for the whole page. */
+.disclosure, .editor-row {
+  min-width: 0;
+  border: 1px solid var(--line2);
+  border-radius: var(--radius);
+}
+.editor-row { padding: 14px; }
+.disclosure > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  padding: 8px 12px;
+  border-radius: inherit;
+  font-weight: 600;
+  list-style: none;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.disclosure > summary::-webkit-details-marker { display: none; }
+.disclosure > summary::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border: solid var(--tx3);
+  border-width: 0 1px 1px 0;
+  transform: rotate(-45deg);
+}
+.disclosure[open] > summary::before { transform: rotate(45deg); }
+.disclosure > summary:hover, .disclosure[open] > summary { background: var(--bg2); }
+.disclosure-body { padding: 12px; }
 
 .stat-grid { gap: 10px; margin-bottom: 16px; }
 .stat {
@@ -429,8 +449,7 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; }
 
 .overview-stat-btn {
   text-align: left;
-  border: 1px solid var(--line);
-  background: var(--bg1);
+  border-radius: var(--radius);
   padding: 12px 14px;
   cursor: pointer;
   transition: border-color 80ms var(--ease), background 80ms var(--ease);
@@ -468,16 +487,13 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; }
 /* Core infrastructure split: Relay vs Conductor */
 .overview-core-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   width: 100%;
 }
 
 .overview-infra-card {
   margin-bottom: 0;
-  padding: 14px 16px;
-  border: 1px solid var(--line);
-  background: var(--bg1);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -495,15 +511,6 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; }
   display: flex;
   align-items: center;
   gap: 8px;
-}
-.infra-head h2 {
-  margin: 0;
-  font-family: var(--mono);
-  font-size: 11.5px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--tx1);
 }
 
 .infra-kv {
@@ -558,15 +565,6 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; }
   display: flex;
   align-items: center;
   gap: 8px;
-}
-.overview-section-title h2 {
-  margin: 0;
-  font-family: var(--mono);
-  font-size: 11.5px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--tx1);
 }
 
 /* Combos card & grid */
@@ -763,25 +761,27 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; }
 
 /* ---------- responsive ---------- */
 
-@media (max-width: 900px) {
-  #shell { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
-  .sidebar { flex-direction: row; align-items: center; gap: 4px; padding: 8px 10px; border-right: 0; border-bottom: 1px solid var(--line); }
-  .brand { padding: 0 8px 0 4px; }
-  .sidebar nav { flex: 1 1 auto; min-width: 0; overflow-x: auto; }
-  .sidebar nav ul { display: flex; padding: 0; }
-  .sidebar nav a { white-space: nowrap; }
+@media (max-width: 760px) {
+  #shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .main-col { height: auto; min-height: 0; }
+  .sidebar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .brand { padding: 0; }
+  .nav-toggle.btn { display: inline-flex; min-height: 40px; }
+  .nav-toggle[aria-expanded="false"] + nav { display: none; }
+  .sidebar nav { grid-column: 1 / -1; max-height: 42dvh; overflow-y: auto; }
+  .sidebar nav ul { padding: 0; }
+  .sidebar nav a { min-height: 40px; }
   .sidebar-foot { display: none; }
-  #main { padding: 16px 14px 48px; }
-  .page-title { font-size: 18px; }
-}
-/* ---------- narrow screens ---------- */
-
-/* The grouped sidebar navigates horizontally above the page below 900 px, where the small-caps
-   signposts would read as extra links in a strip that is already scrolling. */
-@media (max-width: 900px) {
-  .sidebar .nav-label { display: none; }
-  .sidebar nav ul { gap: 0; }
-  .sidebar nav a { padding: 6px 9px; }
+  #main { padding: 20px 14px 48px; }
+  .page-title { font-size: 23px; }
 }
 
 /* A phone gets one column: runtime rows stop trying to sit term and value on one line, the four
@@ -807,11 +807,6 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; }
   .settings-grid .card.wide { grid-column: auto; }
 }
 
-@media (max-width: 760px) {
-  /* app.css hides the live block with the sidebar footer at this width. The lab keeps it: see the
-     compact form in the 560px block below. */
-  .combo-live { display: block; }
-}
 @media (max-width: 560px) {
   .grid-2, .grid-fields { grid-template-columns: minmax(0, 1fr); }
   .settings-grid .card { min-width: 0; }
@@ -846,37 +841,7 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; }
    rather than as a third field tucked under the first column. */
 .form-actions { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
 
-/* ---------- Harsher brutalist overrides ---------- */
-
-*, *::before, *::after {
-  border-radius: 0 !important;
-}
-
-.card, .stat, .dialog, .btn, .input, .table-scroll, .work-panel, .model-inline-detail, .chip, .health-pill, .combo-live-link, .toolbar .count {
-  border-radius: 0 !important;
-  box-shadow: none !important;
-}
-
-.btn {
-  font-family: var(--mono);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
-.btn-primary {
-  background: #b53867 !important;
-  border: 1px solid #d4497e !important;
-  color: #fff !important;
-}
-.btn-primary:hover {
-  background: #c84377 !important;
-  border-color: #e55b90 !important;
-}
-
 .chip {
-  border-radius: 0 !important;
   border: 1px solid var(--line2);
   font-family: var(--mono);
   font-size: 9.5px;
@@ -886,16 +851,15 @@ table.tbl { border-collapse: separate; border-spacing: 0; width: 100%; }
 }
 
 .dot {
-  border-radius: 0 !important;
   width: 6px;
   height: 6px;
 }
 
 .dialog {
-  border-radius: 0 !important;
   border: 1px solid var(--line2) !important;
   background: #101416 !important;
-  box-shadow: 0 0 0 1px var(--line2), 0 24px 60px #000 !important;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-2);
 }
 
 tbody tr.row-selected {

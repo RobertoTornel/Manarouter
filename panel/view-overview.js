@@ -3,22 +3,18 @@
 
 import { api } from './api.js';
 import { h, chip, spinner } from './dom.js';
-import { formatUptime, formatAge, truncateMiddle, relayProbeUrl, extractList, formatCompact } from './format.js';
+import { formatUptime, formatAge, truncateMiddle, relayProbeUrl, extractList } from './format.js';
 import { comboRoutePreview, recentCombos } from './combo-live.js';
 import { buildConfigFixes, loadConfigProblems } from './config-fixes.js';
 
 export async function renderOverview(mount, ctx) {
-  const alive = { on: true };
   const root = h('div', { class: 'overview-root' });
   mount.replaceChildren(root);
 
-  // 1. System Inventory Telemetry (6 columns full width)
   const statGrid = h('div', { class: 'stat-grid stat-grid-resources' });
-
-  // 2. Core Infrastructure Telemetry (Relay Data Plane & Conductor Control Plane)
   const coreGrid = h('div', { class: 'overview-core-grid' });
-  const relayCard = h('section', { class: 'card overview-infra-card', 'aria-label': 'Data Plane Relay' });
-  const conductorCard = h('section', { class: 'card overview-infra-card', 'aria-label': 'Control Plane Conductor' });
+  const relayCard = h('section', { class: 'card overview-infra-card', 'aria-label': 'Relay' });
+  const conductorCard = h('section', { class: 'card overview-infra-card', 'aria-label': 'Control plane' });
   coreGrid.append(relayCard, conductorCard);
 
   // The degraded-configuration banner, above the infrastructure cards: when the configuration
@@ -27,7 +23,6 @@ export async function renderOverview(mount, ctx) {
 
   /** Re-read the problems and repaint the banner. Called on load and after every repair. */
   async function refreshConfigFixes() {
-    if (!alive.on) return;
     const state = await loadConfigProblems();
     const block = buildConfigFixes(state, {
       reload: () => refreshConfigFixes(),
@@ -36,33 +31,27 @@ export async function renderOverview(mount, ctx) {
     fixesSlot.replaceChildren(...(block ? [block] : []));
   }
 
-  // 3. Routing Presets / Combos Grid
-  const combosCard = h('section', { class: 'card overview-combos-card', 'aria-label': 'Routing Presets' });
+  const combosCard = h('section', { class: 'card overview-combos-card', 'aria-label': 'Combos' });
   const combosHead = h('div', { class: 'overview-section-head' },
     h('div', { class: 'overview-section-title' },
-      h('h2', {}, 'Routing Presets'),
-      h('span', { class: 'count', 'data-combos-count': '' }, 'loading…')),
-    h('span', { class: 'hint' }, 'Compiled failover and load balancing routes'));
+      h('h2', {}, 'Combos'),
+      h('span', { class: 'count', 'data-combos-count': '' }, 'Loading…')));
   const combosGrid = h('div', { class: 'overview-combos-grid' });
   combosCard.append(combosHead, combosGrid);
 
-  // 4. Live Request Dispatch Activity Stream
-  const activityCard = h('section', { class: 'card overview-activity-card', 'aria-label': 'Recent Request Dispatches' });
+  const activityCard = h('section', { class: 'card overview-activity-card', 'aria-label': 'Recent requests' });
   const activityHead = h('div', { class: 'overview-section-head' },
     h('div', { class: 'overview-section-title' },
-      h('h2', {}, 'Recent Request Activity'),
-      h('span', { class: 'count', 'data-activity-count': '' }, 'loading…')),
-    h('span', { class: 'hint' }, 'Live in-memory ring buffer of gateway requests'));
+      h('h2', {}, 'Recent requests'),
+      h('span', { class: 'count', 'data-activity-count': '' }, 'Loading…')));
   const activityTableWrap = h('div', { class: 'table-scroll overview-activity-scroll' });
   activityCard.append(activityHead, activityTableWrap);
 
-  root.append(fixesSlot, statGrid, coreGrid, combosCard, activityCard);
+  root.append(fixesSlot, coreGrid, statGrid, combosCard, activityCard);
 
   let cachedProviders = [];
   let cachedCombos = [];
   let cachedActivity = [];
-  let cachedKeys = [];
-  let cachedAliases = [];
   let relayState = { status: 'probing', url: '', ms: null, err: null };
 
   function statBox(label, value, sub, route) {
@@ -102,8 +91,8 @@ export async function renderOverview(mount, ctx) {
     const comboDisplay = String(counts.combos ?? cachedCombos.length ?? 0);
     const provDisplay = String(counts.providers ?? provList.length ?? 0);
     const accDisplay = String(totalAccounts);
-    const keyDisplay = String(counts.keys ?? cachedKeys.length ?? 0);
-    const aliasDisplay = String(counts.aliases ?? cachedAliases.length ?? 0);
+    const keyDisplay = String(counts.keys ?? '—');
+    const aliasDisplay = String(counts.aliases ?? '—');
 
     statGrid.append(
       statBox('PROVIDERS', provDisplay, 'configured upstreams', '#/providers'),
@@ -123,12 +112,12 @@ export async function renderOverview(mount, ctx) {
     const headRow = h('div', { class: 'infra-head' },
       h('div', { class: 'infra-title-wrap' },
         h('span', { class: 'dot ' + (isHealthy ? 'dot-green' : isDegraded ? 'dot-amber' : 'dot-red'), 'aria-hidden': 'true' }),
-        h('h2', {}, 'Conductor // Control Plane')),
+        h('h2', {}, 'Control plane')),
       isHealthy
-        ? chip('HEALTHY // OPERATIONAL', 'chip-green')
+        ? chip('Healthy', 'chip-green')
         : isDegraded
-          ? chip('CONFIGURATION ERROR', 'chip-amber')
-          : chip('DOWN // UNREACHABLE', 'chip-red'));
+          ? chip('Configuration error', 'chip-amber')
+          : chip('Unreachable', 'chip-red'));
 
     const ctrlPort = ctx.state.ports?.control?.port ?? 20901;
     const ctrlHost = ctx.state.ports?.control?.host ?? '0.0.0.0';
@@ -158,7 +147,7 @@ export async function renderOverview(mount, ctx) {
         h('dd', {},
           health?.password_set
             ? chip('PASSWORD PROTECTED', 'chip-green')
-            : chip('OPEN ACCESS // NO PASSWORD', 'chip-amber'))),
+            : chip('No password', 'chip-amber'))),
     );
 
     conductorCard.append(headRow, kv);
@@ -180,12 +169,12 @@ export async function renderOverview(mount, ctx) {
     const headRow = h('div', { class: 'infra-head' },
       h('div', { class: 'infra-title-wrap' },
         h('span', { class: 'dot ' + (isUp ? 'dot-green' : isProbing ? 'dot-idle' : 'dot-red'), 'aria-hidden': 'true' }),
-        h('h2', {}, 'Relay // Data Plane')),
+        h('h2', {}, 'Relay')),
       isUp
-        ? chip('ONLINE // REACHABLE', 'chip-green')
+        ? chip('Online', 'chip-green')
         : isProbing
-          ? chip('PROBING SOCKET…', 'chip-neutral')
-          : chip('OFFLINE // UNREACHABLE', 'chip-red'));
+          ? chip('Checking…', 'chip-neutral')
+          : chip('Unreachable', 'chip-red'));
 
     const probeBtn = h('button', {
       class: 'btn btn-sm',
@@ -231,7 +220,7 @@ export async function renderOverview(mount, ctx) {
     const countSpan = combosHead.querySelector('[data-combos-count]');
     const activeCount = recents.length;
     if (countSpan) {
-      countSpan.textContent = `${combos.length} presets // ${activeCount} active in 5m`;
+      countSpan.textContent = `${combos.length} total · ${activeCount} active in 5 min`;
     }
 
     if (!combos.length) {
@@ -264,8 +253,8 @@ export async function renderOverview(mount, ctx) {
           isLive
             ? chip('LIVE NOW', 'chip-pink')
             : isActive
-              ? chip(`${recent.count} CALLS // ${formatAge(recent.lastStartedAt)}`, 'chip-green')
-              : chip('STANDBY // IDLE', 'chip-neutral')));
+              ? chip(`${recent.count} calls · ${formatAge(recent.lastStartedAt)}`, 'chip-green')
+              : chip('Idle', 'chip-neutral')));
 
       combosGrid.append(tile);
     }
@@ -276,7 +265,7 @@ export async function renderOverview(mount, ctx) {
     const entries = cachedActivity;
     const countSpan = activityHead.querySelector('[data-activity-count]');
     if (countSpan) {
-      countSpan.textContent = `${entries.length} dispatches in memory ring`;
+      countSpan.textContent = `${Math.min(20, entries.length)} of ${entries.length}`;
     }
 
     if (!entries.length) {
@@ -348,7 +337,7 @@ export async function renderOverview(mount, ctx) {
 
     if (!url) {
       relayState = { status: 'down', url: '', ms: null, err: 'No listen address' };
-      if (alive.on) renderRelay();
+      renderRelay();
       return;
     }
 
@@ -366,49 +355,33 @@ export async function renderOverview(mount, ctx) {
       clearTimeout(bail);
     }
 
-    if (!alive.on) return;
+    if (!mount.isConnected) return;
     const elapsed = Math.round(performance.now() - start);
     relayState = { status: ok ? 'up' : 'down', url, ms: elapsed, err: ok ? null : relayState.err };
     renderRelay();
   }
 
   async function refreshData() {
-    if (!alive.on || !mount.isConnected) return;
-    try {
-      const [provs, combs, act, keys, aliases] = await Promise.all([
-        ctx.loadProviders().catch(() => cachedProviders),
-        api.get('/api/combos').then((d) => extractList(d, 'combos')).catch(() => cachedCombos),
-        api.get('/api/activity').then((d) => extractList(d, 'entries')).catch(() => cachedActivity),
-        api.get('/api/keys').then((d) => extractList(d, 'keys', 'client_keys')).catch(() => cachedKeys),
-        api.get('/api/aliases').then((d) => extractList(d, 'aliases')).catch(() => cachedAliases),
-      ]);
-
-      if (!alive.on) return;
-      cachedProviders = Array.isArray(provs) ? provs : cachedProviders;
-      cachedCombos = Array.isArray(combs) ? combs : cachedCombos;
-      cachedActivity = Array.isArray(act) ? act : cachedActivity;
-      cachedKeys = Array.isArray(keys) ? keys : cachedKeys;
-      cachedAliases = Array.isArray(aliases) ? aliases : cachedAliases;
-
-      renderStats(ctx.state.health);
-      renderConductor(ctx.state.health);
-      renderCombos();
-      renderActivity();
-    } catch {
-      // Background poll failure is quiet
-    }
+    if (!mount.isConnected) return;
+    [cachedProviders, cachedCombos, cachedActivity] = await Promise.all([
+      ctx.loadProviders().catch(() => cachedProviders),
+      api.get('/api/combos').then((d) => extractList(d, 'combos')).catch(() => cachedCombos),
+      api.get('/api/activity').then((d) => extractList(d, 'entries')).catch(() => cachedActivity),
+    ]);
+    if (!mount.isConnected) return;
+    renderStats(ctx.state.health);
+    renderCombos();
+    renderActivity();
   }
 
-  ctx.onHealth((health) => {
-    if (!alive.on) return;
-    renderStats(health);
+  await ctx.refreshPorts();
+  if (!mount.isConnected) return;
+  const onHealth = (health) => {
     renderConductor(health);
     void refreshData();
-  });
-
-  // Initial load
-  await Promise.all([ctx.loadProviders().catch(() => []), ctx.refreshPorts()]);
-  await refreshData();
-  await refreshConfigFixes();
+  };
+  if (!ctx.state.health) onHealth(null);
+  ctx.onHealth(onHealth);
   void probeRelay();
+  await refreshConfigFixes();
 }

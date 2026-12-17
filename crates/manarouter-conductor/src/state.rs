@@ -25,10 +25,11 @@
 //!
 //! [`ArcSwap`]: mr_core::snapshot::SnapshotHandle
 
+use mr_core::file_signature::FileSignature;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use mr_core::config::Config;
 use mr_core::secret::Vault;
@@ -143,7 +144,7 @@ pub struct AppState {
     /// for it. Length is checked as well as mtime because filesystem timestamp granularity is coarse
     /// enough (and the fast path cheap enough) that an edit within the same tick should still be
     /// noticed.
-    pub config_seen: Arc<StdMutex<Option<(SystemTime, u64)>>>,
+    pub config_seen: Arc<StdMutex<Option<FileSignature>>>,
     /// Kaggle lane state: the run registry and optional credential path.
     pub kaggle: crate::lane_kaggle::KaggleState,
     /// Startup configuration error, when the panel started degraded instead of exiting.
@@ -593,10 +594,8 @@ impl AppState {
         true
     }
 
-    /// `(mtime, length)` of the configuration file, or `None` when it cannot be stat'd.
-    fn config_fingerprint(&self) -> Option<(SystemTime, u64)> {
-        let meta = std::fs::metadata(&self.config_path).ok()?;
-        Some((meta.modified().ok()?, meta.len()))
+    fn config_fingerprint(&self) -> Option<FileSignature> {
+        FileSignature::read(&self.config_path)
     }
 
     /// Whether the file differs from the last fingerprint this process recorded.

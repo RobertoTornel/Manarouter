@@ -429,8 +429,7 @@ test('a failed poll replaces the shown state with one short line', async () => {
 });
 
 test('a change of state is announced once, not on every poll', async () => {
-  // The block is repainted every poll and the age ticks every second. Announcing that would read
-  // the same sentence over and over, so only the state and the route reach the live region.
+  // The age updates on each poll. The announcement and link stay stable.
   const doc = makeDoc();
   const ctl = startComboLive({
     api: { get: async () => ({ entries: [finished()] }) },
@@ -447,8 +446,10 @@ test('a change of state is announced once, not on every poll', async () => {
   }
 
   const first = doc.announce.textContent;
+  const link = doc.mount.children[0];
   assert.equal(first, 'last combo decision expensivesmart: openai-codex/gpt-6-luna');
   // A second identical poll must not rewrite the announcement.
   ctl.paint(comboActivityView({ entries: [finished()] }, { now: T0 + 40_000 }));
   assert.equal(doc.announce.textContent, first);
+  assert.equal(doc.mount.children[0], link);
 });

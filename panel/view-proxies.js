@@ -45,7 +45,7 @@ export async function renderProxies(mount, ctx) {
         proxies.splice(index, 1);
         drawProxies();
       });
-      const row = h('div', { class: 'card settings-proxy' },
+      const row = h('div', { class: 'editor-row settings-proxy' },
         h('div', { class: 'grid-2' },
           field('Proxy ID', id, { hint: 'Stable id used by provider/account proxy references.' }),
           field('Proxy URL', url)),
@@ -98,25 +98,32 @@ export async function renderProxies(mount, ctx) {
     const result = h('div', { role: 'status' });
     const describe = (account) => `${account.provider} / ${account.label || account.id} · ${account.effective_proxy || (account.assigned_proxy ? `${account.assigned_proxy} (unavailable)` : 'Direct')}`;
     const summary = h('summary', {}, describe(credential));
-    const form = h('form', { class: 'stack' },
-      field('Proxy', selector, { hint: credential.effective_proxy ? `Active: ${credential.effective_proxy}` : null }),
+    const form = h('form', { class: 'stack disclosure-body' },
+      field('Proxy', selector),
       apply, result);
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       apply.disabled = true;
       try {
-        await api.put(`/api/providers/${encodeURIComponent(credential.provider)}/accounts/${encodeURIComponent(credential.id)}/assignment`, {
-          proxy: selector.value || null,
-        });
+        try {
+          await api.put(`/api/providers/${encodeURIComponent(credential.provider)}/accounts/${encodeURIComponent(credential.id)}/assignment`, {
+            proxy: selector.value || null,
+          });
+        } catch (error) {
+          result.replaceChildren(errorBlock(error));
+          return;
+        }
         result.textContent = 'Assignment saved.';
-        const { credentials } = await api.get('/api/account-profiles');
-        const updated = credentials.find((account) => account.provider === credential.provider && account.id === credential.id);
-        if (updated) summary.textContent = describe(updated);
-      } catch (error) {
-        result.replaceChildren(errorBlock(error));
+        try {
+          const { credentials } = await api.get('/api/account-profiles');
+          const updated = credentials.find((account) => account.provider === credential.provider && account.id === credential.id);
+          if (updated) summary.textContent = describe(updated);
+        } catch {
+          result.textContent = 'Assignment saved. Refresh to see the active proxy.';
+        }
       } finally { apply.disabled = false; }
     });
-    accounts.append(h('details', {}, summary, form));
+    accounts.append(h('details', { class: 'disclosure' }, summary, form));
   }
   if (!assignments.credentials?.length) accounts.append(h('a', { href: '#/providers' }, 'Add a provider account'));
   mount.replaceChildren(h('div', { class: 'stack' }, h('section', { class: 'card stack' },

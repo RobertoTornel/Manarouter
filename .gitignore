@@ -32,6 +32,7 @@ access_token
 # directory, but `--config-dir` and the test suite can both point at the checkout.
 config.json
 vault.enc
+vault.lock
 # Other common credential stores, for the same reason.
 .netrc
 .npmrc

@@ -45,10 +45,11 @@
         <img class="brand-mark" src="./logo.svg" alt="" width="22" height="22">
         <span class="brand-name">Manarouter</span>
       </div>
-      <nav aria-label="Primary">
+      <button id="nav-toggle" class="btn nav-toggle" type="button" aria-expanded="false" aria-controls="primary-nav">Menu</button>
+      <nav id="primary-nav" aria-label="Primary">
         <ul id="nav-list">
           <li><a href="#/overview"  data-route="overview">Overview</a></li>
-          <li class="nav-label" aria-hidden="true">Configure</li>
+          <li class="nav-label" aria-hidden="true">Routing</li>
           <li><a href="#/providers" data-route="providers">Providers</a></li>
           <li><a href="#/combos"    data-route="combos">Combos</a></li>
           <li><a href="#/models"    data-route="models">Models</a></li>
@@ -75,12 +76,7 @@
 
     <div class="main-col">
       <header class="topbar">
-        <div id="topbar-title" class="topbar-title" aria-hidden="true">Overview</div>
-        <!-- The live route. It used to be a nested tile under "Combos" in the sidebar, where the
-             provider/model could only be ellipsized; here the whole route is readable and the link
-             still opens the combo it names. Filled by combo-live.js. The block itself is not a live
-             region: it is repainted on every poll. The announcement lives in the sibling status
-             span, which only changes when the state or the route does. -->
+        <!-- The status sibling announces route changes without reading out the age on every poll. -->
         <div id="combo-live" class="combo-live"></div>
         <span id="combo-live-announce" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
         <span class="topbar-spacer" aria-hidden="true"></span>
