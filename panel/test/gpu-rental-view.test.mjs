@@ -484,7 +484,7 @@ test('Stop posts stop-deployment with the provider id and toasts success', async
   const apply = posts.find((p) => p.body.action === 'stop-deployment');
   assert.ok(apply, 'expected a stop-deployment post');
   assert.equal(apply.body.provider_id, 'modal-vllm');
-  assert.ok(toasts.some(([, t]) => t.includes('Deployment stopped')));
+  assert.ok(toasts.some(([, t]) => t.includes('Stop accepted')));
 });
 
 test('Deploy posts deploy-deployment and Restart posts restart-deployment', async () => {
@@ -496,6 +496,25 @@ test('Deploy posts deploy-deployment and Restart posts restart-deployment', asyn
   const actions = posts.filter((p) => p.path === '/api/gpu/apply').map((p) => p.body.action);
   assert.ok(actions.includes('deploy-deployment'));
   assert.ok(actions.includes('restart-deployment'));
+});
+
+test('a pending lifecycle action blocks repeat actions and renders refreshed state', async () => {
+  const handlers = handlersFor();
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const { mount, posts } = await mountView({ handlers, onPost: () => pending });
+  const stop = findButton(mount, 'Stop');
+  const restart = findButton(mount, 'Restart');
+  fire(stop, 'click');
+  assert.equal(stop.disabled, true);
+  assert.equal(restart.disabled, true);
+  fire(restart, 'click');
+  assert.equal(posts.length, 1);
+  handlers['/api/gpu/rentals'].deployments[0].state = 'stopped';
+  finish({ state: 'stopped' });
+  await settle();
+  assert.match(textOf(mount.querySelector('.gpu-dep-row')), /stopped/);
+  assert.equal(findButton(mount, 'Restart').disabled, false);
 });
 
 test('a failed lifecycle action is reported at the row and as an error toast', async () => {

@@ -1120,29 +1120,30 @@ export async function renderCombos(mount, ctx, selectedId) {
       };
       delete payload.wf; // panel-internal working state, never sent
 
+      let created;
       try {
-        if (isNew) {
-          const created = await api.post('/api/combos', payload);
-          ctx.toast.success(`Combo ${payload.name} created.`);
-          clearDirty();
-          closeDrawer();
-          await refreshCombos();
-          ctx.navigate(`#/combos/${encodeURIComponent(created?.id ?? payload.name)}`);
-        } else {
-          await api.put(`/api/combos/${encodeURIComponent(saved.id)}`, payload);
-          ctx.toast.success(`Combo ${payload.name} saved.`);
-          clearDirty();
-          closeDrawer();
-          await refreshCombos();
-          const found = combos.find((c) => c.id === saved.id);
-          if (found) renderSummary(right, found);
-          ctx.navigate('#/combos');
-        }
+        if (isNew) created = await api.post('/api/combos', payload);
+        else await api.put(`/api/combos/${encodeURIComponent(saved.id)}`, payload);
       } catch (err) {
-        applyFieldErrors(editor, err); // every backend problem, listed and pinned to fields
+        applyFieldErrors(editor, err);
         if (!err.details?.length) ctx.toast.error('Could not save the combo', err);
         saveBtn.disabled = false;
         saveBtn.textContent = isNew ? 'Create combo' : 'Save combo';
+        return;
+      }
+
+      ctx.toast.success(`Combo ${payload.name} ${isNew ? 'created' : 'saved'}.`);
+      clearDirty();
+      closeDrawer();
+      try {
+        await refreshCombos();
+        if (!isNew) {
+          const found = combos.find((combo) => combo.id === selectedId);
+          if (found) renderSummary(right, found);
+        }
+        ctx.navigate(isNew ? `#/combos/${encodeURIComponent(created?.id ?? payload.name)}` : '#/combos');
+      } catch {
+        ctx.toast.warning('Combo saved. Refresh the list to see the update.');
       }
     });
 
@@ -1155,10 +1156,14 @@ export async function renderCombos(mount, ctx, selectedId) {
       if (!ok) return;
       try {
         await api.del(`/api/combos/${encodeURIComponent(saved.id)}`);
-        ctx.toast.success('Combo deleted.');
-        // The record is gone, so its editor must not ask to preserve unsaved edits on the way out.
-        clearDirty();
-        closeDrawer();
+      } catch (err) {
+        ctx.toast.error('Delete failed', err);
+        return;
+      }
+      ctx.toast.success('Combo deleted.');
+      clearDirty();
+      closeDrawer();
+      try {
         await refreshCombos();
         if (selectedId === saved.id) selectedId = combos[0]?.id ?? null;
         if (selectedId) {
@@ -1168,8 +1173,8 @@ export async function renderCombos(mount, ctx, selectedId) {
           renderEmptyDetail();
         }
         ctx.navigate('#/combos');
-      } catch (err) {
-        ctx.toast.error('Delete failed', err);
+      } catch {
+        ctx.toast.warning('Combo deleted. Refresh the list to see the update.');
       }
     });
 
