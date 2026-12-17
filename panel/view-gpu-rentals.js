@@ -60,9 +60,9 @@ function httpUrl(value) {
 }
 
 function dataTable(headers, rows) {
-  return h('div', { class: 'table-wrap' },
-    h('table', null,
-      h('thead', null, h('tr', null, headers.map((x) => h('th', null, x)))),
+  return h('div', { class: 'table-scroll' },
+    h('table', { class: 'tbl' },
+      h('thead', null, h('tr', null, headers.map((x) => h('th', { scope: 'col' }, x)))),
       h('tbody', null, rows)));
 }
 
@@ -259,45 +259,54 @@ function deploymentRow(view, ctx, dep) {
     capBar(dep.monthSpendUsd, dep.monthlyCapUsd, 'Monthly spend against the cap')
     || h('span', { class: 'hint' }, 'no cap'));
   const deployBtn = button('Deploy',
-    () => lifecycleAction(view, ctx, dep, 'deploy-deployment', 'Deployment started'),
+    () => lifecycleAction(view, ctx, dep, 'deploy-deployment', 'Deploy'),
     { className: 'btn btn-primary' });
   const stopBtn = button('Stop',
-    () => lifecycleAction(view, ctx, dep, 'stop-deployment', 'Deployment stopped'));
+    () => lifecycleAction(view, ctx, dep, 'stop-deployment', 'Stop'));
   const restartBtn = button('Restart',
-    () => lifecycleAction(view, ctx, dep, 'restart-deployment', 'Deployment restarting'));
+    () => lifecycleAction(view, ctx, dep, 'restart-deployment', 'Restart'));
   const logsBtn = button('Logs', () => logsFlow(view, ctx, dep));
   const editBtn = button('Edit', () => setupModelDialog(view, ctx, dep));
   const deleteBtn = button('Delete', () => deleteDeploymentFlow(view, ctx, dep), { className: 'btn btn-danger' });
+  tr.lifecycleButtons = [deployBtn, stopBtn, restartBtn, editBtn, deleteBtn];
+  for (const button of tr.lifecycleButtons) button.disabled = view.pendingLifecycle.has(dep.providerId);
   const actionsCell = h('td', null, h('div', { class: 'gpu-actions' },
     deployBtn, stopBtn, restartBtn, logsBtn, editBtn, deleteBtn));
-  const outcomeCell = h('td', { class: 'gpu-outcome-cell' });
+  const outcome = h('div', { role: 'status' });
+  actionsCell.append(outcome);
   const prior = view.lastOutcome && view.lastOutcome[dep.providerId];
   if (prior) {
-    outcomeCell.replaceChildren(outcomeBlock(prior));
+    outcome.replaceChildren(outcomeBlock(prior));
   }
-  tr.append(modelCell, endpointCell, stateCell, capCell, actionsCell, outcomeCell);
-  tr._outcomeCell = outcomeCell;
+  tr.append(modelCell, endpointCell, stateCell, capCell, actionsCell);
+  tr.outcome = outcome;
   return tr;
 }
 
-async function lifecycleAction(view, ctx, dep, action, okText) {
-  let outcome = null;
+async function lifecycleAction(view, ctx, dep, action, label) {
+  const id = dep.providerId;
+  if (view.pendingLifecycle.has(id)) return;
+  view.pendingLifecycle.add(id);
+  const disable = (disabled) => {
+    for (const button of view.rowFor(id)?.lifecycleButtons ?? []) button.disabled = disabled;
+  };
+  disable(true);
   try {
-    const reply = await applyCall({ action, provider_id: dep.providerId });
-    const state = asString(pick(reply, 'state')).trim();
-    outcome = { ok: true, detail: state || null };
-    ctx.toast.success(okText + (state ? ' (' + state + ')' : ''));
-  } catch (err) {
-    outcome = { ok: false, detail: errorMessage(err) };
-    ctx.toast.error(okText + ' failed', err);
+    try {
+      const reply = await applyCall({ action, provider_id: id });
+      const state = asString(pick(reply, 'state')).trim();
+      view.lastOutcome[id] = { ok: true, detail: state || null };
+      ctx.toast.success(`${label} accepted${state ? ` (${state})` : ''}.`);
+    } catch (error) {
+      view.lastOutcome[id] = { ok: false, detail: errorMessage(error) };
+      ctx.toast.error(`${label} failed`, error);
+    }
+    view.rowFor(id)?.outcome.replaceChildren(outcomeBlock(view.lastOutcome[id]));
+    await view.refresh();
+  } finally {
+    view.pendingLifecycle.delete(id);
+    disable(false);
   }
-  view.lastOutcome = view.lastOutcome || {};
-  view.lastOutcome[dep.providerId] = outcome;
-  const tr = view.rowFor(dep.providerId);
-  if (tr && tr._outcomeCell) {
-    tr._outcomeCell.replaceChildren(outcomeBlock(outcome));
-  }
-  await view.refresh(true);
 }
 
 function errorMessage(err) {
@@ -354,7 +363,7 @@ async function deleteDeploymentFlow(view, ctx, dep) {
   } catch (err) {
     ctx.toast.error('Could not delete the deployment', err);
   }
-  await view.refresh(true);
+  await view.refresh();
 }
 
 // ---------------------------------------------------------------------------
@@ -415,7 +424,7 @@ async function deleteAccountFlow(view, ctx, account) {
   } catch (err) {
     ctx.toast.error('Could not delete the account', err);
   }
-  await view.refresh(true);
+  await view.refresh();
 }
 
 function attachPriorityDrag(view, tbody, accounts) {
@@ -607,7 +616,7 @@ async function addAccountFlow(view, ctx) {
         ctx.toast.error('Could not save the account', err);
       } finally {
         saveButton.disabled = false;
-        await view.refresh(true);
+        await view.refresh();
       }
     }, { className: 'btn btn-primary' });
     const cancelBtn = button('Cancel', () => close());
@@ -1088,7 +1097,7 @@ async function setupModelDialog(view, ctx, dep = null) {
         repaint();
       } finally {
         saveButton.disabled = false;
-        await view.refresh(true);
+        await view.refresh();
       }
     }, { className: 'btn btn-primary' });
     const cancelBtn = button('Cancel', () => close());
@@ -1101,9 +1110,9 @@ async function setupModelDialog(view, ctx, dep = null) {
 }
 
 function buildAdvanced(state, mod, catalog) {
-  const adv = h('details', { class: 'gpu-advanced' });
+  const adv = h('details', { class: 'disclosure gpu-advanced' });
   adv.append(h('summary', null, 'Advanced'));
-  const inner = h('div', { class: 'gpu-advanced-body' });
+  const inner = h('div', { class: 'stack disclosure-body' });
   const kvs = mod.engineKvDtypes ? mod.engineKvDtypes(catalog, state.draft.engine) : [];
   const onKv = (v) => {
     state.draft.kvCacheDtype = v;
@@ -1143,18 +1152,40 @@ function buildAdvanced(state, mod, catalog) {
 }
 
 export async function render(mount, ctx, param = null) {
-  const catalog = await api.get('/api/gpu/catalog').catch(() => ({}));
-  const rentals = await api.get('/api/gpu/rentals').catch(() => null);
-  const model = await import('./gpu-setup-model.js').catch(() => null);
+  let catalog, rentals, model;
+  try {
+    [catalog, rentals, model] = await Promise.all([
+      api.get('/api/gpu/catalog').catch(() => ({})),
+      api.get('/api/gpu/rentals'),
+      import('./gpu-setup-model.js').catch(() => null),
+    ]);
+  } catch (error) {
+    mount.replaceChildren(errorBlock(error), button('Retry', () => render(mount, ctx, param)));
+    return;
+  }
   if (model && model.catalogEngines && !model.catalogEngines(catalog).length) {
     ctx.toast.info('The catalog carries no engine table yet; vLLM is the only engine offered.');
   }
   const rows = new Map();
+  let refreshId = 0;
   const view = {
     catalog,
     model,
     rowFor(providerId) { return rows.get(String(providerId)) ?? null; },
-    async refresh() { await paint(); },
+    pendingLifecycle: new Set(),
+    lastOutcome: Object.create(null),
+    async refresh() {
+      const request = ++refreshId;
+      try {
+        const latest = await api.get('/api/gpu/rentals');
+        if (request === refreshId) {
+          rentals = latest;
+          paint();
+        }
+      } catch {
+        if (request === refreshId) ctx.toast.warning('Could not refresh GPU rentals. Reload this view to check the current state.');
+      }
+    },
     async reorderAccounts(order) {
       const ranked = new Map(order.map((id, i) => [String(id), i]));
       for (const raw of listOf(rentals?.accounts)) {
@@ -1167,10 +1198,10 @@ export async function render(mount, ctx, param = null) {
           ctx.toast.error('Could not reorder account ' + acc.id, err);
         }
       }
-      await paint();
+      await view.refresh();
     },
   };
-  async function paint() {
+  function paint() {
     const deps = listOf(rentals?.deployments).map(normaliseDeployment);
     const accounts = listOf(rentals?.accounts).map(normaliseAccount);
     const tokens = listOf(rentals?.hf_tokens).map(normaliseHfToken);
@@ -1179,6 +1210,12 @@ export async function render(mount, ctx, param = null) {
       rows.set(dep.providerId, deploymentRow(view, ctx, dep));
     }
     const depRows = deps.map((dep) => rows.get(dep.providerId));
+    const accountsSection = section('Accounts',
+      accounts.length
+        ? dataTable(['Priority', 'Account', 'Credentials', 'Quota'], accounts.map((acc) => accountRow(view, ctx, acc)))
+        : emptyState('No accounts yet. Add one to rent against.'),
+      h('div', { class: 'gpu-actions' },
+        button('Add account', () => addAccountFlow(view, ctx), { className: 'btn btn-primary' })));
     mount.replaceChildren(
       section('Deployments',
         depRows.length
@@ -1186,20 +1223,15 @@ export async function render(mount, ctx, param = null) {
           : emptyState('No deployments yet. Add a model to deploy one.'),
         h('div', { class: 'gpu-actions' },
           button('Add model', () => setupModelDialog(view, ctx), { className: 'btn btn-primary' }))),
-      section('Accounts',
-        accounts.length
-          ? dataTable(['Priority', 'Account', 'Credentials', 'Quota'], accounts.map((acc) => accountRow(view, ctx, acc)))
-          : emptyState('No accounts yet. Add one to rent against.'),
-        h('div', { class: 'gpu-actions' },
-          button('Add account', () => addAccountFlow(view, ctx), { className: 'btn btn-primary' }))),
+      accountsSection,
       section('HF tokens',
         tokens.length
           ? dataTable(['Token', 'Fingerprint', 'Note'], tokens.map((t) => tokenRow(t)))
           : emptyState('No HF tokens recorded.')));
-    const accountsBody = mount.querySelectorAll('tbody')[1];
+    const accountsBody = accountsSection.querySelector('tbody');
     if (accountsBody) attachPriorityDrag(view, accountsBody, accounts);
   }
-  await paint();
+  paint();
 }
 
 function tokenRow(t) {

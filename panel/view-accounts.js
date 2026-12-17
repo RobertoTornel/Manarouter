@@ -18,22 +18,19 @@ export function proxySelect(proxies, selected, fallback = 'Inherit') {
   return select;
 }
 
-export function assignmentEditor(credential, profiles, proxies, onSave) {
+function assignmentEditor(credential, profiles, onSave) {
   const owner = profileSelect(profiles, credential.owner, { automatic: true });
-  const proxy = proxySelect(proxies, credential.proxy);
   const save = h('button', { type: 'submit', class: 'btn btn-sm' }, 'Save assignment');
   const status = h('div', { role: 'status' });
-  const form = h('form', { class: 'stack' },
+  const form = h('form', { class: 'stack disclosure-body' },
     field('Account profile', owner, { hint: credential.effective_owner ? `Current: ${credential.effective_owner}` : null }),
-    field('Credential proxy', proxy, { hint: credential.effective_proxy ? `Current: ${credential.effective_proxy}` : null }),
-    save, status);
+    h('div', { class: 'form-actions' }, save, h('a', { href: '#/proxies' }, 'Manage proxy')), status);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     save.disabled = true;
     try {
       await api.put(`/api/providers/${encodeURIComponent(credential.provider)}/accounts/${encodeURIComponent(credential.id)}/assignment`, {
         owner: owner.value === ':auto' ? null : owner.value,
-        proxy: proxy.value || null,
       });
       await onSave();
       status.textContent = 'Assignment saved.';
@@ -65,10 +62,10 @@ export async function renderAccounts(mount, ctx) {
       proxy.addEventListener('change', () => { profile.proxy = proxy.value; });
       const remove = h('button', { type: 'button', class: 'btn btn-sm' }, 'Remove profile');
       remove.addEventListener('click', () => { profiles.splice(profiles.indexOf(profile), 1); draw(); });
-      return h('div', { class: 'card stack' },
+      return h('div', { class: 'editor-row stack' },
         h('div', { class: 'grid-2' }, field('Profile ID', id), field('Display name', name)),
         field('Matching identities', matches, { hint: 'One email, username or provider account label per line.' }),
-        field('Default proxy', proxy), remove);
+        field('Profile proxy', proxy, { hint: 'Used unless the credential has its own proxy.' }), remove);
     }));
   }
   draw();
@@ -90,9 +87,9 @@ export async function renderAccounts(mount, ctx) {
   for (const credential of data.credentials) {
     const title = credential.label || credential.id;
     const owner = credential.effective_owner ? ` · ${credential.effective_owner}` : '';
-    credentials.append(h('details', {},
+    credentials.append(h('details', { class: 'disclosure' },
       h('summary', {}, `${credential.provider} / ${title}${owner}`),
-      assignmentEditor(credential, data.profiles, data.proxies, () => {
+      assignmentEditor(credential, data.profiles, () => {
         ctx.toast.success('Assignment saved.');
         return renderAccounts(mount, ctx);
       })));

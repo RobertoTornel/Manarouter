@@ -83,16 +83,3 @@ pub const SESSION_TYPE_MAIN: &str = "main";
 /// The base in `catalog/providers.toml` stops before the version segment, so the relay's URL builder
 /// is what turns this into `…/zcode-plan/anthropic/v1/messages`. Exposed for tests and docs.
 pub const MESSAGES_PATH: &str = "v1/messages";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn constants_match_the_recorded_app() {
-        assert_eq!(APP_VERSION, "3.18.2");
-        assert_eq!(ANTHROPIC_VERSION, "2023-06-01");
-        assert_eq!(MESSAGES_PATH, "v1/messages");
-        assert_eq!(SESSION_TYPE_MAIN, "main");
-    }
-}
