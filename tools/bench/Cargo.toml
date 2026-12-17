@@ -36,6 +36,8 @@ tower = { version = "=0.5.2", features = ["util"] }
 # shipping relay's own code, not a copy of it.
 manarouter-relay = { path = "../../crates/manarouter-relay" }
 mr-core = { path = "../../crates/mr-core" }
+# Match the relay's locked TLS version in this detached workspace.
+rustls = { version = "=0.23.45", default-features = false }
 
 # The release profile mirrors the root workspace's, because a benchmark that links a differently
 # optimised relay is measuring a different program. See `docs/16-latency-engineering.md` §3.8.

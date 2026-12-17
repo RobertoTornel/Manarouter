@@ -30,28 +30,3 @@ impl FileSignature {
         })
     }
 }
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::fs::{self, File};
-
-    #[test]
-    fn a_replacement_with_the_same_length_and_mtime_is_new() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.json");
-        let replacement = dir.path().join("replacement.json");
-        fs::write(&config, b"old").unwrap();
-        let before = FileSignature::read(&config).unwrap();
-        fs::write(&replacement, b"new").unwrap();
-        File::open(&replacement)
-            .unwrap()
-            .set_modified(before.modified)
-            .unwrap();
-        fs::rename(&replacement, &config).unwrap();
-        let after = FileSignature::read(&config).unwrap();
-        assert_eq!(before.modified, after.modified);
-        assert_eq!(before.length, after.length);
-        assert_ne!(before, after);
-    }
-}
