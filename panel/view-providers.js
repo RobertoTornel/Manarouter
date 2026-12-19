@@ -23,54 +23,13 @@ import {
   placeholderNamesIn, NAME_PATTERN as PLACEHOLDER_NAME, VALUE_PATTERN as PLACEHOLDER_VALUE,
 } from './placeholders.js';
 import { buildRequestOverridesEditor } from './model-overrides.js';
+import { oauthControls, oauthStart, oauthWait, redirectPaste } from './oauth.js';
 
 // Input modalities an operator can declare per model. Empty means every modality is on by
 // default (the request is tried and the upstream decides); an explicit list is how an operator
 // turns one off.
 const INPUT_MODALITIES = ['text', 'image', 'audio', 'video', 'pdf', 'file'];
 
-// Server- and catalogue-supplied OAuth URLs are bound to an href and to window.open. Only http(s)
-// is safe there: a javascript: or data: URL would execute in the panel's own origin. Anything that
-// is not a well-formed http(s) URL is treated as unusable and is not offered as a link.
-function httpUrl(value) {
-  try {
-    const url = new URL(String(value));
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * A poll that answered `failed` as an ApiError, keeping the conductor's structured details.
- *
- * The failure payload is the JSON body the conductor sent with its error status; rebuilding it
- * here (rather than `new Error(result.message)`) is what lets the catch site render the
- * verification link when the failure is a verification refusal.
- */
-function pollFailure(result) {
-  return new ApiError(502, result?.code ?? 'oauth_error', result?.message ?? 'The OAuth sign-in failed.', result?.details);
-}
-
-// --------------------------------------------------------------------------- OAuth redirect paste
-//
-// Two flows end with the person holding text the router needs, and they share this block.
-//
-// * Browser fallback. The loopback capture can fail without telling anyone: the browser may be on
-//   another host, the port may be busy, or the tab may be closed after approval. The address bar
-//   still holds `?code=…&state=…`, so this block hands that URL to the waiting session.
-// * Paste-only platforms (a fixed `paste_redirect_uri`, e.g. Anthropic's Claude login). The page
-//   never redirects anywhere this machine can answer; it *displays* a one-time code (sometimes
-//   the human copies it. There is no URL to fall back from, so the same box is shown immediately
-//   with `codeOnly` wording.
-//
-// It is revealed the moment the tab opens rather than after a timeout — someone who already knows
-// the capture failed should not sit through the wait.
-//
-// `session.id` is a shared box the caller fills in once /authorize (or /paste) answers. The
-// blocking /complete call stays in flight; this block only delivers the pasted text and reports
-// whether the server accepted it. It deliberately never calls /complete a second time: two
-// completions would race for one callback.
 // --------------------------------------------------------------------------- account order
 //
 // The relay walks a provider's candidates by ascending numeric priority, after filtering for
@@ -106,139 +65,6 @@ export function movedAccountOrder(ids, movingId, targetId, after = false) {
 // uses, rather than leaving stale gaps behind.
 export function accountPrioritiesForOrder(ids) {
   return ids.map((id, index) => ({ id, priority: index }));
-}
-
-export function buildRedirectPaste(p, ctx, session) {
-  const input = h('input', {
-    class: 'input mono',
-    type: 'text',
-    autocomplete: 'off',
-    spellcheck: 'false',
-    placeholder: 'http://127.0.0.1:1455/auth/callback?code=…&state=…',
-  });
-  // The loopback callback can only land on the machine the panel runs on. When the page is open
-  // from anywhere else (a tailnet address, a phone), the redirect is *guaranteed* to fail, so say
-  // so before it happens instead of letting the person think sign-in broke.
-  const pageHost = globalThis.location?.hostname ?? 'localhost';
-  const remote = !['localhost', '127.0.0.1', '[::1]', '::1'].includes(pageHost);
-  const submit = h('button', { class: 'btn', type: 'button' }, 'Use this URL');
-  const status = h('div', { class: 'muted' });
-  const notice = h('p', { class: 'hint' });
-  // The words are mode-dependent but the input, the wire call and the in-flight guard are not:
-  // a second block would be a second place for the paste contract to drift.
-  const prompt = field('Paste the URL you were redirected to', input, {
-    hint: 'The address-bar URL works, and so does just the code. It is sent exactly as pasted.',
-  });
-  // field() emits the <label> as its first child when no help affordance is asked for; holding it
-  // is what lets the paste-only flow say "code" without rebuilding the field.
-  const promptLabel = prompt.children[0];
-  // Replacing the children, not assigning `.textContent`: both a real DOM and the element stub the
-  // panel tests install end up with the text node the assertions walk.
-  const relabel = (el, text) => {
-    el.textContent = text;
-    el.replaceChildren(document.createTextNode(text));
-  };
-  const block = h('div', { hidden: true },
-    prompt,
-    notice,
-    h('div', { class: 'toolbar', style: 'padding:0;border:0;background:none;' }, submit),
-    status);
-
-  /// `codeOnly` is the `paste` flow: there is no address bar to copy from, only the code the
-  /// provider's page displays.
-  function show(redirectUri, { codeOnly = false, acceptAnyPaste = false } = {}) {
-    input.value = '';
-    submit.disabled = false;
-    status.replaceChildren();
-    relabel(submit, codeOnly ? 'Use this code' : 'Use this URL');
-    relabel(promptLabel, codeOnly
-      ? 'Paste the code the provider showed you'
-      : 'Paste the URL you were redirected to');
-    relabel(notice, codeOnly
-      ? acceptAnyPaste
-        ? 'The sign-in page shows a one-time code. Paste whatever value it displayed.'
-        : 'The sign-in page shows a one-time code instead of sending the browser back. Copy the '
-          + 'whole value it displays — it looks like code#state — and paste it below.'
-      : remote
-        ? 'You are using the panel from another device, so the sign-in page will end on a URL this '
-          + 'computer cannot open — that is expected. The address bar still holds the one-time code: '
-          + 'copy the whole URL and paste it below.'
-        : 'If the browser did not come back on its own, the address bar still holds the one-time code.');
-    input.placeholder = codeOnly && acceptAnyPaste
-      ? 'the one-time code the page displayed'
-      : codeOnly
-        ? 'code#state'
-      : redirectUri
-        ? `${redirectUri}?code=…&state=…`
-        : 'http://127.0.0.1:1455/auth/callback?code=…&state=…';
-    block.hidden = false;
-    // One action, not two: a browser that fails to reach the loopback leaves the whole URL on the
-    // clipboard, and pasting it is the entire manual step. The paste-only flow has the code on the
-    // clipboard the same way.
-    if (typeof input.focus === 'function') input.focus();
-    input.addEventListener('paste', () => {
-      setTimeout(() => {
-        const pasted = input.value;
-        // A bare code must also count: it may carry a slash (a Google code is 4/0A...), so
-        // "looks like a code" is a bare token of a few characters, not the absence of '#'.
-        const usable = acceptAnyPaste
-          ? pasted.trim().length > 0
-          : codeOnly ? pasted.includes('#') : pasted.includes('code=');
-        if (usable && !submit.disabled) submit.click();
-      }, 0);
-    }, { once: true });
-  }
-
-  function hide() {
-    block.hidden = true;
-    submit.disabled = false;
-    // The pasted URL carries a one-time code; drop it from the DOM as soon as the flow is over.
-    input.value = '';
-    status.replaceChildren();
-  }
-
-  async function send() {
-    if (submit.disabled) return;
-    const url = input.value.trim();
-    if (!url) {
-      ctx.toast.warning('Paste the redirect URL, or just the code, first.');
-      input.focus();
-      return;
-    }
-    if (!session.id) {
-      // The flow already ended: say so instead of dropping the paste on the floor.
-      ctx.toast.warning('That sign-in already finished. Start it again to paste a redirect.');
-      hide();
-      return;
-    }
-    const sessionId = session.id;
-    submit.disabled = true;
-    status.replaceChildren(h('p', { class: 'muted' }, 'Checking the pasted URL…'));
-    try {
-      await api.post(`/api/oauth/sessions/${encodeURIComponent(sessionId)}/redirect`, {
-        provider_id: p.id,
-        url,
-      });
-      // /complete is already waiting on this session and resolves on its own once the server
-      // accepts the URL; the existing flow then reloads the drawer and hides this block.
-      status.replaceChildren(h('p', { class: 'muted' }, 'Checking… the sign-in should finish on its own.'));
-    } catch (err) {
-      // Server message in the form's own error style, plus the retryable input left enabled.
-      // Wipe the pasted code/URL so it cannot outlive this failed attempt.
-      input.value = '';
-      status.replaceChildren(errorBlock(err));
-      ctx.toast.error('Could not use the pasted URL', err);
-      submit.disabled = false;
-      input.focus();
-    }
-  }
-
-  submit.addEventListener('click', () => { send(); });
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); send(); }
-  });
-
-  return { block, input, submit, send, show, hide };
 }
 
 // Must list exactly the spellings the backend *deserialises* (mr-core `dialect.rs`, serde
@@ -547,222 +373,100 @@ const AUTH_KINDS = [
 ];
 
 export function buildOAuthAccountForm(p, ctx, onConnected, isDrawerOpen = () => true) {
-  const status = h('p', { class: 'muted' }, 'OAuth credentials are stored only in the encrypted local vault.');
-  const progress = h('p', { class: 'muted' });
-  const actions = h('div', { class: 'toolbar', style: 'padding:0;border:0;background:none;' });
-  // /authorize fills the session id in here; the paste block below reads the same box, so it can
-  // exist (hidden) before a session does and appear the instant the browser tab opens.
-  const session = { id: null };
-  const redirectPaste = buildRedirectPaste(p, ctx, session);
-  const form = h('div', {}, status, actions, progress, redirectPaste.block);
+  const platformId = p.auth.platform;
+  const provider = { provider_id: p.id };
+  const path = (id) => `/api/oauth/sessions/${encodeURIComponent(id)}`;
+  const post = (attempt, action, body = provider) =>
+    api.post(`${path(attempt.id)}/${action}`, body, { signal: attempt.signal });
+  const paste = redirectPaste((attempt, url) => post(attempt, 'redirect', { ...provider, url }));
+  const progress = h('div', { class: 'muted', role: 'status' });
+  const connect = h('button', { type: 'button', class: 'btn btn-primary' }, 'Connect');
+  let details;
+  const discover = (signal) => api.get('/api/oauth', { signal }).then(({ platforms = [] }) =>
+    platforms.find((entry) => entry.id === platformId));
+  discover(AbortSignal.timeout(10_000)).then((platform) => {
+    details = platform;
+    if (details?.flow === 'device') connect.textContent = 'Connect with a device code';
+    if (details?.flow === 'paste') connect.textContent = 'Connect and paste the code';
+  }).catch(() => { /* Connect can retry discovery. */ });
 
-  // One-click: the Connect button appears immediately. Discovery runs in the background only
-  // to learn whether a device-code fallback is offered; it never blocks the button.
-  const connect = h('button', { class: 'btn btn-primary', type: 'button', 'aria-label': 'Connect (opens provider sign-in in a new window)' }, 'Connect');
-  actions.append(connect);
+  const controls = oauthControls({
+    connect,
+    run: async (attempt) => {
+      progress.textContent = 'Starting sign-in…';
+      const platform = details ?? await discover(attempt.signal);
+      const actions = { browser: 'authorize', paste: 'paste', device: 'device-code', screen: 'screen' };
+      const flow = platform?.flow;
+      const action = actions[flow];
+      if (!action) throw new Error('No OAuth flow is available for this provider.');
+      const start = await oauthStart(`/api/oauth/${encodeURIComponent(platformId)}/${action}`, provider);
+      attempt.use(start.session_id);
 
-  let details = null;
-  (async () => {
-    try {
-      const { platforms = [] } = await api.get('/api/oauth');
-      details = platforms.find((x) => x.id === p.auth.platform) || null;
-    } catch { details = null; }
-    if (!details) return;
-    const flows = Array.isArray(details.flows) && details.flows.length ? details.flows : [details.flow];
-    // Relabel the primary button when no browser is involved, so it says what the click will ask
-    // for instead of promising a sign-in window that never appears.
-    if (!flows.includes('browser') && flows.includes('device')) {
-      connect.textContent = 'Connect with a device code';
-    } else if (!flows.includes('browser') && !flows.includes('screen') && flows.includes('paste')) {
-      connect.textContent = 'Connect and paste the code';
-    }
-  })();
-
-  connect.addEventListener('click', () => {
-    connect.disabled = true;
-    startFlow()
-      .catch((err) => {
-        connect.disabled = false;
-        ctx.toast.error('OAuth sign-in failed', err);
-        progress.replaceChildren(errorBlock(err));
-      });
-  });
-
-  async function startFlow() {
-    // details.id is the same platform id stored on the provider (p.auth.platform), so we don't
-    // need to wait for discovery to start the browser flow.
-    const platformId = (details && details.id) || p.auth.platform;
-    let flows;
-    if (details) {
-      flows = Array.isArray(details.flows) && details.flows.length ? details.flows : [details.flow];
-      // The server's declared default decides which flow runs. It is not a cosmetic
-      // choice: the Mistral Vibe platform's two flows mint *different* credentials —
-      // the browser (loopback OIDC) sign-in returns the ID token that draws the
-      // subscription's Vibe allowance, while the provider-page sign-in is exchanged
-      // for a platform API key that bills the org's separate API credit pool. Ordering
-      // by availability alone started every Mistral sign-in on the wrong one.
-      const runners = { browser: runBrowser, screen: runScreen, paste: runPaste, device: runDevice };
-      if (details.flow && runners[details.flow] && flows.includes(details.flow)) {
-        return runners[details.flow](platformId);
+      if (flow === 'device') {
+        progress.replaceChildren(
+          attempt.open(start.verification_uri),
+          ' and enter this code: ',
+          h('strong', { class: 'mono' }, start.user_code),
+        );
+        return poll(attempt, Number(start.interval_seconds) * 1000, Number(start.expires_in_seconds));
       }
-      if (flows.includes('browser')) return runBrowser(platformId);
-      if (flows.includes('screen')) return runScreen(platformId);
-      if (flows.includes('paste')) return runPaste(platformId);
-      if (flows.includes('device')) return runDevice(platformId);
-      throw new Error('No OAuth flow available for this platform.');
-    }
-    // Discovery hasn't answered yet: try browser, then device code, then the pasted-code flow,
-    // then the provider-page flow. Each refuses immediately when it does not apply, so the cost of
-    // guessing is a few rejected requests rather than a wrong tab left open.
-    try { return await runBrowser(platformId); }
-    catch {
-      try { return await runDevice(platformId); }
-      catch {
-        try { return await runPaste(platformId); }
-        catch { return await runScreen(platformId); }
+      if (flow === 'screen') {
+        progress.replaceChildren('Waiting for you to finish signing in… ', attempt.open(start.login_url));
+        return poll(attempt, 1000);
       }
-    }
-  }
 
-  function runBrowser(platform) {
-    return runRedirect(platform, false);
-  }
-
-  function runPaste(platform) {
-    return runRedirect(platform, true);
-  }
-
-  async function runRedirect(platformId, pasteCode) {
-    const action = pasteCode ? 'paste' : 'authorize';
-    const start = await api.post(`/api/oauth/${encodeURIComponent(platformId)}/${action}`, { provider_id: p.id });
-    session.id = start.session_id;
-    const authorizeUrl = httpUrl(start.authorization_url);
-    if (!authorizeUrl) {
-      session.id = null;
-      throw new Error(pasteCode
-        ? 'The provider did not return a sign-in URL. Try again.'
-        : 'The provider did not return a sign-in URL. Try again, or use a device code if available.');
-    }
-    window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
-    const reopen = h('a', { href: authorizeUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Reopen the page');
-    if (pasteCode) {
-      redirectPaste.show(null, { codeOnly: true, acceptAnyPaste: platformId === 'antigravity' });
-      progress.replaceChildren(h('span', {}, 'Waiting for you to paste the code… '), reopen);
-    } else {
-      redirectPaste.show(new URL(authorizeUrl).searchParams.get('redirect_uri'));
-      const urlBox = h('input', {
-        class: 'input mono', type: 'text', readonly: true,
-        value: authorizeUrl, spellcheck: 'false',
-        'aria-label': 'Authorization URL (for troubleshooting)',
-        title: 'Full authorization URL — copy this if login fails so it can be diagnosed',
-      });
-      urlBox.addEventListener('focus', () => urlBox.select());
-      const copyUrl = h('button', { class: 'btn btn-sm btn-ghost', type: 'button' }, 'Copy URL');
-      copyUrl.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(authorizeUrl);
-          copyUrl.textContent = 'Copied';
-        } catch { urlBox.select(); }
-      });
+      const link = attempt.open(start.authorization_url);
       progress.replaceChildren(
-        h('span', {}, 'Waiting for you to finish signing in… '),
-        reopen,
-        h('div', { class: 'toolbar', style: 'margin-top:8px;gap:6px;' }, urlBox, copyUrl),
+        flow === 'paste' ? 'Waiting for you to paste the code… ' : 'Waiting for you to finish signing in… ',
+        link,
+        ' ',
+        copyButton(link.href, { label: 'Copy URL', title: 'Copy the authorization URL' }),
       );
-    }
-    try {
-      const done = await api.post(`/api/oauth/sessions/${encodeURIComponent(start.session_id)}/complete`, { provider_id: p.id });
-      await reportConnected(done);
-    } finally {
-      session.id = null;
-      redirectPaste.hide();
-    }
-  }
+      paste.show(attempt, { codeOnly: flow === 'paste', acceptAnyPaste: platformId === 'antigravity' });
+      return post(attempt, 'complete');
+    },
+    retire: (id, signal) => api.del(path(id), { body: provider, signal }),
+    onBusy: (busy) => { if (!busy) paste.hide(); },
+    onCancel: () => {
+      paste.hide();
+      progress.textContent = 'Sign-in cancelled.';
+    },
+    onError: (error) => {
+      paste.hide();
+      progress.replaceChildren(errorBlock(error));
+    },
+    onSuccess: (result) => {
+      progress.textContent = 'Connected.';
+      ctx.toast.success(`Connected ${result.account?.label || 'OAuth account'}.`);
+      if (isDrawerOpen() && onConnected) Promise.resolve(onConnected()).catch(() => {});
+    },
+  });
+  const actions = h('div', { class: 'dialog-actions' }, connect, controls.cancel);
+  return h('div', {}, actions, progress, paste.block);
 
-  async function runDevice(platformId) {
-    const start = await api.post(`/api/oauth/${encodeURIComponent(platformId)}/device-code`, { provider_id: p.id });
-    const verificationUrl = httpUrl(start.verification_uri);
-    progress.replaceChildren(
-      h('span', {}, 'Open '),
-      verificationUrl
-        ? h('a', { href: verificationUrl, target: '_blank', rel: 'noopener noreferrer' }, start.verification_uri)
-        : h('span', { class: 'muted' }, start.verification_uri),
-      h('span', {}, ' and enter this code: '),
-      h('strong', { class: 'mono', style: 'letter-spacing:2px;font-size:15px;' }, start.user_code),
-    );
-    if (verificationUrl) window.open(verificationUrl, '_blank', 'noopener,noreferrer');
-    const ttl = Number(start.expires_in_seconds);
-    const deadline = Date.now() + (Number.isFinite(ttl) && ttl > 0 ? ttl * 1000 : 300000);
-    await pollOAuth(start.session_id, deadline, Number(start.interval_seconds) * 1000,
-      'The device code expired before it was approved. Start again.');
-  }
-
-  async function pollOAuth(id, deadline, delay, expiryMessage) {
+  async function poll(attempt, delay, ttl = 600) {
+    const deadline = Date.now() + (ttl > 0 ? ttl : 600) * 1000;
     let intervalMs = Math.max(1000, delay || 0);
     while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      await oauthWait(Math.min(deadline - Date.now(), intervalMs), attempt.signal);
       if (Date.now() >= deadline) break;
       let result;
       try {
-        result = await api.post(`/api/oauth/sessions/${encodeURIComponent(id)}/poll`, { provider_id: p.id });
+        result = await post(attempt, 'poll');
       } catch (error) {
-        const status = Number(error?.status) || 0;
+        attempt.signal.throwIfAborted();
+        const status = Number(error.status) || 0;
         if (status >= 400 && status < 500 && status !== 409 && status !== 429) throw error;
         continue;
       }
-      if (result.status === 'complete') return reportConnected(result);
-      if (result.status === 'failed') throw pollFailure(result);
-      intervalMs = Math.max(intervalMs, Number(result.interval_seconds) * 1000 || 0);
+      if (result.status === 'complete') return result;
+      if (result.status === 'failed') {
+        throw new ApiError(502, result.code ?? 'oauth_error', result.message ?? 'The OAuth sign-in failed.', result.details);
+      }
+      intervalMs = Math.max(intervalMs, (Number(result.interval_seconds ?? result.retry_after_seconds) || 0) * 1000);
     }
-    throw new Error(expiryMessage);
+    throw new Error('Sign-in expired. Start a new attempt to try again.');
   }
-
-  /// Open the provider's own page and watch it until the login is finished there.
-  ///
-  /// This flow has no redirect and no code: the page does the whole sign-in, and the only way to
-  /// learn that it worked is to ask. The tab is opened before the first await for the same reason
-  /// as the browser flow — a window opened afterwards is treated as a popup and blocked.
-  async function runScreen(platformId) {
-    const start = await api.post(`/api/oauth/${encodeURIComponent(platformId)}/screen`, { provider_id: p.id });
-    session.id = start.session_id;
-    const loginUrl = httpUrl(start.login_url);
-    if (!loginUrl) {
-      // No page to open means nothing can be finished. Fail now instead of polling a session the
-      // operator cannot possibly complete.
-      session.id = null;
-      throw new Error('The provider did not return a sign-in page. Try again.');
-    }
-    window.open(loginUrl, '_blank', 'noopener,noreferrer');
-    progress.replaceChildren(
-      h('span', {}, 'Waiting for you to finish signing in… '),
-      h('a', { href: loginUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Reopen the page'),
-    );
-    // The server owns the cadence and the deadline; this bound only stops a browser left open
-    // overnight from polling forever. It is comfortably longer than the session it polls.
-    const deadline = Date.now() + 15 * 60 * 1000;
-    try {
-      await pollOAuth(start.session_id, deadline, 1000, 'The sign-in page expired before it was finished. Start again.');
-    } finally {
-      session.id = null;
-    }
-  }
-
-  /// The single success path for every flow.
-  ///
-  /// It lives in one place because the copies drift: the browser flow reported the account label
-  /// while the device flow did not, so the same success read differently depending on how the
-  /// operator got there.
-  async function reportConnected(result) {
-    progress.replaceChildren(h('span', {}, 'Connected.'));
-    ctx.toast.success(`Connected ${result.account?.label || 'OAuth account'}.`);
-    // If the drawer was closed mid-flow, don't reopen it or navigate — the user explicitly
-    // dismissed it. Otherwise hand off to the single navigation helper.
-    if (isDrawerOpen() && onConnected) {
-      try { await onConnected(); } catch { /* afterAccountConnected reports its own failures */ }
-    }
-  }
-
-  return form;
 }
 
 export async function renderProviders(mount, ctx) {

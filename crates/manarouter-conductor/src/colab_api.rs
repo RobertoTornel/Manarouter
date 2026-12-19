@@ -32,7 +32,8 @@
 //! | `/api/gpu/lanes/colab/serving` | GET | the serving facts: the documented refusal and why |
 //! | `/api/gpu/lanes/colab/serving` | POST | **always refused**, with the named reason |
 //! | `/api/gpu/lanes/colab/login` | POST | start a browser sign-in: returns the consent URL and a session id |
-//! | `/api/gpu/lanes/colab/login` | DELETE | abandon a pending sign-in |
+//! | `/api/gpu/lanes/colab/login?session_id=…` | DELETE | abandon the named sign-in |
+//! | `/api/gpu/lanes/colab/login/redirect` | POST | deliver a pasted callback to the named sign-in |
 //! | `/api/gpu/lanes/colab/login/status` | GET | poll a sign-in by `?session_id=` without blocking: `pending` / `done` (same payload as complete) / `error` / `unknown` |
 //! | `/api/gpu/lanes/colab/login/complete` | POST | finish it, store the grant at `colab:oauth`, report the lane state |
 //!
@@ -107,6 +108,8 @@
 //!         .with_login(Arc::new(state.oauth_sessions.clone()), state.vault.clone()),
 //! ))
 //! ```
+
+mod cloud;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -260,7 +263,7 @@ impl std::fmt::Display for ColabError {
             }
             Self::QuotaProjectDenied { project } => write!(
                 f,
-                "Google refused the quota project `{project}`: this account may not bill calls to it. Set `quota_project` on the grant to a Cloud project you own and enable the Colab API there (`gcloud services enable colaboratory.googleapis.com --project <PROJECT>`), then store the grant again — the sign-in cannot know your project, so it stores Google's published colab-cli project, which a third-party client is not allowed to use"
+                "Google refused quota project `{project}`. Enable the Colab API in a Cloud project your Google account can use, then choose Quota project beside the Colab account in GPU rentals and save the project ID."
             ),
             Self::RuntimeNotConnected(m) => write!(f, "{m}"),
             Self::Jupyter(m) => write!(f, "the runtime's Jupyter server refused: {m}"),
@@ -359,6 +362,7 @@ pub struct OAuthGrant {
     pub can_refresh: bool,
     /// The project the upstream call declares, sent as `x-goog-user-project`.
     pub quota_project: String,
+    pub automatic_project: Option<String>,
 }
 
 impl std::fmt::Debug for OAuthGrant {
@@ -472,6 +476,9 @@ pub struct ColabGrantDocument {
     /// and the 403 names exactly what to fix.
     #[serde(default)]
     pub quota_project: Option<String>,
+    /// Identifies the project automatic setup may use for this signed-in account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_project: Option<String>,
 }
 
 impl ColabGrantDocument {
@@ -704,24 +711,24 @@ async fn read_grant_document(
     vault: &Arc<tokio::sync::Mutex<mr_core::secret::Vault>>,
     credential_id: &str,
 ) -> Result<ColabGrantDocument, ColabError> {
-    // The conductor's vault handle is a startup snapshot, so a miss re-reads the file once
-    // before reporting the credential absent.
-    let stored = {
-        let handle = vault.lock().await;
-        match handle.get(credential_id) {
-            Ok(Some(value)) => value,
-            Ok(None) => {
-                return Err(ColabError::NoCredential(format!(
-                    "the vault holds no Colab credential at `{credential_id}`"
-                )))
-            }
-            Err(e) => {
-                return Err(ColabError::CredentialRead(format!(
-                    "the vault could not be read: {e}"
-                )))
-            }
-        }
-    };
+    let vault = vault.lock().await;
+    stored_grant(&vault, credential_id)
+}
+
+fn stored_grant(
+    vault: &mr_core::secret::Vault,
+    credential_id: &str,
+) -> Result<ColabGrantDocument, ColabError> {
+    let stored = vault
+        .get(credential_id)
+        .map_err(|error| {
+            ColabError::CredentialRead(format!("the vault could not be read: {error}"))
+        })?
+        .ok_or_else(|| {
+            ColabError::NoCredential(format!(
+                "the vault holds no Colab credential at `{credential_id}`"
+            ))
+        })?;
     serde_json::from_str(&stored).map_err(|e| {
         ColabError::CredentialRead(format!(
             "the Colab credential is not a valid grant document: {e}"
@@ -886,6 +893,7 @@ impl VaultCredentialResolver {
             scopes: document.scopes,
             can_refresh,
             quota_project,
+            automatic_project: document.automatic_project,
         })
     }
 
@@ -979,7 +987,7 @@ pub struct ColabState {
     /// disabled; the resolver already carries its own handle for reads.
     vault: Option<Arc<tokio::sync::Mutex<mr_core::secret::Vault>>>,
     /// The session id a started login is waiting under. One at a time: starting a new login
-    /// supersedes the previous one (its attempt expires on its own).
+    /// supersedes the previous attempt.
     pending_login: Arc<tokio::sync::Mutex<Option<String>>>,
     /// An operator-supplied quota project per sign-in, keyed by session id. `POST .../login`
     /// records it here when the body names one; `login_complete` and the status route read it
@@ -1122,7 +1130,7 @@ pub struct CreateRuntimeRequest {
 /// The spec a discovered `RuntimeSpec` carries.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RuntimeSpec {
-    /// The spec's key, as discovered.
+    /// Stable identifier for the listed spec.
     pub key: String,
     /// `VARIANT_GPU` / `VARIANT_CPU` / `VARIANT_TPU`.
     pub variant: String,
@@ -1130,6 +1138,9 @@ pub struct RuntimeSpec {
     pub accelerator: String,
     /// `SHAPE_STANDARD` / `SHAPE_HIGHMEM`.
     pub shape: String,
+    /// Eligibility reported by Google. Older replies may omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eligible: Option<bool>,
 }
 
 impl RuntimeSpec {
@@ -1160,39 +1171,30 @@ pub fn serialize_runtime_spec(spec: &CreateRuntimeRequest) -> Value {
     })
 }
 
-/// Parse a discovered `RuntimeSpec` resource from `GET /v1beta/runtimespecs`.
-///
-/// The resource nests the same way the create body does — `{"name": …, "spec": {"key": {…}}}` —
-/// and this function is deliberately forgiving about which level the key sits at, because the
-/// discovery surface has been observed both ways; it records what it found rather than guessing.
+/// Parse Google's runtime key, retaining a name when an older response supplies one.
 pub fn parse_runtime_spec(resource: &Value) -> Option<RuntimeSpec> {
-    let name = resource
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
     let spec = resource.get("spec").unwrap_or(resource);
     let key = spec.get("key")?;
     let variant = key.get("variant")?.as_str()?.to_owned();
     let accelerator = key.get("accelerator")?.as_str()?.to_owned();
     let shape = key.get("shape")?.as_str()?.to_owned();
-    let key_name = key
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let key = if !name.is_empty() {
-        name
-    } else if !key_name.is_empty() {
-        key_name
-    } else {
-        return None;
-    };
+    let key = [resource.get("name"), key.get("name")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find(|name| !name.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{variant}/{accelerator}/{shape}"));
+    let eligible = resource
+        .get("eligible")
+        .or_else(|| spec.get("eligible"))
+        .and_then(Value::as_bool);
     Some(RuntimeSpec {
         key,
         variant,
         accelerator,
         shape,
+        eligible,
     })
 }
 
@@ -1203,6 +1205,36 @@ pub fn parse_runtime_specs(payload: &Value) -> Vec<RuntimeSpec> {
         .and_then(Value::as_array)
         .map(|specs| specs.iter().filter_map(parse_runtime_spec).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod runtime_spec_tests {
+    use super::*;
+
+    #[test]
+    fn discovery_handles_current_unnamed_specs_and_preserves_eligibility() {
+        let specs = parse_runtime_specs(&json!({"runtimeSpecs": [
+            {
+                "key": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+                "eligible": true
+            },
+            {
+                "key": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"},
+                "eligible": false
+            },
+            {
+                "name": "legacy-l4",
+                "spec": {"key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}}
+            },
+            {"key": {"variant": "VARIANT_GPU"}}
+        ]}));
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].key, "VARIANT_GPU/T4/SHAPE_STANDARD");
+        assert_eq!(specs[0].eligible, Some(true));
+        assert_eq!(specs[1].eligible, Some(false));
+        assert_eq!(specs[2].key, "legacy-l4");
+        assert_eq!(specs[2].eligible, None);
+    }
 }
 
 /// A runtime as this module summarizes it. `connectionInfo` is **never** echoed to the panel:
@@ -1246,6 +1278,7 @@ pub fn summarize_runtime(resource: &Value) -> Option<RuntimeSummary> {
             variant: key.get("variant")?.as_str()?.to_owned(),
             accelerator: key.get("accelerator")?.as_str()?.to_owned(),
             shape: key.get("shape")?.as_str()?.to_owned(),
+            eligible: None,
         })
     });
     let connected = resource.get("connectionInfo").is_some();
@@ -1870,6 +1903,16 @@ pub fn routes(state: ColabState) -> Router<AppState> {
         )
         .route("/api/gpu/lanes/colab/login/status", get(login_status))
         .route("/api/gpu/lanes/colab/login/complete", post(login_complete))
+        .route(
+            "/api/gpu/lanes/colab/cloud/projects",
+            get(cloud::projects).post(cloud::create_project),
+        )
+        .route("/api/gpu/lanes/colab/cloud/enable", post(cloud::enable))
+        .route(
+            "/api/gpu/lanes/colab/cloud/select",
+            post(cloud::select_existing),
+        )
+        .route("/api/gpu/lanes/colab/login/redirect", post(login_redirect))
         .with_state(state)
 }
 
@@ -1888,7 +1931,7 @@ pub fn routes(state: ColabState) -> Router<AppState> {
 /// status poll's `done` payload, and the lane's documentation. A note that only some of them
 /// carried would leave the operator with a sign-in that "worked" and a first call that did not,
 /// which is exactly the failure this field exists to prevent.
-const QUOTA_PROJECT_NOTE: &str = "the grant was stored with Google's published colab-cli quota project (1014160490159), which a third-party client is not allowed to bill against: Google may refuse the first call with 403 colab_quota_project_denied. Set `quota_project` to a Cloud project you own (enable the Colab API there: gcloud services enable colaboratory.googleapis.com --project <PROJECT>) and repeat the sign-in, or amend the stored grant from Add account -> Google Colab -> paste a grant object carrying only `quota_project`";
+const QUOTA_PROJECT_NOTE: &str = "Colab API calls need a Google Cloud quota project.";
 
 /// The provider id every Colab login session is bound to.
 ///
@@ -1939,6 +1982,12 @@ fn suggested_account_id(identity: &mr_core::oauth::AccountIdentity) -> String {
     from_email.unwrap_or_else(|| identity.id.clone())
 }
 
+// A stable project ID survives a timeout, another browser, or an eventually consistent search.
+fn automatic_colab_project(account_id: &str) -> String {
+    let hash = crate::api::sha256_hex(&format!("manarouter-colab-project:{account_id}"));
+    format!("manarouter-colab-{}", &hash[..13])
+}
+
 /// The `done` payload shared by the blocking completion and the status poll's final answer.
 ///
 /// One function, so the two paths cannot drift: the panel renders either answer with the same
@@ -1953,6 +2002,9 @@ fn login_done_payload(
         Some(project) => (json!(project), Value::Null),
         None => (json!(COLAB_QUOTA_PROJECT), json!(QUOTA_PROJECT_NOTE)),
     };
+    let automatic_project = quota_project
+        .is_none()
+        .then(|| automatic_colab_project(&identity.id));
     json!({
         "state": "done",
         "account": {
@@ -1963,6 +2015,7 @@ fn login_done_payload(
         "suggested_account_id": suggested_account_id(identity),
         "suggested_label": identity.label,
         "quota_project": project,
+        "automatic_project": automatic_project,
         "quota_project_note": note,
         "lane": lane,
     })
@@ -1993,21 +2046,17 @@ async fn login_start(
         )
         .into());
     };
-    let colab_platform = state.login_platform();
+    let mut pending = state.pending_login.lock().await;
     let (session_id, authorization_url) = sessions
-        .start_browser(colab_platform, COLAB_LOGIN_PROVIDER.to_owned())
+        .start_browser(state.login_platform(), COLAB_LOGIN_PROVIDER.to_owned())
         .await
         .map_err(|message| ColabErrorResponse(ColabError::CredentialRead(message)))?;
-    *state.pending_login.lock().await = Some(session_id.clone());
-    // An operator-supplied quota project travels with this attempt so the completion (blocking
-    // or polled) stores it without asking again. It is the one fact Google refuses to guess:
-    // see [`QUOTA_PROJECT_NOTE`].
+    let mut projects = state.quota_projects.lock().await;
+    if let Some(prior) = pending.replace(session_id.clone()) {
+        projects.remove(&prior);
+    }
     if let Some(project) = body_quota_project(&body) {
-        state
-            .quota_projects
-            .lock()
-            .await
-            .insert(session_id.clone(), project);
+        projects.insert(session_id.clone(), project);
     }
     Ok(Json(json!({
         "session_id": session_id,
@@ -2018,20 +2067,51 @@ async fn login_start(
 /// `DELETE /api/gpu/lanes/colab/login` — abandon a pending sign-in.
 ///
 /// The session store retires the attempt and frees its loopback port; nothing is stored.
-async fn login_cancel(State(state): State<ColabState>) -> Result<Json<Value>, ColabErrorResponse> {
-    let Some(sessions) = state.oauth_sessions.as_ref() else {
-        return Ok(Json(json!({"cancelled": false})));
+async fn login_cancel(
+    State(state): State<ColabState>,
+    Query(query): Query<LoginAttempt>,
+) -> Json<Value> {
+    let mut pending = state.pending_login.lock().await;
+    let session_id = query.session_id.or_else(|| pending.clone());
+    let cancelled = match (&state.oauth_sessions, session_id) {
+        (Some(sessions), Some(id)) => {
+            let cancelled = sessions.cancel(&id, COLAB_LOGIN_PROVIDER).await;
+            if cancelled {
+                if pending.as_deref() == Some(&id) {
+                    *pending = None;
+                }
+                state.quota_projects.lock().await.remove(&id);
+            }
+            cancelled
+        }
+        _ => false,
     };
-    let session_id = state.pending_login.lock().await.take();
-    if let Some(session_id) = session_id {
-        // Acknowledging retires the attempt and frees its listener; a session that already
-        // finished or expired answers with an error, which is fine — the goal is only that
-        // nothing is left waiting.
-        let _ = sessions
-            .acknowledge(&session_id, COLAB_LOGIN_PROVIDER)
-            .await;
-    }
-    Ok(Json(json!({"cancelled": true})))
+    Json(json!({"cancelled": cancelled}))
+}
+
+#[derive(serde::Deserialize)]
+struct LoginAttempt {
+    session_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct LoginRedirect {
+    session_id: String,
+    url: String,
+}
+
+async fn login_redirect(
+    State(state): State<ColabState>,
+    Json(body): Json<LoginRedirect>,
+) -> Result<Json<Value>, ColabErrorResponse> {
+    let sessions = state.oauth_sessions.as_ref().ok_or_else(|| {
+        ColabError::NoCredential("Colab browser sign-in is unavailable".to_owned())
+    })?;
+    sessions
+        .submit_redirect(&body.session_id, COLAB_LOGIN_PROVIDER, &body.url)
+        .await
+        .map_err(ColabError::Bad)?;
+    Ok(Json(json!({"accepted": true})))
 }
 
 /// `POST /api/gpu/lanes/colab/login/complete` — finish the sign-in and store the grant.
@@ -2105,27 +2185,27 @@ async fn finish_login(
         .finish_browser(session_id, COLAB_LOGIN_PROVIDER)
         .await
         .map_err(ColabError::CredentialRead)?;
-    // Clear the slot only when it still names this attempt; a newer sign-in that started while
-    // this one was in flight must keep its own id.
-    {
-        let mut pending = state.pending_login.lock().await;
-        if pending.as_deref() == Some(session_id) {
-            *pending = None;
+    let recorded = state.quota_projects.lock().await.get(session_id).cloned();
+    let automatic_project = automatic_colab_project(&identity.id);
+    let mut operator_project = body_project.or(recorded);
+    if let (None, Some(vault)) = (&operator_project, &state.vault) {
+        if let Ok(saved) = read_grant_document(vault, &state.credential_id).await {
+            if saved.automatic_project.as_deref() == Some(&automatic_project)
+                && saved.quota_project() != COLAB_QUOTA_PROJECT
+            {
+                operator_project = saved.quota_project;
+            }
         }
     }
-    // The operator's project travels from the start call (or the completing body); falling
-    // back to Google's published one is the documented behavior the note in the answer
-    // explains.
-    let recorded = state.quota_projects.lock().await.remove(session_id);
-    let operator_project = body_project.or(recorded);
     // The published client identity the exchange used; the refresh path needs both fields.
     let document = ColabGrantDocument {
         client_id: Some(mr_core::published::COLAB_CLI_CLIENT_ID.to_owned()),
         client_secret: Some(mr_core::published::COLAB_CLI_CLIENT_SECRET.to_owned()),
-        refresh_token: tokens.refresh_token.clone(),
-        access_token: Some(tokens.access_token.clone()),
+        refresh_token: tokens.refresh_token,
+        access_token: Some(tokens.access_token),
         expires_at: Some(tokens.expires_at.0),
-        scopes: tokens.scopes.clone(),
+        scopes: tokens.scopes,
+        automatic_project: Some(automatic_project),
         // The login records whichever project it was given: the operator's when one was
         // supplied, Google's published colab-cli project otherwise — what the header falls
         // back to anyway. Setting the field explicitly makes it discoverable in the stored
@@ -2136,17 +2216,20 @@ async fn finish_login(
                 .unwrap_or_else(|| COLAB_QUOTA_PROJECT.to_owned()),
         ),
     };
-    state.store_grant(&document).await?;
-    // Retire the attempt by its own id. `finish_browser` takes the session out of the store
-    // and puts it back with the tokens attached, so this is the call that actually forgets it;
-    // passing the provider id here instead would never find the session and turn a sign-in
-    // that stored the grant into a 500 the panel reports as a failed login. Acknowledging also
-    // consumes the status entry, so a later poll answers `unknown` rather than re-serving this
-    // payload forever.
+    let writer = state.clone();
+    let id = session_id.to_owned();
     sessions
-        .acknowledge(session_id, COLAB_LOGIN_PROVIDER)
+        .commit(session_id, COLAB_LOGIN_PROVIDER, async move {
+            writer.store_grant(&document).await?;
+            let mut pending = writer.pending_login.lock().await;
+            if pending.as_deref() == Some(id.as_str()) {
+                *pending = None;
+            }
+            writer.quota_projects.lock().await.remove(&id);
+            Ok::<(), ColabError>(())
+        })
         .await
-        .map_err(ColabError::CredentialRead)?;
+        .map_err(ColabError::CredentialRead)??;
     Ok((identity, operator_project))
 }
 
@@ -2162,7 +2245,7 @@ async fn finish_login(
 /// * `{"state":"done", ...}` — the exact payload the blocking completion returns (account,
 ///   prefill suggestions, lane verdict). The grant is *not* stored by this route; a caller that
 ///   sees `done` here arrived after the blocking call stored it, or should call the blocking
-///   completion to store it — the session stays alive until `acknowledge` consumes it.
+///   completion to store it — the session stays alive until the grant is stored.
 /// * `{"state":"error", ...}` — the attempt failed; `error` carries the reason.
 /// * `{"state":"unknown"}` — no such session in this process (never started, already
 ///   acknowledged, or past its TTL). A 404 would be equally honest; a 200 with a state the
@@ -2222,7 +2305,7 @@ async fn login_status(
             "session_id": session_id,
             "error": message,
         }))),
-        Some(mr_core::oauth::session::SessionStatus::Done { identity, .. }) => {
+        Some(mr_core::oauth::session::SessionStatus::Done(identity)) => {
             // Same shape as the blocking completion, so the panel renders either with one code
             // path. The recorded project at this point is whatever the start call was given —
             // the blocking completion is what consumes it — so a poll that arrives before that

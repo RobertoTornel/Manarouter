@@ -17,7 +17,6 @@ Usage: installer.sh [--systemd-user] [--tailnet] [--no-start]
                           install Tailscale Serve HTTPS routes for the relay and panel, and
                           accept only loopback or 100.64.0.0/10 control callers.
   --no-start              Install/reload units but do not enable or start them.
-  --from-checkout         Build from the local checkout instead of downloading a release.
   --relay-host ADDRESS    Bind the relay to ADDRESS (default 0.0.0.0 when --tailnet is used).
   --control-host ADDRESS  Bind the panel to ADDRESS (default 0.0.0.0 when --tailnet is used).
   --tailscale-name NAME   Tailscale hostname for Serve rules (default: this machine's name).
@@ -33,7 +32,6 @@ RELAY_HOST=""
 CONTROL_HOST=""
 TAILSCALE_NAME=""
 PRESERVE_CONFIG=0
-CHECKOUT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --systemd-user) INSTALL_USER_SERVICES=1; shift ;;
@@ -50,7 +48,6 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { printf 'Missing value for %s\n' "$1" >&2; usage >&2; exit 2; }
       TAILSCALE_NAME="$2"; shift 2 ;;
     --no-start) START_USER_SERVICES=0; shift ;;
-    --from-checkout) CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; shift ;;
     --help|-h) usage; exit 0 ;;
     *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -62,50 +59,43 @@ die() { log "ERROR: $*" >&2; exit 1; }
 mkdir -p "$BIN_DIR"
 BIN_DIR="$(cd "$BIN_DIR" && pwd)"
 binaries=(manarouter-relay manarouter-conductor mr)
-if [[ -n "$CHECKOUT" ]]; then
-  command -v cargo >/dev/null 2>&1 || die "cargo is required with --from-checkout"
-  (cd "$CHECKOUT" && cargo build --release --locked)
-  WORK_DIR="$CHECKOUT"
-  SOURCE_BIN="$CHECKOUT/target/release"
-else
-  [[ "$(uname -s)" == Linux ]] || die "precompiled releases are available for Linux"
-  case "$(uname -m)" in
-    x86_64|aarch64) arch="$(uname -m)" ;;
-    *) die "no release for $(uname -m); use --from-checkout to build on a supported Rust target" ;;
-  esac
-  for tool in curl sha256sum tar; do
-    command -v "$tool" >/dev/null 2>&1 || die "$tool is required to install a release"
-  done
-  mkdir -p "$INSTALL_DIR/releases"
-  INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
-  stage="$(mktemp -d "$INSTALL_DIR/releases/.download.XXXXXXXX")"
-  trap 'rm -rf -- "$stage"' EXIT
-  asset="manarouter-linux-$arch.tar.gz"
-  for file in "$asset" "$asset.sha256"; do
-    curl -fsSL --retry 3 "$RELEASE_URL/$file" -o "$stage/$file" ||
-      die "could not download $file from $RELEASE_URL"
-  done
-  read -r checksum _ < "$stage/$asset.sha256"
-  [[ "$checksum" =~ ^[0-9a-fA-F]{64}$ ]] || die "invalid checksum for $asset"
-  (cd "$stage" && printf '%s  %s\n' "$checksum" "$asset" | sha256sum --check --status) ||
-    die "$asset failed checksum verification"
-  mkdir "$stage/package"
-  tar -xzf "$stage/$asset" --no-same-owner --no-same-permissions -C "$stage/package"
-  for binary in "${binaries[@]}"; do
-    [[ -x "$stage/package/bin/$binary" ]] || die "release is missing $binary"
-  done
-  [[ -f "$stage/package/panel/index.html" && -f "$stage/package/docs/index.md" ]] ||
-    die "release is missing the panel or manual"
+[[ "$(uname -s)" == Linux ]] || die "precompiled releases are available for Linux"
+case "$(uname -m)" in
+  x86_64|aarch64) arch="$(uname -m)" ;;
+  *) die "no precompiled release for $(uname -m)" ;;
+esac
+for tool in curl sha256sum tar; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool is required to install a release"
+done
+mkdir -p "$INSTALL_DIR/releases"
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
+stage="$(mktemp -d "$INSTALL_DIR/releases/.download.XXXXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+asset="manarouter-linux-$arch.tar.gz"
+for file in "$asset" "$asset.sha256"; do
+  curl -fsSL --retry 3 "$RELEASE_URL/$file" -o "$stage/$file" ||
+    die "could not download $file from $RELEASE_URL"
+done
+read -r checksum _ < "$stage/$asset.sha256"
+[[ "$checksum" =~ ^[0-9a-fA-F]{64}$ ]] || die "invalid checksum for $asset"
+(cd "$stage" && printf '%s  %s\n' "$checksum" "$asset" | sha256sum --check --status) ||
+  die "$asset failed checksum verification"
+mkdir "$stage/package"
+tar -xzf "$stage/$asset" --no-same-owner --no-same-permissions -C "$stage/package"
+for binary in "${binaries[@]}"; do
+  [[ -x "$stage/package/bin/$binary" ]] || die "release is missing $binary"
+done
+[[ -f "$stage/package/panel/index.html" && -f "$stage/package/docs/index.md" ]] ||
+  die "release is missing the panel or manual"
 
-  release="releases/$checksum"
-  if [[ ! -d "$INSTALL_DIR/$release" ]]; then
-    mv -T -- "$stage/package" "$INSTALL_DIR/$release"
-  fi
-  ln -s "$release" "$stage/current"
-  mv -Tf -- "$stage/current" "$INSTALL_DIR/current"
-  WORK_DIR="$INSTALL_DIR/current"
-  SOURCE_BIN="$WORK_DIR/bin"
+release="releases/$checksum"
+if [[ ! -d "$INSTALL_DIR/$release" ]]; then
+  mv -T -- "$stage/package" "$INSTALL_DIR/$release"
 fi
+ln -s "$release" "$stage/current"
+mv -Tf -- "$stage/current" "$INSTALL_DIR/current"
+WORK_DIR="$INSTALL_DIR/current"
+SOURCE_BIN="$WORK_DIR/bin"
 
 for binary in "${binaries[@]}"; do
   [[ -x "$SOURCE_BIN/$binary" ]] || die "expected binary is missing: $SOURCE_BIN/$binary"

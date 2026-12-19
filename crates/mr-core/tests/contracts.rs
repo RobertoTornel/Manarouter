@@ -327,3 +327,48 @@ fn antigravity_quota_distinguishes_unmeasured_exhausted_and_unlimited_buckets() 
     assert!(measured.is_exhausted());
     assert_eq!(measured.source.as_deref(), Some("retrieveUserQuota"));
 }
+
+#[test]
+fn llama_notebook_emits_the_supported_single_turn_flag_and_validates_gguf_paths() {
+    use mr_core::notebook::{LlamaNotebook, NotebookRequest, NotebookWorkload};
+
+    let request = NotebookRequest {
+        gpu: Some("T4".into()),
+        workload: NotebookWorkload::LlamaCpp(LlamaNotebook {
+            model: "ggml-org/Qwen3.5-4B-GGUF".into(),
+            revision: Some("main".into()),
+            model_file: Some("Qwen3.5-4B-Q4_K_M.gguf".into()),
+            weight_quant: Some("Q4_K_M".into()),
+            cache_quant: Some("f16".into()),
+            context: Some(4096),
+            max_tokens: Some(256),
+        }),
+    };
+    let notebook = request.build().unwrap();
+    let cells = notebook["cells"].as_array().unwrap();
+    let generate = cells.iter().find(|cell| cell["id"] == "generate").unwrap()["source"]
+        .as_str()
+        .unwrap();
+    assert!(generate.contains("\"--single-turn\""));
+    assert!(!generate.contains("\"--conversation\""));
+    assert!(generate.contains("\"--flash-attn\", \"on\""));
+    assert!(generate.contains("\"--n-predict\", str(MAX_TOKENS)"));
+    let settings = cells.iter().find(|cell| cell["id"] == "settings").unwrap()["source"]
+        .as_str()
+        .unwrap();
+    assert!(settings.contains("MODEL_REPO = \"ggml-org/Qwen3.5-4B-GGUF\""));
+    assert!(settings.contains("CONTEXT = 4096"));
+
+    for invalid in [
+        "",
+        "model.txt",
+        "../model.gguf",
+        "a//b.gguf",
+        "a/./b.gguf",
+        "a\\b.gguf",
+    ] {
+        assert!(!mr_core::notebook::valid_gguf_file(invalid), "{invalid}");
+    }
+    assert!(mr_core::notebook::valid_gguf_file("Qwen3.5-4B-Q4_K_M.gguf"));
+    assert!(mr_core::notebook::valid_gguf_file("weights/model.gguf"));
+}
