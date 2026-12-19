@@ -13,6 +13,8 @@
 
 ## Visuals
 
+Use the [panel UI design guide](guides/ui-design.md) to plan, implement, and review a workflow.
+
 - Use the existing [panel shell](../panel/index.html) and [shared styles](../panel/app.css) as the starting point. Keep navigation, tables, forms, and status messages consistent across views.
 - Give space to the things operators scan and act on: model and provider names, live status, errors, and the next available action. Keep labels short and place validation beside its field.
 - Show each service's status and restart action separately. Use a pending state for a saved change that still needs a restart. Preserve visible focus, readable contrast, and a usable layout at narrow widths.
