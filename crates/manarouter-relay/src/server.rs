@@ -3563,44 +3563,36 @@ async fn dispatch_routed(
                     // Waiting on a throttle is only worth it when there is nowhere better to be: with
                     // a healthy sibling available, a hold that outlasts a few poll intervals has
                     // already spent more of the client's time than failing over would have cost.
-                    // Measured on antigravity (2026-11-28): every absorbed 429 that did not clear
-                    // within the first polls went on to burn the entire two-minute budget and fail
-                    // anyway, so the long tail of that ceiling was never once a recovery.
                     //
-                    // A step with nothing behind it keeps the full budget: failing it would fail the
-                    // request, so waiting is the only answer it has.
-                    // The ceiling applies with no sibling too. The old rule — "a step with nothing
-                    // behind it keeps the full budget, because waiting is the only answer it has" —
-                    // assumed the wait could still end in an answer. Measured on antigravity
-                    // (2026-11-29), it could not: a single-step combo absorbed a 429 every ten seconds
-                    // for the whole two-minute budget and then failed anyway, with the client having
-                    // seen nothing at all for those two minutes. A refusal that will not clear is
-                    // better surfaced in fifteen seconds than hidden for a hundred and twenty; a
-                    // throttle that *would* have cleared inside the budget still clears inside fifteen
-                    // seconds, so nothing recoverable is lost. An operator who genuinely wants to wait
-                    // out a longer window states it through `max_total_hold_ms`, which still caps the
-                    // value here.
-                    let hold_ceiling_ms =
-                        rate_limit_hold_ceiling_ms(rate_limit_retry.max_total_hold_ms);
+                    // A step with nothing behind it keeps the operator's full `max_total_hold_ms`:
+                    // ending that hold early would turn a recoverable rate-limit window into an
+                    // error at the client. The operator bounds the wait in settings (120s default).
+                    let sibling_ready = later_available(live_now_ms());
+                    let hold_ceiling_ms = rate_limit_hold_ceiling_ms(
+                        rate_limit_retry.max_total_hold_ms,
+                        sibling_ready,
+                    );
                     if total_hold_started.elapsed().as_millis() as u64 >= hold_ceiling_ms {
                         tracing::warn!(
                             provider = %step.provider_id,
                             model = %step.model,
                             hold_ms = hold_ceiling_ms,
-                            sibling_available = later_available(live_now_ms()),
+                            sibling_available = sibling_ready,
                             "rate limit hold ceiling reached; stopping silent retry"
                         );
                         break 'patience;
                     }
+                    // The holdoff the upstream itself stated (`Retry-After` or a body reset), if
+                    // any. It also extends the patience horizon so the request sleeps straight to
+                    // the window instead of treating that wait as a timeout to surface.
                     let stated_wait = match &attempt {
-                        Attempt::Failed {
-                            response: Some(resp),
-                            ..
-                        } if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
-                            retry_after_ms(resp.headers())
-                        }
+                        Attempt::Failed { holdoff_ms, .. } => *holdoff_ms,
                         _ => None,
                     };
+                    if let Some(stated) = stated_wait {
+                        let capped = stated.min(rate_limit_retry.max_stated_wait_ms);
+                        wait_horizon_ms = wait_horizon_ms.max(capped);
+                    }
                     // Quota exhaustion (402, spent-balance and exhausted-window refusals) is NOT a
                     // throttle: waiting cannot restore a balance or a window, so a request must
                     // fail over to the next step rather than hold silently. Only RateLimited holds.
@@ -3758,12 +3750,6 @@ async fn dispatch_routed(
                                 .as_ref()
                                 .is_some_and(|r| r.status() == StatusCode::TOO_MANY_REQUESTS);
                             if is_throttle {
-                                if let Some(stated) =
-                                    retry_after_ms(response.as_ref().unwrap().headers())
-                                {
-                                    let capped = stated.min(rate_limit_retry.max_stated_wait_ms);
-                                    wait_horizon_ms = wait_horizon_ms.max(capped);
-                                }
                                 if !absorbing {
                                     tracing::info!(
                                         provider = %step.provider_id,
@@ -3785,10 +3771,6 @@ async fn dispatch_routed(
                             response: Some(resp),
                             ..
                         } if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
-                            if let Some(stated) = retry_after_ms(resp.headers()) {
-                                let capped = stated.min(rate_limit_retry.max_stated_wait_ms);
-                                wait_horizon_ms = wait_horizon_ms.max(capped);
-                            }
                             if !absorbing {
                                 tracing::info!(
                                     provider = %step.provider_id,
@@ -4494,6 +4476,10 @@ enum Attempt {
         /// twice in one request: without the id, "try the next cooling account" has nothing to
         /// exclude, and the loop would hammer the config-first account it already failed on.
         account: Option<mr_core::ids::AccountId>,
+        /// How long the upstream explicitly asked the caller to wait before retrying, from
+        /// `Retry-After` or a recovery instant in the refusal body. `None` when the refusal stated
+        /// no holdoff; the hold loop then polls on its own backoff.
+        holdoff_ms: Option<u64>,
         /// Whether the sticky preference was cleared by this attempt.
         sticky_cleared: bool,
         /// Whether trying this same step on **another of its accounts** could plausibly succeed.
@@ -4894,28 +4880,64 @@ async fn attempt_step_across_accounts(
         });
     let mut tried_accounts = Vec::new();
     let mut attempt = attempt_step(actx, step, is_sticky, ignore_cooldowns, &[]).await;
+    // Preserve a throttle seen while sweeping siblings. A later account's hard refusal (a spent
+    // plan or rejected request) must not hide that an account of this step can recover after its
+    // holdoff and serve the request.
+    let mut held_holdoff: Option<Attempt> = None;
     while retries_left > 0 {
-        let Attempt::Failed {
-            retry_accounts: true,
-            account: Some(account),
-            ..
-        } = &attempt
-        else {
-            break;
+        let account = match &attempt {
+            Attempt::Failed {
+                retry_accounts: true,
+                account: Some(account),
+                ..
+            } => account.clone(),
+            _ => break,
         };
         if !ignore_cooldowns && !step_has_a_live_account(app, table, step, actx.now_ms) {
             break;
         }
         retries_left -= 1;
-        tried_accounts.push(account.clone());
+        tried_accounts.push(account);
         tracing::debug!(
             provider = %step.provider_id,
             model = %step.model,
             "retrying the same step on another account"
         );
-        attempt = attempt_step(actx, step, is_sticky, ignore_cooldowns, &tried_accounts).await;
+        let next = attempt_step(actx, step, is_sticky, ignore_cooldowns, &tried_accounts).await;
+        if held_holdoff.is_none() && attempt_waits_out_rate_limit(&attempt) {
+            held_holdoff = Some(attempt);
+        }
+        attempt = next;
+    }
+    if matches!(&attempt, Attempt::Failed { .. }) && !attempt_waits_out_rate_limit(&attempt) {
+        if let Some(held) = held_holdoff {
+            return held;
+        }
     }
     attempt
+}
+
+/// Whether an attempt is a throttle the silent-hold loop can wait out and retry.
+///
+/// Deliberately narrower than "any failed attempt": a 402 spent-plan refusal or a malformed
+/// request is not recoverable by waiting, and naming it as the step's result must still fail over.
+fn attempt_waits_out_rate_limit(attempt: &Attempt) -> bool {
+    match attempt {
+        Attempt::Failed {
+            advance_step: false,
+            ..
+        } => true,
+        Attempt::Failed {
+            holdoff_ms: Some(_),
+            ..
+        } => true,
+        Attempt::Failed {
+            resource_exhausted: true,
+            response: Some(response),
+            ..
+        } => response.status() == StatusCode::TOO_MANY_REQUESTS,
+        _ => false,
+    }
 }
 
 async fn attempt_step(
@@ -5215,6 +5237,7 @@ async fn attempt_step(
             )),
             // No account was usable, so there is no account to exclude from a retry.
             account: None,
+            holdoff_ms: None,
             sticky_cleared,
             resource_exhausted: false,
             retry_accounts: true,
@@ -5636,6 +5659,7 @@ async fn attempt_step(
                     &message,
                 )),
                 account: Some(account.id.clone()),
+                holdoff_ms: None,
                 sticky_cleared,
                 resource_exhausted: false,
                 retry_accounts: true,
@@ -5721,6 +5745,7 @@ async fn attempt_step(
                         message,
                     )),
                     account: Some(account.id.clone()),
+                    holdoff_ms: None,
                     sticky_cleared,
                     resource_exhausted: false,
                     retry_accounts: false,
@@ -6287,6 +6312,7 @@ async fn attempt_step(
                             &err,
                         )),
                         account: Some(account.id.clone()),
+                        holdoff_ms: None,
                         sticky_cleared,
                         resource_exhausted: false,
                         retry_accounts: true,
@@ -6400,16 +6426,21 @@ async fn attempt_step(
             // monthly Pro token allowance that is used up, a prepaid point balance that is gone.
             // Those arrive as 429 with the only statement of the truth in the body.
             //
-            // A `RateLimited` verdict is still dropped: the status already says it, and the
-            // per-provider wordings that reach it are exactly what the filter was built for.
-            let refusal_wait = refusal_wait.filter(|refusal| {
-                response.status != StatusCode::TOO_MANY_REQUESTS
-                    || refusal.reason != select::CooldownReason::RateLimited
-            });
+            // A 429 whose body reads as `RateLimited` keeps the status as its reason, but any
+            // recovery instant the body names is still the best holdoff it offered: dropping the
+            // whole body reading threw that wait away and reverted to a two-second guess.
             if let Some(refusal) = refusal_wait {
-                reason = refusal.reason;
+                if response.status != StatusCode::TOO_MANY_REQUESTS
+                    || refusal.reason != select::CooldownReason::RateLimited
+                {
+                    reason = refusal.reason;
+                }
                 named_wait = refusal.wait_ms.or(named_wait);
             }
+            // Remember what the upstream itself stated before the fallbacks below fill in a
+            // guess: the silent hold sleeps to a stated holdoff, and only polls blindly when the
+            // provider named none.
+            let stated_holdoff = named_wait;
             // A 429 that names no recovery instant is still a failover signal: the account is
             // unusable *right now*, so the request must move to a sibling immediately, and the
             // account is parked only long enough to avoid being re-probed on the very next request.
@@ -6593,6 +6624,7 @@ async fn attempt_step(
                 return Attempt::Failed {
                     response: Some(build_response(rebuilt, None)),
                     account: Some(account.id.clone()),
+                    holdoff_ms: None,
                     sticky_cleared,
                     resource_exhausted: false,
                     retry_accounts: false,
@@ -6639,6 +6671,11 @@ async fn attempt_step(
             Attempt::Failed {
                 response: Some(build_response(rebuilt, None)),
                 account: Some(account.id.clone()),
+                holdoff_ms: if reason == select::CooldownReason::RateLimited {
+                    stated_holdoff
+                } else {
+                    None
+                },
                 sticky_cleared,
                 resource_exhausted,
                 // A disabled Modal workspace is not account-local: every account of the rental
@@ -6725,6 +6762,7 @@ async fn attempt_step(
             Attempt::Failed {
                 response: None,
                 account: Some(account.id.clone()),
+                holdoff_ms: None,
                 sticky_cleared,
                 resource_exhausted: false,
                 retry_accounts: true,
@@ -7398,15 +7436,21 @@ const LAST_RESORT_MAX_WAIT_MS: u64 = 5 * 60_000;
 /// spend the full two-minute ceiling and fail, so that tail bought nothing but latency.
 ///
 /// A step with no later step keeps the full `max_total_hold_ms`: failing it would fail the
-/// request, so waiting is the only answer it has.
+/// request, so waiting out a stated holdoff window is the answer the operator asked for.
 const HOLD_CEILING_WITH_SIBLING_MS: u64 = 15_000;
 
-/// The longest a request may sit silently on a 429 before the refusal is surfaced.
+/// The longest a request may sit silently on a throttle before the refusal is surfaced.
 ///
-/// Applied whether or not a sibling step exists. See the call site for why the no-sibling case
-/// stopped keeping the full configured budget.
-fn rate_limit_hold_ceiling_ms(configured_total_hold_ms: u64) -> u64 {
-    configured_total_hold_ms.min(HOLD_CEILING_WITH_SIBLING_MS)
+/// With a healthy sibling step available the wait is bounded to a few poll intervals so the
+/// sibling can answer instead of parking the client behind a throttled provider. When no sibling
+/// is available, the operator's configured `max_total_hold_ms` is honored in full — silently
+/// cutting that budget to fifteen seconds surfaced recoverable windows as errors.
+fn rate_limit_hold_ceiling_ms(configured_total_hold_ms: u64, sibling_available: bool) -> u64 {
+    if sibling_available {
+        configured_total_hold_ms.min(HOLD_CEILING_WITH_SIBLING_MS)
+    } else {
+        configured_total_hold_ms
+    }
 }
 
 /// The step to try when every step of a combo is cooling down.
@@ -10363,4 +10407,20 @@ fn contains_modality_unsupported_phrase(text: &str) -> bool {
             || text.contains("no image support")
             || text.contains("vision is not supported")
     )
+}
+
+#[cfg(test)]
+mod rate_limit_hold_tests {
+    use super::{rate_limit_hold_ceiling_ms, HOLD_CEILING_WITH_SIBLING_MS};
+
+    #[test]
+    fn hold_ceiling_keeps_the_configured_budget_without_a_sibling() {
+        assert_eq!(rate_limit_hold_ceiling_ms(120_000, false), 120_000);
+        assert_eq!(rate_limit_hold_ceiling_ms(400_000, false), 400_000);
+        assert_eq!(rate_limit_hold_ceiling_ms(2_000, true), 2_000);
+        assert_eq!(
+            rate_limit_hold_ceiling_ms(120_000, true),
+            HOLD_CEILING_WITH_SIBLING_MS
+        );
+    }
 }

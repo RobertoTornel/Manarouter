@@ -159,11 +159,11 @@ class GatewayTests(unittest.TestCase):
                 process.kill()
                 process.wait(timeout=5)
 
-    def call(self, port, path, data=None, method=None, key=None):
+    def call(self, port, path, data=None, method=None, key=None, timeout=5):
         headers = {"Content-Type": "application/json"}
         if key is not None:
             headers["Authorization"] = "Bearer " + key
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
         try:
             body = json.dumps(data) if data is not None and not isinstance(data, bytes) else data
             conn.request(method or ("GET" if data is None else "POST"), path, body, headers)
@@ -189,10 +189,10 @@ class GatewayTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"{path} never returned {status}: {observed}")
 
-    def chat(self, model="work", *, key=None, stream=False):
+    def chat(self, model="work", *, key=None, stream=False, timeout=5):
         return self.call(self.relay_port, "/v1/chat/completions", {
             "model": model, "messages": [{"role": "user", "content": "fixture prompt"}], "stream": stream,
-        }, key=key)
+        }, key=key, timeout=timeout)
 
     def test_admission_fallback_and_streaming(self):
         self.launch("relay", self.relay_port, "/healthz")
@@ -250,6 +250,58 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(status, 200, reply)
         self.assertEqual(reply["choices"][0]["message"]["content"], "local reply")
         self.assertEqual([model for _, model, _ in self.calls], ["unavailable", "unavailable"])
+
+    def test_stated_holdoff_longer_than_fifteen_seconds_is_waited_out_and_served(self):
+        self.config["combos"][0]["steps"] = self.config["combos"][0]["steps"][:1]
+        self.config_path.write_text(json.dumps(self.config))
+        self.upstream.replies["unavailable"] = deque([
+            (429, {"error": {"message": "Rate limit exceeded", "type": "rate_limited"}}, {"Retry-After": "16"}),
+            (429, {"error": {"message": "Rate limit exceeded", "type": "rate_limited"}}, {"Retry-After": "1"}),
+            (200, COMPLETION, {}),
+        ])
+        self.launch("relay", self.relay_port, "/healthz")
+        started = time.monotonic()
+        status, reply = self.chat(key=self.key, timeout=25)
+        elapsed = time.monotonic() - started
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply["choices"][0]["message"]["content"], "local reply")
+        self.assertGreaterEqual(elapsed, 15.5)
+        self.assertEqual([model for _, model, _ in self.calls], ["unavailable"] * 3)
+
+    def test_body_stated_holdoff_is_waited_out_before_retrying(self):
+        self.config["combos"][0]["steps"] = self.config["combos"][0]["steps"][:1]
+        self.config_path.write_text(json.dumps(self.config))
+        self.upstream.replies["unavailable"] = deque([
+            (429, {"error": {
+                "message": "Rate limit exceeded. Retry after 3s.",
+                "type": "rate_limited",
+            }}, {}),
+            (200, COMPLETION, {}),
+        ])
+        self.launch("relay", self.relay_port, "/healthz")
+        started = time.monotonic()
+        status, reply = self.chat(key=self.key, timeout=15)
+        elapsed = time.monotonic() - started
+        self.assertEqual(status, 200, reply)
+        self.assertGreaterEqual(elapsed, 2.7)
+        self.assertEqual([model for _, model, _ in self.calls], ["unavailable"] * 2)
+
+    def test_throttled_account_is_not_hidden_by_a_spent_sibling(self):
+        self.cli("account", "add", "primary", "--label", "Second fixture operator",
+                 "--secret-stdin", stdin=SECRET + "\n")
+        self.config = json.loads(self.config_path.read_text())
+        self.config["combos"][0]["steps"] = self.config["combos"][0]["steps"][:1]
+        self.config_path.write_text(json.dumps(self.config))
+        self.upstream.replies["unavailable"] = deque([
+            (429, {"error": {"message": "Rate limit exceeded", "type": "rate_limited"}}, {"Retry-After": "1"}),
+            (402, {"error": {"message": "Your organization needs a plan to use the API."}}, {}),
+            (200, COMPLETION, {}),
+        ])
+        self.launch("relay", self.relay_port, "/healthz")
+        status, reply = self.chat(key=self.key)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply["choices"][0]["message"]["content"], "local reply")
+        self.assertEqual([model for _, model, _ in self.calls], ["unavailable"] * 3)
 
     def test_assigned_proxy_failures_never_bypass_the_proxy(self):
         self.config["combos"][0]["steps"] = self.config["combos"][0]["steps"][1:]

@@ -399,7 +399,7 @@ export async function renderSettings(mount, ctx) {
         'Debug logging and the rate-limit hold ceiling. RESOURCE_EXHAUSTED refusals always fail over to the next account and then the next combo step (reset-aware priority); this ceiling only bounds how long a plain throttle may be held silently before it is surfaced.'),
       debugLog.row,
       field('Silent rate-limit hold ceiling (ms)', holdMs, {
-        hint: '0–86400000. The request stops waiting and fails over (or returns the refusal) after this long parked on a persistent 429.',
+        hint: '0–86400000. A throttled request waits out its stated holdoff (Retry-After or reset) and retries until served, or until this ceiling is reached and it fails over or returns the refusal.',
       }),
       h('div', { class: 'dialog-actions' }, save), status,
     );
