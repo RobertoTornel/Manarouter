@@ -650,6 +650,37 @@ struct Admission<'a> {
     proxy: Option<&'a crate::proxy::ProxyEndpoint>,
 }
 
+/// The instance-id prefix the CLI mints (`oxA` in 0.2.39). The instance header carries it; the
+/// desktop attempt id is the same id with it stripped (`y9`).
+const INSTANCE_PREFIX: &str = "cli:";
+
+/// The extra headers of the CLI's multi-session admission POST (`xaA` in 0.2.39): the instance
+/// id goes out whole in `x-freebuff-instance-id`, while `x-freebuff-desktop-attempt-id` carries
+/// the bare UUID (the server answers `400 invalid_attempt_id` to a prefixed one). The takeover
+/// header is sent only to answer a `takeover_prompt` naming another instance, which this
+/// relay never does, so it is absent.
+fn admission_extras(
+    credential: &str,
+    user_id: &str,
+    instance_id: &str,
+    handle: &str,
+) -> Vec<(&'static str, String)> {
+    let attempt = instance_id
+        .strip_prefix(INSTANCE_PREFIX)
+        .unwrap_or(instance_id);
+    vec![
+        ("Authorization", format!("Bearer {credential}")),
+        ("x-freebuff-acting-user-id", user_id.to_owned()),
+        ("x-freebuff-client-version", CLIENT_VERSION.to_owned()),
+        ("x-freebuff-multi-session", "1".to_owned()),
+        ("x-freebuff-purchase-continuity", "1".to_owned()),
+        ("x-freebuff-desktop-attempt-id", attempt.to_owned()),
+        ("x-freebuff-instance-id", instance_id.to_owned()),
+        ("x-freebuff-model", handle.to_owned()),
+        ("x-freebuff-wallet-spend-limit", "session".to_owned()),
+    ]
+}
+
 /// Admit (or reuse) the account's free session for `model`, on the CLI's exact admission wire
 /// (decoded from the released 0.2.39 binary, `xaA`): a signed POST to
 /// `/api/v1/freebuff/session/admission` with **no body**, the catalog `fetchId` inside the
@@ -679,26 +710,10 @@ async fn ensure_session(
     let path = "/api/v1/freebuff/session/admission";
     let suffix = path.trim_start_matches("/api/v1");
     let url = format!("{base}{suffix}", base = base(base_url));
-    let requested = format!("cli:{}", uuid_like());
-    let headers = signed_headers(
-        key,
-        &Method::POST,
-        path,
-        b"",
-        fetch_id,
-        &[
-            ("Authorization", format!("Bearer {credential}")),
-            ("x-freebuff-acting-user-id", state.user_id(credential).await),
-            ("x-freebuff-client-version", CLIENT_VERSION.to_owned()),
-            ("x-freebuff-multi-session", "1".to_owned()),
-            ("x-freebuff-purchase-continuity", "1".to_owned()),
-            ("x-freebuff-desktop-attempt-id", requested.clone()),
-            ("x-freebuff-instance-id", requested.clone()),
-            ("x-freebuff-model", handle.to_owned()),
-            ("x-freebuff-wallet-spend-limit", "session".to_owned()),
-            ("x-freebuff-takeover-instance-id", requested.clone()),
-        ],
-    )?;
+    let requested = format!("{INSTANCE_PREFIX}{}", uuid_like());
+    let user_id = state.user_id(credential).await;
+    let extras = admission_extras(credential, &user_id, &requested, handle);
+    let headers = signed_headers(key, &Method::POST, path, b"", fetch_id, &extras)?;
     let request = build_request(Method::POST, url, headers, Bytes::new(), proxy);
     let (status, body) = side_call(upstream, request).await?;
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -1064,5 +1079,32 @@ fn message_id(resp: &UpstreamResponse) -> String {
                 .to_owned()
         }
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header<'a>(extras: &'a [(&str, String)], name: &str) -> Option<&'a str> {
+        extras
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn admission_sends_a_bare_attempt_id_beside_the_prefixed_instance_id() {
+        let extras = admission_extras("tok", "u1", "cli:0f0e-uuid", "row-handle");
+        assert_eq!(
+            header(&extras, "x-freebuff-instance-id"),
+            Some("cli:0f0e-uuid")
+        );
+        assert_eq!(
+            header(&extras, "x-freebuff-desktop-attempt-id"),
+            Some("0f0e-uuid")
+        );
+        assert_eq!(header(&extras, "x-freebuff-model"), Some("row-handle"));
+        assert!(header(&extras, "x-freebuff-takeover-instance-id").is_none());
     }
 }
