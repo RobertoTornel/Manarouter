@@ -263,6 +263,19 @@ const LLAMACPP_KV_DTYPE_VALUES: &[&str] = &[
     "f32", "f16", "bf16", "f8_e4m3", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl",
 ];
 
+pub fn llama_cpp_kv_width(dtype: &str) -> Option<f64> {
+    Some(match dtype {
+        "f32" => 4.0,
+        "f16" | "bf16" => 2.0,
+        "f8_e4m3" => 1.0,
+        "q8_0" => 34.0 / 32.0,
+        "q5_1" => 22.0 / 32.0,
+        "q5_0" | "q4_1" => 20.0 / 32.0,
+        "q4_0" | "iq4_nl" => 18.0 / 32.0,
+        _ => return None,
+    })
+}
+
 /// The GGUF quantisation suffix family, as free-form strings.
 ///
 /// Quantisation in llama.cpp is chosen by *file choice* — `model-Q4_K_M.gguf` versus

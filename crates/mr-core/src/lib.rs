@@ -40,6 +40,7 @@ pub mod gpu;
 pub mod ids;
 pub mod lane;
 pub mod model;
+pub mod notebook;
 pub mod oauth;
 pub mod placeholders;
 pub mod pricing;

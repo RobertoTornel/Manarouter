@@ -93,6 +93,11 @@ exec cp "$FIXTURE_ASSETS/$name" "$out"
         self.assertEqual((first / "docs/index.md").read_text(), "first")
         self.assertEqual((self.current / "docs/index.md").read_text(), "second")
 
+    def test_source_checkout_build_option_is_not_supported(self):
+        refused = self.install("--from-checkout")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("Unknown option: --from-checkout", refused.stderr)
+
     def assert_service_pair(self):
         units = self.root / "home/.config/systemd/user"
         conductor = "manarouter-conductor.service"

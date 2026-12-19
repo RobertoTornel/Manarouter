@@ -39,11 +39,12 @@ export function onUnauthorized(fn) {
   unauthorizedHandler = typeof fn === 'function' ? fn : null;
 }
 
-export async function request(method, path, { body, contentType = 'application/json', rawText = false, skipAuthRedirect = false } = {}) {
+export async function request(method, path, { body, contentType = 'application/json', rawText = false, skipAuthRedirect = false, signal } = {}) {
   let res;
   try {
     res = await fetch(path, {
       method,
+      signal,
       credentials: 'same-origin', // the session cookie must ride along; it never leaves this origin
       // A control-plane read is never worth a cache hit: the health poll looks for a changed
       // snapshot digest, and a cached body would look like a router that stopped changing.
@@ -52,10 +53,12 @@ export async function request(method, path, { body, contentType = 'application/j
       body: typeof body === 'string' || body === undefined ? body : JSON.stringify(body),
     });
   } catch {
+    signal?.throwIfAborted();
     // Network-level failure (control plane down). A typed error keeps view code simple.
     throw new ApiError(0, 'network', `Cannot reach the control plane (${path}). Is manarouter running?`, []);
   }
 
+  signal?.throwIfAborted();
   if (res.status === 401 && !skipAuthRedirect && unauthorizedHandler) {
     unauthorizedHandler(); // switches the whole UI to the login screen
   }
@@ -67,6 +70,7 @@ export async function request(method, path, { body, contentType = 'application/j
   }
 
   const payload = await safeJson(res);
+  signal?.throwIfAborted();
   if (!res.ok) throw envelope(res.status, payload);
   return payload;
 }
@@ -77,7 +81,7 @@ function safeJsonSync(text) {
 
 export const api = {
   request,
-  get: (p) => request('GET', p),
+  get: (p, opts) => request('GET', p, opts),
   getRaw: (p) => request('GET', p, { rawText: true }),
   // `opts` exists for the calls that must not *act* on a 401: a provider's refusal is forwarded with
   // its own status, and reading that as a dead session would sign the operator out over a credential
@@ -87,5 +91,5 @@ export const api = {
   // The raw-config endpoint is a JSON extractor; a text/plain body is rejected outright. The
   // body is JSON text here, so the default JSON content type is the correct one.
   putRaw: (p, text) => request('PUT', p, { body: String(text) }),
-  del: (p) => request('DELETE', p),
+  del: (p, opts) => request('DELETE', p, opts),
 };
