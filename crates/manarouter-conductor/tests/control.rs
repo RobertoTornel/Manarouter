@@ -13,26 +13,28 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 fn app(dir: &tempfile::TempDir, password: Option<&str>) -> Router {
+    router(test_state(dir, password))
+}
+
+fn test_state(dir: &tempfile::TempDir, password: Option<&str>) -> AppState {
     let mut config = Config::default();
     config.control.password_hash = password.map(|p| hash_password(p).unwrap());
     let auth =
         PanelAuth::resolve("127.0.0.1", config.control.password_hash.clone(), false).unwrap();
     let path = dir.path();
-    router(
-        AppState::new(
-            config,
-            StateFiles {
-                config_path: path.join("config.json"),
-                snapshot_path: path.join("snapshot"),
-                database_path: path.join("state.sqlite"),
-                dirs: ServeDirs::default(),
-            },
-            auth,
-            20900,
-            20901,
-        )
-        .unwrap(),
+    AppState::new(
+        config,
+        StateFiles {
+            config_path: path.join("config.json"),
+            snapshot_path: path.join("snapshot"),
+            database_path: path.join("state.sqlite"),
+            dirs: ServeDirs::default(),
+        },
+        auth,
+        20900,
+        20901,
     )
+    .unwrap()
 }
 
 async fn send(
@@ -157,4 +159,187 @@ async fn profile_updates_detect_stale_edits_and_key_listing_omits_secret_materia
     for field in ["key", "key_hash"] {
         assert!(!key.contains_key(field));
     }
+}
+
+#[tokio::test]
+async fn colab_cancel_interrupts_completion_and_releases_the_callback_port() {
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::timeout,
+    };
+
+    const LOGIN: &str = "/api/gpu/lanes/colab/login";
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(&dir, None);
+    let vault = state.vault.clone();
+    let app = router(state);
+    timeout(Duration::from_secs(5), async {
+        let start = || send(&app, "POST", LOGIN, json!({}), None);
+        let (status, attempt, _) = start().await;
+        assert_eq!(status, StatusCode::OK);
+        let id = attempt["session_id"].as_str().unwrap();
+        let authorize: axum::http::Uri = attempt["authorization_url"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let callback = mr_core::oauth::flow::parse_query(authorize.query().unwrap())
+            .into_iter()
+            .find(|(key, _)| key == "redirect_uri")
+            .unwrap()
+            .1;
+        let callback_uri: axum::http::Uri = callback.parse().unwrap();
+        let address = callback_uri.authority().unwrap().as_str();
+        let complete_path = format!("{LOGIN}/complete");
+        let cancel_path = format!("{LOGIN}?session_id={id}");
+        let (completion, _) = tokio::join!(
+            send(
+                &app,
+                "POST",
+                &complete_path,
+                json!({"session_id": id}),
+                None
+            ),
+            async {
+                // A harmless request proves /complete is now driving the listener.
+                let mut connection = TcpStream::connect(address).await.unwrap();
+                connection
+                    .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut response = Vec::new();
+                connection.read_to_end(&mut response).await.unwrap();
+                assert!(response.starts_with(b"HTTP/1.1 404"));
+                let cancelled = send(&app, "DELETE", &cancel_path, Value::Null, None).await;
+                assert_eq!(cancelled.1["cancelled"], true);
+                assert!(TcpStream::connect(address).await.is_err());
+            },
+        );
+        assert!(!completion.0.is_success());
+        assert!(completion.1["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"));
+
+        let (status, retry, _) = start().await;
+        assert_eq!(status, StatusCode::OK);
+        let retry_id = retry["session_id"].as_str().unwrap();
+        assert_ne!(retry_id, id);
+        let stale_cancel = send(&app, "DELETE", &cancel_path, Value::Null, None).await;
+        assert_eq!(stale_cancel.1["cancelled"], false);
+        let rejected = send(
+            &app,
+            "POST",
+            &format!("{LOGIN}/redirect"),
+            json!({
+                "session_id": retry_id,
+                "url": format!("{callback}?code=fixture&state=belongs-to-another-attempt"),
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(rejected.0, StatusCode::BAD_REQUEST);
+        let end = send(
+            &app,
+            "DELETE",
+            &format!("{LOGIN}?session_id={retry_id}"),
+            Value::Null,
+            None,
+        )
+        .await;
+        assert_eq!(end.1["cancelled"], true);
+        let stored = vault.lock().await.get("colab:oauth").unwrap();
+        assert!(stored.is_none());
+    })
+    .await
+    .expect("Colab cancellation did not release its listener");
+}
+
+#[tokio::test]
+async fn modal_api_and_proxy_credentials_are_stored_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(&dir, None);
+    let vault = state.vault.clone();
+    let app = router(state);
+    let (status, body, _) = send(
+        &app,
+        "POST",
+        "/api/gpu/apply",
+        json!({
+            "action": "create-account",
+            "account": {
+                "id": "test-modal", "platform": "modal", "workspace": "test-workspace",
+                "token_id": "wk-fake", "token_secret": "ws-fake",
+                "api_token_id": "ak-fake", "api_token_secret": "as-fake"
+            }
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["account"]["has_credential"] == true && body["account"]["has_api_credential"] == true
+    );
+    assert!(!body.to_string().contains("-fake"));
+    let vault = vault.lock().await;
+    assert_eq!(
+        vault.get("rental:test-modal").unwrap().as_deref(),
+        Some("wk-fake.ws-fake")
+    );
+    assert_eq!(
+        vault.get("rental:test-modal:api").unwrap().as_deref(),
+        Some("ak-fake.as-fake")
+    );
+}
+
+#[tokio::test]
+async fn updating_colab_quota_project_preserves_the_saved_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(&dir, None);
+    let vault = state.vault.clone();
+    let app = router(state);
+    let (created, _, _) = send(
+        &app,
+        "POST",
+        "/api/gpu/apply",
+        json!({
+            "action": "create-account",
+            "account": {
+                "id": "test-colab",
+                "platform": "colab",
+                "oauth_grant": {
+                    "access_token": "fixture-grant",
+                    "refresh_token": "fixture-refresh",
+                    "quota_project": "fixture-initial"
+                }
+            }
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(created, StatusCode::OK);
+    let read = || async {
+        let saved = vault.lock().await.get("colab:oauth").unwrap().unwrap();
+        serde_json::from_str::<Value>(&saved).unwrap()
+    };
+    let mut expected = read().await;
+    assert_eq!(expected["quota_project"], "fixture-initial");
+    let (updated, body, _) = send(
+        &app,
+        "POST",
+        "/api/gpu/apply",
+        json!({
+            "action": "update-account",
+            "account": {"id": "test-colab", "oauth_grant": {"quota_project": "fixture-revised"}}
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(updated, StatusCode::OK);
+    expected["quota_project"] = json!("fixture-revised");
+    assert_eq!(read().await, expected);
+    assert!(!body.to_string().contains("fixture-grant"));
+    assert!(!body.to_string().contains("fixture-refresh"));
 }

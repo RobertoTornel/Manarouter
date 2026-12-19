@@ -22,6 +22,7 @@ mod jobs;
 mod key;
 mod migrate;
 mod models;
+mod notebook;
 mod output;
 mod person;
 mod provider;
@@ -97,6 +98,9 @@ enum Command {
     /// Submit and drive custom GPU jobs (render, fine-tune, any container) on the job lane.
     #[command(subcommand)]
     Jobs(jobs::JobsCmd),
+    /// Create a Jupyter notebook for Colab or Kaggle.
+    #[command(subcommand)]
+    Notebook(notebook::NotebookCmd),
     /// Send a fully custom HTTP request to one provider (any method, path, headers and body).
     #[command(subcommand)]
     Raw(raw::RawCmd),
@@ -298,6 +302,7 @@ async fn dispatch(command: Command, ctx: &Ctx) -> Result<(), CliError> {
         Command::Key(c) => key::run(c, ctx).await,
         Command::Models(c) => models::run(c, ctx).await,
         Command::Jobs(c) => jobs::run(c, ctx).await,
+        Command::Notebook(c) => notebook::run(c),
         Command::Raw(c) => raw::run(c, ctx).await,
         Command::Vault(c) => vault::run(c, ctx).await,
         Command::Config(c) => config::run(c, ctx).await,

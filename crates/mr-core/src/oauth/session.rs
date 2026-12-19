@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex, Notify};
 
 use super::flow::{Callback, Loopback};
 use super::{DeviceAuthorization, DevicePoll, OAuthPlatform, Pkce, ScreenLogin, TokenSet};
@@ -42,17 +42,12 @@ pub struct OAuthSessions {
     sessions: Arc<Mutex<HashMap<String, Pending>>>,
     /// Externally observable status of a sign-in, keyed by session id, for the
     /// poll-by-status path (the Colab lane's `GET .../login/status`). Kept
-    /// separate from `sessions` so a status can be read while a completing call
-    /// has taken its session out of the live map, and so a `Done` status
-    /// outlives the blocking completion long enough for a panel to poll it.
+    /// separate from `sessions` so status remains readable during completion and
+    /// terminal failures remain readable after their session is retired.
     /// Entries expire with the session TTL, exactly like the session itself.
     status: Arc<Mutex<HashMap<String, (SessionStatus, tokio::time::Instant)>>>,
     /// Redirects pasted by hand, parked where a waiting browser flow can collect them.
-    ///
-    /// This is a second registry rather than a field on [`Pending`] because the waiting flow takes
-    /// its session *out* of `sessions` for the duration of the wait (so one slow browser cannot
-    /// hold the map lock). A paste arriving during that window would therefore find nothing to
-    /// talk to; this map stays reachable for exactly as long as somebody may be waiting.
+    /// The slot remains reachable while completion owns the listener or paste wait.
     manual: Arc<Mutex<HashMap<String, Arc<ManualSlot>>>>,
 }
 
@@ -77,10 +72,7 @@ struct ManualSlot {
 
 /// The externally observable state of a sign-in, as the poll-by-status route reports it.
 ///
-/// `Done` carries the token set and identity because the done payload is the same one the
-/// blocking completion returns: polling until `Done` is a full replacement for the blocking
-/// call, not a progress bar in front of it. The token material lives only in memory, exactly
-/// as `PendingKind::BrowserComplete` already keeps it.
+/// The status route needs the identity after exchange. The actual grant stays in the session.
 #[derive(Clone, Debug)]
 pub enum SessionStatus {
     /// The attempt is live and still waiting for the browser (or a code).
@@ -89,10 +81,7 @@ pub enum SessionStatus {
     ///
     /// Boxed so a `Failed` poll does not carry 272 bytes of unused token space on the
     /// stack — the status map is the only place these live, but it is cloned on every read.
-    Done {
-        tokens: Box<TokenSet>,
-        identity: Box<super::AccountIdentity>,
-    },
+    Done(Box<super::AccountIdentity>),
     /// The attempt failed; the string is the human-readable reason.
     Failed(String),
 }
@@ -105,6 +94,29 @@ struct Pending {
     last_polled: Option<tokio::time::Instant>,
     interval: Duration,
     busy: bool,
+    stop: Arc<Notify>,
+}
+
+impl Pending {
+    fn committing(&self) -> bool {
+        self.busy && !matches!(self.kind, PendingKind::InProgress(_))
+    }
+
+    fn has_grant(&self) -> bool {
+        matches!(
+            self.kind,
+            PendingKind::BrowserComplete {
+                identity: Some(_),
+                ..
+            } | PendingKind::Device {
+                result: Some(_),
+                ..
+            } | PendingKind::Screen {
+                result: Some(_),
+                ..
+            }
+        )
+    }
 }
 
 enum PendingKind {
@@ -127,7 +139,7 @@ enum PendingKind {
         state: String,
         pkce: Option<Pkce>,
     },
-    BrowserInProgress,
+    InProgress(oneshot::Receiver<()>),
     Device {
         authorization: DeviceAuthorization,
         result: Option<TokenSet>,
@@ -216,6 +228,7 @@ impl OAuthSessions {
                 last_polled: None,
                 interval: Duration::from_secs(5),
                 busy: false,
+                stop: Arc::new(Notify::new()),
             })
             .await?;
         // The status is observable from the moment the URL exists: a panel can start polling
@@ -283,6 +296,7 @@ impl OAuthSessions {
                 last_polled: None,
                 interval: Duration::from_secs(5),
                 busy: false,
+                stop: Arc::new(Notify::new()),
             })
             .await?;
         self.manual.lock().await.insert(
@@ -303,42 +317,46 @@ impl OAuthSessions {
         Ok((id, url))
     }
 
-    /// Drop unfinished browser attempts for the same provider and platform, releasing their
-    /// listeners.
-    ///
-    /// Only sessions sitting idle in the registry are dropped. A session whose `finish_browser` is
-    /// already running has been taken *out* of the registry, so a live wait is never cancelled
-    /// underneath itself.
     async fn discard_superseded(&self, provider_id: &str, platform_id: &str) {
-        let stale: Vec<String> = {
-            let sessions = self.sessions.lock().await;
-            sessions
-                .iter()
-                .filter(|(_, pending)| {
-                    pending.provider_id == provider_id && pending.platform.id() == platform_id
-                })
-                .map(|(id, _)| id.clone())
-                .collect()
+        let stale: Vec<_> = self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, pending)| {
+                pending.provider_id == provider_id && pending.platform.id() == platform_id
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            self.cancel(&id, provider_id).await;
+        }
+    }
+
+    /// Retire an attempt and interrupt its active callback or provider request.
+    pub async fn cancel(&self, id: &str, provider_id: &str) -> bool {
+        let mut sessions = self.sessions.lock().await;
+        let Some(pending) = sessions
+            .get(id)
+            .filter(|pending| pending.provider_id == provider_id)
+        else {
+            return false;
         };
-        if stale.is_empty() {
-            return;
+        // Once the caller starts writing the grant, completion owns the outcome.
+        if pending.committing() {
+            return false;
         }
-        // Removed under its own lock rather than nested with the `manual` lock, so no ordering
-        // between the two maps can deadlock.
-        {
-            let mut sessions = self.sessions.lock().await;
-            for id in &stale {
-                sessions.remove(id);
-            }
+        pending.stop.notify_one();
+        let kind = sessions.remove(id).expect("matched session").kind;
+        self.manual.lock().await.remove(id);
+        self.status.lock().await.remove(id);
+        drop(sessions);
+        if let PendingKind::InProgress(released) = kind {
+            // Completion drops its listener before releasing this handle, even if its HTTP
+            // request disconnected. A retry can bind the original callback port immediately.
+            let _ = released.await;
         }
-        let mut manual = self.manual.lock().await;
-        for id in &stale {
-            manual.remove(id);
-        }
-        let mut status = self.status.lock().await;
-        for id in &stale {
-            status.remove(id);
-        }
+        true
     }
 
     pub async fn start_device(
@@ -373,6 +391,7 @@ impl OAuthSessions {
                 last_polled: None,
                 interval,
                 busy: false,
+                stop: Arc::new(Notify::new()),
             })
             .await?;
         Ok((id, authorization))
@@ -410,6 +429,7 @@ impl OAuthSessions {
                 last_polled: None,
                 interval: SCREEN_POLL_START,
                 busy: false,
+                stop: Arc::new(Notify::new()),
             })
             .await?;
         Ok((id, url))
@@ -444,7 +464,8 @@ impl OAuthSessions {
 
     async fn insert(&self, pending: Pending) -> Result<String, String> {
         let mut sessions = self.sessions.lock().await;
-        sessions.retain(|_, p| p.expires > tokio::time::Instant::now());
+        let now = tokio::time::Instant::now();
+        sessions.retain(|_, pending| pending.expires > now);
         if sessions.len() >= MAX_SESSIONS {
             return Err("too many pending OAuth sessions; finish or restart one".into());
         }
@@ -529,19 +550,7 @@ impl OAuthSessions {
         provider_id: &str,
         pasted: &str,
     ) -> Result<(), String> {
-        let platform_id = {
-            let map = self.manual.lock().await;
-            map.get(id).map(|slot| slot.platform_id)
-        };
-        let parsed = if platform_id == Some("antigravity") {
-            super::flow::parse_antigravity_paste(pasted)?
-        } else {
-            super::flow::parse_pasted_redirect(pasted)?
-        };
-        let slot = {
-            let map = self.manual.lock().await;
-            map.get(id).cloned()
-        };
+        let slot = self.manual.lock().await.get(id).cloned();
         let slot = slot.ok_or_else(|| {
             "this sign-in is no longer waiting for a browser redirect (it may have finished or \
              expired); start it again"
@@ -553,6 +562,11 @@ impl OAuthSessions {
         if tokio::time::Instant::now() >= slot.expires {
             return Err("this sign-in expired; start it again".into());
         }
+        let parsed = if slot.platform_id == "antigravity" {
+            super::flow::parse_antigravity_paste(pasted)?
+        } else {
+            super::flow::parse_pasted_redirect(pasted)?
+        };
         // The state ties this code to *our* authorization request. It is not ceremony: without it,
         // a code from a different flow can be bound to this session, and the router ends up
         // holding somebody else's account. But where the platform enforces PKCE the code is
@@ -595,36 +609,28 @@ impl OAuthSessions {
         id: &str,
         provider_id: &str,
     ) -> Result<(TokenSet, super::AccountIdentity), String> {
-        // Take the session here rather than inside the helper: only the caller that actually
-        // acquired this attempt may retire its paste slot. A concurrent duplicate call, or one
-        // naming the wrong provider, finds nothing to take and must leave the live attempt's slot
-        // alone — removing it would silently disable the paste fallback for a sign-in that
-        // somebody else is still waiting on.
-        let pending = self.take(id, provider_id).await?;
-        let result = self.finish_browser_inner(id, pending).await;
-        // One exit for every path of the attempt we own — success, refusal, expiry — so a stale
-        // slot can never outlive it.
-        self.manual.lock().await.remove(id);
-        // Publish the outcome to the status map. The busy refusal is not a failure of the
-        // attempt: another caller is completing it right now, so the status stays `Pending` and
-        // the next poll sees the real result.
-        match &result {
-            Ok((tokens, identity)) => {
-                self.set_status(
-                    id,
-                    SessionStatus::Done {
-                        tokens: Box::new(tokens.clone()),
-                        identity: Box::new(identity.clone()),
-                    },
-                    SESSION_TTL,
-                )
-                .await;
+        let (pending, _release) = self.take(id, provider_id).await?;
+        let stop = pending.stop.clone();
+        let result = run_operation(
+            &stop,
+            pending.expires,
+            self.finish_browser_inner(id, pending),
+        )
+        .await;
+        let mut sessions = self.sessions.lock().await;
+        if let Some(entry) = sessions
+            .get(id)
+            .filter(|entry| Arc::ptr_eq(&entry.stop, &stop))
+        {
+            if entry.busy {
+                sessions.remove(id);
             }
-            Err(message) if message.contains("already in progress") => {}
-            Err(message) => {
-                self.set_status(id, SessionStatus::Failed(message.clone()), SESSION_TTL)
-                    .await;
-            }
+            self.manual.lock().await.remove(id);
+            let status = match &result {
+                Ok((_, identity)) => SessionStatus::Done(Box::new(identity.clone())),
+                Err(message) => SessionStatus::Failed(message.clone()),
+            };
+            self.set_status(id, status, SESSION_TTL).await;
         }
         result
     }
@@ -634,15 +640,9 @@ impl OAuthSessions {
         id: &str,
         mut pending: Pending,
     ) -> Result<(TokenSet, super::AccountIdentity), String> {
-        if pending.busy {
-            self.reinsert(id.to_owned(), pending).await?;
-            return Err("OAuth session operation already in progress".into());
-        }
-        pending.busy = true;
         if let PendingKind::BrowserComplete { tokens, identity } = &pending.kind {
             if let Some(identity) = identity {
                 let result = (tokens.clone(), identity.clone());
-                pending.busy = false;
                 self.reinsert(id.to_owned(), pending).await?;
                 return Ok(result);
             }
@@ -653,14 +653,12 @@ impl OAuthSessions {
                     tokens,
                     identity: None,
                 };
-                pending.busy = false;
                 self.reinsert(id.to_owned(), pending).await?;
                 return Err(safe_error(error));
             }
             let identity = match platform.account_identity(&tokens).await {
                 Ok(identity) => identity,
                 Err(error) => {
-                    pending.busy = false;
                     self.reinsert(id.to_owned(), pending).await?;
                     return Err(safe_error(error));
                 }
@@ -673,11 +671,10 @@ impl OAuthSessions {
             self.reinsert(id.to_owned(), pending).await?;
             return Ok((tokens, identity));
         }
-        let old_kind = std::mem::replace(&mut pending.kind, PendingKind::BrowserInProgress);
         // Both returning flows end in the same exchange: the browser flow arrives at `callback` by
         // listener or paste, the paste-only flow by paste alone. Only the wait differs, so only the
         // wait is branched on.
-        let (state, pkce, callback) = match old_kind {
+        let (state, pkce, callback) = match pending.kind {
             PendingKind::Browser {
                 state,
                 pkce,
@@ -772,20 +769,40 @@ impl OAuthSessions {
             tokens: tokens.clone(),
             identity: Some(identity.clone()),
         };
-        pending.busy = false;
         self.reinsert(id.to_owned(), pending).await?;
         Ok((tokens, identity))
     }
 
     pub async fn poll_device(&self, id: &str, provider_id: &str) -> Result<PollResult, String> {
-        // Taking the session out prevents a provider network wait from holding the global map lock.
-        // It also makes simultaneous polls for this session fail closed instead of double-spending.
-        let mut pending = self.take(id, provider_id).await?;
-        if pending.busy {
-            self.reinsert(id.to_owned(), pending).await?;
-            return Err("OAuth session operation already in progress".into());
+        self.poll(id, provider_id, false).await
+    }
+
+    async fn poll(&self, id: &str, provider_id: &str, screen: bool) -> Result<PollResult, String> {
+        let (pending, _release) = self.take(id, provider_id).await?;
+        let stop = pending.stop.clone();
+        let result = run_operation(&stop, pending.expires, async {
+            if screen {
+                self.poll_screen_inner(id, pending).await
+            } else {
+                self.poll_device_inner(id, pending).await
+            }
+        })
+        .await;
+        let mut sessions = self.sessions.lock().await;
+        if sessions
+            .get(id)
+            .is_some_and(|entry| entry.busy && Arc::ptr_eq(&entry.stop, &stop))
+        {
+            sessions.remove(id);
         }
-        pending.busy = true;
+        result
+    }
+
+    async fn poll_device_inner(
+        &self,
+        id: &str,
+        mut pending: Pending,
+    ) -> Result<PollResult, String> {
         let PendingKind::Device {
             authorization,
             result,
@@ -852,7 +869,6 @@ impl OAuthSessions {
                 if let PendingKind::Device { result, .. } = &mut pending.kind {
                     *result = Some(tokens.clone());
                 }
-                pending.busy = false;
                 self.reinsert(id.to_owned(), pending).await?;
                 Ok(PollResult::Complete { tokens, identity })
             }
@@ -877,14 +893,14 @@ impl OAuthSessions {
     /// router may knock on somebody else's door while a human is looking at it, which is the same
     /// question for every platform that uses this flow.
     pub async fn poll_screen(&self, id: &str, provider_id: &str) -> Result<PollResult, String> {
-        // Taken out for the duration of the network wait, exactly as the device flow does: one
-        // session cannot be polled twice at once, and the map lock is not held across the call.
-        let mut pending = self.take(id, provider_id).await?;
-        if pending.busy {
-            self.reinsert(id.to_owned(), pending).await?;
-            return Err("OAuth session operation already in progress".into());
-        }
-        pending.busy = true;
+        self.poll(id, provider_id, true).await
+    }
+
+    async fn poll_screen_inner(
+        &self,
+        id: &str,
+        mut pending: Pending,
+    ) -> Result<PollResult, String> {
         let PendingKind::Screen { login, result } = &pending.kind else {
             self.reinsert(id.to_owned(), pending).await?;
             return Err("OAuth session is not a browser-completion login".into());
@@ -951,7 +967,6 @@ impl OAuthSessions {
                 if let PendingKind::Screen { result, .. } = &mut pending.kind {
                     *result = Some(tokens.clone());
                 }
-                pending.busy = false;
                 self.reinsert(id.to_owned(), pending).await?;
                 Ok(PollResult::Complete { tokens, identity })
             }
@@ -970,24 +985,53 @@ impl OAuthSessions {
         }
     }
 
-    pub async fn acknowledge(&self, id: &str, provider_id: &str) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().await;
-        match sessions.get(id) {
-            Some(pending) if pending.provider_id == provider_id && !pending.busy => {}
-            _ => return Err("OAuth session not found or expired".into()),
+    /// Claim the attempt before saving. Once claimed, finish the local write even if the
+    /// HTTP client disconnects. A failed write leaves the exchanged grant available for retry.
+    pub async fn commit<T: Send + 'static, E: Send + 'static>(
+        &self,
+        id: &str,
+        provider_id: &str,
+        write: impl std::future::Future<Output = Result<T, E>> + Send + 'static,
+    ) -> Result<Result<T, E>, String> {
+        {
+            let mut sessions = self.sessions.lock().await;
+            let pending = sessions
+                .get_mut(id)
+                .filter(|pending| {
+                    pending.provider_id == provider_id && !pending.busy && pending.has_grant()
+                })
+                .ok_or("OAuth session not found or already in progress")?;
+            pending.busy = true;
         }
-        sessions.remove(id);
-        // Acknowledging consumes the outcome: the grant was stored and the caller is done, so a
-        // later status poll must not keep serving the same payload.
-        self.status.lock().await.remove(id);
-        Ok(())
+        let sessions = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let result = write.await;
+            let mut map = sessions.sessions.lock().await;
+            if result.is_ok() {
+                map.remove(&id);
+                sessions.status.lock().await.remove(&id);
+            } else if let Some(pending) = map.get_mut(&id) {
+                pending.busy = false;
+            }
+            result
+        })
+        .await
+        .map_err(|_| "OAuth credential save task failed".to_owned())
     }
 
-    async fn take(&self, id: &str, provider_id: &str) -> Result<Pending, String> {
+    async fn take(
+        &self,
+        id: &str,
+        provider_id: &str,
+    ) -> Result<(Pending, oneshot::Sender<()>), String> {
         let mut sessions = self.sessions.lock().await;
         let pending = sessions
-            .get(id)
+            .get_mut(id)
             .ok_or_else(|| "OAuth session not found or expired".to_string())?;
+        if pending.committing() {
+            return Err("OAuth session operation already in progress".into());
+        }
         if pending.expires <= tokio::time::Instant::now() {
             sessions.remove(id);
             return Err("OAuth session expired".into());
@@ -998,20 +1042,45 @@ impl OAuthSessions {
         if pending.busy {
             return Err("OAuth session operation already in progress".into());
         }
-        Ok(sessions.remove(id).expect("session was just validated"))
+        pending.busy = true;
+        pending.stop = Arc::new(Notify::new());
+        let (release, released) = oneshot::channel();
+        Ok((
+            Pending {
+                platform: pending.platform,
+                kind: std::mem::replace(&mut pending.kind, PendingKind::InProgress(released)),
+                expires: pending.expires,
+                provider_id: pending.provider_id.clone(),
+                last_polled: pending.last_polled,
+                interval: pending.interval,
+                busy: false,
+                stop: pending.stop.clone(),
+            },
+            release,
+        ))
     }
 
-    async fn reinsert(&self, id: String, mut pending: Pending) -> Result<(), String> {
-        pending.busy = false;
+    async fn reinsert(&self, id: String, pending: Pending) -> Result<(), String> {
         let mut sessions = self.sessions.lock().await;
+        let entry = sessions.get_mut(&id).ok_or("OAuth sign-in was cancelled")?;
         if pending.expires <= tokio::time::Instant::now() {
             return Err("OAuth session expired".into());
         }
-        if sessions.len() >= MAX_SESSIONS {
-            return Err("too many pending OAuth sessions".into());
-        }
-        sessions.insert(id, pending);
+        *entry = pending;
         Ok(())
+    }
+}
+
+async fn run_operation<T>(
+    stop: &Notify,
+    expires: tokio::time::Instant,
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        _ = stop.notified() => Err("OAuth sign-in was cancelled".into()),
+        result = tokio::time::timeout_at(expires, work) => result
+            .map_err(|_| "OAuth sign-in expired; start it again".to_owned())?,
     }
 }
 

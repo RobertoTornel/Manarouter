@@ -311,11 +311,21 @@ const SIZING_CONTEXTS: [u64; 4] = [8_192, 32_768, 131_072, 1_048_576];
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/gpu/catalog", get(get_catalog))
+        .route("/api/gpu/notebooks", post(create_notebook))
         .route("/api/lanes", get(get_lanes))
         .route("/api/gpu/probe", post(post_probe))
         .route("/api/gpu/rentals", get(get_rentals))
         .route("/api/gpu/apply", post(post_apply))
         .route("/api/gpu/launch-plan", post(post_launch_plan))
+}
+
+async fn create_notebook(JsonBody(body): JsonBody) -> ApiResult<Json<Value>> {
+    let request: mr_core::notebook::NotebookRequest = serde_json::from_value(body)
+        .map_err(|_| ApiError::bad("invalid_body", "Expected a model or custom Python notebook"))?;
+    request
+        .build()
+        .map(Json)
+        .map_err(|message| ApiError::bad("invalid_body", message))
 }
 
 // ---------------------------------------------------------------------------
@@ -400,6 +410,11 @@ pub fn catalog_body() -> Value {
                 "label": engine.label,
                 "model_file": engine.model_file.as_str(),
                 "kv_dtype_values": engine.kv_dtype_values,
+                "kv_dtype_bytes": (engine.id == "llamacpp").then(|| {
+                    engine.kv_dtype_values.iter().filter_map(|&id| {
+                        mr_core::gpu::engine::llama_cpp_kv_width(id).map(|width| (id, width))
+                    }).collect::<BTreeMap<_, _>>()
+                }),
                 "quant_ids": engine.quant_ids,
                 "image": engine.image,
                 "notes": engine.notes,
@@ -557,6 +572,8 @@ fn lanes_body() -> Value {
 pub(crate) struct ProbeInput {
     repo: String,
     revision: Option<String>,
+    model_file: Option<String>,
+    gguf: bool,
     gpu: Option<String>,
     weight_quant: Option<String>,
     kv_cache_dtype: String,
@@ -595,8 +612,20 @@ async fn post_probe(
     if let Some(problem) = repo_problem(&repo) {
         return Err(ApiError::bad("invalid_body", problem));
     }
+    let model_file = string_field(&map, "model_file");
+    if model_file
+        .as_deref()
+        .is_some_and(|file| !mr_core::notebook::valid_gguf_file(file))
+    {
+        return Err(ApiError::bad(
+            "invalid_body",
+            "Enter a relative path to a GGUF model file",
+        ));
+    }
     let input = ProbeInput {
         revision: string_field(&map, "revision"),
+        gguf: map.get("gguf").and_then(Value::as_bool) == Some(true) || model_file.is_some(),
+        model_file,
         gpu: string_field(&map, "gpu"),
         weight_quant: string_field(&map, "weight_quant"),
         kv_cache_dtype: string_field(&map, "kv_cache_dtype").unwrap_or_else(|| "auto".to_owned()),
@@ -675,12 +704,31 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
     let from_name = params_from_name(&input.repo);
 
     // --- 1. repository metadata, anonymously ---
-    let (metadata, metadata_status) = fetch_json(
-        http,
-        &metadata_url(&input.repo, input.revision.as_deref()),
-        None,
-    )
-    .await;
+    let mut hub_url = metadata_url(&input.repo, input.revision.as_deref());
+    if input.gguf {
+        hub_url.push_str("?blobs=true");
+    }
+    let (metadata, metadata_status) = fetch_json(http, &hub_url, None).await;
+    let gguf_files: Vec<_> = metadata
+        .as_ref()
+        .and_then(|value| value.get("siblings"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let file = row.get("rfilename")?.as_str()?;
+            if !mr_core::notebook::valid_gguf_file(file)
+                || file
+                    .rsplit('/')
+                    .next()?
+                    .to_ascii_lowercase()
+                    .starts_with("mmproj")
+            {
+                return None;
+            }
+            Some((file, row.get("size").and_then(Value::as_u64)))
+        })
+        .collect();
     let gated_state = metadata.as_ref().and_then(gated_state_from_hf_api);
     let params_total = metadata.as_ref().and_then(params_from_hf_api);
     let sha = metadata
@@ -758,28 +806,45 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         }
     }
 
-    // --- 3b. GGUF fallback: a repository that weights one .gguf file carries its
-    // architecture in the GGUF header, not in config.json. The probe reads the header
-    // through a Range request (the first 16 KiB is far more than the metadata needs)
-    // and reports the same ArchFacts-shaped fields, with a note naming the source.
-    if facts.is_none() {
-        let gguf_facts = probe_gguf_sibling(http, &input.repo, input.revision.as_deref()).await;
-        match gguf_facts {
-            GgufSibling::Facts(file_facts) => {
-                facts = Some(*file_facts);
+    // A selected GGUF header takes precedence over architecture inferred from a base model.
+    if facts.is_none() || input.model_file.is_some() {
+        let file = input.model_file.as_deref().or_else(|| {
+            if gguf_files.len() == 1 {
+                return Some(gguf_files[0].0);
+            }
+            let quant = input.weight_quant.as_deref()?.to_ascii_lowercase();
+            let suffix = format!("-{quant}.gguf");
+            let mut matching = gguf_files
+                .iter()
+                .filter(|(file, _)| file.to_ascii_lowercase().ends_with(&suffix));
+            let (file, _) = matching.next()?;
+            matching.next().is_none().then_some(*file)
+        });
+        if let Some(file) = file {
+            let revision = urlencoding::encode(input.revision.as_deref().unwrap_or("main"));
+            let path = file
+                .split('/')
+                .map(urlencoding::encode)
+                .collect::<Vec<_>>()
+                .join("/");
+            let url = format!("{HF_FILE_ROOT}/{}/resolve/{revision}/{path}", input.repo);
+            let header = gguf_arch_facts(http, &url, input.token.as_deref())
+                .await
+                .ok()
+                .map(|scalars| arch_facts_from_gguf(&scalars));
+            if let Some(header) = header.filter(|arch| {
+                arch.num_hidden_layers.is_some() && arch.num_attention_heads.is_some()
+            }) {
+                facts = Some(header);
                 arch_source = "gguf-metadata";
                 arch_repo = input.repo.clone();
                 arch_shares = true;
                 arch_relation = None;
+            } else if input.model_file.is_some() {
+                warnings.push("Could not read architecture from the selected GGUF file".to_owned());
             }
-            GgufSibling::Many(files) => {
-                warnings.push(format!(
-                    "the repository lists {} .gguf files and none was named; the probe reads nothing from it, so the geometry below is absent. Name the file with \
-                     revision/model_file to read one",
-                    files.len()
-                ));
-            }
-            GgufSibling::None => {}
+        } else if gguf_files.len() > 1 {
+            warnings.push("Choose a GGUF file to probe its architecture".to_owned());
         }
     }
 
@@ -900,6 +965,7 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         "arch": arch,
         "params": params,
         "quants": quants,
+        "gguf_files": gguf_files.iter().map(|(file, bytes)| json!({"file": file, "bytes": bytes})).collect::<Vec<_>>(),
         "sizing": sizing,
         "confidence": confidence,
         "weight_bytes": sizing_weight_bytes,
@@ -937,21 +1003,6 @@ impl<'a> GgufReader<'a> {
     fn u64(&mut self) -> Option<u64> {
         let raw = self.take(8)?;
         Some(u64::from_le_bytes(raw.try_into().ok()?))
-    }
-
-    fn f32(&mut self) -> Option<f32> {
-        let raw = self.take(4)?;
-        Some(f32::from_le_bytes(raw.try_into().ok()?))
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        let raw = self.take(1)?;
-        Some(raw[0])
-    }
-
-    fn f64(&mut self) -> Option<f64> {
-        let raw = self.take(8)?;
-        Some(f64::from_le_bytes(raw.try_into().ok()?))
     }
 
     fn string(&mut self) -> Option<String> {
@@ -1088,102 +1139,48 @@ fn parse_gguf_facts(reader: &mut GgufReader<'_>) -> Result<Vec<GgufFact>, String
     let kv_count = reader.u64().ok_or("the header has no metadata count")?;
     let mut facts = Vec::new();
     for _ in 0..kv_count.min(100_000) {
-        let key = reader.string().ok_or("a metadata key could not be read")?;
-        let ty = reader.u32().ok_or("a metadata type could not be read")?;
-        if !matches!(ty, 4 | 5 | 10) {
-            // Not a type this probe reads: skip the value bytes and move on.
-            reader
-                .skip_value(ty, 0)
-                .ok_or("a metadata value could not be skipped")?;
-            continue;
-        }
-        let value = match ty {
-            4 => reader.u32().ok_or("a u32 value could not be read")? as u64,
-            5 => reader.f32().ok_or("a f32 value could not be read")? as u64,
-            10 => reader.u64().ok_or("a u64 value could not be read")?,
-            12 => reader.f64().ok_or("a f64 value could not be read")? as u64,
-            7 => u64::from(reader.u8().ok_or("a bool value could not be read")? != 0),
-            8 => {
-                let raw = reader.string().ok_or("a string value could not be read")?;
-                // Strings the probe does not consume are skipped, not interpreted.
-                let _ = raw;
-                continue;
-            }
-            9 => {
-                // An array: skip it wholesale.
-                reader
-                    .skip_value(9, 1)
-                    .ok_or("an array value could not be skipped")?;
-                continue;
-            }
-            _ => continue,
+        let Some((key, ty)) = reader.string().zip(reader.u32()) else {
+            break;
         };
+        let value = match ty {
+            4 => reader.u32().map(u64::from),
+            10 => reader.u64(),
+            _ => {
+                if reader.skip_value(ty, 0).is_none() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let Some(value) = value else { break };
         facts.push(GgufFact { key, value });
     }
     Ok(facts)
 }
 
-/// What the GGUF fallback found, when the probe went looking.
-enum GgufSibling {
-    /// One .gguf file was named (or listed alone) and its header was read into facts.
-    Facts(Box<ArchFacts>),
-    /// The repository lists several .gguf files and none was named.
-    Many(Vec<String>),
-    /// No .gguf file is listed (or the listing could not be read).
-    None,
-}
-
-/// Looks for a `.gguf` file in the repository's file list and reads its header.
-///
-/// The listing comes from the Hub's models API, which the probe already fetched as
-/// `metadata`; the header itself is a Range request over the resolve URL, so the whole
-/// checkpoint is never downloaded to read five numbers out of the first kilobytes.
-async fn probe_gguf_sibling(
-    http: &dyn QuotaHttp,
-    repo: &str,
-    revision: Option<&str>,
-) -> GgufSibling {
-    // The file list: the metadata body's `siblings` array, when the metadata call
-    // succeeded. A failed call is treated as "no listing", not as a probe failure —
-    // the GGUF read is a fallback, and a fallback must not fail the probe.
-    let listing_url = match revision {
-        Some(revision) => format!("{HF_API_ROOT}/{repo}/revision/{revision}"),
-        None => format!("{HF_API_ROOT}/{repo}"),
-    };
-    let request = QuotaRequest::get(&listing_url);
-    let metadata = match http.request(request).await {
-        Ok(response) if response.is_success() => response.json().ok(),
-        _ => None,
-    };
-    let files: Vec<String> = metadata
-        .as_ref()
-        .and_then(|value| value.get("siblings"))
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| row.get("rfilename"))
-                .filter_map(Value::as_str)
-                .filter(|name| name.to_ascii_lowercase().ends_with(".gguf"))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    if files.is_empty() {
-        return GgufSibling::None;
+#[cfg(test)]
+#[test]
+fn gguf_probe_keeps_geometry_when_the_header_range_ends_mid_metadata() {
+    let mut prefix = b"GGUF".to_vec();
+    prefix.extend(3u32.to_le_bytes());
+    prefix.extend(0u64.to_le_bytes());
+    prefix.extend(4u64.to_le_bytes());
+    for (key, value) in [
+        ("llama.block_count", 32u32),
+        ("llama.attention.head_count", 32),
+        ("llama.attention.head_count_kv", 8),
+    ] {
+        prefix.extend((key.len() as u64).to_le_bytes());
+        prefix.extend(key.as_bytes());
+        prefix.extend(4u32.to_le_bytes());
+        prefix.extend(value.to_le_bytes());
     }
-    if files.len() > 1 {
-        return GgufSibling::Many(files);
-    }
-    // Exactly one .gguf: read its header.
-    let revision_path = revision.unwrap_or("main");
-    let url = format!("{HF_FILE_ROOT}/{repo}/resolve/{revision_path}/{}", files[0]);
-    match gguf_arch_facts(http, &url, None).await {
-        Ok(facts) => GgufSibling::Facts(Box::new(arch_facts_from_gguf(&facts))),
-        Err(_problem) => {
-            // The header could not be read; the caller reports it in warnings.
-            GgufSibling::None
-        }
-    }
+    prefix.extend(28u64.to_le_bytes());
+    prefix.extend(b"tokenizer");
+    let facts = parse_gguf_facts(&mut GgufReader::new(&prefix)).unwrap();
+    let arch = arch_facts_from_gguf(&facts);
+    assert_eq!(arch.num_hidden_layers, Some(32));
+    assert_eq!(arch.num_key_value_heads, Some(8));
 }
 
 /// Why a `config.json` fetch failed. Only the variants the probe reacts to are distinguished; the
@@ -2186,11 +2183,12 @@ fn validate_grant_fields(grant_map: &Map<String, Value>) -> ApiResult<()> {
                 | "expires_at"
                 | "scopes"
                 | "quota_project"
+                | "automatic_project"
         ) {
             return Err(ApiError::bad(
                 "invalid_body",
                 format!(
-                    "`{field}` is not a field of the Colab grant document; the lane reads `client_id`, `client_secret`, `refresh_token`, `access_token`, `expires_at`, `scopes` and `quota_project`",
+                    "`{field}` is not a field of the Colab grant document; the lane reads `client_id`, `client_secret`, `refresh_token`, `access_token`, `expires_at`, `scopes`, `quota_project` and `automatic_project`",
                 ),
             ));
         }

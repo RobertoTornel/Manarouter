@@ -140,6 +140,7 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         .route("/api/oauth/{platform}/device-code", post(oauth_device_code))
         .route("/api/oauth/{platform}/screen", post(oauth_screen_start))
         .route("/api/oauth/{platform}/paste", post(oauth_paste_start))
+        .route("/api/oauth/sessions/{id}", delete(oauth_cancel))
         .route("/api/oauth/sessions/{id}/poll", post(oauth_poll))
         .route("/api/oauth/sessions/{id}/complete", post(oauth_complete))
         .route(
@@ -2100,6 +2101,21 @@ async fn oauth_submit_redirect(
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
 }
 
+async fn oauth_cancel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> ApiResult<Json<Value>> {
+    let body: OAuthFinish = serde_json::from_value(body).map_err(|e| {
+        ApiError::bad(
+            "invalid_request",
+            format!("invalid OAuth cancellation: {e}"),
+        )
+    })?;
+    let cancelled = state.oauth_sessions.cancel(&id, &body.provider_id).await;
+    Ok(Json(json!({"cancelled": cancelled})))
+}
+
 async fn oauth_complete(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2142,24 +2158,19 @@ async fn oauth_complete(
             // The panel shows this in a toast and nothing else records it, so a failed sign-in
             // used to leave no trace anywhere. The message carries the upstream error code, never
             // a token.
-            tracing::warn!(
-                platform = %platform,
-                provider = %body.provider_id,
-                reason = %message,
-                "OAuth sign-in did not complete"
-            );
+            if message != "OAuth sign-in was cancelled" {
+                tracing::warn!(
+                    platform = %platform,
+                    provider = %body.provider_id,
+                    reason = %message,
+                    "OAuth sign-in did not complete"
+                );
+            }
             oauth_flow_error(message)
         })?;
     let provider = configured.clone();
     drop(config);
-    let account = persist_oauth_account(&state, &provider, tokens, identity).await?;
-    state
-        .oauth_sessions
-        .acknowledge(&id, &body.provider_id)
-        .await
-        .map_err(|message| {
-            ApiError::internal(format!("OAuth session cleanup failed: {message}"))
-        })?;
+    let account = save_oauth_attempt(&state, &id, provider, tokens, identity).await?;
     Ok(Json(json!({"account": account})))
 }
 
@@ -2226,17 +2237,30 @@ async fn oauth_poll(
         PollResult::Complete { tokens, identity } => {
             let provider = configured.clone();
             drop(config);
-            let account = persist_oauth_account(&state, &provider, tokens, identity).await?;
-            state
-                .oauth_sessions
-                .acknowledge(&id, &body.provider_id)
-                .await
-                .map_err(|message| {
-                    ApiError::internal(format!("OAuth session cleanup failed: {message}"))
-                })?;
+            let account = save_oauth_attempt(&state, &id, provider, tokens, identity).await?;
             Ok(Json(json!({"status":"complete", "account": account})))
         }
     }
+}
+
+async fn save_oauth_attempt(
+    state: &AppState,
+    id: &str,
+    provider: mr_core::model::Provider,
+    tokens: mr_core::oauth::TokenSet,
+    identity: mr_core::oauth::AccountIdentity,
+) -> ApiResult<Value> {
+    let owner = provider.id.clone();
+    let writer = state.clone();
+    state
+        .oauth_sessions
+        .commit(id, owner.as_str(), async move {
+            persist_oauth_account(&writer, &provider, tokens, identity).await
+        })
+        .await
+        .map_err(|message| {
+            ApiError::new(StatusCode::CONFLICT, "oauth_session_unavailable", message)
+        })?
 }
 
 async fn persist_oauth_account(

@@ -54,6 +54,7 @@ export function createSearchSelect({
   placeholder = '',
   value = '',
   emptyText = 'no matches',
+  selectOnly = false,
   onChoose,
   onInput,
 } = {}) {
@@ -63,6 +64,7 @@ export function createSearchSelect({
   let matches = [];
   let active = -1;
   let expanded = false;
+  let selected = value;
 
   const input = h('input', {
     class: 'input',
@@ -71,7 +73,8 @@ export function createSearchSelect({
     autocomplete: 'off',
     spellcheck: 'false',
     'aria-label': ariaLabel,
-    'aria-autocomplete': 'list',
+    'aria-autocomplete': selectOnly ? 'none' : 'list',
+    readonly: selectOnly,
     'aria-controls': listId,
     'aria-expanded': 'false',
     placeholder,
@@ -81,7 +84,7 @@ export function createSearchSelect({
   const wrap = h('div', { class: 'search-select' }, input, list);
 
   function paint() {
-    matches = filterOptions(options, input.value);
+    matches = filterOptions(options, selectOnly ? '' : input.value);
     list.replaceChildren();
     if (!matches.length) {
       list.append(h('li', { class: 'search-select-empty', role: 'presentation' }, emptyText));
@@ -124,7 +127,7 @@ export function createSearchSelect({
   }
 
   function choose(option) {
-    input.value = option.value;
+    setValue(option.value);
     close();
     onChoose?.(option);
   }
@@ -132,12 +135,12 @@ export function createSearchSelect({
   function move(delta) {
     if (!expanded) open();
     if (!matches.length) return;
-    active = (active + delta + matches.length) % matches.length;
+    active = active < 0 && delta < 0 ? matches.length - 1 : (active + delta + matches.length) % matches.length;
     paint();
     list.children[active]?.scrollIntoView?.({ block: 'nearest' });
   }
 
-  input.addEventListener('focus', () => open());
+  if (!selectOnly) input.addEventListener('focus', open);
   input.addEventListener('click', () => open());
   input.addEventListener('input', () => {
     active = -1;
@@ -148,7 +151,10 @@ export function createSearchSelect({
   input.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
-    else if (e.key === 'Enter' && expanded && active >= 0 && matches[active]) {
+    else if (selectOnly && (e.key === 'Enter' || e.key === ' ') && !expanded) {
+      e.preventDefault();
+      move(1);
+    } else if ((e.key === 'Enter' || (selectOnly && e.key === ' ')) && expanded && active >= 0 && matches[active]) {
       e.preventDefault();
       choose(matches[active]);
     } else if (e.key === 'Escape' && expanded) {
@@ -160,17 +166,22 @@ export function createSearchSelect({
     if (!wrap.contains(e.relatedTarget)) close();
   });
 
+  function setValue(next) {
+    selected = String(next ?? '');
+    const option = selectOnly && options.find((item) => item.value === selected);
+    input.value = option ? (option.label ?? selected) : selected;
+  }
+
   return {
     el: wrap,
     input,
-    value: () => input.value.trim(),
+    value: () => selectOnly ? selected : input.value.trim(),
     setOptions(next) {
       options = Array.isArray(next) ? next : [];
+      if (selectOnly) setValue(selected);
       if (expanded) paint();
     },
-    setValue(text) {
-      input.value = text ?? '';
-    },
+    setValue,
     close,
   };
 }

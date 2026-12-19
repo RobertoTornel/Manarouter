@@ -14,7 +14,7 @@ Manarouter gives applications one local AI endpoint and gives operators control 
 | [Command line](cli.md) | Installation, local operations, and independent supervision |
 | [Accounts](accounts.md) | Identity matching, client-key ownership, and credential proxies |
 | [Providers](providers.md) | Catalog, custom endpoints, adapters, model sync, and OAuth |
-| [GPU rentals](gpu-rentals.md) | Sizing, deployment, serving, and lifecycle |
+| [GPU rentals](gpu-rentals.md) | Sizing, deployment, serving, lifecycle, and Colab and Kaggle notebooks |
 | [GPU jobs](gpu-jobs.md) | Job submission, state, and cleanup |
 
 ## Guides
@@ -23,4 +23,6 @@ Manarouter gives applications one local AI endpoint and gives operators control 
 - [Decide when and how to add a test](guides/writing-tests.md)
 - [Add a custom provider](guides/custom-provider.md)
 - [Add a GPU rental platform](guides/gpu-rental-platform.md)
+- [Create Colab notebooks](guides/colab-notebooks.md)
+- [Create Kaggle notebooks](guides/kaggle-notebooks.md)
 - [Design philosophy](design-philosophy.md)

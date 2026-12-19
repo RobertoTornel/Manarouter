@@ -9,8 +9,8 @@
 Run [installer.sh](../installer.sh) on Linux x86-64 or ARM64 to install the latest published
 release. This path requires curl, tar and sha256sum. The installer verifies the archive, then
 switches to the new bundle. Re-running it upgrades the binaries and bundled panel assets.
-`MANAROUTER_RELEASE_URL` can point at a specific release's asset directory. Use
-`--from-checkout` to build the local source tree instead.
+`MANAROUTER_RELEASE_URL` can point at a specific release's asset directory. The installer only
+installs published release binaries and does not build from source.
 
 Add `--systemd-user` for separate relay and conductor units. Add `--no-start` to install the
 units without starting them. The release workflow packages and publishes the assets on a
@@ -24,6 +24,11 @@ units without starting them. The release workflow packages and publishes the ass
 - `mr combo add|list|show|remove ...` manages operator-defined multi-step routes.
 - `mr key create|list|disable ...` manages client keys accepted by the relay. `mr key create --label LABEL --print` prints a key once; save it securely.
 - `mr raw send PROVIDER PATH ...` makes a custom request to one upstream provider using its stored credential.
+- `mr notebook create` writes a notebook to stdout, offline and without contacting any service; the same file works in Colab or Kaggle, where you import it manually. Redirect the output into a file:
+  - `mr notebook create --llama-cpp --model owner/gguf-repo --quant Q4_K_M --cache-quant q8_0 --context 4096 --gpu T4 > model.ipynb` builds the default llama.cpp notebook: it downloads a GGUF model from a public Hugging Face repository and the pinned llama.cpp CUDA 12.8 prebuilt tools, and runs one finite `llama-cli` response per run. `--quant`, `--cache-quant` (both KV caches), `--context`, `--max-tokens`, `--gguf-file` (an exact file, overriding quant matching) and `--revision` adjust the prefilled settings; the defaults match the panel dialog.
+  - `mr notebook create --model owner/repo --gpu T4 > model.ipynb` builds a Transformers notebook that runs finite interactive text generation for a Hugging Face model; the existing behavior is unchanged when `--llama-cpp` is absent.
+  - `mr notebook create --script task.py --gpu T4 > task.ipynb` wraps a Python script's code as a custom notebook.
+  - `--gpu` records your GPU preference in the notebook; it is a visible hint, not a request the exporter sends. Select the runtime in the platform's settings when you import and run the notebook. See [Create Colab notebooks](guides/colab-notebooks.md), [Create Kaggle notebooks](guides/kaggle-notebooks.md), and [GPU rentals](gpu-rentals.md).
 - `mr doctor` checks local config, credentials, snapshot, and ports. `mr doctor --live` checks the running relay with a throwaway key; `mr doctor --live MODEL` also sends a small completion that may incur a charge.
 - `mr serve` runs the relay and conductor together in the foreground. `--relay-port PORT` and `--control-port PORT` are temporary port overrides.
 - `mr migrate` imports an earlier OmniRoute installation; it is dry-run by default.

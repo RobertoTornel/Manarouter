@@ -44,6 +44,7 @@ function openDialog(root, build, { dismissable = true } = {}) {
 
   function onKey(e) {
     if (e.key === 'Escape' && dismissable) {
+      if (e.target?.matches?.('[role="combobox"][aria-expanded="true"]')) return;
       e.stopPropagation();
       close(false);
       return;

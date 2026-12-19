@@ -1340,6 +1340,13 @@ export function applyProbe(draft, probe, catalog) {
 // ---------------------------------------------------------------------------
 
 function weightQuantBytes({ draft, probe, index }) {
+  if (draft.engine === 'llamacpp' && (probe?.gguf_files?.length || draft.modelFile)) {
+    const files = matchingGgufFiles(probe?.gguf_files, draft.modelFile, draft.weightQuant);
+    const sizes = files.map(file => toNumber(file.bytes));
+    const bytes = sizes.length && sizes.every(size => size > 0) ? sizes.reduce((a, b) => a + b, 0) : null;
+    return { bytes, source: bytes == null ? null : 'GGUF size reported by Hugging Face',
+      assumption: [], reason: 'probe the selected GGUF variant for its size' };
+  }
   const total = toNumber(probe?.params?.total);
   const quantId = text(draft.weightQuant) || (asArray(probe?.quants).length === 1 ? text(probe.quants[0].id) : '');
   const probed = asArray(probe?.quants).map(asObject).find((q) => text(q.id) === quantId) ?? null;
@@ -1379,6 +1386,12 @@ function weightQuantBytes({ draft, probe, index }) {
 
 function kvDtypeWidth({ draft, probe, index }) {
   const id = text(draft.kvCacheDtype) || 'auto';
+  if (draft.engine === 'llamacpp') {
+    const effective = id === 'auto' ? 'f16' : id;
+    const engine = asArray(index.catalog.engines).find(row => row?.id === 'llamacpp');
+    const bytes = toNumber(engine?.kv_dtype_bytes?.[effective]);
+    return { bytes, id: effective, source: 'llama.cpp cache type width', assumption: [] };
+  }
   const entry = hasOwn(index.kvDtypeById, id) ? index.kvDtypeById[id] : null;
   const declared = toNumber(entry?.bytes_per_element ?? entry?.bytesPerElement);
   const assumption = [];
@@ -1401,6 +1414,21 @@ function kvDtypeWidth({ draft, probe, index }) {
     return { bytes: implied, id, source: `dtype name "${id}"`, assumption };
   }
   return { bytes: null, id, source: null, assumption };
+}
+
+export function matchingGgufFiles(files, modelFile, quant) {
+  const rows = asArray(files);
+  const variant = name => text(name).replace(/-\d{5}-of-\d{5}\.gguf$/i, '.gguf');
+  if (modelFile) {
+    return rows.some(row => row.file === modelFile)
+      ? rows.filter(row => variant(row.file) === variant(modelFile)) : [];
+  }
+  const suffix = text(quant).toUpperCase() + '.GGUF';
+  const matches = rows.filter(row => {
+    const name = variant(row.file).split('/').at(-1).toUpperCase();
+    return name === suffix || ['-', '_', '.'].some(separator => name.endsWith(separator + suffix));
+  });
+  return new Set(matches.map(row => variant(row.file))).size === 1 ? matches : [];
 }
 
 function measuredReferenceFor({ index, draft, gpuId }) {
@@ -3564,6 +3592,9 @@ export function engineQuants(catalog, engineId) {
   const engine = engineById(catalog, engineId);
   if (!engine) return [];
   const index = catalogIndex(catalog);
+  if (engine.id === 'llamacpp') {
+    return engine.quant_ids.map(id => ({ id, label: index.quantById[id]?.label || id }));
+  }
   const wanted = new Set(engine.quant_ids);
   const rows = wanted.size
     ? index.quants.filter((q) => wanted.has(text(asObject(q).id)))

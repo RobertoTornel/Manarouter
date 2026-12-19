@@ -126,6 +126,10 @@ For code work, start with the registry and dialect definitions above, then inspe
 routing and translation caller and the dialect unit/fixture tests. Match the test coverage for the
 wire behavior being added; a catalog row alone is not an adapter.
 
+## OAuth sign-in
+
+In the provider's account form, select **Connect** and follow the sign-in instructions. For a loopback redirect that cannot load in your browser, paste the full callback URL into the form. Select **Cancel sign-in** during any OAuth flow to stop the pending attempt. See the [provider sign-in form](../panel/view-providers.js) and [OAuth session registry](../crates/mr-core/src/oauth/session.rs).
+
 ## Quota and pricing metadata
 
 Provider templates may include documented quota-window hints. Account quota readers are separately

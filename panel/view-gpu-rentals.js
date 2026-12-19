@@ -11,9 +11,13 @@
 // server strings enter the DOM as text nodes through h(). No command-line instructions.
 
 import { api } from './api.js';
-import { h, chip, emptyState, errorBlock } from './dom.js';
+import { createNotebook } from './gpu-notebook.js';
+import { h, chip, emptyState, errorBlock, field } from './dom.js';
 import { contentDialog } from './dialog.js';
-import { formatCompact } from './format.js';
+import { cacheQuantField, contextField, modelFields, weightQuantField } from './gpu-model-fields.js';
+import { serveKaggleModel, showKaggleServes } from './kaggle-serving.js';
+import { oauthControls, oauthStart, redirectPaste } from './oauth.js';
+import { createSearchSelect } from './search-select.js';
 
 function pick(obj, ...keys) {
   if (!obj || typeof obj !== 'object') return null;
@@ -48,15 +52,6 @@ function objectOf(v) {
 function dashes(v) {
   const s = asString(v).trim();
   return s || '—';
-}
-
-function httpUrl(value) {
-  try {
-    const url = new URL(String(value));
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
-  } catch {
-    return null;
-  }
 }
 
 function dataTable(headers, rows) {
@@ -381,7 +376,10 @@ function accountRow(view, ctx, account) {
   const credCell = h('td', null, credentialFingerprints(account));
   const quotaCell = h('td', null, accountQuotaCell(account));
   const deleteBtn = button('Delete', () => deleteAccountFlow(view, ctx, account), { className: 'btn btn-danger' });
-  const actionsCell = h('td', null, h('div', { class: 'gpu-actions' }, deleteBtn));
+  const quotaProjectBtn = account.platform === 'colab'
+    ? button('Quota project', () => editColabQuotaProject(view, ctx, account))
+    : null;
+  const actionsCell = h('td', null, h('div', { class: 'gpu-actions' }, quotaProjectBtn, deleteBtn));
   tr.append(pri, idCell, credCell, quotaCell, actionsCell);
   return tr;
 }
@@ -481,43 +479,181 @@ function attachPriorityDrag(view, tbody, accounts) {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Colab sign-in. window.open fires before any await, inside the click handler,
-// so the browser treats it as a user gesture; the status endpoint is then polled
-// every 2 s until it stops saying pending.
-// ---------------------------------------------------------------------------
+const COLAB_CLOUD = '/api/gpu/lanes/colab/cloud';
 
-const COLAB_LOGIN_POLL_MS = 2000;
-const COLAB_LOGIN_MAX_POLLS = 150;
+function colabQuotaProjectField({ onEnabled, onBusy } = {}) {
+  const title = 'Google Cloud quota project';
+  const select = createSearchSelect({ ariaLabel: title, emptyText: 'Type a project ID or number' });
+  const status = h('div', { role: 'status' });
+  let proposedProject;
+  let createdProject;
+  const enable = button('Enable Colab API', () => setup(select.value()));
+  const create = button('Create project and enable Colab API', () => {
+    if (!proposedProject) {
+      const suffix = Array.from(crypto.getRandomValues(new Uint8Array(6)), byte =>
+        byte.toString(16).padStart(2, '0')).join('');
+      proposedProject = `manarouter-colab-${suffix}`;
+    }
+    select.setValue(proposedProject);
+    void setup(proposedProject, true);
+  });
 
-async function colabSignIn({ quotaProject = '' } = {}) {
-  const started = await api.post('/api/gpu/lanes/colab/login',
-    quotaProject ? { quota_project: quotaProject } : {});
-  const sessionId = asString(started.session_id);
-  const url = httpUrl(started.authorization_url);
-  if (url) window.open(url, '_blank', 'noopener');
-  for (let poll = 0; poll < COLAB_LOGIN_MAX_POLLS; poll += 1) {
-    await new Promise((resolve) => setTimeout(resolve, COLAB_LOGIN_POLL_MS));
-    const status = await api.get('/api/gpu/lanes/colab/login/status?session_id='
-      + encodeURIComponent(sessionId));
-    if (asString(status.state) !== 'pending') return status;
+  function setDisabled(disabled) {
+    select.input.disabled = disabled;
+    enable.disabled = disabled;
+    create.disabled = disabled;
   }
-  throw new Error('The Colab sign-in did not complete in time. Try again.');
+
+  async function setup(project, createFirst = false, automatic = false) {
+    if (!project) {
+      status.replaceChildren(errorBlock(new Error('Choose a Google Cloud project or enter its ID.')));
+      select.input.focus();
+      return;
+    }
+    setDisabled(true);
+    onBusy?.(true);
+    const request = automatic ? { project, automatic } : { project };
+    try {
+      if (createFirst) {
+        status.textContent = `Creating project ${project}…`;
+        await api.post(`${COLAB_CLOUD}/projects`, request, { signal: AbortSignal.timeout(65_000) });
+        createdProject = project;
+        create.hidden = true;
+      }
+      status.textContent = `Enabling the Colab API for ${project}…`;
+      await api.post(`${COLAB_CLOUD}/enable`, request, { signal: AbortSignal.timeout(45_000) });
+      status.textContent = 'Colab API enabled and quota project saved.';
+      onEnabled?.(project);
+    } catch (error) {
+      const creationPending = createFirst && createdProject !== project;
+      const next = creationPending
+        ? `Google may still be creating ${project}. Check the project before retrying setup.`
+        : createdProject === project
+          ? `Project ${project} is ready. Select Enable Colab API to retry on the same project.`
+          : null;
+      status.replaceChildren(errorBlock(error), ...(next ? [hint(next)] : []), h('a', {
+        href: creationPending ? 'https://console.cloud.google.com/cloud-resource-manager'
+          : `https://console.cloud.google.com/apis/library/colaboratory.googleapis.com?project=${encodeURIComponent(project)}`,
+        target: '_blank', rel: 'noopener noreferrer',
+      }, 'Open Google Cloud Console'));
+    } finally {
+      setDisabled(false);
+      onBusy?.(false);
+    }
+  }
+
+  async function loadProjects(automaticProject) {
+    const automatic = Boolean(automaticProject && !select.value());
+    if (automatic) {
+      setDisabled(true);
+      onBusy?.(true);
+      status.textContent = 'Checking Google Cloud projects…';
+    }
+    try {
+      const result = automatic
+        ? await api.post(`${COLAB_CLOUD}/select`, { sign_in_project: automaticProject }, { signal: AbortSignal.timeout(45_000) })
+        : await api.get(`${COLAB_CLOUD}/projects`, { signal: AbortSignal.timeout(10_000) });
+      const projects = result.projects ?? [];
+      select.setOptions(projects.map(({ id, label }) => ({ value: id, label, hint: id })));
+      if (automatic) {
+        if (result.quota_project) {
+          select.setValue(result.quota_project);
+          status.textContent = `Quota project ${result.quota_project} saved.`;
+          onEnabled?.(result.quota_project);
+          return;
+        }
+        if (select.input.isConnected && result.no_projects === true) {
+          proposedProject = automaticProject;
+          select.setValue(automaticProject);
+          await setup(automaticProject, true, true);
+          return;
+        }
+        status.textContent = 'Choose a project to finish Colab setup.';
+      }
+      if (!select.value()) select.setValue(result.quota_project || (projects.length === 1 ? projects[0].id : ''));
+    } catch (error) {
+      if (automatic) {
+        status.replaceChildren(errorBlock(error), hint('Could not select a quota project automatically. You can choose a project or enter its ID.'));
+        void loadProjects();
+      }
+    } finally {
+      if (automatic) {
+        setDisabled(false);
+        onBusy?.(false);
+      }
+    }
+  }
+
+  return {
+    input: select.input, setDisabled, loadProjects,
+    row: h('div', { class: 'field' }, fieldLabel(title), select.el,
+      hint('Choose an existing project or create one for Colab.'),
+      h('div', { class: 'dialog-actions' }, enable, create), status),
+  };
 }
 
+async function editColabQuotaProject(view, ctx, account) {
+  const changed = await contentDialog(dialogRoot(), 'Google Cloud quota project', (body, close) => {
+    const projectField = colabQuotaProjectField({
+      onBusy: (busy) => { save.disabled = busy; },
+      onEnabled: () => close(true),
+    });
+    const { input, row } = projectField;
+    const status = h('div', { role: 'status' });
+    const save = button('Save quota project', async () => {
+      const project = input.value.trim();
+      if (!project) {
+        status.replaceChildren(errorBlock(new Error('Enter a Google Cloud project ID or number.')));
+        input.focus();
+        return;
+      }
+      save.disabled = true;
+      projectField.setDisabled(true);
+      try {
+        await applyCall({
+          action: 'update-account',
+          account: { id: account.id, oauth_grant: { quota_project: project } },
+        });
+        close(true);
+      } catch (error) {
+        status.replaceChildren(errorBlock(error));
+        save.disabled = false;
+        projectField.setDisabled(false);
+      }
+    });
+    body.append(row, status, h('div', { class: 'dialog-actions' }, save));
+    void projectField.loadProjects();
+  });
+  if (changed) {
+    ctx.toast.success('Colab quota project saved.');
+    await view.refresh();
+  }
+}
+
+function platformPicker(choices, current, onChoose) {
+  const picker = createSearchSelect({
+    ariaLabel: 'Platform', value: current, selectOnly: true, placeholder: 'Choose a platform',
+    onChoose: ({ value }) => onChoose(value),
+  });
+  picker.input.dataset.field = 'platform';
+  picker.setOptions(choices);
+  return picker;
+}
+
+const COLAB_LOGIN = '/api/gpu/lanes/colab/login';
+
 async function addAccountFlow(view, ctx) {
-  let closeRef = null;
+  let stopSignIn;
   const done = contentDialog(dialogRoot(), 'Add account', (body, close) => {
-    closeRef = close;
     // The platforms the backend's create-account action knows how to serve, plus a free-form
     // entry for anything else (the backend stores unknown slugs as `custom:<slug>`). Kept here
     // rather than derived from /api/gpu/catalog: the catalog names platforms with GPUs; this
     // dialog names platforms with credentials, and the two sets are not the same.
     const PLATFORMS = [
-      { id: 'modal', label: 'Modal', credential: 'token-pair' },
-      { id: 'kaggle', label: 'Kaggle', credential: 'single-token' },
-      { id: 'colab', label: 'Google Colab', credential: 'oauth-grant' },
-      { id: 'custom', label: 'Other (custom platform)', credential: 'single-token' },
+      { value: 'modal', label: 'Modal' },
+      { value: 'kaggle', label: 'Kaggle' },
+      { value: 'colab', label: 'Google Colab' },
+      { value: 'custom', label: 'Other (custom platform)' },
     ];
     const idInput = h('input', { class: 'input', 'data-field': 'account_id', placeholder: 'account id' });
     const labelInput = h('input', { class: 'input', 'data-field': 'label', placeholder: 'label' });
@@ -527,28 +663,74 @@ async function addAccountFlow(view, ctx) {
     });
     const statusBox = h('div', { class: 'gpu-signin-status' });
     const noteBox = h('div', { class: 'gpu-signin-note' });
+    let signedInProject;
+    const quotaProject = colabQuotaProjectField({
+      onBusy: (busy) => {
+        signInButton.disabled = busy;
+        saveButton.disabled = busy;
+      },
+      onEnabled: (project) => {
+        signedInProject = project;
+        noteBox.replaceChildren();
+      },
+    });
     // Colab's grant halves (sent as an oauth_grant object). Hidden for every other platform.
     const accessToken = h('input', { class: 'input', type: 'password', 'data-field': 'access_token', placeholder: 'paste a grant by hand (optional)' });
     const refreshToken = h('input', { class: 'input', type: 'password', 'data-field': 'refresh_token', placeholder: 'lets the lane renew it (optional)' });
     // Modal's credential halves, and the single token Kaggle/custom take.
-    const tokenId = h('input', { class: 'input mono', type: 'password', 'data-field': 'token_id', placeholder: 'Token ID (wk-…)' });
-    const tokenSecret = h('input', { class: 'input mono', type: 'password', 'data-field': 'token_secret', placeholder: 'Token Secret (ws-…)' });
+    const modalSecret = (name, placeholder) => h('input', {
+      class: 'input mono', type: 'password', autocomplete: 'new-password',
+      'data-field': name, placeholder,
+    });
+    const proxyId = modalSecret('token_id', 'wk-…');
+    const proxySecret = modalSecret('token_secret', 'ws-…');
+    const tokenId = modalSecret('api_token_id', 'ak-…');
+    const tokenSecret = modalSecret('api_token_secret', 'as-…');
     const singleToken = h('input', { class: 'input mono', type: 'password', 'data-field': 'token', placeholder: 'the platform API token' });
     const workspace = h('input', { class: 'input mono', 'data-field': 'workspace', placeholder: 'workspace, e.g. mana' });
-    const platformSel = h('select', { class: 'input', 'data-field': 'platform' },
-      ...PLATFORMS.map((p) => h('option', { value: p.id }, p.label)));
-    const signInButton = button('Sign in with Google', async () => {
-      signInButton.disabled = true;
-      statusBox.replaceChildren(h('span', { class: 'hint' }, 'Waiting for the sign-in to finish…'));
-      try {
-        const result = await colabSignIn({});
-        paintResult(result);
-      } catch (err) {
-        statusBox.replaceChildren(errorBlock(err));
-      } finally {
-        signInButton.disabled = false;
-      }
-    }, { className: 'btn btn-primary' });
+    const platformSel = platformPicker(PLATFORMS, 'modal', (platform) => {
+      if (platform !== 'colab') stopSignIn();
+      renderPlatform();
+    });
+    const paste = redirectPaste((attempt, url) => api.post(`${COLAB_LOGIN}/redirect`, {
+      session_id: attempt.id, url,
+    }, { signal: attempt.signal }));
+    const signInButton = h('button', { type: 'button', class: 'btn btn-primary' }, 'Sign in with Google');
+    const signIn = oauthControls({
+      connect: signInButton,
+      async run(attempt) {
+        noteBox.replaceChildren();
+        statusBox.textContent = 'Starting sign-in…';
+        const project = quotaProject.input.value.trim();
+        const start = await oauthStart(COLAB_LOGIN, project ? { quota_project: project } : {});
+        attempt.use(start.session_id);
+        statusBox.replaceChildren('Waiting for you to finish signing in… ', attempt.open(start.authorization_url));
+        paste.show(attempt);
+        return api.post(`${COLAB_LOGIN}/complete`, { session_id: attempt.id }, { signal: attempt.signal });
+      },
+      retire: (id, signal) => api.del(`${COLAB_LOGIN}?session_id=${encodeURIComponent(id)}`, { signal }),
+      onBusy: (busy) => {
+        if (!busy) paste.hide();
+        quotaProject.setDisabled(busy);
+        saveButton.disabled = busy;
+      },
+      onSuccess: paintResult,
+      onCancel: () => {
+        paste.hide();
+        statusBox.textContent = 'Sign-in cancelled.';
+      },
+      onError: (error) => {
+        paste.hide();
+        statusBox.replaceChildren(errorBlock(error));
+      },
+    });
+    stopSignIn = signIn.stop;
+    const signInFields = h('div', {},
+      h('div', { class: 'dialog-actions' }, signInButton, signIn.cancel),
+      hint('After sign-in, Manarouter picks a Cloud project for Colab and enables the API if needed. If Google finds no projects, it creates one.'),
+      statusBox, paste.block, noteBox,
+    );
+
     function paintResult(result) {
       if (asString(result.state) === 'done') {
         statusBox.replaceChildren(h('span', { class: 'chip chip-green' }, 'signed in'));
@@ -557,6 +739,8 @@ async function addAccountFlow(view, ctx) {
         const suggestedLabel = asString(result.suggested_label) || asString(account.label);
         if (suggestedId) idInput.value = suggestedId;
         if (suggestedLabel) labelInput.value = suggestedLabel;
+        signedInProject = result.quota_project;
+        void quotaProject.loadProjects(result.automatic_project);
         const note = asString(result.quota_project_note);
         if (note) {
           noteBox.replaceChildren(h('p', { class: 'gpu-signin-note-text' }, note));
@@ -569,8 +753,10 @@ async function addAccountFlow(view, ctx) {
     }
     const saveButton = button('Save account', async () => {
       saveButton.disabled = true;
+      quotaProject.setDisabled(true);
+      signInButton.disabled = true;
       try {
-        const choice = platformSel.value;
+        const choice = platformSel.value();
         const account = {
           id: idInput.value.trim(),
           label: labelInput.value.trim(),
@@ -586,13 +772,17 @@ async function addAccountFlow(view, ctx) {
           const ws = workspace.value.trim();
           if (!ws) throw new Error('A Modal account needs its workspace: the name its apps deploy into.');
           account.workspace = ws;
-          const id = tokenId.value.trim();
-          const secret = tokenSecret.value.trim();
-          if (id && secret) {
-            account.token_id = id;
-            account.token_secret = secret;
-          } else if (id || secret) {
-            throw new Error('The Modal credential is two halves: fill both Token ID and Token Secret, or neither (to record the account without a credential).');
+          for (const [idField, secretField, pair] of [
+            [tokenId, tokenSecret, 'Token ID and Token Secret'],
+            [proxyId, proxySecret, 'Proxy ID and Proxy Secret'],
+          ]) {
+            const id = idField.value.trim();
+            const secret = secretField.value.trim();
+            if (Boolean(id) !== Boolean(secret)) throw new Error(`Fill both ${pair}, or leave both blank.`);
+            if (id) {
+              account[idField.dataset.field] = id;
+              account[secretField.dataset.field] = secret;
+            }
           }
         } else if (choice === 'kaggle' || choice === 'custom') {
           const token = singleToken.value.trim();
@@ -600,14 +790,12 @@ async function addAccountFlow(view, ctx) {
         } else if (choice === 'colab') {
           const access = accessToken.value.trim();
           const refresh = refreshToken.value.trim();
-          if (access || refresh) {
-            account.oauth_grant = {};
-            if (access) account.oauth_grant.access_token = access;
-            if (refresh) account.oauth_grant.refresh_token = refresh;
-          }
-          // No grant fields filled: the request carries no oauth_grant, which the backend reads
-          // as "the browser sign-in already stored it" — so a sign-in-then-save round trip needs
-          // no re-paste.
+          const project = quotaProject.input.value.trim();
+          const grant = {};
+          if (access) grant.access_token = access;
+          if (refresh) grant.refresh_token = refresh;
+          if (project && (access || refresh || project !== signedInProject)) grant.quota_project = project;
+          if (Object.keys(grant).length) account.oauth_grant = grant;
         }
         await applyCall({ action: 'create-account', account });
         ctx.toast.success('Account saved.');
@@ -616,6 +804,8 @@ async function addAccountFlow(view, ctx) {
         ctx.toast.error('Could not save the account', err);
       } finally {
         saveButton.disabled = false;
+        quotaProject.setDisabled(false);
+        signInButton.disabled = false;
         await view.refresh();
       }
     }, { className: 'btn btn-primary' });
@@ -624,66 +814,90 @@ async function addAccountFlow(view, ctx) {
     // Per-platform form: which controls exist, and what the hint says. Rebuilt on change rather
     // than toggled, so a platform switch never leaves a stale value behind in a hidden field.
     const dynamicBox = h('div', {});
-    function platformInfo() {
-      return PLATFORMS.find((p) => p.id === platformSel.value) ?? PLATFORMS[0];
-    }
-    function fieldRow(labelText, input, hintText) {
-      const row = h('div', { class: 'field' }, fieldLabel(labelText), input);
-      if (hintText) row.append(h('p', { class: 'hint' }, hintText));
-      return row;
-    }
     function renderPlatform() {
-      const info = platformInfo();
-      const isColab = info.id === 'colab';
-      const isModal = info.id === 'modal';
-      const isCustom = info.id === 'custom';
+      const platform = platformSel.value();
+      const isColab = platform === 'colab';
+      const isModal = platform === 'modal';
+      const isCustom = platform === 'custom';
       customInput.style.display = isCustom ? '' : 'none';
-      signInButton.style.display = isColab ? '' : 'none';
+      signInFields.hidden = !isColab;
       dynamicBox.replaceChildren();
-      dynamicBox.append(
-        h('div', { class: 'field' }, fieldLabel('Platform'), platformSel),
-        isCustom ? fieldRow('Platform slug', customInput, 'Stored as a custom platform; the backend accepts any slug.') : null,
-      );
+      if (isCustom) dynamicBox.append(field('Platform slug', customInput));
       if (isColab) {
         dynamicBox.append(
-          fieldRow('Access token', accessToken, 'Optional: leave both blank after a browser sign-in and the stored grant is used.'),
-          fieldRow('Refresh token', refreshToken, 'Optional: lets the Colab lane renew the grant itself.'),
+          quotaProject.row,
+          field('Access token', accessToken, { hint: 'Leave both token fields blank after signing in with Google.' }),
+          field('Refresh token', refreshToken, { hint: 'Optional. Lets Manarouter renew the grant.' }),
         );
       } else if (isModal) {
         dynamicBox.append(
-          fieldRow('Workspace', workspace, 'The Modal workspace this account deploys into — the half of the app URL Manarouter can know without deploying.'),
-          fieldRow('Token ID', tokenId, 'Both halves, or neither: the pair is one credential (wk-… . ws-…).'),
-          fieldRow('Token Secret', tokenSecret, null),
+          field('Workspace', workspace, { hint: 'The Modal workspace where your apps deploy.' }),
+          field('Token ID', tokenId, { hint: 'Modal API token for deployment and lifecycle commands. Fill both token fields or leave both blank.' }),
+          field('Token Secret', tokenSecret),
+          field('Proxy ID', proxyId, { hint: 'Modal proxy token for inference requests. Fill both proxy fields or leave both blank.' }),
+          field('Proxy Secret', proxySecret),
         );
       } else {
-        dynamicBox.append(fieldRow(
-          isCustom ? 'API token' : 'Kaggle token (KGAT)',
-          singleToken,
-          isCustom
-            ? 'One opaque token, sent the way the platform expects. Optional: an account can be recorded before its credential exists.'
-            : 'One opaque token from kaggle.com/settings — it may contain no dot.',
-        ));
+        dynamicBox.append(field(isCustom ? 'API token' : 'Kaggle token (KGAT)', singleToken));
       }
     }
-    platformSel.addEventListener('change', renderPlatform);
     renderPlatform();
 
     body.append(
-      h('div', { class: 'field' }, fieldLabel('Account id'), idInput),
-      h('div', { class: 'field' }, fieldLabel('Label'), labelInput),
+      field('Account ID', idInput),
+      field('Label', labelInput),
+      h('div', { class: 'field' }, fieldLabel('Platform'), platformSel.el),
       dynamicBox,
-      h('div', { class: 'dialog-actions' }, signInButton),
-      statusBox,
-      noteBox,
+      signInFields,
       h('div', { class: 'dialog-actions' }, cancelBtn, saveButton));
   });
   await done;
+  stopSignIn?.();
 }
 
 // ---------------------------------------------------------------------------
 // The model-add dialog: Platform, GPU, Serving engine, Model (+drop, +probe),
 // Quant, Stream/Batch, Context + derived max concurrency, Advanced, review footer.
 // ---------------------------------------------------------------------------
+
+async function viewColabGpus() {
+  const request = new AbortController();
+  const closed = contentDialog(dialogRoot(), 'Colab GPUs', (body) => {
+    const results = h('div', { role: 'status' });
+    body.append(
+      hint('Use these GPU options when choosing a runtime for your Colab notebook.'),
+      results,
+    );
+
+    async function load() {
+      results.textContent = 'Checking Google Colab GPU availability…';
+      try {
+        const { specs } = await api.get('/api/gpu/lanes/colab/specs', {
+          signal: AbortSignal.any([request.signal, AbortSignal.timeout(35_000)]),
+        });
+        const gpus = listOf(specs).filter((spec) => spec?.variant === 'VARIANT_GPU');
+        results.replaceChildren(gpus.length
+          ? dataTable(['GPU', 'Runtime shape', 'Eligibility'], gpus.map((spec) => {
+            const shape = { SHAPE_STANDARD: 'Standard', SHAPE_HIGHMEM: 'High memory' }[spec.shape];
+            const eligibility = spec.eligible === true ? 'Eligible'
+              : spec.eligible === false ? 'Ineligible' : 'Unknown';
+            return h('tr', {},
+              h('td', {}, dashes(spec.accelerator)),
+              h('td', {}, shape || dashes(spec.shape)),
+              h('td', {}, eligibility),
+            );
+          }))
+          : emptyState('Google returned no GPU runtime specs for this account.'));
+      } catch (error) {
+        if (!request.signal.aborted) results.replaceChildren(errorBlock(error), button('Retry', load));
+      }
+    }
+
+    void load();
+  });
+  await closed;
+  request.abort();
+}
 
 function gpusForPlatform(catalog, platformId) {
   const body = objectOf(catalog) ?? {};
@@ -695,37 +909,6 @@ function gpusForPlatform(catalog, platformId) {
 function firstPlatformId(catalog) {
   const platforms = listOf(objectOf(catalog)?.platforms);
   return asString(objectOf(platforms[0])?.id);
-}
-
-function parseRepoText(text) {
-  const raw = String(text ?? '').trim();
-  if (!raw) return null;
-  try {
-    const url = new URL(raw);
-    const parts = url.pathname.split('/').filter(Boolean);
-    if (parts[0] === 'datasets') parts.shift();
-    if (parts.length >= 2) {
-      return { repo: parts[0] + '/' + parts[1], revision: parts.slice(2).join('/') || '' };
-    }
-    return null;
-  } catch {
-    const m = raw.match(/^([\w.-]+)\/([\w.-]+)(?:@(.+))?$/);
-    return m ? { repo: m[1] + '/' + m[2], revision: m[3] ?? '' } : null;
-  }
-}
-
-function makeDropTarget(input, onDrop) {
-  input.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    input.classList.add('gpu-drop-hover');
-  });
-  input.addEventListener('dragleave', () => input.classList.remove('gpu-drop-hover'));
-  input.addEventListener('drop', (e) => {
-    e.preventDefault();
-    input.classList.remove('gpu-drop-hover');
-    const text = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
-    onDrop(text);
-  });
 }
 
 function selectControl(name, choices, current, onChange) {
@@ -752,30 +935,7 @@ function numberControl(name, current, onChange) {
   return input;
 }
 
-function probeReadout(probe) {
-  const box = h('div', { class: 'gpu-probe-readout' });
-  if (probe.gated === true) {
-    const gated = h('p', { class: 'gpu-probe-gated' },
-      'The repository is gated; an HF token is needed to pull it.');
-    box.append(gated);
-  }
-  const params = asNumber(probe.params?.total ?? probe.params);
-  if (params != null) box.append(hint('Parameters: ' + formatCompact(params)));
-  const kv = probe.kv_cache ?? probe.kvCache;
-  if (kv && typeof kv === 'object') {
-    const bits = [];
-    for (const key of ['layers', 'heads', 'head_dim', 'bytes_per_token']) {
-      const v = asNumber(kv[key]);
-      if (v != null) bits.push(key.replace(/_/g, ' ') + ' ' + v);
-    }
-    if (bits.length) box.append(hint('KV geometry: ' + bits.join(', ')));
-  }
-  const source = asString(probe.geometry_source ?? probe.source).trim();
-  if (source) box.append(hint('Geometry source: ' + source));
-  return box;
-}
-
-function buildDeploymentPayload(mod, draft, catalog, dep) {
+function buildDeploymentPayload(mod, draft, catalog, dep, accountId) {
   const d = mod.normalizeEngineDraft(draft, catalog);
   const engineFields = mod.engineApplyFields(draft, catalog);
   const deployment = {
@@ -801,7 +961,7 @@ function buildDeploymentPayload(mod, draft, catalog, dep) {
   if (dep) {
     return { action: 'update-deployment', provider_id: dep.providerId, deployment };
   }
-  return { action: 'create-deployment', deployment };
+  return { action: 'create-deployment', account_id: accountId, deployment };
 }
 
 function prefillFromDeployment(catalog, dep) {
@@ -838,8 +998,10 @@ async function setupModelDialog(view, ctx, dep = null) {
   if (!dep && !engines.length) {
     ctx.toast.info('The catalog carries no engine table yet; vLLM is the only engine offered.');
   }
-  const state = { draft, probe: null, error: null };
+  const modalAccounts = view.rentalAccounts('modal');
+  const state = { draft, error: null, accountId: modalAccounts.length === 1 ? modalAccounts[0].id : '' };
   let closeRef = null;
+  let refreshContext;
   const done = contentDialog(dialogRoot(), dep ? 'Edit deployment' : 'Add model', (body, close) => {
     closeRef = close;
     paint(body, close);
@@ -864,18 +1026,7 @@ async function setupModelDialog(view, ctx, dep = null) {
     // A full repaint would steal focus from the input being typed in.
     const card = dialogCard();
     if (!card) return;
-    const derived = mod.maxConcurrency
-      ? mod.maxConcurrency(state.draft, catalog, state.probe)
-      : { known: false, value: null, missing: [] };
-    const value = card.querySelector('.gpu-concurrency-value');
-    if (value) {
-      value.textContent = derived.known ? String(derived.value) : '—';
-      value.classList.toggle('is-unknown', !derived.known);
-    }
-    const basis = card.querySelector('.gpu-concurrency-basis');
-    if (basis) {
-      basis.textContent = derived.known ? derived.basis : (derived.missing ?? []).join('; ');
-    }
+    refreshContext?.();
     if (mod.serveCommandPreview) {
       const preview = mod.serveCommandPreview(state.draft, catalog);
       const box = card.querySelector('.gpu-command-preview');
@@ -884,7 +1035,7 @@ async function setupModelDialog(view, ctx, dep = null) {
       }
     }
     if (mod.nonApprovedN) {
-      const warn = mod.nonApprovedN(state.draft, catalog, state.probe);
+      const warn = mod.nonApprovedN(state.draft, catalog, state.draft.probe);
       let warnBox = card.querySelector('.gpu-nonapproved-n');
       if (warn && warn.warn) {
         if (!warnBox) {
@@ -907,13 +1058,59 @@ async function setupModelDialog(view, ctx, dep = null) {
       value: asString(objectOf(p)?.id),
       label: asString(objectOf(p)?.label) || asString(objectOf(p)?.id),
     }));
-    const onPlatform = (v) => {
-      state.draft.platform = v;
-      state.draft.gpu = ''; // a card belongs to a platform; changing it drops the card
+    const platform = platformPicker(platforms, state.draft.platform, (value) => {
+      if (value === state.draft.platform) return;
+      state.draft.platform = value;
+      state.draft.gpu = '';
       repaint();
-    };
-    const platformSelect = selectControl('platform', platforms, state.draft.platform, onPlatform);
-    form.append(h('div', { class: 'field' }, fieldLabel('Platform'), platformSelect));
+      body.querySelector('[data-field="platform"]')?.focus();
+    });
+    form.append(h('div', { class: 'field' }, fieldLabel('Platform'), platform.el));
+    if (state.draft.platform === 'colab') {
+      form.append(hint('Colab uses GPU runtimes for notebooks and jobs. Download a notebook to run a model in Colab.'),
+        h('div', { class: 'dialog-actions' }, button('Create notebook', () => {
+          close();
+          void createNotebook(dialogRoot(), 'Colab', catalog);
+        }, { className: 'btn btn-primary' }), button('View Colab GPUs', () => {
+          close();
+          void viewColabGpus();
+        })));
+      body.append(form);
+      return;
+    }
+    if (state.draft.platform === 'kaggle') {
+      form.append(h('div', { class: 'dialog-actions' },
+        button('Create notebook', () => {
+          close();
+          void createNotebook(dialogRoot(), 'Kaggle', catalog);
+        }),
+        button('Serve model', () => {
+          close();
+          void serveKaggleModel(dialogRoot(), view.rentalAccounts('kaggle'));
+        }, { className: 'btn btn-primary' })));
+      body.append(form);
+      return;
+    }
+    if (!dep && state.draft.platform === 'modal' && !modalAccounts.length) {
+      form.append(hint('Add a Modal account to choose where to deploy the model.'),
+        h('div', { class: 'dialog-actions' }, button('Add Modal account', () => {
+          close();
+          void addAccountFlow(view, ctx);
+        }, { className: 'btn btn-primary' })));
+      body.append(form);
+      return;
+    }
+    if (!dep && state.draft.platform === 'modal') {
+      const accountPicker = createSearchSelect({
+        ariaLabel: 'Modal account', selectOnly: true, value: state.accountId, placeholder: 'Choose a Modal account',
+        onChoose: ({ value }) => {
+          state.accountId = value;
+          saveButton.disabled = false;
+        },
+      });
+      accountPicker.setOptions(modalAccounts.map(({ id, label }) => ({ value: id, label, hint: id === label ? null : id })));
+      form.append(h('div', { class: 'field' }, fieldLabel('Modal account'), accountPicker.el));
+    }
     // 2. GPU cards, price + VRAM on the face
     const gpus = gpusForPlatform(catalog, state.draft.platform);
     const gpuCards = h('div', { class: 'gpu-card-picker' });
@@ -954,60 +1151,10 @@ async function setupModelDialog(view, ctx, dep = null) {
       engineField.append(hint(engineNotes));
     }
     form.append(engineField);
-    // 4. Model: text input + drop target, revision, Probe button, readout
-    const repoInput = h('input', { class: 'input', 'data-field': 'repo',
-      placeholder: 'owner/name (or drop a repo URL here)' });
-    repoInput.value = state.draft.repo ?? '';
-    repoInput.addEventListener('input', () => {
-      state.draft.repo = repoInput.value;
-      softRepaint();
+    const model = modelFields(state.draft, {
+      gguf: mod.engineWantsModelFile(catalog, state.draft.engine), onChange: softRepaint,
     });
-    makeDropTarget(repoInput, (text) => {
-      const parsed = parseRepoText(text);
-      if (!parsed) return;
-      state.draft.repo = parsed.repo;
-      if (parsed.revision && !state.draft.revision) {
-        state.draft.revision = parsed.revision;
-      }
-      repaint();
-    });
-    const revisionInput = h('input', { class: 'input', 'data-field': 'revision',
-      placeholder: 'revision (optional)' });
-    revisionInput.value = state.draft.revision ?? '';
-    revisionInput.addEventListener('input', () => {
-      state.draft.revision = revisionInput.value;
-    });
-    const probeButton = button('Probe', async () => {
-      probeButton.disabled = true;
-      try {
-        const request = { repo: state.draft.repo };
-        if (state.draft.revision) request.revision = state.draft.revision;
-        if (state.draft.modelFile) request.model_file = state.draft.modelFile;
-        const probe = await api.post('/api/gpu/probe', request);
-        state.probe = probe;
-        state.draft.probe = probe;
-        repaint();
-      } catch (err) {
-        state.error = err;
-        repaint();
-      } finally {
-        probeButton.disabled = false;
-      }
-    });
-    form.append(h('div', { class: 'field' },
-      fieldLabel('Model'), repoInput, revisionInput,
-      h('div', { class: 'dialog-actions' }, probeButton)));
-    if (state.probe) {
-      form.append(probeReadout(state.probe));
-    }
-    // 5. Quant, filtered by the chosen engine
-    const quants = mod.engineQuants ? mod.engineQuants(catalog, state.draft.engine) : [];
-    const onQuant = (v) => {
-      state.draft.weightQuant = v;
-      softRepaint();
-    };
-    const quantSelect = selectControl('weightQuant', quants, state.draft.weightQuant, onQuant);
-    form.append(h('div', { class: 'field' }, fieldLabel('Quant'), quantSelect));
+    form.append(model.fields, weightQuantField(state.draft, catalog, softRepaint));
     // 6. Stream / Batch
     const modeBox = h('div', { class: 'gpu-mode-picker' });
     for (const entry of [['streaming', 'Stream'], ['batch', 'Batch']]) {
@@ -1046,25 +1193,9 @@ async function setupModelDialog(view, ctx, dep = null) {
         form.append(h('div', { class: 'field' }, fieldLabel('Timeout (seconds)'), timeout));
       }
     }
-    // 7. Context, with the derived max concurrency immediately below it
-    const onContext = (v) => {
-      state.draft.maxModelLen = v;
-      softRepaint();
-    };
-    const contextInput = numberControl('maxModelLen', state.draft.maxModelLen, onContext);
-    const derived = mod.maxConcurrency
-      ? mod.maxConcurrency(state.draft, catalog, state.probe)
-      : { known: false, value: null, missing: ['the setup model did not load'] };
-    const concurrency = h('div', { class: 'gpu-concurrency' },
-      h('span', { class: 'gpu-concurrency-label' }, 'Max concurrency:'),
-      h('span', { class: 'gpu-concurrency-value' + (derived.known ? '' : ' is-unknown') },
-        derived.known ? String(derived.value) : '—'),
-      h('span', { class: 'hint gpu-concurrency-basis' },
-        derived.known ? derived.basis : (derived.missing ?? []).join('; ')));
-    form.append(h('div', { class: 'field' },
-      fieldLabel('Context (max concurrency below, from real VRAM)'), contextInput, concurrency));
-    // 8. Advanced disclosure
-    form.append(buildAdvanced(state, mod, catalog));
+    const context = contextField(state.draft, catalog, softRepaint);
+    refreshContext = context.refresh;
+    form.append(context.body, buildAdvanced(state, mod, catalog, softRepaint));
     // 9. Review footer: endpoint, price, monthly cap
     const gpu = gpus.map((g) => objectOf(g)).find((g) => asString(g?.id) === state.draft.gpu) ?? null;
     const derivedUrl = mod.modalBaseUrl ? mod.modalBaseUrl(state.draft) : null;
@@ -1088,7 +1219,7 @@ async function setupModelDialog(view, ctx, dep = null) {
     const saveButton = button(dep ? 'Save changes' : 'Add model', async () => {
       saveButton.disabled = true;
       try {
-        const payload = buildDeploymentPayload(mod, state.draft, catalog, dep);
+        const payload = buildDeploymentPayload(mod, state.draft, catalog, dep, state.accountId);
         await applyCall(payload);
         ctx.toast.success(dep ? 'Deployment updated.' : 'Deployment created.');
         close();
@@ -1100,6 +1231,7 @@ async function setupModelDialog(view, ctx, dep = null) {
         await view.refresh();
       }
     }, { className: 'btn btn-primary' });
+    if (!dep && state.draft.platform === 'modal' && !state.accountId) saveButton.disabled = true;
     const cancelBtn = button('Cancel', () => close());
     body.append(form);
     body.append(h('div', { class: 'dialog-actions' }, cancelBtn, saveButton));
@@ -1109,17 +1241,12 @@ async function setupModelDialog(view, ctx, dep = null) {
   }
 }
 
-function buildAdvanced(state, mod, catalog) {
+function buildAdvanced(state, mod, catalog, refresh) {
   const adv = h('details', { class: 'disclosure gpu-advanced' });
   adv.append(h('summary', null, 'Advanced'));
   const inner = h('div', { class: 'stack disclosure-body' });
-  const kvs = mod.engineKvDtypes ? mod.engineKvDtypes(catalog, state.draft.engine) : [];
-  const onKv = (v) => {
-    state.draft.kvCacheDtype = v;
-  };
-  const kvSelect = selectControl('kvCacheDtype', kvs, state.draft.kvCacheDtype, onKv);
-  inner.append(h('div', { class: 'field' }, fieldLabel('Cache quant'), kvSelect));
-  const probe = state.probe;
+  inner.append(cacheQuantField(state.draft, catalog, refresh));
+  const probe = state.draft.probe;
   if (probe && mod.quantOptions && state.draft.gpu) {
     const opts = mod.quantOptions(probe, state.draft.gpu, catalog);
     const missing = (opts.unavailable ?? []).find((u) => u.id === state.draft.weightQuant);
@@ -1134,6 +1261,7 @@ function buildAdvanced(state, mod, catalog) {
   util.addEventListener('input', () => {
     state.draft.gpuUtilization = asNumber(util.value);
     utilValue.textContent = util.value;
+    refresh();
   });
   inner.append(h('div', { class: 'field' }, fieldLabel('GPU utilization'), util, utilValue));
   const preview = mod.serveCommandPreview ? mod.serveCommandPreview(state.draft, catalog) : null;
@@ -1171,6 +1299,9 @@ export async function render(mount, ctx, param = null) {
   const view = {
     catalog,
     model,
+    rentalAccounts(platform) {
+      return listOf(rentals?.accounts).map(normaliseAccount).filter(account => account.platform === platform);
+    },
     rowFor(providerId) { return rows.get(String(providerId)) ?? null; },
     pendingLifecycle: new Set(),
     lastOutcome: Object.create(null),
@@ -1212,17 +1343,20 @@ export async function render(mount, ctx, param = null) {
     const depRows = deps.map((dep) => rows.get(dep.providerId));
     const accountsSection = section('Accounts',
       accounts.length
-        ? dataTable(['Priority', 'Account', 'Credentials', 'Quota'], accounts.map((acc) => accountRow(view, ctx, acc)))
+        ? dataTable(['Priority', 'Account', 'Credentials', 'Quota', 'Actions'], accounts.map((acc) => accountRow(view, ctx, acc)))
         : emptyState('No accounts yet. Add one to rent against.'),
       h('div', { class: 'gpu-actions' },
-        button('Add account', () => addAccountFlow(view, ctx), { className: 'btn btn-primary' })));
+        button('Add account', () => addAccountFlow(view, ctx), { className: 'btn btn-primary' }),
+        button('Create Colab notebook', () => createNotebook(dialogRoot(), 'Colab', catalog)),
+        accounts.some(({ platform }) => platform === 'colab') ? button('View Colab GPUs', viewColabGpus) : null));
     mount.replaceChildren(
       section('Deployments',
         depRows.length
           ? dataTable(['Model', 'Endpoint', 'State', 'Monthly cap', 'Actions'], depRows)
           : emptyState('No deployments yet. Add a model to deploy one.'),
         h('div', { class: 'gpu-actions' },
-          button('Add model', () => setupModelDialog(view, ctx), { className: 'btn btn-primary' }))),
+          button('Add model', () => setupModelDialog(view, ctx), { className: 'btn btn-primary' }),
+          button('Kaggle serving runs', () => showKaggleServes(dialogRoot())))),
       accountsSection,
       section('HF tokens',
         tokens.length

@@ -15,8 +15,8 @@ mr serve
 ```
 
 The installer downloads a release bundle, verifies its SHA-256 checksum, and installs the relay,
-conductor, CLI, panel, and manual. Set `--systemd-user` to install separate user services. From a
-source checkout, use `./installer.sh --from-checkout` when you want to build local changes.
+conductor, CLI, panel, and manual. Set `--systemd-user` to install separate user services. It only
+installs published release binaries and does not build from source.
 
 Open the panel at `http://127.0.0.1:20901`. Add a provider and account, add or sync a model, and create a client key. Configure an OpenAI-compatible client with base URL `http://127.0.0.1:20900/v1` and the client key. Copy the exact model ID from the panel or the relay's `GET /v1/models` response. For Anthropic-compatible clients, use `http://127.0.0.1:20900` and the Messages API.
 
