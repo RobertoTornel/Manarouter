@@ -467,12 +467,14 @@ fn machine_identity_header() -> Option<&'static str> {
         .as_deref()
 }
 
+#[cfg(target_os = "linux")]
 fn read_trimmed(path: &str) -> String {
     fs::read_to_string(path)
         .map(|text| text.trim().to_owned())
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "linux")]
 fn first_readable(paths: &[&str]) -> String {
     for path in paths {
         if let Ok(text) = fs::read_to_string(path) {
@@ -482,6 +484,7 @@ fn first_readable(paths: &[&str]) -> String {
     String::new()
 }
 
+#[cfg(target_os = "linux")]
 fn os_release_value(contents: &str, key: &str) -> String {
     let prefix = format!("{key}=");
     let mut value = contents
@@ -498,6 +501,7 @@ fn os_release_value(contents: &str, key: &str) -> String {
     value
 }
 
+#[cfg(target_os = "linux")]
 fn distro_name() -> String {
     if let Ok(contents) = fs::read_to_string("/etc/os-release") {
         let value = os_release_value(&contents, "PRETTY_NAME");
