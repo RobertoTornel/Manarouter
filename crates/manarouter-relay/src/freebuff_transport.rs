@@ -1127,6 +1127,7 @@ fn admission_refusal(status: StatusCode, body: &[u8]) -> String {
 
 /// One session request on the CLI's exact wire (`xaA`): signed with the device key, with the
 /// method-specific headers and path, and the CLI's status mapping.
+#[allow(clippy::too_many_arguments)]
 async fn session_call(
     upstream: &Upstream,
     state: &FreebuffState,
@@ -1245,6 +1246,7 @@ async fn session_call(
 
 /// End one session with DELETE (`/attempt` for `cli:` ids). The CLI treats a DELETE that does
 /// not answer `status: "ended"` as an unconfirmed release.
+#[allow(clippy::too_many_arguments)]
 async fn end_session(
     upstream: &Upstream,
     state: &FreebuffState,
@@ -1741,6 +1743,7 @@ struct AdRow {
 /// Request one ad for the turn's prompt. The CLI's reply may be withheld (`withheld: true` with
 /// an empty row list) or simply empty — either means nothing is shown. Rows without a real
 /// `impUrl` are ignored. Returns the first-party rows the reply carried.
+#[allow(clippy::too_many_arguments)]
 async fn request_ad(
     upstream: &Upstream,
     state: &FreebuffState,

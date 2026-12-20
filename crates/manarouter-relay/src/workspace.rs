@@ -176,24 +176,24 @@ fn workspace_target(path: &str) -> Option<WorkspaceTarget> {
 }
 
 enum BodyShapingError {
-    InvalidJson,
-    InvalidTemplate,
-    InvalidFill,
+    Json,
+    Template,
+    Fill,
 }
 
 impl IntoResponse for BodyShapingError {
     fn into_response(self) -> Response {
         match self {
-            Self::InvalidJson => error_response(
+            Self::Json => error_response(
                 StatusCode::BAD_REQUEST,
                 Dialect::OpenAi,
                 "invalid_messages_request",
                 "the request body is not valid JSON",
             ),
-            Self::InvalidTemplate => {
+            Self::Template => {
                 (StatusCode::BAD_REQUEST, [("cache-control", "no-store")], "").into_response()
             }
-            Self::InvalidFill => error_response(
+            Self::Fill => error_response(
                 StatusCode::BAD_REQUEST,
                 Dialect::OpenAi,
                 "invalid_request_error",
@@ -206,7 +206,7 @@ impl IntoResponse for BodyShapingError {
 /// Apply the client proxy's body rules and return `(upstream_path, body_json_bytes)`.
 fn shape_body(target: &WorkspaceTarget, raw: &[u8]) -> Result<(String, Bytes), BodyShapingError> {
     let value: serde_json::Value =
-        serde_json::from_slice(raw).map_err(|_| BodyShapingError::InvalidJson)?;
+        serde_json::from_slice(raw).map_err(|_| BodyShapingError::Json)?;
 
     match target.operation {
         Operation::TemplateSource | Operation::TemplateUsed => {
@@ -219,7 +219,7 @@ fn shape_body(target: &WorkspaceTarget, raw: &[u8]) -> Result<(String, Bytes), B
                 .get("slug")
                 .and_then(serde_json::Value::as_str)
                 .filter(|slug| valid_slug(slug))
-                .ok_or(BodyShapingError::InvalidTemplate)?;
+                .ok_or(BodyShapingError::Template)?;
             Ok((
                 format!("/api/templates/{slug}/{kind}"),
                 Bytes::from_static(b"{}"),
@@ -227,7 +227,7 @@ fn shape_body(target: &WorkspaceTarget, raw: &[u8]) -> Result<(String, Bytes), B
         }
         Operation::Placement("fill") => {
             let serde_json::Value::Object(mut map) = value else {
-                return Err(BodyShapingError::InvalidFill);
+                return Err(BodyShapingError::Fill);
             };
             map.insert(
                 "surface".to_owned(),
@@ -242,11 +242,11 @@ fn shape_body(target: &WorkspaceTarget, raw: &[u8]) -> Result<(String, Bytes), B
                 serde_json::json!(["desktop-working"]),
             );
             let bytes = serde_json::to_vec(&serde_json::Value::Object(map))
-                .map_err(|_| BodyShapingError::InvalidJson)?;
+                .map_err(|_| BodyShapingError::Json)?;
             Ok((target.path.clone(), Bytes::from(bytes)))
         }
         _ => {
-            let bytes = serde_json::to_vec(&value).map_err(|_| BodyShapingError::InvalidJson)?;
+            let bytes = serde_json::to_vec(&value).map_err(|_| BodyShapingError::Json)?;
             Ok((target.path.clone(), Bytes::from(bytes)))
         }
     }
@@ -624,16 +624,13 @@ mod tests {
             br#"[]"#,
         ] {
             assert!(
-                matches!(
-                    shape_body(&used, bad),
-                    Err(BodyShapingError::InvalidTemplate)
-                ),
+                matches!(shape_body(&used, bad), Err(BodyShapingError::Template)),
                 "{bad:?}"
             );
         }
         assert!(matches!(
             shape_body(&used, b"not json"),
-            Err(BodyShapingError::InvalidJson)
+            Err(BodyShapingError::Json)
         ));
     }
 

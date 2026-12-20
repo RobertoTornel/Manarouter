@@ -50,20 +50,18 @@ const CLIENT: &str = "freecode-cli";
 const SCOPE: &str = "openid profile email offline_access freecode:inference";
 const GRANT_DEVICE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const KEY_FIELD: &str = "freecode_dpop_key";
+#[cfg(test)]
 const CREDENTIAL_PREFIX: &str = "fcv3:";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 const REFRESH_RETRY_DELAY: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const SERVER_TIME_SKEW_MS: i64 = 2_000;
-const WALL_CLOCK_PROBE_MS: i64 = 15_000;
 
 const INSTALLATION_VERSION: u64 = 1;
 const INSTALLATION_HEADER: &str = "x-freecode-installation";
 const MACHINE_IDENTITY_HEADER: &str = "x-freecode-machine-identity";
 const SERVER_TIME_HEADER: &str = "x-freecode-server-time";
-const DEVICE_VERIFICATION_REQUIRED: &str = "device_verification_required";
 const RUNTIME_NODE_VERSION: &str = "v24.22.0";
 const DEVICE_LOCKED_INTERVAL: u64 = 5;
 const DEVICE_SLOW_DOWN_INTERVAL: u64 = 10;
@@ -299,23 +297,12 @@ impl DpopKey {
         })
     }
 
-    fn public_coordinates(&self) -> (&str, &str) {
-        (&self.x, &self.y)
-    }
-
     /// Legacy PKCS#8 base64url key material, converted once to the JWK shape.
     fn from_legacy_pkcs8(encoded: &str) -> Result<Self> {
         let der = URL_SAFE_NO_PAD
             .decode(encoded)
             .map_err(|_| oauth_error("invalid Freecode signing key"))?;
         Self::from_pkcs8_der(&der)
-    }
-}
-
-fn same_public_key(a: Option<&DpopKey>, b: Option<&DpopKey>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a.x == b.x && a.y == b.y,
-        _ => false,
     }
 }
 
@@ -349,6 +336,7 @@ fn keypair_from_jwk(key: &DpopKey) -> Result<EcdsaKeyPair> {
 }
 
 /// Encode a credential in the `fcv3:` wire format the client stores.
+#[cfg(test)]
 fn encode_credential(refresh_token: &str, key: &DpopKey) -> String {
     let payload = json!({
         "refreshToken": refresh_token,
@@ -357,11 +345,13 @@ fn encode_credential(refresh_token: &str, key: &DpopKey) -> String {
     format!("{CREDENTIAL_PREFIX}{payload}")
 }
 
+#[cfg(test)]
 struct ParsedCredential {
     refresh_token: String,
     key: DpopKey,
 }
 
+#[cfg(test)]
 fn decode_credential(raw: &str) -> Option<ParsedCredential> {
     let body = raw.strip_prefix(CREDENTIAL_PREFIX)?;
     let value: Value = serde_json::from_str(body).ok()?;
@@ -528,6 +518,7 @@ fn installation_id_at(path: &Path) -> String {
     fresh
 }
 
+#[cfg(test)]
 fn installation_id_in(dir: &Path) -> String {
     installation_id_at(&installation_path_from_home(dir))
 }
@@ -1125,52 +1116,6 @@ impl ServerClock {
         self.set_server_time_at(&mut state, timestamp);
         true
     }
-
-    /// Use the HTTP `Date` header when the server clock disagrees by more than 2 seconds (`me`).
-    fn observe_date(&self, reply: &HttpReply) {
-        if reply.redirected {
-            return;
-        }
-        let Some(raw) = reply.header("date") else {
-            return;
-        };
-        let Ok(date) = httpdate::parse_http_date(raw) else {
-            return;
-        };
-        let parsed = date
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as i64)
-            .unwrap_or(i64::MIN);
-        let current = self.now_ms();
-        if current != i64::MIN && (parsed - current).abs() > SERVER_TIME_SKEW_MS {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.set_server_time_at(&mut state, parsed);
-        }
-    }
-
-    /// When the local wall clock has drifted more than 15 seconds from our anchor, probe the
-    /// server time endpoint once (`ae` + `Se`).
-    async fn probe_if_skewed(&self, http: &dyn OAuthHttp, auth_origin: &str) {
-        let drift = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let elapsed = state.instant_anchor.elapsed().as_millis() as i64;
-            wall_now_ms() - state.wall_anchor - elapsed
-        };
-        if drift.abs() <= WALL_CLOCK_PROBE_MS {
-            return;
-        }
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.reset_wall(&mut state);
-            state.server = None;
-        }
-        let url = format!("{auth_origin}{TIME_PATH}");
-        if let Ok(reply) = http.head_with_timeout(&url, &[], PROBE_TIMEOUT).await {
-            if (200..300).contains(&reply.status) {
-                self.observe_server_time(&reply);
-            }
-        }
-    }
 }
 
 fn server_clock() -> &'static ServerClock {
@@ -1190,7 +1135,7 @@ pub fn proof(key: &Value, method: &str, url: &str, token: Option<&str>) -> Resul
         Value::String(legacy) => DpopKey::from_legacy_pkcs8(legacy)?,
         other => DpopKey::from_value(other)?,
     };
-    proof_with_key(&key, method, url, token, &server_clock())
+    proof_with_key(&key, method, url, token, server_clock())
 }
 
 fn proof_with_key(
@@ -1314,7 +1259,7 @@ fn open_request_headers(
     Ok(out)
 }
 
-fn pairs<'a>(headers: &'a [(String, String)]) -> Vec<(&'a str, &'a str)> {
+fn pairs(headers: &[(String, String)]) -> Vec<(&str, &str)> {
     headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
@@ -1513,7 +1458,9 @@ struct SessionUser {
     id: String,
     name: String,
     email: String,
+    #[allow(dead_code)]
     image: Option<String>,
+    #[allow(dead_code)]
     expires_at: String,
 }
 
@@ -1714,7 +1661,7 @@ impl OAuthPlatform for Freecode {
         false
     }
 
-    fn authorization_url(&self, state: &str, pkce: Option<&Pkce>, port: u16) -> Result<String> {
+    fn authorization_url(&self, state: &str, _pkce: Option<&Pkce>, port: u16) -> Result<String> {
         Err(oauth_error(format!(
             "Freecode authorization requires a per-flow DPoP key (state {state} on port {port})"
         )))
@@ -2167,7 +2114,7 @@ impl Freecode {
             .verify_session_identity(http, &origins, tokens, &key, false)
             .await?;
         Ok(AccountIdentity {
-            id: user.id.into(),
+            id: user.id,
             label: user.name,
             email: Some(user.email),
             plan: Some("free".to_owned()),
