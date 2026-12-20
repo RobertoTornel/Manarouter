@@ -155,6 +155,12 @@ pub struct Vault {
 }
 
 impl Vault {
+    /// Directory containing this vault, used to coordinate credential refresh across processes.
+    pub(crate) fn directory(&self) -> &std::path::Path {
+        self.path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+    }
     /// Open the vault in a directory, creating the key and an empty vault file if absent.
     /// Whether `cipher` can decrypt the first entry of `file`.
     ///

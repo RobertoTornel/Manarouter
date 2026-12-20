@@ -1373,7 +1373,7 @@ impl Provider {
             //
             // Claude Code's surface is the same Messages endpoint: the identity sentence and the
             // subscription headers change how a request is accepted, not which families exist.
-            Dialect::Anthropic | Dialect::Zcode | Dialect::ClaudeCli => {
+            Dialect::Anthropic | Dialect::Zcode | Dialect::ClaudeCli | Dialect::Freecode => {
                 for c in Capability::ALL {
                     if wants(c) && !is_text_capability(c) {
                         out.push(format!(

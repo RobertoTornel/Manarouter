@@ -410,10 +410,42 @@ async fn sync_one(
     let now = Millis::now();
     // Credential is optional here: plenty of local providers (`ollama`, `vllm`) expose /models
     // without auth. If one exists we attach it; if not we still ask.
-    let secret = match credential(ctx, &cfg.providers[index]) {
-        Ok(s) => Some(s),
-        Err(e) if e.exit == crate::output::Exit::NotFound => None,
-        Err(e) => return Err(e),
+    let freecode = matches!(&cfg.providers[index].auth, AuthKind::OAuth { platform } if platform == "freecode");
+    let freecode_tokens = if freecode {
+        let account = cfg.providers[index]
+            .accounts
+            .iter()
+            .find(|a| a.enabled && a.oauth_ref.is_some())
+            .ok_or_else(|| CliError::failure("connect a Freecode account before syncing models"))?;
+        let id = account.oauth_ref.as_ref().unwrap();
+        let store = mr_core::store::Store::open(&mr_core::config::database_path())
+            .map_err(CliError::from)?;
+        let record = store
+            .get_oauth_credential(id)
+            .map_err(CliError::from)?
+            .filter(|record| record.platform == "freecode")
+            .ok_or_else(|| CliError::failure("Freecode account metadata is missing"))?;
+        let platform = mr_core::oauth::platform("freecode")
+            .ok_or_else(|| CliError::failure("Freecode OAuth is unavailable"))?;
+        let store = std::sync::Arc::new(mr_core::oauth::refresh::VaultStore::new(ctx.vault()?));
+        let refresher = mr_core::oauth::refresh::Refresher::new(platform, store);
+        Some(
+            refresher
+                .ensure_fresh(&record.vault_ref, false)
+                .await
+                .map_err(|e| CliError::failure(e.message))?,
+        )
+    } else {
+        None
+    };
+    let secret = if freecode {
+        None
+    } else {
+        match credential(ctx, &cfg.providers[index]) {
+            Ok(s) => Some(s),
+            Err(e) if e.exit == crate::output::Exit::NotFound => None,
+            Err(e) => return Err(e),
+        }
     };
     let p = &mut cfg.providers[index];
     let mut headers = Vec::new();
@@ -458,7 +490,31 @@ async fn sync_one(
         .get(mr_core::dialect::RouteKind::Models.as_config_key())
         .map(|path| path.trim_end_matches('/').to_owned())
         .unwrap_or_else(|| "models".to_owned());
-    let url = format!("{base}/{models_path}{query}");
+    let url = if let Some(tokens) = freecode_tokens {
+        let url = mr_core::oauth::freecode::MODELS_URL.to_owned();
+        headers = mr_core::oauth::freecode::request_headers(&tokens, "GET", &url)
+            .map_err(|_| CliError::failure("Freecode request signing failed"))?
+            .into_iter()
+            .map(|(name, value)| {
+                (
+                    name.to_string(),
+                    value.to_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        headers.push(("x-freecode-ember-fallback-v1".into(), "1".into()));
+        if let Some(platform) = mr_core::oauth::platform("freecode") {
+            headers.extend(
+                platform
+                    .fingerprint_headers()
+                    .iter()
+                    .map(|(name, value)| ((*name).into(), (*value).into())),
+            );
+        }
+        url
+    } else {
+        format!("{base}/{models_path}{query}")
+    };
     let pid = p.id.as_str().to_owned();
 
     let reply = net::request_bounded(

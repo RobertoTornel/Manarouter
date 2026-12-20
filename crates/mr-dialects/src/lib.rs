@@ -215,6 +215,15 @@ pub fn translate_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Option<T
         (Dialect::Anthropic, Dialect::Zcode) => Ok(None),
         (Dialect::OpenAi, Dialect::Zcode) => anthropic::from_openai_request(ctx, body).map(Some),
 
+        // Freecode's workspace inference surface is Anthropic Messages too: the release client
+        // posts an Anthropic body to `/messages`, so an Anthropic client's body is forwarded byte
+        // for byte and an OpenAI client's is converted. The proof and identity headers, not the
+        // body, are what this dialect adds.
+        (Dialect::Anthropic, Dialect::Freecode) => Ok(None),
+        (Dialect::OpenAi, Dialect::Freecode) => {
+            anthropic::from_openai_request(ctx, body).map(Some)
+        }
+
         // Claude Code's surface is Anthropic Messages with one *body* requirement the API shape
         // does not have: the `system` field must open with the CLI's identity sentence when the
         // credential is a subscription token. So the Anthropic pairing is a rewrite rather than
@@ -276,10 +285,10 @@ pub fn translate_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Option<T
         (Dialect::OpenAi, Dialect::Cursor) => Ok(None),
 
         // Freebuff's chat endpoint is OpenAI-shaped but session-gated: the transport (relay-side)
-        // wraps the turn in the CLI's session/run/ad prelude, and the body it sends needs the CLI's
-        // envelope. An OpenAI client's body is already the right pivot shape — the envelope is added
-        // by `freebuff::envelope` inside the transport, where the session id it needs lives. An
-        // Anthropic client is converted to that same OpenAI shape first, exactly as for Cursor.
+        // wraps each turn in the CLI's session/run/catalog prelude and the envelope is added by
+        // `freebuff::envelope` inside the transport, where the session and catalog it needs live.
+        // An OpenAI client's body is already the right pivot shape; an Anthropic client is
+        // converted to that same OpenAI shape first, exactly as for Cursor.
         (Dialect::Anthropic, Dialect::Freebuff) => {
             openai::from_anthropic_request(ctx, body).map(Some)
         }
@@ -320,6 +329,9 @@ pub fn translate_response_body(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<By
         // and an OpenAI client's goes through the same converter `(OpenAi, Anthropic)` uses.
         (Dialect::Anthropic, Dialect::Zcode) => Ok(Bytes::copy_from_slice(body)),
         (Dialect::OpenAi, Dialect::Zcode) => anthropic::to_openai_response(ctx, body),
+        // Freecode answers in Anthropic Messages JSON, the same pairing as ZCode above.
+        (Dialect::Anthropic, Dialect::Freecode) => Ok(Bytes::copy_from_slice(body)),
+        (Dialect::OpenAi, Dialect::Freecode) => anthropic::to_openai_response(ctx, body),
         // The reply is Anthropic Messages JSON either way; the identity block is request-side only.
         (Dialect::Anthropic, Dialect::ClaudeCli) => Ok(Bytes::copy_from_slice(body)),
         (Dialect::OpenAi, Dialect::ClaudeCli) => anthropic::to_openai_response(ctx, body),
@@ -518,6 +530,15 @@ pub fn translate_sse_data_for(
         // again against the state this stream owns.
         (Dialect::Anthropic, Dialect::Zcode) => Ok(vec![data.to_owned()]),
         (Dialect::OpenAi, Dialect::Zcode) => anthropic::sse_to_openai_for(
+            ctx,
+            data,
+            state.as_mut().map(|s| {
+                s.openai
+                    .get_or_insert_with(|| openai::OpenAiStreamState::new_for(ctx.upstream_model))
+            }),
+        ),
+        (Dialect::Anthropic, Dialect::Freecode) => Ok(vec![data.to_owned()]),
+        (Dialect::OpenAi, Dialect::Freecode) => anthropic::sse_to_openai_for(
             ctx,
             data,
             state.as_mut().map(|s| {

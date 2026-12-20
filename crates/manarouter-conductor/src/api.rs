@@ -3072,6 +3072,16 @@ async fn sync_models(
 
     let base_url = provider.base_url.clone();
     let auth_kind = provider.auth.clone();
+    let freecode_oauth_ref = if matches!(&auth_kind, AuthKind::OAuth { platform } if platform == "freecode")
+    {
+        provider
+            .accounts
+            .iter()
+            .find(|a| a.enabled && a.oauth_ref.is_some())
+            .and_then(|a| a.oauth_ref.clone())
+    } else {
+        None
+    };
 
     // Pick the credential the way routing would: an enabled account's secret first, then any
     // account's. The vault lock is taken for the read and released before the network call —
@@ -3136,6 +3146,51 @@ async fn sync_models(
         }
         // OAuth credentials are minted per request by the relay; the conductor has no refresh
         // path for them yet. Try unauthenticated and report honestly if the upstream objects.
+        AuthKind::OAuth { platform } if platform == "freecode" => {
+            let reference = freecode_oauth_ref.ok_or_else(|| {
+                ApiError::bad(
+                    "no_credential",
+                    "connect a Freecode account before syncing models",
+                )
+            })?;
+            let id = mr_core::OAuthCredentialId::from_raw(reference.as_str());
+            let record = state
+                .store
+                .get_oauth_credential(&id)
+                .map_err(|e| ApiError::internal(format!("could not read OAuth account: {e}")))?
+                .ok_or_else(|| {
+                    ApiError::bad("no_credential", "Freecode account metadata is missing")
+                })?;
+            if record.platform != "freecode" {
+                return Err(ApiError::bad(
+                    "no_credential",
+                    "Freecode account metadata does not match",
+                ));
+            }
+            let tokens = crate::oauth_token::tokens("freecode", &record.vault_ref)
+                .await
+                .map_err(ApiError::bad_gateway)?;
+            url = mr_core::oauth::freecode::MODELS_URL.into();
+            headers = mr_core::oauth::freecode::request_headers(&tokens, "GET", &url)
+                .map_err(|_| ApiError::bad_gateway("Freecode request signing failed"))?
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        name.to_string(),
+                        value.to_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect();
+            headers.push(("x-freecode-ember-fallback-v1".into(), "1".into()));
+            if let Some(platform) = mr_core::oauth::platform("freecode") {
+                headers.extend(
+                    platform
+                        .fingerprint_headers()
+                        .iter()
+                        .map(|(name, value)| ((*name).into(), (*value).into())),
+                );
+            }
+        }
         AuthKind::OAuth { .. } => {}
         AuthKind::Modal => {
             let Some(secret) = &secret else {
@@ -3419,7 +3474,11 @@ fn parse_model_list(bytes: &[u8]) -> Option<Vec<ModelSummary>> {
     }
     if let Some(models) = value.get("models").and_then(Value::as_array) {
         for model in models {
-            let Some(raw) = model.get("name").and_then(Value::as_str) else {
+            let Some(raw) = model
+                .get("name")
+                .or_else(|| model.get("id"))
+                .and_then(Value::as_str)
+            else {
                 continue;
             };
             // Google returns `models/gemini-…`; the router's model ids carry no prefix.
