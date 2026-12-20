@@ -75,9 +75,11 @@ const STATUS_PATH: &str = "/api/auth/cli/status";
 /// refuse, so the login calls name the CLI rather than this router.
 const LOGIN_USER_AGENT: &str = "codebuff-cli/0.2.39";
 
-/// The user agent the inference surface expects. Recorded in the catalogue's fingerprint headers
-/// too — the golden-header test keeps the two byte-identical.
-const INFERENCE_USER_AGENT: &str = "ai-sdk/openai-compatible/1.0/codebuff";
+/// The user agent the inference surface expects, as captured from the 0.2.39 CLI. Recorded in the
+/// catalogue's fingerprint headers too — the fingerprint-header contract test keeps the two
+/// byte-identical.
+const INFERENCE_USER_AGENT: &str =
+    "ai-sdk/openai-compatible/0.0.0-test/codebuff ai-sdk/provider-utils/3.0.25 runtime/browser";
 /// The official CLI stops polling after five minutes; the server's codes live longer, but a
 /// window nobody can finish inside is a worse failure than one they must restart.
 const DEFAULT_FLOW_SECS: u64 = 300;

@@ -273,12 +273,12 @@ user_agent_template = "claude-cli/<version> (external, cli)"
 [[providers]]
 id = "freecode"
 label = "Freecode"
-dialect = "anthropic"
+dialect = "freecode"
 base_url = "https://api.freecode.sh/api/workspace/inference/v1"
 auth = { type = "oauth", platform = "freecode" }
 oauth_platform = "freecode"
-capabilities = ["messages", "models", "tool-calling", "reasoning", "vision"]
-note = "Sign in using the Freecode device flow, then sync the available models."
+capabilities = ["chat", "messages", "models", "tool-calling", "reasoning", "vision"]
+note = "Sign in with Freecode's own OAuth login (loopback browser or device code), then sync the available funded models. The workspace surface is Anthropic Messages; `chat` lets OpenAI-shaped clients reach it through the relay's translation. Requests carry an ES256 DPoP proof bound to the method and URL."
 headers = { "User-Agent" = "FreeCode/0.1.0-rc.2024", "x-freecode-version" = "0.1.0-rc.2024", "x-freecode-platform" = "linux", "x-freecode-architecture" = "x64", "x-freecode-device-label" = "Free Code on Linux" }
 
 [[providers]]
@@ -1132,10 +1132,11 @@ capabilities = ["chat", "tool-calling"]
 [providers.headers]
 # The inference host (www.codebuff.com) is the OpenAI-compatible surface; the login flow runs
 # on freebuff.com and is implemented in `mr-core/src/oauth/freebuff.rs`. The user agent is what
-# the reference client sends; the golden-header test keeps the code and this row identical.
-"User-Agent" = "ai-sdk/openai-compatible/1.0/codebuff"
+# the captured 0.2.39 CLI sends; the fingerprint-header contract test keeps the code and this
+# row identical.
+"User-Agent" = "ai-sdk/openai-compatible/0.0.0-test/codebuff ai-sdk/provider-utils/3.0.25 runtime/browser"
 
-note = "UNCERTAIN: recorded from the reference router's registry and a ported client, not confirmed against the vendor's own documentation; capabilities are declared conservatively because the reference does not record per-provider reasoning or vision support. Login is the Freebuff CLI's fingerprint flow on freebuff.com (no refresh grant — an expired credential is repaired by signing in again); inference answers on www.codebuff.com with the same bearer. One account holds one active session locked to one model: a different model while a session is active is refused with `model_locked`. Wire ids keep their old names after the underlying model moves: `deepseek/deepseek-v4-flash` has served DeepSeek V4.1 Flash since 2026-09-10 and `mimo/mimo-v2.5` serves MiMo 2.6 Flash — name rows by the wire id, not the advertised version."
+note = "Freebuff is the free, ad-supported Codebuff coding agent. Login is the Freebuff CLI's fingerprint flow on freebuff.com (no refresh grant — an expired credential is repaired by signing in again); inference answers on www.codebuff.com with the same bearer and the CLI's own system prompt, catalog handle, device-key signature and agent-run envelope. One account holds one 60-minute free window fixed at admission and locked to one model: a different model while a session is active is refused with `model_locked`, and heartbeats refresh state without extending the window. Synonyms for the catalog's wire ids are named by hand because the relay does not expose the picker's rows through `/v1/models`."
 [[providers]]
 id = "freeinference"
 label = "FreeInference"

@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { request, onUnauthorized } from '../api.js';
 import { comboActivityView } from '../combo-live.js';
 import { mergeQuotaRecord, moveStep, quotaAccountVisible, remapParticipants, relayProbeUrl, stepAccountSelection } from '../format.js';
@@ -119,4 +123,316 @@ test('polling pauses when the page is hidden and coalesces overlapping visibilit
   } finally {
     poller.stop();
   }
+});
+
+const panelPath = join(dirname(fileURLToPath(import.meta.url)), '..');
+const repoPath = join(panelPath, '..');
+const providersSource = readFileSync(join(panelPath, 'view-providers.js'), 'utf8');
+const providerCatalogToml = readFileSync(join(repoPath, 'catalog/providers.toml'), 'utf8');
+const dialectRust = readFileSync(join(repoPath, 'crates/mr-core/src/dialect.rs'), 'utf8');
+
+function balancedLiteral(text, opener) {
+  const start = text.indexOf(opener);
+  assert.notEqual(start, -1, `${opener} not found in view-providers.js`);
+  const open = opener[opener.length - 1];
+  const close = open === '{' ? '}' : ']';
+  let depth = 0;
+  for (let i = start + opener.length - 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      i += 1;
+      while (i < text.length && text[i] !== quote) {
+        if (text[i] === '\\') i += 1;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === open) depth += 1;
+    else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return text.slice(start + opener.length - 1, i + 1);
+    }
+  }
+  throw new Error(`unterminated literal after ${opener}`);
+}
+
+function withoutLineComments(text) {
+  return text.split('\n').filter((line) => !line.trimStart().startsWith('//')).join('\n');
+}
+
+const offeredDialects = vm.runInNewContext(balancedLiteral(providersSource, 'const DIALECTS = ['));
+const capabilityTable = vm.runInNewContext(balancedLiteral(providersSource, 'const CAPABILITIES = ['));
+const capabilityGroups = vm.runInNewContext(balancedLiteral(providersSource, 'const CAPABILITY_GROUPS = ['));
+const defaultCapabilities = vm.runInNewContext(balancedLiteral(providersSource, 'const DEFAULT_CAPABILITIES = ['));
+const dialectCapabilities = vm.runInNewContext(
+  `(${balancedLiteral(withoutLineComments(providersSource), 'const DIALECT_CAPABILITIES = {')})`,
+);
+const providerPresets = vm.runInNewContext(
+  `(${balancedLiteral(withoutLineComments(providersSource), 'const PROVIDER_PRESETS = {')})`,
+);
+const offeredAuthKinds = vm.runInNewContext(balancedLiteral(providersSource, 'const AUTH_KINDS = ['))
+  .map(([kind]) => kind);
+const dialectBaseUrls = vm.runInNewContext(
+  `(${balancedLiteral(withoutLineComments(providersSource), 'const DIALECT_BASE_URLS = {')})`,
+);
+
+function rustCapabilityVariants() {
+  const start = dialectRust.indexOf('pub enum Capability {');
+  assert.notEqual(start, -1, 'pub enum Capability not found in crates/mr-core/src/dialect.rs');
+  const end = dialectRust.indexOf('\n}', start);
+  assert.notEqual(end, -1, 'unterminated Capability enum in crates/mr-core/src/dialect.rs');
+  return [...dialectRust.slice(start, end).matchAll(
+    /^\s{4}([A-Z][A-Za-z0-9]*)\s*(?:=\s*\d+)?,/gm,
+  )].map((match) => match[1]);
+}
+
+function kebabVariant(variant) {
+  return variant.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+}
+
+const catalogProviders = providerCatalogToml.split('[[providers]]').slice(1).map((block) => {
+  const id = block.match(/^id = "([^"]*)"/m)?.[1];
+  const label = block.match(/^label = "([^"]*)"/m)?.[1];
+  const dialect = block.match(/^dialect = "([^"]*)"/m)?.[1];
+  const baseUrl = block.match(/^base_url = "([^"]*)"/m)?.[1];
+  const authBlock = block.match(/^auth = \{([^}]*)\}/m)?.[1] ?? '';
+  const authType = authBlock.match(/type = "([^"]*)"/)?.[1];
+  const platform = authBlock.match(/platform = "([^"]*)"/)?.[1];
+  const authName = authBlock.match(/name = "([^"]*)"/)?.[1] ?? '';
+  const authPrefix = authBlock.match(/prefix = "([^"]*)"/)?.[1] ?? '';
+  const capabilityLine = block.match(/^capabilities = \[(.*?)\]/m)?.[1] ?? '';
+  const capabilities = [...capabilityLine.matchAll(/"([^"]*)"/g)].map((match) => match[1]);
+  const routeBlock = block.match(/^\[providers\.route_overrides\]\n([\s\S]*?)(?=\n\[\[|$)/m);
+  const routeOverrides = {};
+  for (const line of (routeBlock?.[1] ?? '').split('\n')) {
+    const route = line.match(/^([a-z][a-z0-9-]*) = "([^"]*)"/);
+    if (route) routeOverrides[route[1]] = route[2];
+  }
+  return { id, label, dialect, baseUrl, authType, platform, authName, authPrefix, capabilities, routeOverrides };
+});
+const catalogById = new Map(catalogProviders.filter((entry) => entry.id).map((entry) => [entry.id, entry]));
+const catalogByLabel = new Map(catalogProviders.filter((entry) => entry.label).map((entry) => [entry.label, entry]));
+
+test('panel dialect spellings match the Rust dialect enum', () => {
+  assert.equal(new Set(offeredDialects).size, offeredDialects.length, 'DIALECTS has a duplicate');
+  for (const dialect of offeredDialects) {
+    assert.ok(DialectSpellings.has(dialect), `${dialect} is not a serde Dialect spelling`);
+  }
+  assert.deepEqual(
+    [...offeredDialects].sort(),
+    [...DialectSpellings].sort(),
+    'DIALECTS must offer every serializeable Dialect and no spelling the backend rejects',
+  );
+});
+
+const DialectSpellings = new Set(
+  [...dialectRust.matchAll(/^\s{4}([A-Z][A-Za-z0-9]*) = \d+,$/gm)]
+    .filter((match) => dialectRust.indexOf('pub enum Dialect {') < match.index)
+    .filter((match) => match.index < dialectRust.indexOf('\n}', dialectRust.indexOf('pub enum Dialect {')))
+    .map((match) => kebabVariant(match[1])),
+);
+
+test('capability ids match the Rust enum in order, with complete groups', () => {
+  assert.deepEqual(
+    Array.from(capabilityTable, (capability) => capability.id),
+    rustCapabilityVariants().map(kebabVariant),
+    'CAPABILITIES must list exactly the Capability variants in enum order',
+  );
+  assert.deepEqual(
+    Array.from(capabilityGroups, (group) => group.id),
+    ['Text', 'Audio', 'Images and video', 'Other'],
+  );
+  const groupIds = new Set(capabilityGroups.map((group) => group.id));
+  const seen = new Set();
+  for (const capability of capabilityTable) {
+    assert.ok(!seen.has(capability.id), `duplicate capability id ${capability.id}`);
+    seen.add(capability.id);
+    for (const key of ['label', 'group', 'hint']) {
+      assert.equal(typeof capability[key], 'string', `${capability.id} is missing ${key}`);
+    }
+    assert.ok(capability.label.length > 0 && capability.hint.length > 0, capability.id);
+    assert.ok(groupIds.has(capability.group), `${capability.id} uses unknown group ${capability.group}`);
+  }
+  for (const group of capabilityGroups) {
+    assert.ok(group.hint.length > 0, `${group.id} has no group hint`);
+    assert.ok(capabilityTable.some((capability) => capability.group === group.id), group.id);
+  }
+});
+
+test('the capability helper keeps table order and drops unknown ids', () => {
+  const start = providersSource.indexOf('function capabilityIds(');
+  assert.notEqual(start, -1);
+  const end = providersSource.indexOf('\n}', start);
+  const context = vm.createContext({ CAPABILITIES: capabilityTable });
+  vm.runInContext(providersSource.slice(start, end + 2), context);
+  const idsFor = (selected) => {
+    context.selected = selected;
+    return [...vm.runInContext('capabilityIds(selected)', context)];
+  };
+  assert.deepEqual(idsFor([]), []);
+  assert.deepEqual(idsFor(['models', 'chat']), ['chat', 'models']);
+  assert.deepEqual(idsFor(['models', 'chat', 'models']), ['chat', 'models']);
+  assert.deepEqual(idsFor(new Set(['models', 'chat'])), ['chat', 'models']);
+  assert.deepEqual(idsFor(['teleport']), []);
+  assert.deepEqual(idsFor(['models', 'teleport', 'chat']), ['chat', 'models']);
+});
+
+test('dialect capabilities cover every offered dialect in table order', () => {
+  assert.deepEqual(
+    Object.keys(dialectCapabilities).sort(),
+    [...offeredDialects].sort(),
+    'DIALECT_CAPABILITIES must have exactly one row per offered dialect',
+  );
+  const known = new Set(Array.from(capabilityTable, (capability) => capability.id));
+  for (const [dialect, rows] of Object.entries(dialectCapabilities)) {
+    assert.ok(offeredDialects.includes(dialect), `${dialect} is not offered`);
+    assert.equal(new Set(rows).size, rows.length, `${dialect} has duplicate capabilities`);
+    for (const id of rows) assert.ok(known.has(id), `${dialect} has unknown capability ${id}`);
+  }
+  assert.equal(dialectCapabilities.freecode.includes('chat'), true,
+    'Freecode must offer chat so /v1/chat/completions can reach its Messages upstream');
+  assert.equal(defaultCapabilities.includes('chat'), true);
+  assert.ok(defaultCapabilities.includes('fine-tuning') && defaultCapabilities.includes('search'));
+});
+
+test('every provider preset is complete, uniquely named, and has an offered auth kind and dialect', () => {
+  const all = [...providerPresets.providers, ...providerPresets.platforms];
+  const seen = new Set();
+  for (const preset of all) {
+    assert.ok(offeredDialects.includes(preset.dialect), `${preset.name} uses ${preset.dialect}`);
+    assert.ok(offeredAuthKinds.includes(preset.auth), `${preset.name} uses auth ${preset.auth}`);
+    for (const key of ['name', 'dialect', 'baseUrl', 'auth', 'hint']) {
+      assert.equal(typeof preset[key], 'string', `${preset.name} is missing ${key}`);
+    }
+    assert.ok(preset.name.length > 0 && preset.hint.length > 0, `${preset.name} is incomplete`);
+    assert.ok(!seen.has(preset.name), `duplicate preset name ${preset.name}`);
+    seen.add(preset.name);
+    if (preset.auth === 'oauth') {
+      assert.match(preset.platform, /^[a-z][a-z0-9-]*$/, `${preset.name} has a malformed platform`);
+    }
+  }
+  const oauthPresets = all.filter((preset) => preset.auth === 'oauth');
+  assert.ok(oauthPresets.length >= 4, 'the OAuth presets went missing');
+  const oauthPlatforms = Object.fromEntries(
+    oauthPresets.filter((preset) => preset.platform)
+      .map((preset) => [preset.dialect, preset.platform]),
+  );
+  for (const dialect of Object.keys(oauthPlatforms)) {
+    const mixed = all.some((preset) => preset.dialect === dialect && preset.auth !== 'oauth');
+    if (!mixed) assert.deepEqual(
+      all.filter((preset) => preset.dialect === dialect && preset.auth !== 'oauth').map((preset) => preset.name),
+      [],
+      `${dialect} is OAuth-only but also has a non-OAuth preset`,
+    );
+  }
+  const modal = all.filter((preset) => preset.name === 'Modal vLLM');
+  assert.equal(modal.length, 1);
+  assert.equal(modal[0].dialect, 'modal-vllm');
+  assert.equal(modal[0].auth, 'modal');
+  assert.match(modal[0].hint, /HTTPS public URL/i);
+  assert.match(modal[0].hint, /Token ID\.Token Secret/i);
+  const byName = new Map(all.map((preset) => [preset.name, preset]));
+  for (const [name, baseUrl] of [['OpenCode Zen', 'https://opencode.ai/zen/v1'], ['OpenCode Go', 'https://opencode.ai/zen/go/v1']]) {
+    const preset = byName.get(name);
+    assert.ok(preset, `${name} preset is missing`);
+    assert.equal(preset.baseUrl, baseUrl);
+    assert.equal(preset.dialect, 'open-ai');
+    assert.equal(preset.auth, 'bearer');
+  }
+});
+
+test('OAuth presets match the catalog dialect and platform pairs', () => {
+  const pairs = new Set(
+    catalogProviders.filter((entry) => entry.authType === 'oauth')
+      .map((entry) => `${entry.dialect}|${entry.platform}`),
+  );
+  for (const preset of [...providerPresets.providers, ...providerPresets.platforms]
+    .filter((item) => item.auth === 'oauth')) {
+    assert.ok(
+      pairs.has(`${preset.dialect}|${preset.platform}`),
+      `catalog/providers.toml has no OAuth provider for ${preset.dialect} / ${preset.platform}`,
+    );
+  }
+  assert.match(
+    providersSource,
+    /const DIALECT_OAUTH_PLATFORMS = Object\.freeze\(Object\.fromEntries\(\s*PROVIDER_PRESETS\.platforms/,
+  );
+});
+
+test('provider presets agree with the matching catalog templates', () => {
+  const all = [...providerPresets.providers, ...providerPresets.platforms];
+  const agrees = (a, b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  const aliases = new Map([
+    ['Google Gemini', 'gemini'],
+    ['Codex', 'openai-codex'],
+    ['Copilot', 'github-copilot'],
+    ['Antigravity', 'antigravity'],
+    ['Z Code', 'zcode'],
+    ['Claude Code', 'claude-code'],
+  ]);
+  for (const preset of all) {
+    const aliased = aliases.get(preset.name);
+    if (aliased !== undefined) {
+      assert.deepEqual([...(preset.capabilities ?? [])], catalogById.get(aliased).capabilities,
+        `${preset.name} capabilities disagree with catalog ${aliased}`);
+      continue;
+    }
+    const documented = catalogByLabel.get(preset.name);
+    if (documented === undefined) continue;
+    assert.ok(agrees(preset.baseUrl, documented.baseUrl), `${preset.name} base URL disagrees`);
+    assert.deepEqual([...(preset.capabilities ?? [])], documented.capabilities,
+      `${preset.name} capabilities disagree with the catalog`);
+  }
+  const freecode = catalogById.get('freecode');
+  assert.ok(freecode, 'catalog/providers.toml must ship freecode');
+  assert.equal(freecode.dialect, 'freecode');
+  assert.ok(freecode.capabilities.includes('chat'), 'the Freecode catalog template must declare chat');
+  assert.equal(freecode.authType, 'oauth');
+  assert.equal(freecode.platform, 'freecode');
+  const preset = all.find((item) => item.name === 'Freecode');
+  assert.ok(preset, 'the panel Freecode preset is missing');
+  assert.equal(preset.dialect, freecode.dialect);
+  assert.equal(preset.baseUrl, freecode.baseUrl);
+  assert.equal(preset.auth, freecode.authType);
+  assert.equal(preset.platform, freecode.platform);
+  assert.deepEqual([...preset.capabilities], freecode.capabilities);
+  assert.equal(dialectBaseUrls.freecode, freecode.baseUrl);
+});
+
+test('capability-gated media presets copy their catalog templates', () => {
+  const ids = ['fish-audio', 'elevenlabs', 'deepgram', 'stability-ai'];
+  assert.deepEqual(ids.filter((id) => !catalogById.has(id)), []);
+  const all = [...providerPresets.providers, ...providerPresets.platforms];
+  for (const id of ids) {
+    const template = catalogById.get(id);
+    const preset = all.find((item) => item.name === template.label);
+    assert.ok(preset, `catalog provider ${id} (${template.label}) has no panel preset`);
+    assert.equal(preset.dialect, template.dialect);
+    assert.equal(preset.baseUrl, template.baseUrl);
+    assert.equal(preset.auth, template.authType);
+    assert.equal(preset.authName ?? '', template.authName);
+    assert.equal(preset.authPrefix ?? '', template.authPrefix);
+    assert.equal(template.capabilities.length, 1);
+    assert.deepEqual([...preset.capabilities], template.capabilities);
+    assert.deepEqual({ ...(preset.routeOverrides ?? {}) }, template.routeOverrides);
+  }
+});
+
+test('provider form saves capabilities, seeds dialect defaults, and refuses empty ticks', () => {
+  assert.match(providersSource, /checkbox\.input\.setAttribute\('data-capability', capability\.id\)/);
+  assert.match(providersSource, /payload\.capabilities = selectedCapabilities;/);
+  assert.match(providersSource, /function syncCapabilitiesToDialect\(dialectWire, capabilityBoxes\)/);
+  assert.match(providersSource, /syncCapabilitiesToDialect\(dialectIn\.value, capabilityBoxes\)/);
+  assert.match(providersSource, /unsupportedCapabilities\(dialectIn\.value, selectedCapabilities\)/);
+  assert.match(
+    providersSource,
+    /isEdit && Array\.isArray\(p\.capabilities\) && p\.capabilities\.length > 0\s*\? new Set\(p\.capabilities\)\s*: new Set\(DIALECT_CAPABILITIES\[dialectIn\.value\] \?\? DEFAULT_CAPABILITIES\)/,
+  );
+  assert.match(
+    providersSource,
+    /field: 'capabilities',\s*message: 'A provider with no capabilities can serve nothing\. Tick at least one\.'/,
+  );
+  assert.match(providersSource, /\['capabilities', h\('span', \{ class: 'mono' \}, declaredCapabilities\.join\(', '\)\)\]/);
+  assert.match(providersSource, /Array\.isArray\(p\.capabilities\) && p\.capabilities\.length\s*\? p\.capabilities\s*: DEFAULT_CAPABILITIES/);
 });
