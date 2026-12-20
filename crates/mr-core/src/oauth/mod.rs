@@ -50,6 +50,7 @@ pub mod copilot;
 pub mod cursor;
 pub mod flow;
 pub mod freebuff;
+pub mod freecode;
 pub mod migrate;
 pub mod mistral_api;
 pub use mistral_oidc::mistral_oidc_key_id_token;
@@ -840,6 +841,7 @@ use codex::Codex;
 use copilot::Copilot;
 use cursor::Cursor;
 use freebuff::Freebuff;
+use freecode::Freecode;
 use mistral_api::MistralApi;
 mod colab;
 mod mistral_oidc;
@@ -856,16 +858,18 @@ static COPILOT: Copilot = Copilot;
 static ANTIGRAVITY: Antigravity = Antigravity::ide();
 static CURSOR: Cursor = Cursor;
 static FREEBUFF: Freebuff = Freebuff;
+static FREECODE: Freecode = Freecode;
 static MISTRAL_API: MistralApi = MistralApi;
 static ZCODE: Zcode = Zcode;
 
 /// Registration order for implemented platforms, matching `catalog/providers.toml`.
-static PLATFORMS: [&'static dyn OAuthPlatform; 9] = [
+static PLATFORMS: [&'static dyn OAuthPlatform; 10] = [
     &CODEX,
     &COPILOT,
     &ANTIGRAVITY,
     &CURSOR,
     &FREEBUFF,
+    &FREECODE,
     &MISTRAL_API,
     &ZCODE,
     &CLAUDE,

@@ -2294,7 +2294,7 @@ fn dialect_reasoning_fragment(
         // Anthropic client — so it takes the same `thinking` fragment, budget and all. Claude
         // Code's surface is Anthropic Messages unchanged apart from the identity block, so the
         // same `thinking` fragment is what its models accept.
-        Dialect::Anthropic | Dialect::Zcode | Dialect::ClaudeCli => serde_json::json!({
+        Dialect::Anthropic | Dialect::Zcode | Dialect::ClaudeCli | Dialect::Freecode => serde_json::json!({
             "thinking": { "type": "enabled", "budget_tokens": thinking_budget(level) }
         }),
         // The AI Studio surface takes a level **or** a budget and refuses a body carrying both —

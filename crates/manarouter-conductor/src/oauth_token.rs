@@ -164,11 +164,12 @@ pub async fn credential_and_context(
         }
         let minted = tokens(platform, &record.vault_ref).await?;
         let credential = select_token(&minted, platform, usage);
-        // Only the metadata is carried, never anything that authenticates: `TokenSet::extra` holds
-        // the Cloud Code project and tier, and no token material.
+        // Only metadata is carried. Some platforms keep credential material in `extra`, so
+        // explicitly exclude the Freecode proof-of-possession private key.
         let context = minted
             .extra
             .iter()
+            .filter(|(key, _)| key.as_str() != "freecode_dpop_key")
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         return Ok((Some(credential), context));

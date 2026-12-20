@@ -26,6 +26,7 @@ thiserror = { workspace = true }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
 sha2 = { workspace = true }
+ring = "0.17"
 base64 = { workspace = true }
 rand = { workspace = true }
 zeroize = { workspace = true }
@@ -60,8 +61,3 @@ rustls-pki-types = "1.12"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-# The OIDC module's tests sign ES256 JWTs to exercise the JWS verification path; ring's
-# signing-side API is the pair to the verification algorithms the module itself uses.
-ring = "0.17"

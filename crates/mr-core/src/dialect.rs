@@ -164,6 +164,28 @@ pub enum Dialect {
     /// session lifecycle, the ad/streak prelude the real CLI runs, and the `model_locked` /
     /// `session_model_mismatch` error mapping live in the relay's `freebuff_transport`.
     Freebuff = 12,
+    /// Freecode's workspace inference surface: Anthropic Messages at
+    /// `api.freecode.sh/api/workspace/inference/v1/messages`.
+    ///
+    /// The body is Anthropic's, unchanged — the release client posts `/v1/messages` to the
+    /// workspace prefix with an AI-SDK-shaped Anthropic body, so `thinking`, cache markers,
+    /// `tool_use` blocks and the SSE event names are the ones [`Dialect::Anthropic`] already
+    /// speaks. What differs is everything around the body:
+    ///
+    /// - The credential is a **DPoP-bound** OAuth access token. Every request carries
+    ///   `Authorization: DPoP <token>` and a per-request `DPoP` proof whose `htu` names the exact
+    ///   method and URL, so the headers cannot be built once and replayed. `mr-core::oauth::freecode`
+    ///   makes the proof; the relay rebuilds it on every send, including retries.
+    /// - The client identity headers (`user-agent: FreeCode/<version>`, `x-freecode-version`,
+    ///   `x-freecode-platform`, `x-freecode-architecture`, `x-freecode-device-label`) are part of
+    ///   the release client's request shape.
+    /// - The base URL already ends in `/workspace/inference/v1`, so the path this dialect builds
+    ///   is `/messages` and [`crate::dialect::Dialect`] adds no version segment.
+    ///
+    /// Because the shape is Anthropic's, the translator forwards it byte-for-byte from an Anthropic
+    /// client rather than re-serialising. It is not in [`Dialect::is_passthrough_to`]: a request to
+    /// this one still needs a different proof and a different set of headers.
+    Freecode = 14,
 }
 
 impl Dialect {
@@ -191,6 +213,7 @@ impl Dialect {
             11 => Self::ClaudeCli,
             12 => Self::Freebuff,
             13 => Self::MistralVibeApi,
+            14 => Self::Freecode,
             _ => return None,
         })
     }
@@ -220,6 +243,7 @@ impl Dialect {
             Self::ClaudeCli => "claude-cli",
             Self::Freebuff => "freebuff",
             Self::MistralVibeApi => "mistral-vibe-api",
+            Self::Freecode => "freecode",
         }
     }
 
@@ -272,6 +296,9 @@ impl Dialect {
             // vendor's own spelling of the same backend.
             "freebuff" | "codebuff" => Self::Freebuff,
             "mistral-vibe-api" | "vibe-api" | "mistralapi" | "mistral-api" => Self::MistralVibeApi,
+            // `freecode` names the workspace inference surface; `free-code` is the vendor's own
+            // spaced spelling, and the release client's label says "Free Code".
+            "freecode" | "free-code" => Self::Freecode,
             _ => return None,
         })
     }
@@ -307,7 +334,7 @@ impl Dialect {
     }
 
     /// Every dialect, in snapshot order. Useful for exhaustive tests.
-    pub const ALL: [Dialect; 14] = [
+    pub const ALL: [Dialect; 15] = [
         Self::OpenAi,
         Self::Anthropic,
         Self::Google,
@@ -322,6 +349,7 @@ impl Dialect {
         Self::ClaudeCli,
         Self::Freebuff,
         Self::MistralVibeApi,
+        Self::Freecode,
     ];
 
     /// The reasoning levels this dialect can put on the wire as *themselves*, ascending.
@@ -357,7 +385,9 @@ impl Dialect {
             | Self::Antigravity
             | Self::GoogleAiStudio
             | Self::Zcode
-            | Self::ClaudeCli => &ReasoningLevel::ALL,
+            | Self::ClaudeCli
+            // Freecode's surface is the Messages body, thinking block included.
+            | Self::Freecode => &ReasoningLevel::ALL,
             // The agent wire format has no reasoning-effort field and no thinking budget: the model
             // is chosen by id and the server decides how much to think. Offering `none` alone is
             // the honest answer — every other tier would be a promise this dialect cannot keep, and

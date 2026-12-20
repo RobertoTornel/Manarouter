@@ -5875,6 +5875,22 @@ async fn attempt_step(
         let sent = match cursor_prepared.take() {
             // The ordinary path: one request, one response, through the pooled client.
             None if step.dialect != Dialect::Freebuff => {
+                // DPoP proofs bind the method and URL and have a one-use identifier. Rebuild
+                // this credential on every send, including retries, after URL substitution.
+                let per_send_headers = if matches!(&step.auth, AuthKind::OAuth { platform } if platform == "freecode")
+                {
+                    match oauth_tokens.as_ref().ok_or(()).and_then(|tokens| {
+                        mr_core::oauth::freecode::request_headers(tokens, method.as_str(), &url).map_err(|_| ())
+                    }) {
+                        Ok(headers) => Some(headers),
+                        Err(()) => return Attempt::Fatal { response: error_response(
+                            StatusCode::SERVICE_UNAVAILABLE, client_dialect, "server_error",
+                            "the Freecode account is missing a valid proof-of-possession credential",
+                        ) },
+                    }
+                } else {
+                    None
+                };
                 let request = UpstreamRequest {
                     method: method.clone(),
                     url: url.clone(),
@@ -5886,7 +5902,7 @@ async fn attempt_step(
                         &head,
                         force_stream,
                         dialect_content_type,
-                        &oauth_headers,
+                        per_send_headers.as_deref().unwrap_or(&oauth_headers),
                     ),
                     proxy: proxy_endpoint.clone(),
                     body: current_body.clone(),
@@ -8852,6 +8868,9 @@ fn dialect_version(dialect: Dialect) -> Option<&'static str> {
         // The plan base URL is `…/api/v1/zcode-plan/anthropic`, i.e. it already carries the `v1` of
         // the API prefix but not the one the Messages endpoint needs, so the version is added.
         Dialect::Zcode => Some("v1"),
+        // Freecode's base URL already ends in `/workspace/inference/v1`: the Messages path this
+        // dialect builds is `/messages` relative to it, and no second version is added.
+        Dialect::Freecode => None,
         Dialect::Google => Some("v1beta"),
         Dialect::GoogleAiStudio => Some("v1beta"),
         Dialect::Antigravity => Some("v1internal"),
@@ -9042,6 +9061,12 @@ fn default_path(dialect: Dialect, route: RouteKind) -> &'static str {
         Dialect::ClaudeCli => match route {
             RouteKind::CountTokens => "/v1/messages/count_tokens",
             _ => "/v1/messages",
+        },
+        // Freecode's base ends in `/workspace/inference/v1`, so the Messages path is relative to
+        // it — the same shape as Anthropic with the version already in the base.
+        Dialect::Freecode => match route {
+            RouteKind::CountTokens => "/messages/count_tokens",
+            _ => "/messages",
         },
         Dialect::Google => "/v1beta/models:generateContent",
         Dialect::GoogleAiStudio => "/v1beta/models:generateContent",

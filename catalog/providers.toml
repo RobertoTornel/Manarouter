@@ -271,6 +271,17 @@ user_agent_template = "claude-cli/<version> (external, cli)"
 "user-agent" = "claude-cli/2.1.280 (external, cli)"
 
 [[providers]]
+id = "freecode"
+label = "Freecode"
+dialect = "anthropic"
+base_url = "https://api.freecode.sh/api/workspace/inference/v1"
+auth = { type = "oauth", platform = "freecode" }
+oauth_platform = "freecode"
+capabilities = ["messages", "models", "tool-calling", "reasoning", "vision"]
+note = "Sign in using the Freecode device flow, then sync the available models."
+headers = { "User-Agent" = "FreeCode/0.1.0-rc.2024", "x-freecode-version" = "0.1.0-rc.2024", "x-freecode-platform" = "linux", "x-freecode-architecture" = "x64", "x-freecode-device-label" = "Free Code on Linux" }
+
+[[providers]]
 id = "gemini"
 label = "Google Gemini (AI Studio)"
 dialect = "google-ai-studio"

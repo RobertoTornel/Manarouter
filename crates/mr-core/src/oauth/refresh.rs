@@ -297,6 +297,10 @@ pub trait CredentialStore: Send + Sync {
     fn load(&self, key: &str) -> Result<Option<TokenSet>>;
     /// Persist `tokens` under `key` and flush to disk before returning.
     fn save(&self, key: &str, tokens: &TokenSet) -> Result<()>;
+    /// Directory for cross-process refresh locks, if the store is shared between processes.
+    fn refresh_lock_directory(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// The [`Vault`]-backed store. The vault needs `&mut` for writes, so it sits behind a mutex;
@@ -320,6 +324,9 @@ impl VaultStore {
 }
 
 impl CredentialStore for VaultStore {
+    fn refresh_lock_directory(&self) -> Option<std::path::PathBuf> {
+        Some(lock_std(&self.vault).directory().to_owned())
+    }
     fn load(&self, key: &str) -> Result<Option<TokenSet>> {
         // A poisoned mutex means *some* holder panicked while holding it; the vault data
         // itself is unaffected (writes are atomic temp+rename), so recovering is safe — and
@@ -348,6 +355,36 @@ impl CredentialStore for VaultStore {
 /// data behind it is what matters.
 fn lock_std<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(unix)]
+fn lock_refresh_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    loop {
+        // The open file owns the lock until the refresh completes and this guard is dropped.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_refresh_file(_: &std::path::Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "cross-process Freecode refresh locking is unavailable",
+    ))
 }
 
 #[derive(Clone)]
@@ -503,11 +540,51 @@ impl Refresher {
             message,
         };
 
+        // Freecode refresh tokens rotate. Relay and conductor run independently and can both
+        // discover an expired grant, so their per-process mutexes are insufficient. Hold a
+        // separate advisory lock over the read, exchange, and durable write.
+        let prior = if self.platform.id() == "freecode" && force {
+            self.store
+                .load(credential)
+                .map_err(|e| failure(format!("stored credential could not be read: {e}")))?
+        } else {
+            None
+        };
+        let _process_lock = if self.platform.id() == "freecode" {
+            if let Some(dir) = self.store.refresh_lock_directory() {
+                use sha2::{Digest, Sha256};
+                let name = format!(
+                    "oauth-refresh-{:x}.lock",
+                    Sha256::digest(credential.as_bytes())
+                );
+                let path = dir.join(name);
+                Some(
+                    tokio::task::spawn_blocking(move || lock_refresh_file(&path))
+                        .await
+                        .map_err(|_| failure("could not acquire credential refresh lock".into()))?
+                        .map_err(|e| {
+                            failure(format!("could not acquire credential refresh lock: {e}"))
+                        })?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let tokens = self
             .store
             .load(credential)
             .map_err(|e| failure(format!("stored credential could not be read: {e}")))?
             .ok_or_else(|| failure(format!("no credential is stored under {credential}")))?;
+
+        if prior
+            .as_ref()
+            .is_some_and(|before| grant_fingerprint(before) != grant_fingerprint(&tokens))
+        {
+            return Ok(tokens);
+        }
 
         // Someone else refreshed while we waited on the slot: their persisted result is the
         // answer, whatever we were about to do. This is what makes N concurrent callers
