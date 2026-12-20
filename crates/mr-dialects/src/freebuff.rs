@@ -216,9 +216,8 @@ pub fn envelope(body: &mut Map<String, Value>, context: &EnvelopeContext<'_>) {
     metadata.insert("compaction_request_id".to_owned(), json!(uuid_v4()));
     metadata.insert("compaction_request_group".to_owned(), json!("other"));
     metadata.insert("llm_step_number".to_owned(), json!(step_number.to_string()));
-    metadata.insert("task_check".to_owned(), json!("1"));
     metadata.insert("run_id".to_owned(), json!(run_id));
-    metadata.insert("client_id".to_owned(), json!(user_id));
+    metadata.insert("client_id".to_owned(), json!(install_id(user_id)));
     metadata.insert("cost_mode".to_owned(), json!("free"));
     body.insert("codebuff_metadata".to_owned(), Value::Object(metadata));
     body.insert(
@@ -385,4 +384,42 @@ fn uuid_v4() -> String {
         hex[8..10].join(""),
         hex[10..16].join(""),
     )
+}
+
+/// The CLI's `client_id` is a per-install random id: 11 lowercase base-36 characters. The relay
+/// has no install, so it derives one from the account id: stable across restarts, and one per
+/// account like the CLI's one per install.
+fn install_id(user_id: &str) -> String {
+    const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut state: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in user_id.bytes() {
+        state ^= u64::from(byte);
+        state = state.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut out = String::with_capacity(11);
+    for _ in 0..11 {
+        // xorshift64* keeps the characters from repeating the low bits of the hash.
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let word = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        out.push(ALPHABET[((word >> 33) % 36) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod install_id_tests {
+    use super::install_id;
+
+    #[test]
+    fn install_id_is_eleven_base36_characters_and_stable_per_account() {
+        let id = install_id("8b47093c-f486-4fd0-beb1-60b24958ee71");
+        assert_eq!(id.len(), 11);
+        assert!(id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()));
+        assert_eq!(id, install_id("8b47093c-f486-4fd0-beb1-60b24958ee71"));
+        assert_ne!(id, install_id("another-account"));
+    }
 }
