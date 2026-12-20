@@ -124,6 +124,9 @@ pub struct FreebuffState {
     devices: Mutex<std::collections::HashMap<String, Arc<DeviceKey>>>,
     catalogs: Mutex<std::collections::HashMap<String, Catalog>>,
     sessions: Mutex<std::collections::HashMap<String, Session>>,
+    /// One admission at a time per credential: an account has a single live session, and a second
+    /// concurrent admission would supersede the first one's instance mid-turn.
+    admission_locks: Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
     /// The credential's Freebuff user id (the OAuth `me` id), set once per process by the
     /// call site. The CLI sends it as `x-freebuff-acting-user-id` on every authenticated
     /// call and uses its install id as `codebuff_metadata.client_id`.
@@ -639,7 +642,14 @@ const KNOWN_WIRE_MODELS: &[&str] = &[
 struct Session {
     instance_id: String,
     model: String,
+    /// Wall-clock ms at which the server stops honouring the session (admission's
+    /// `remainingMs` from the moment it answered). A freebuff session is a one-hour window.
+    expires_at_ms: u64,
 }
+
+/// Re-admit this long before the window closes, so a turn never starts on a session that
+/// lapses mid-request.
+const SESSION_MARGIN_MS: u64 = 60_000;
 
 /// The per-turn inputs admission needs: where to call, which row pin, and the catalog fetch
 /// the signature must name.
@@ -654,31 +664,95 @@ struct Admission<'a> {
 /// desktop attempt id is the same id with it stripped (`y9`).
 const INSTANCE_PREFIX: &str = "cli:";
 
-/// The extra headers of the CLI's multi-session admission POST (`xaA` in 0.2.39): the instance
-/// id goes out whole in `x-freebuff-instance-id`, while `x-freebuff-desktop-attempt-id` carries
-/// the bare UUID (the server answers `400 invalid_attempt_id` to a prefixed one). The takeover
-/// header is sent only to answer a `takeover_prompt` naming another instance, which this
-/// relay never does, so it is absent.
+/// The headers of the CLI's multi-session admission POST (`xaA` in 0.2.39, captured on the
+/// wire): the instance id goes out whole in `x-freebuff-instance-id` while
+/// `x-freebuff-desktop-attempt-id` carries the bare UUID (a prefixed one answers
+/// `400 invalid_attempt_id`). The catalog fetch id and protocol ride as headers *and* inside the
+/// device signature. There is **no** `x-freebuff-acting-user-id` on session calls — that header
+/// belongs to chat and agent-run calls only. The takeover header answers a `takeover_prompt`
+/// naming another instance, which this relay never does, so it is absent.
 fn admission_extras(
     credential: &str,
-    user_id: &str,
     instance_id: &str,
     handle: &str,
+    fetch_id: &str,
 ) -> Vec<(&'static str, String)> {
     let attempt = instance_id
         .strip_prefix(INSTANCE_PREFIX)
         .unwrap_or(instance_id);
-    vec![
-        ("Authorization", format!("Bearer {credential}")),
-        ("x-freebuff-acting-user-id", user_id.to_owned()),
+    let mut extras = vec![("Authorization", format!("Bearer {credential}"))];
+    if let Some(zone) = local_timezone() {
+        extras.push(("x-fb-timezone", zone));
+    }
+    extras.extend([
+        ("x-freebuff-catalog-fetch", fetch_id.to_owned()),
+        ("x-freebuff-catalog-protocol", "1".to_owned()),
         ("x-freebuff-client-version", CLIENT_VERSION.to_owned()),
-        ("x-freebuff-multi-session", "1".to_owned()),
-        ("x-freebuff-purchase-continuity", "1".to_owned()),
         ("x-freebuff-desktop-attempt-id", attempt.to_owned()),
+        ("x-freebuff-env", CLIENT_ENV.to_owned()),
         ("x-freebuff-instance-id", instance_id.to_owned()),
         ("x-freebuff-model", handle.to_owned()),
+        ("x-freebuff-multi-session", "1".to_owned()),
+        ("x-freebuff-purchase-continuity", "1".to_owned()),
         ("x-freebuff-wallet-spend-limit", "session".to_owned()),
-    ]
+    ]);
+    extras
+}
+
+/// The client-environment profile the CLI sends in `x-freebuff-env`. The relay has no terminal
+/// to describe, so it sends the CLI's own collector-failed form (`v1;err=1`), the same value the
+/// chat metadata already carries.
+const CLIENT_ENV: &str = "v1;err=1";
+
+/// The host's IANA time zone for `x-fb-timezone`, or `None` for UTC — the CLI omits the header
+/// for UTC and for unresolvable zones, and so does this.
+fn local_timezone() -> Option<String> {
+    let zone = std::env::var("TZ")
+        .ok()
+        .map(|tz| tz.trim().trim_start_matches(':').to_owned())
+        .filter(|tz| !tz.is_empty())
+        .or_else(|| {
+            std::fs::read_link("/etc/localtime").ok().and_then(|path| {
+                let path = path.to_string_lossy().into_owned();
+                path.split_once("zoneinfo/")
+                    .map(|(_, zone)| zone.to_owned())
+            })
+        })
+        .or_else(|| {
+            std::fs::read_to_string("/etc/timezone")
+                .ok()
+                .map(|zone| zone.trim().to_owned())
+        })?;
+    let utc = [
+        "UTC",
+        "UCT",
+        "GMT",
+        "Etc/UTC",
+        "Etc/UCT",
+        "Etc/GMT",
+        "Universal",
+        "Zulu",
+    ];
+    if zone.is_empty() || utc.contains(&zone.as_str()) {
+        None
+    } else {
+        Some(zone)
+    }
+}
+
+/// What the server answers a refused admission, in words an operator can act on.
+fn admission_refusal(status: StatusCode, body: &[u8]) -> String {
+    let parsed: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let word = parsed["status"]
+        .as_str()
+        .or_else(|| parsed["error"].as_str());
+    match word {
+        Some("model_locked") => {
+            "model_locked: this model needs a paid Freebuff plan on this account".to_owned()
+        }
+        Some(word) => format!("{word} ({status})"),
+        None => format!("{status}: {}", refusal_text(body)),
+    }
 }
 
 /// Admit (or reuse) the account's free session for `model`, on the CLI's exact admission wire
@@ -701,28 +775,44 @@ async fn ensure_session(
         proxy,
     }: Admission<'_>,
 ) -> Result<Session, Error> {
+    // One admission at a time for this credential.
+    let lock = Arc::clone(
+        state
+            .admission_locks
+            .lock()
+            .await
+            .entry(credential.to_owned())
+            .or_default(),
+    );
+    let _admitting = lock.lock().await;
+    let now = now_ms()?;
     if let Some(session) = state.sessions.lock().await.get(credential) {
-        if session.model == handle {
+        if session.model == handle && now + SESSION_MARGIN_MS < session.expires_at_ms {
             return Ok(session.clone());
         }
-        // The pin moved; admit for the new model (which supersedes the old slot).
+        // The pin moved or the one-hour window is closing; admit again (which supersedes the
+        // old slot).
     }
     let path = "/api/v1/freebuff/session/admission";
     let suffix = path.trim_start_matches("/api/v1");
     let url = format!("{base}{suffix}", base = base(base_url));
     let requested = format!("{INSTANCE_PREFIX}{}", uuid_like());
-    let user_id = state.user_id(credential).await;
-    let extras = admission_extras(credential, &user_id, &requested, handle);
+    let extras = admission_extras(credential, &requested, handle, fetch_id);
     let headers = signed_headers(key, &Method::POST, path, b"", fetch_id, &extras)?;
     let request = build_request(Method::POST, url, headers, Bytes::new(), proxy);
     let (status, body) = side_call(upstream, request).await?;
-    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+    if status == StatusCode::UNAUTHORIZED {
         return Err(Error::Auth(refusal_text(&body)));
     }
     if !status.is_success() {
+        let reason = admission_refusal(status, &body);
+        if status == StatusCode::FORBIDDEN
+            && (reason.starts_with("country_blocked") || reason.starts_with("banned"))
+        {
+            return Err(Error::Auth(reason));
+        }
         return Err(Error::Transport(format!(
-            "session admission answered {status}: {}",
-            refusal_text(&body)
+            "session admission refused: {reason}"
         )));
     }
     let value: serde_json::Value = serde_json::from_slice(&body)
@@ -733,10 +823,13 @@ async fn ensure_session(
             "session admission answered status {status_word:?} (not active)"
         )));
     }
-    let _confirmed = value["instanceId"].as_str().unwrap_or_default().to_owned();
+    // `remainingMs` is the server's own count of what is left of the window; fall back to the
+    // documented hour if an answer ever omits it.
+    let remaining_ms = value["remainingMs"].as_u64().unwrap_or(3_600_000);
     let session = Session {
         instance_id: requested,
         model: handle.to_owned(),
+        expires_at_ms: now_ms()?.saturating_add(remaining_ms),
     };
     state
         .sessions
@@ -827,7 +920,6 @@ async fn finish_run(
             "ttftMs": now.saturating_sub(started_at_ms),
             "toolCalls": 0,
             "badToolCalls": 0,
-            "taskCheck": "yes",
         },
     })
     .to_string();
@@ -1094,8 +1186,8 @@ mod tests {
     }
 
     #[test]
-    fn admission_sends_a_bare_attempt_id_beside_the_prefixed_instance_id() {
-        let extras = admission_extras("tok", "u1", "cli:0f0e-uuid", "row-handle");
+    fn admission_matches_the_captured_cli_wire() {
+        let extras = admission_extras("tok", "cli:0f0e-uuid", "row-handle", "fbf1.fetch");
         assert_eq!(
             header(&extras, "x-freebuff-instance-id"),
             Some("cli:0f0e-uuid")
@@ -1105,6 +1197,21 @@ mod tests {
             Some("0f0e-uuid")
         );
         assert_eq!(header(&extras, "x-freebuff-model"), Some("row-handle"));
+        assert_eq!(
+            header(&extras, "x-freebuff-catalog-fetch"),
+            Some("fbf1.fetch")
+        );
+        assert_eq!(header(&extras, "x-freebuff-catalog-protocol"), Some("1"));
+        assert_eq!(header(&extras, "x-freebuff-env"), Some("v1;err=1"));
+        // Session calls never carry the chat-only identity header, and no takeover is offered.
+        assert!(header(&extras, "x-freebuff-acting-user-id").is_none());
         assert!(header(&extras, "x-freebuff-takeover-instance-id").is_none());
+    }
+
+    #[test]
+    fn a_locked_model_is_reported_as_needing_a_paid_plan() {
+        let body = br#"{"status":"model_locked"}"#;
+        let text = admission_refusal(StatusCode::CONFLICT, body);
+        assert!(text.starts_with("model_locked"), "{text}");
     }
 }
