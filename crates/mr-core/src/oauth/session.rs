@@ -123,6 +123,7 @@ enum PendingKind {
     Browser {
         state: String,
         pkce: Option<Pkce>,
+        secret: Option<String>,
         listener: Loopback,
     },
     BrowserComplete {
@@ -138,10 +139,12 @@ enum PendingKind {
     Paste {
         state: String,
         pkce: Option<Pkce>,
+        secret: Option<String>,
     },
     InProgress(oneshot::Receiver<()>),
     Device {
         authorization: DeviceAuthorization,
+        secret: Option<String>,
         result: Option<TokenSet>,
     },
     /// The human finishes on the provider's own page; this router only watches for it.
@@ -211,8 +214,8 @@ impl OAuthSessions {
         let state = super::flow::new_state();
         let pkce = platform.requires_pkce().then(Pkce::generate);
         let redirect_port = listener.port();
-        let url = platform
-            .authorization_url(&state, pkce.as_ref(), redirect_port)
+        let (url, secret) = platform
+            .authorization_url_with_secret(&state, pkce.as_ref(), redirect_port)
             .map_err(safe_error)?;
         let expires = tokio::time::Instant::now() + SESSION_TTL;
         let id = self
@@ -221,6 +224,7 @@ impl OAuthSessions {
                 kind: PendingKind::Browser {
                     state: state.clone(),
                     pkce,
+                    secret,
                     listener,
                 },
                 expires,
@@ -280,8 +284,8 @@ impl OAuthSessions {
         // A pasted code has no listener tying it to this attempt, so PKCE is what binds it. Every
         // paste platform declares it; asking here means a future one cannot silently lose it.
         let pkce = platform.requires_pkce().then(Pkce::generate);
-        let url = platform
-            .authorization_url(&state, pkce.as_ref(), 0)
+        let (url, secret) = platform
+            .authorization_url_with_secret(&state, pkce.as_ref(), 0)
             .map_err(safe_error)?;
         let expires = tokio::time::Instant::now() + SESSION_TTL;
         let id = self
@@ -290,6 +294,7 @@ impl OAuthSessions {
                 kind: PendingKind::Paste {
                     state: state.clone(),
                     pkce,
+                    secret,
                 },
                 expires,
                 provider_id: provider_id.clone(),
@@ -373,7 +378,10 @@ impl OAuthSessions {
             });
         }
         self.ensure_capacity().await?;
-        let authorization = platform.device_start().await.map_err(safe_error)?;
+        let (authorization, secret) = platform
+            .device_start_with_secret()
+            .await
+            .map_err(safe_error)?;
         let expires = tokio::time::Instant::now() + authorization.expires_in.min(SESSION_TTL);
         let interval = authorization
             .interval
@@ -384,6 +392,7 @@ impl OAuthSessions {
                 platform,
                 kind: PendingKind::Device {
                     authorization: authorization.clone(),
+                    secret,
                     result: None,
                 },
                 expires,
@@ -674,10 +683,11 @@ impl OAuthSessions {
         // Both returning flows end in the same exchange: the browser flow arrives at `callback` by
         // listener or paste, the paste-only flow by paste alone. Only the wait differs, so only the
         // wait is branched on.
-        let (state, pkce, callback) = match pending.kind {
+        let (state, pkce, secret, callback) = match pending.kind {
             PendingKind::Browser {
                 state,
                 pkce,
+                secret,
                 listener,
             } => {
                 let slot = self.manual.lock().await.get(id).cloned();
@@ -708,9 +718,13 @@ impl OAuthSessions {
                         .await
                         .map_err(safe_error)?,
                 };
-                (state, pkce, callback)
+                (state, pkce, secret, callback)
             }
-            PendingKind::Paste { state, pkce } => {
+            PendingKind::Paste {
+                state,
+                pkce,
+                secret,
+            } => {
                 let slot = self.manual.lock().await.get(id).cloned().ok_or_else(|| {
                     "this sign-in is no longer waiting for a pasted code (it may have finished or \
                      expired); start it again"
@@ -731,13 +745,19 @@ impl OAuthSessions {
                         pasted.ok_or_else(|| "the pasted code could not be read".to_string())?
                     }
                 };
-                (state, pkce, callback)
+                (state, pkce, secret, callback)
             }
             _ => return Err("OAuth session is not waiting for a redirect".into()),
         };
         let tokens = match pending
             .platform
-            .exchange_code_with_state(&callback.code, &state, pkce.as_ref(), callback.port)
+            .exchange_code_with_secret(
+                &callback.code,
+                &state,
+                pkce.as_ref(),
+                callback.port,
+                secret.as_deref(),
+            )
             .await
         {
             Ok(tokens) => tokens,
@@ -805,6 +825,7 @@ impl OAuthSessions {
     ) -> Result<PollResult, String> {
         let PendingKind::Device {
             authorization,
+            secret,
             result,
         } = &mut pending.kind
         else {
@@ -833,7 +854,11 @@ impl OAuthSessions {
             }
         }
         pending.last_polled = Some(now);
-        let outcome = match pending.platform.device_poll(authorization).await {
+        let outcome = match pending
+            .platform
+            .device_poll_with_secret(authorization, secret.as_deref())
+            .await
+        {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.reinsert(id.to_owned(), pending).await?;
@@ -854,6 +879,30 @@ impl OAuthSessions {
                 let interval_seconds = pending.interval.as_secs();
                 self.reinsert(id.to_owned(), pending).await?;
                 Ok(PollResult::SlowDown { interval_seconds })
+            }
+            DevicePoll::Waiting {
+                interval_seconds,
+                slow_down,
+            } => {
+                let requested = Duration::from_secs(interval_seconds.max(1));
+                pending.interval = if slow_down {
+                    pending
+                        .interval
+                        .saturating_add(Duration::from_secs(5))
+                        .max(requested)
+                } else {
+                    requested
+                };
+                pending.last_polled = Some(tokio::time::Instant::now());
+                let interval_seconds = pending.interval.as_secs();
+                self.reinsert(id.to_owned(), pending).await?;
+                if slow_down {
+                    Ok(PollResult::SlowDown { interval_seconds })
+                } else {
+                    Ok(PollResult::Pending {
+                        retry_after_seconds: interval_seconds,
+                    })
+                }
             }
             DevicePoll::Success(tokens) => {
                 let identity = match pending.platform.account_identity(&tokens).await {
@@ -952,6 +1001,32 @@ impl OAuthSessions {
                 let interval_seconds = pending.interval.as_secs();
                 self.reinsert(id.to_owned(), pending).await?;
                 Ok(PollResult::SlowDown { interval_seconds })
+            }
+            DevicePoll::Waiting {
+                interval_seconds,
+                slow_down,
+            } => {
+                let requested = Duration::from_secs(interval_seconds.max(1));
+                pending.interval = if slow_down {
+                    grow_screen_interval(
+                        pending
+                            .interval
+                            .saturating_add(Duration::from_secs(5))
+                            .max(requested),
+                    )
+                } else {
+                    grow_screen_interval(requested)
+                };
+                pending.last_polled = Some(tokio::time::Instant::now());
+                let interval_seconds = pending.interval.as_secs();
+                self.reinsert(id.to_owned(), pending).await?;
+                if slow_down {
+                    Ok(PollResult::SlowDown { interval_seconds })
+                } else {
+                    Ok(PollResult::Pending {
+                        retry_after_seconds: interval_seconds,
+                    })
+                }
             }
             DevicePoll::Success(tokens) => {
                 let identity = match pending.platform.account_identity(&tokens).await {

@@ -79,3 +79,4 @@ pub mod uploads;
 pub mod upstream;
 pub mod usage_tap;
 pub mod vector_stores;
+pub mod workspace;

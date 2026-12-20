@@ -352,6 +352,27 @@ impl Dialect {
         Self::Freecode,
     ];
 
+    /// Dialects that remain in the enum only so existing configurations keep parsing.
+    ///
+    /// The variants are not offered by the panel, the catalogue or the OAuth registry, and an
+    /// enabled provider using one is rejected by validation. Disabled providers stay loadable so
+    /// an operator can open the panel to repair or remove them.
+    pub const RETIRED: [Dialect; 2] = [Self::Antigravity, Self::Freebuff];
+
+    /// Whether this dialect is retired (see [`Dialect::RETIRED`]).
+    pub const fn is_retired(self) -> bool {
+        matches!(self, Self::Antigravity | Self::Freebuff)
+    }
+
+    /// The human-facing vendor name of a retired dialect, when it is retired.
+    pub const fn retirement(self) -> Option<&'static str> {
+        match self {
+            Self::Antigravity => Some("Google Antigravity"),
+            Self::Freebuff => Some("Freebuff"),
+            _ => None,
+        }
+    }
+
     /// The reasoning levels this dialect can put on the wire as *themselves*, ascending.
     ///
     /// This is the source of truth the compiler, the validator and the panel all read. Two

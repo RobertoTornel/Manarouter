@@ -185,6 +185,10 @@ pub struct QuotaFetchContext {
     pub base_url: Option<String>,
     /// The account's credential, when there is one. Required by some upstreams, unused by others.
     pub credential: Option<QuotaCredential>,
+    /// Private proof-of-possession key material (a JWK object or legacy string), when the
+    /// provider's quota endpoint requires a signed request. Never rendered by `Debug` and never
+    /// included in errors.
+    pub dpop_key: Option<serde_json::Value>,
     /// The operator's candidate list for the fallback walk
     /// ([`crate::quota::probe`]), when the caller has one to pass down.
     ///
@@ -205,9 +209,16 @@ impl QuotaFetchContext {
             account: QuotaAccount::new(),
             base_url: None,
             credential: None,
+            dpop_key: None,
             quota_probe: None,
             http,
         }
+    }
+
+    /// Attach a private proof-of-possession key for providers whose quota read needs one.
+    pub fn with_dpop_key(mut self, key: serde_json::Value) -> Self {
+        self.dpop_key = Some(key);
+        self
     }
 
     /// Set the account being read.
@@ -250,6 +261,7 @@ impl std::fmt::Debug for QuotaFetchContext {
                 "credential",
                 &self.credential.as_ref().map(|_| "<redacted>"),
             )
+            .field("dpop_key", &self.dpop_key.as_ref().map(|_| "<redacted>"))
             .field(
                 // Only the shape: a candidate path may carry a token in its query string, and this
                 // `Debug` goes into logs and error contexts.
@@ -573,12 +585,12 @@ impl Default for QuotaRegistry {
 /// remains the final fallback. `qwen-cloud-token-plan` is the quota reader's id and its exact
 /// configured provider id, matching OmniRoute's personal Token Plan connection type.
 pub fn default_registry() -> QuotaRegistry {
-    use crate::quota::antigravity::Antigravity;
     use crate::quota::claude::Claude;
     use crate::quota::codex::Codex;
     use crate::quota::commandcode::CommandCode;
     use crate::quota::cursor::Cursor;
     use crate::quota::deepseek::DeepSeek;
+    use crate::quota::freecode::Freecode;
     use crate::quota::github::GitHub;
     use crate::quota::glm::Glm;
     use crate::quota::grok::Grok;
@@ -594,12 +606,12 @@ pub fn default_registry() -> QuotaRegistry {
     let mut registry = QuotaRegistry::empty();
     // Provider tier: one exact-provider fetcher per Phase C file that exports one. The order is
     // fixed so `ids()` (panel diagnostics) is stable; lookup does not depend on it.
-    registry.register_provider(Arc::new(Antigravity::new()));
     registry.register_provider(Arc::new(Claude::new()));
     registry.register_provider(Arc::new(Codex::new()));
     registry.register_provider(Arc::new(CommandCode::new()));
     registry.register_provider(Arc::new(Cursor::new()));
     registry.register_provider(Arc::new(DeepSeek::new()));
+    registry.register_provider(Arc::new(Freecode::new()));
     registry.register_provider(Arc::new(GitHub::new()));
     registry.register_provider(Arc::new(Glm::new()));
     registry.register_provider(Arc::new(Grok::new()));

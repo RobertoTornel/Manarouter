@@ -273,6 +273,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::evals::routes())
         .merge(crate::vector_stores::routes())
         .merge(crate::realtime::routes())
+        .merge(crate::workspace::routes())
         .with_state(state)
 }
 
@@ -2867,9 +2868,9 @@ async fn dispatch(
 }
 
 /// The proxy one upstream attempt must egress through.
-struct ProxyChoice {
+pub(crate) struct ProxyChoice {
     /// The endpoint to dial.
-    endpoint: ProxyEndpoint,
+    pub(crate) endpoint: ProxyEndpoint,
     /// The lease that keeps this proxy marked in flight.
     ///
     /// It is held for its `Drop`, not for anything it returns: when the attempt ends — served,
@@ -2879,7 +2880,7 @@ struct ProxyChoice {
 }
 
 /// Resolve an assigned egress before sending any upstream data.
-fn resolve_proxy(
+pub(crate) fn resolve_proxy(
     app: &AppState,
     snapshot: &mr_core::snapshot::RoutingSnapshot,
     provider: &mr_core::snapshot::ProviderPlan,
@@ -4565,7 +4566,7 @@ struct AttemptContext<'a> {
 /// The distinction is the whole point of this type: a credential that cannot be resolved is a
 /// statement about *one account*, so it moves the step to its next candidate, while a vault that
 /// cannot be read is a statement about the relay and ends the request.
-enum AccountCredential {
+pub(crate) enum AccountCredential {
     /// The account can serve. `credential` is what goes on the wire, if anything.
     Usable {
         credential: Option<String>,
@@ -4581,7 +4582,7 @@ enum AccountCredential {
 }
 
 /// Why one account's credential could not be used.
-enum CredentialMiss {
+pub(crate) enum CredentialMiss {
     /// Nothing is stored under the account's vault reference — the normal state between adding an
     /// account and attaching its key, and not something waiting can fix.
     Missing,
@@ -4673,9 +4674,8 @@ fn auth_tolerates_no_credential(auth: &AuthKind) -> bool {
 ///
 /// No provider id, host, base URL or model is consulted — only whether the reference is the
 /// compiler's own fallback for this account, so nothing here is specific to any upstream.
-fn account_names_no_own_slot(step: &StepPlan, account: &mr_core::snapshot::AccountPlan) -> bool {
-    let conventional =
-        mr_core::secret::account_secret_id(step.provider_id.as_str(), account.id.as_str());
+fn account_names_no_own_slot(provider_id: &str, account: &mr_core::snapshot::AccountPlan) -> bool {
+    let conventional = mr_core::secret::account_secret_id(provider_id, account.id.as_str());
     account.secret_ref.as_deref() == Some(conventional.as_str())
 }
 
@@ -4688,13 +4688,33 @@ async fn account_credential(
     step: &StepPlan,
     account: &mr_core::snapshot::AccountPlan,
 ) -> AccountCredential {
+    account_credential_for(
+        app,
+        step.provider_id.as_str(),
+        &step.model,
+        &step.auth,
+        account,
+    )
+    .await
+}
+
+/// Resolve one account's credential for a request that has no model step, such as the Freecode
+/// workspace and monetization routes. `provider_id` and `model` are used only for cooldown keys and
+/// logs.
+pub(crate) async fn account_credential_for(
+    app: &AppState,
+    provider_id: &str,
+    model: &str,
+    auth: &AuthKind,
+    account: &mr_core::snapshot::AccountPlan,
+) -> AccountCredential {
     let Some(oauth_ref) = account.oauth_ref.as_deref() else {
         // Both halves are required: the step's auth kind has to be one that a credential-less
         // request is valid for, *and* the account has to be one that was configured with no
         // credential. Either alone would take the `Authorization` header away from requests that
         // are supposed to keep it.
         let usable_without_credential =
-            auth_tolerates_no_credential(&step.auth) && account_names_no_own_slot(step, account);
+            auth_tolerates_no_credential(auth) && account_names_no_own_slot(provider_id, account);
         let stored = match stored_credential(app, account) {
             Ok(stored) => stored,
             Err(e) => return AccountCredential::VaultUnreadable(e),
@@ -4726,7 +4746,7 @@ async fn account_credential(
     };
 
     let oauth_id = mr_core::OAuthCredentialId::from_raw(oauth_ref);
-    let AuthKind::OAuth { platform } = &step.auth else {
+    let AuthKind::OAuth { platform } = auth else {
         tracing::error!(account = %account.id, "OAuth account is attached to non-OAuth provider auth");
         return AccountCredential::Unusable(CredentialMiss::Unusable);
     };
@@ -4767,12 +4787,9 @@ async fn account_credential(
                 "OAuth credential refresh failed"
             );
             let scope = mr_core::model::CooldownScope::Account;
-            let failures = app.health.failures(
-                scope,
-                step.provider_id.as_str(),
-                account.id.as_str(),
-                &step.model,
-            );
+            let failures = app
+                .health
+                .failures(scope, provider_id, account.id.as_str(), model);
             let until = select::cooldown_until(
                 select::CooldownReason::AuthFailed,
                 failures,
@@ -4782,9 +4799,9 @@ async fn account_credential(
             app.health.cool_down(
                 &select::cooldown_key(
                     scope,
-                    step.provider_id.as_str(),
+                    provider_id,
                     account.id.as_str(),
-                    &step.model,
+                    model,
                     select::CooldownReason::AuthFailed,
                 ),
                 until,
@@ -5927,8 +5944,10 @@ async fn attempt_step(
                 };
                 app.relay.upstream().send(request).await
             }
-            // The Freebuff path: the transport owns the turn's CLI-shaped chain — the ad/streak
-            // prelude, the free session, the agent-run START — and envelops the body itself. The
+            // The Freebuff path: the transport owns the turn's CLI-shaped chain — the optional
+            // ad prelude (honest: withheld/empty shows nothing and no UI means no impression),
+            // the one-hour session admission/heartbeat, the agent-run START — and envelops the
+            // body itself. The
             // returned response is ordinary OpenAI SSE, so everything downstream (rendering, the
             // usage tap, the quota lease, health and sticky bookkeeping) is the ordinary code, the
             // same promise the Cursor arm makes.

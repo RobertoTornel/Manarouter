@@ -33,6 +33,7 @@ pub mod codex;
 pub mod commandcode;
 pub mod cursor;
 pub mod deepseek;
+pub mod freecode;
 pub mod github;
 pub mod glm;
 pub mod grok;

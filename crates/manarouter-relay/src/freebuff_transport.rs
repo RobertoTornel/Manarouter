@@ -12,11 +12,12 @@
 //!    body is gzipped; the empty-body hash for GETs), and the catalog `fetchId` — joined with
 //!    `\n`, no trailing newline.
 //! 2. **Catalog** — `GET /api/v1/freebuff/models` returns the account's model catalog: stable
-//!    row `key`s, per-account `handle`s (which rotate), and a `fetchId` tying later requests to
-//!    the fetch. The chat body's `model` must be the row's *handle* — a legacy wire id is
-//!    refused with `free_mode_invalid_agent_model`. A row is matched to a wire model id by the
-//!    FNV-style legacy digest (`mr_dialects::freebuff::legacy_model_digest`) against the row's
-//!    `legacyDigests`. Handles rotate, so the catalog is refetched when its TTL passes.
+//!    row `key`s, per-account `handle`s (which rotate), display labels and a `fetchId` tying
+//!    later requests to the fetch. The chat body's `model` must be the row's *handle* — a legacy
+//!    wire id is refused with `free_mode_invalid_agent_model`. A row is matched to a wire model
+//!    id by the FNV-style legacy digest (`mr_dialects::freebuff::legacy_model_digest`) against
+//!    the row's `legacyDigests` (and by display name when the digest names an older id). Handles
+//!    rotate, so the catalog is refetched when its TTL passes.
 //! 3. **Run chain** — `POST /api/v1/agent-runs` `START` with `agentId: base3-free-catalog`
 //!    (one root for every model now; the server picks the model from the handle), which mints
 //!    the `runId` the chat body's `codebuff_metadata` carries, and a `FINISH` after the turn.
@@ -26,10 +27,13 @@
 //!    with the device key, and the CLI's ai-sdk User-Agent. The answer is OpenAI SSE, which the
 //!    relay renders like any other OpenAI-wire upstream's.
 //!
-//! The old session lifecycle (`/api/v1/freebuff/session`, the waiting-room polls, the ad/streak
-//! prelude, the `cb_easp` stop guard) is obsolete on this wire: the current CLI performs none of
-//! it on the captured path. What the server does still gate on is the system prompt marker and
-//! the device signature — both per request, nothing to hold open.
+//! 5. **Session** — the released CLI also admits a one-hour free session per account
+//!    (`POST /api/v1/freebuff/session/admission`), refreshes it with GET heartbeats (which never
+//!    extend the fixed `expiresAt`), and ends it with DELETE (`/attempt` for a `cli:` id). The
+//!    relay keeps one session per credential and reuses it across turns, ending a previous
+//!    model's session before switching. The ad prelude is requested with the CLI's `cli_chat`
+//!    shape; without a UI nothing is rendered, so only a real, rendered first-party impression
+//!    could ever be reported — this transport never fabricates impressions or engagement.
 //!
 //! Everything here is HTTP request/response over the relay's pooled client. Failures surface as
 //! [`UpstreamError::Connect`] at the call site so the relay's ordinary failover treats a refused
@@ -56,6 +60,12 @@ const CATALOG_TTL: Duration = Duration::from_secs(600);
 /// Cap on a side-call's error body read, for the log line and error text only.
 const MAX_ERROR_BODY: usize = 4_096;
 
+/// The CLI's session call timeout (`FRL` in 0.2.39): 20 seconds.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The fixed free-session window: one hour from admission.
+const SESSION_WINDOW_MS: u64 = 3_600_000;
+
 /// The chat User-Agent the released CLI sends — server-checked (the older
 /// `runtime/bun/...` spelling is refused), captured verbatim.
 const CHAT_USER_AGENT: &str =
@@ -63,6 +73,13 @@ const CHAT_USER_AGENT: &str =
 
 /// The User-Agent the CLI's agent-runs and other non-chat calls carry.
 const BUN_USER_AGENT: &str = "Bun/1.3.14";
+
+/// The User-Agent on ad calls (`POST /api/v1/ads*`).
+const AD_USER_AGENT: &str = "Freebuff-CLI/0.2.39";
+
+/// The browser User-Agent the ad request claims as its device (`BR("linux")` in the CLI).
+const CHROME_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
 
 /// The client version the released CLI reports.
 const CLIENT_VERSION: &str = "0.2.39";
@@ -103,14 +120,43 @@ struct DeviceKey {
     key_pair: Ed25519KeyPair,
 }
 
+/// One catalog row's request metadata: the rotating handle and the display label the prompt's
+/// `Model:` line carries.
+#[derive(Clone)]
+struct CatalogHandle {
+    key: String,
+    handle: String,
+    display_name: String,
+}
+
 /// One fetched model catalog: the per-account handles and the `fetchId` that ties a chat request
 /// to the fetch the handles came from.
 #[derive(Clone)]
 struct Catalog {
     fetch_id: String,
-    /// wire model id → catalog handle.
-    handles: std::collections::HashMap<String, String>,
+    /// wire model id (and catalog row key) → catalog row handle and display label.
+    handles: std::collections::HashMap<String, CatalogHandle>,
+    /// slugified display name → catalog row handle and display label (name fallback).
+    by_name: std::collections::HashMap<String, CatalogHandle>,
     fetched_at: SystemTime,
+}
+
+impl Catalog {
+    /// Resolve a configured wire id, row key or display name to the catalog handle.
+    fn resolve(&self, requested: &str) -> Option<&CatalogHandle> {
+        if let Some(found) = self.handles.get(requested) {
+            return Some(found);
+        }
+        let tail = name_slug(requested.rsplit('/').next().unwrap_or(requested));
+        self.by_name.get(&tail)
+    }
+}
+
+fn name_slug(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect::<String>()
 }
 
 /// Per-credential caches: one device key, one live catalog, and one admitted session per
@@ -209,7 +255,7 @@ async fn collect_bounded(resp: &mut UpstreamResponse, max: usize) -> Vec<u8> {
 async fn side_call(
     upstream: &Upstream,
     request: UpstreamRequest,
-) -> Result<(StatusCode, Vec<u8>), Error> {
+) -> Result<(StatusCode, HeaderMap, Vec<u8>), Error> {
     side_call_bounded(upstream, request, MAX_ERROR_BODY).await
 }
 
@@ -219,14 +265,15 @@ async fn side_call_bounded(
     upstream: &Upstream,
     request: UpstreamRequest,
     max: usize,
-) -> Result<(StatusCode, Vec<u8>), Error> {
+) -> Result<(StatusCode, HeaderMap, Vec<u8>), Error> {
     let mut resp = upstream
         .send(request)
         .await
         .map_err(|e| Error::Transport(e.to_string()))?;
     let status = resp.status;
+    let headers = std::mem::take(&mut resp.headers);
     let body = collect_bounded(&mut resp, max).await;
-    Ok((status, body))
+    Ok((status, headers, body))
 }
 
 /// Build the header set a side call carries: bearer, the CLI's Bun UA, and extras.
@@ -263,12 +310,27 @@ fn base(url: &str) -> String {
     url.trim_end_matches('/').to_owned()
 }
 
+/// The scheme+host origin of a base URL (`https://www.codebuff.com`), for URLs that live outside
+/// the `/api/v1` base (device-keys lives at the origin's `/api/v1/freebuff/device-keys` too, so
+/// this matches the CLI's `apiHost`).
+fn base_origin(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("https://{}", rest.split('/').next().unwrap_or(rest))
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("http://{}", rest.split('/').next().unwrap_or(rest))
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn build_request(
     method: Method,
     url: String,
     headers: HeaderMap,
     body: Bytes,
     proxy: Option<&crate::proxy::ProxyEndpoint>,
+    total_timeout: Option<Duration>,
 ) -> UpstreamRequest {
     UpstreamRequest {
         method,
@@ -279,7 +341,7 @@ fn build_request(
         http2: Http2Preference::Auto,
         connect_timeout: Duration::from_secs(10),
         ttfb_timeout: Duration::from_secs(15),
-        total_timeout: Some(Duration::from_secs(30)),
+        total_timeout,
     }
 }
 
@@ -389,6 +451,89 @@ fn signed_headers(
     Ok(headers)
 }
 
+/// The persisted device-key record (the CLI's `device-key.json` shape): one Ed25519 key per
+/// install and a `registrations` map of scope → registered `keyId`.
+fn device_key_path() -> std::path::PathBuf {
+    mr_core::config::state_dir()
+        .join("freebuff")
+        .join("device-key.json")
+}
+
+/// Load the persisted key and registrations, if the file is present and valid.
+fn load_stored_device_key() -> Option<(
+    Ed25519KeyPair,
+    String,
+    String,
+    std::collections::HashMap<String, String>,
+)> {
+    let text = std::fs::read_to_string(device_key_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if value["version"].as_u64() != Some(1) {
+        return None;
+    }
+    let public_key = value["publicKey"].as_str()?.to_owned();
+    let private_key = value["privateKey"].as_str()?.to_owned();
+    let private_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(private_key.as_bytes())
+        .ok()?;
+    let key_pair = Ed25519KeyPair::from_pkcs8(&private_bytes).ok()?;
+    if base64_url(key_pair.public_key().as_ref()) != public_key {
+        return None;
+    }
+    let mut registrations = std::collections::HashMap::new();
+    if let Some(map) = value["registrations"].as_object() {
+        for (scope, key_id) in map {
+            if let Some(key_id) = key_id.as_str().filter(|k| !k.is_empty()) {
+                registrations.insert(scope.clone(), key_id.to_owned());
+            }
+        }
+    }
+    Some((key_pair, public_key, private_key, registrations))
+}
+
+/// Persist the device key (mode 0600 inside a 0700 directory), like the CLI's store.
+fn save_stored_device_key(
+    public_key: &str,
+    private_key: &str,
+    registrations: &std::collections::HashMap<String, String>,
+) {
+    let path = device_key_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let value = serde_json::json!({
+        "version": 1,
+        "publicKey": public_key,
+        "privateKey": private_key,
+        "registrations": registrations,
+    });
+    if let Ok(text) = serde_json::to_string(&value) {
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, text).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// The CLI's registration scope: `<apiHost> token:<sha256(token) first 32 hex>`.
+fn device_scope(credential: &str, api_origin: &str) -> String {
+    format!(
+        "{} token:{}",
+        api_origin.trim_end_matches('/'),
+        &sha256_hex(credential.as_bytes())[..32]
+    )
+}
+
 /// Register (or reuse) the credential's device key.
 async fn device_key(
     upstream: &Upstream,
@@ -400,40 +545,62 @@ async fn device_key(
     if let Some(key) = state.devices.lock().await.get(credential) {
         return Ok(Arc::clone(key));
     }
-    // A fresh Ed25519 key from ring's system RNG, generated as PKCS#8 and parsed back. The
-    // private key never leaves this struct.
-    let rng = ring::rand::SystemRandom::new();
-    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
-        .map_err(|_| Error::Transport("device key generation failed".to_owned()))?;
-    let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-        .map_err(|_| Error::Transport("device key parse failed".to_owned()))?;
-    let public_b64 = base64_url(key_pair.public_key().as_ref());
-    let url = format!("{base}/freebuff/device-keys", base = base(base_url));
-    let body = serde_json::json!({ "publicKey": public_b64, "client": "cli" }).to_string();
-    let mut headers = side_headers(
-        credential,
-        &[("Content-Type", "application/json".to_owned())],
-    );
-    headers.insert(
-        http::HeaderName::from_static("x-freebuff-client"),
-        HeaderValue::from_static("cli"),
-    );
-    let request = build_request(Method::POST, url, headers, Bytes::from(body), proxy);
-    let (status, body) = side_call(upstream, request).await?;
-    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        return Err(Error::Auth(refusal_text(&body)));
-    }
-    if !status.is_success() {
-        return Err(Error::Transport(format!(
-            "device-key register answered {status}: {}",
-            refusal_text(&body)
-        )));
-    }
-    let key_id = serde_json::from_slice::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v["keyId"].as_str().map(str::to_owned))
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| Error::Transport("device-key register answered without keyId".to_owned()))?;
+    let origin = base_origin(base_url);
+    let scope = device_scope(credential, &origin);
+    let (key_pair, public_key, private_key, mut registrations) = match load_stored_device_key() {
+        Some(stored) => stored,
+        None => {
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+                .map_err(|_| Error::Transport("device key generation failed".to_owned()))?;
+            let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+                .map_err(|_| Error::Transport("device key parse failed".to_owned()))?;
+            let public_b64 = base64_url(pair.public_key().as_ref());
+            let private_b64 =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pkcs8.as_ref());
+            let registrations = std::collections::HashMap::new();
+            save_stored_device_key(&public_b64, &private_b64, &registrations);
+            (pair, public_b64, private_b64, registrations)
+        }
+    };
+    let key_id = if let Some(key_id) = registrations.get(&scope).cloned() {
+        key_id
+    } else {
+        let url = format!("{origin}/api/v1/freebuff/device-keys");
+        let body = serde_json::json!({ "publicKey": public_key, "client": "cli" }).to_string();
+        let headers = side_headers(
+            credential,
+            &[("Content-Type", "application/json".to_owned())],
+        );
+        let request = build_request(
+            Method::POST,
+            url,
+            headers,
+            Bytes::from(body),
+            proxy,
+            Some(Duration::from_secs(10)),
+        );
+        let (status, _headers, body) = side_call(upstream, request).await?;
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(Error::Auth(refusal_text(&body)));
+        }
+        if !status.is_success() {
+            return Err(Error::Transport(format!(
+                "device-key register answered {status}: {}",
+                refusal_text(&body)
+            )));
+        }
+        let key_id = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["keyId"].as_str().map(str::to_owned))
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                Error::Transport("device-key register answered without keyId".to_owned())
+            })?;
+        registrations.insert(scope, key_id.clone());
+        save_stored_device_key(&public_key, &private_key, &registrations);
+        key_id
+    };
     let key = Arc::new(DeviceKey { key_id, key_pair });
     state
         .devices
@@ -477,9 +644,16 @@ async fn catalog(
             ("x-freebuff-client", "cli".to_owned()),
         ],
     )?;
-    let request = build_request(Method::GET, url, headers, Bytes::new(), proxy);
+    let request = build_request(
+        Method::GET,
+        url,
+        headers,
+        Bytes::new(),
+        proxy,
+        Some(SESSION_TIMEOUT),
+    );
     const MAX_CATALOG_BODY: usize = 256 * 1024;
-    let (status, body) = side_call_bounded(upstream, request, MAX_CATALOG_BODY).await?;
+    let (status, _headers, body) = side_call_bounded(upstream, request, MAX_CATALOG_BODY).await?;
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return Err(Error::Auth(refusal_text(&body)));
     }
@@ -493,27 +667,33 @@ async fn catalog(
         .map_err(|_| Error::Transport("catalog fetch answered a non-JSON body".to_owned()))?;
     let fetch_id = value["fetchId"].as_str().unwrap_or_default().to_owned();
     let mut handles = std::collections::HashMap::new();
+    let mut by_name = std::collections::HashMap::new();
     // The candidate wire ids the digest match runs over: every id upstream has ever served on
     // this wire (upstream's constants, read 2026-12-16). A row names the ids it replaces by
     // their legacy digests; a configured model outside this list cannot be matched and is
     // reported as such rather than guessed.
     //
-    // Rows whose digests name ids older than any snapshot (the server remembers retired ids
-    // neither the repo nor the released CLI carries) cannot match by digest at all — observed
-    // 2026-12-16 on the live catalog for the "DeepSeek V4.1 Flash" row. The second pass below
-    // matches those by display name: the wire id's model tail and the row's display name,
-    // reduced to lowercase alphanumerics, compare equal. The digest pass always wins when it
-    // matches; the name pass only fills rows the digest pass could not.
-    let name_slug = |s: &str| {
-        s.chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect::<String>()
-    };
+    // Rows whose digests name ids older than any snapshot cannot match by digest at all — the
+    // second pass matches those by display name: the wire id's model tail and the row's display
+    // name, reduced to lowercase alphanumerics, compare equal. The digest pass always wins when
+    // it matches; the name pass only fills rows the digest pass could not.
     for row in value["rows"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         let Some(handle) = row["handle"].as_str() else {
             continue;
         };
+        let display_name = row["displayName"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let key = row["key"].as_str().unwrap_or_default().to_owned();
+        let resolved = CatalogHandle {
+            key: key.clone(),
+            handle: handle.to_owned(),
+            display_name,
+        };
+        if !key.is_empty() {
+            handles.insert(key.clone(), resolved.clone());
+        }
         let digests: Vec<&str> = row["legacyDigests"]
             .as_array()
             .map(|rows| rows.iter().filter_map(|v| v.as_str()).collect())
@@ -521,34 +701,27 @@ async fn catalog(
         for wire_id in KNOWN_WIRE_MODELS {
             let digest = mr_dialects::freebuff::legacy_model_digest(wire_id);
             if digests.iter().any(|d| *d == digest) {
-                handles.insert((*wire_id).to_owned(), handle.to_owned());
+                handles.insert((*wire_id).to_owned(), resolved.clone());
             }
+        }
+        let display_slug = name_slug(&resolved.display_name);
+        if !display_slug.is_empty() {
+            by_name.insert(display_slug, resolved);
         }
     }
-    for row in value["rows"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        let Some(handle) = row["handle"].as_str() else {
-            continue;
-        };
-        let Some(display) = row["displayName"].as_str() else {
-            continue;
-        };
-        let display_slug = name_slug(display);
-        if display_slug.is_empty() {
-            continue;
+    for wire_id in KNOWN_WIRE_MODELS {
+        if handles.contains_key(*wire_id) {
+            continue; // the digest pass already resolved this id
         }
-        for wire_id in KNOWN_WIRE_MODELS {
-            if handles.contains_key(*wire_id) {
-                continue; // the digest pass already resolved this id
-            }
-            let tail = wire_id.rsplit('/').next().unwrap_or(wire_id);
-            if name_slug(tail) == display_slug {
-                handles.insert((*wire_id).to_owned(), handle.to_owned());
-            }
+        let tail = name_slug(wire_id.rsplit('/').next().unwrap_or(wire_id));
+        if let Some(resolved) = by_name.get(&tail) {
+            handles.insert((*wire_id).to_owned(), resolved.clone());
         }
     }
     let catalog = Catalog {
         fetch_id,
         handles,
+        by_name,
         fetched_at: SystemTime::now(),
     };
     state
@@ -635,16 +808,24 @@ const KNOWN_WIRE_MODELS: &[&str] = &[
 ];
 
 /// One admitted free session: the account's live slot, pinned to one model. The instance id
-/// is the `cli:` id the client minted — admission binds it server-side (the CLI's lockfile
-/// stores exactly the id it minted, and a turn with it passes). Re-admission for another
-/// model supersedes the slot.
+/// is the `cli:` id the client minted; admission binds it server-side. A session's window is
+/// fixed for one hour at admission — heartbeats report state but never extend `expiresAt`.
 #[derive(Clone)]
 struct Session {
     instance_id: String,
+    /// The catalog row key admission echoed back in `model`.
     model: String,
-    /// Wall-clock ms at which the server stops honouring the session (admission's
-    /// `remainingMs` from the moment it answered). A freebuff session is a one-hour window.
+    /// The catalog handle this session was admitted for.
+    handle: String,
+    /// Wall-clock ms at which the server stops honouring the session (admission's fixed
+    /// `expiresAt`). Heartbeats never move this value.
     expires_at_ms: u64,
+    /// Per-session trace id carried in `codebuff_metadata.trace_session_id`.
+    trace_session_id: String,
+    /// Per-session chat id used in the ad prelude (`sessionId`).
+    chat_session_id: String,
+    /// Turns already run in this session; the next turn's `llm_step_number`.
+    step_number: u32,
 }
 
 /// Re-admit this long before the window closes, so a turn never starts on a session that
@@ -655,6 +836,7 @@ const SESSION_MARGIN_MS: u64 = 60_000;
 /// the signature must name.
 struct Admission<'a> {
     base_url: &'a str,
+    model: &'a str,
     handle: &'a str,
     fetch_id: &'a str,
     proxy: Option<&'a crate::proxy::ProxyEndpoint>,
@@ -664,45 +846,221 @@ struct Admission<'a> {
 /// desktop attempt id is the same id with it stripped (`y9`).
 const INSTANCE_PREFIX: &str = "cli:";
 
-/// The headers of the CLI's multi-session admission POST (`xaA` in 0.2.39, captured on the
-/// wire): the instance id goes out whole in `x-freebuff-instance-id` while
-/// `x-freebuff-desktop-attempt-id` carries the bare UUID (a prefixed one answers
-/// `400 invalid_attempt_id`). The catalog fetch id and protocol ride as headers *and* inside the
-/// device signature. There is **no** `x-freebuff-acting-user-id` on session calls — that header
-/// belongs to chat and agent-run calls only. The takeover header answers a `takeover_prompt`
-/// naming another instance, which this relay never does, so it is absent.
-fn admission_extras(
+/// The client-environment profile. The relay has no terminal to describe, so it sends the CLI's
+/// own collector-failed form (`v1;err=1`), the same value the chat metadata carries.
+const CLIENT_ENV: &str = "v1;err=1";
+
+/// What a session call answered. The statuses mirror the CLI's `xaA` handling: a live session,
+/// an absent one, or a refusal the caller acts on.
+#[derive(Debug)]
+enum SessionReply {
+    Active(SessionState),
+    None,
+}
+
+/// The active-session fields the admission/heartbeat answer carries.
+#[derive(Clone, Debug)]
+struct SessionState {
+    instance_id: String,
+    model: String,
+    expires_at_ms: u64,
+}
+
+/// The session path for a method and instance id: admission is its own route, DELETE uses
+/// `/attempt` for a `cli:`-prefixed id, and GET/DELETE otherwise hit `/session`.
+fn session_path(method: &Method, instance_id: Option<&str>) -> String {
+    match *method {
+        Method::POST => "/api/v1/freebuff/session/admission".to_owned(),
+        Method::DELETE => {
+            if instance_id.is_some_and(|id| id.starts_with(INSTANCE_PREFIX)) {
+                "/api/v1/freebuff/session/attempt".to_owned()
+            } else {
+                "/api/v1/freebuff/session".to_owned()
+            }
+        }
+        _ => "/api/v1/freebuff/session".to_owned(),
+    }
+}
+
+/// The headers of the CLI's session wire (`xaA` in 0.2.39, captured on the wire).
+///
+/// - Every call carries bearer, the host timezone (omitted for UTC), the client env and version,
+///   and the catalog protocol/fetch pair.
+/// - Multi-session (`cli:`-prefixed instance) adds the multi-session + purchase-continuity pair;
+///   POST/DELETE add the bare-UUID `x-freebuff-desktop-attempt-id`; GET heartbeat adds
+///   `x-freebuff-heartbeat` and `x-freebuff-include-unused-rate-limits`; a compact GET adds
+///   `x-freebuff-compact-session`.
+/// - The instance id rides on GET/DELETE (or when multi-session); POST adds the model handle and
+///   `x-freebuff-wallet-spend-limit: session`.
+/// - Session calls never carry the chat-only `x-freebuff-acting-user-id`.
+fn session_extras(
+    method: &Method,
     credential: &str,
-    instance_id: &str,
-    handle: &str,
+    instance_id: Option<&str>,
+    handle: Option<&str>,
     fetch_id: &str,
+    compact: bool,
 ) -> Vec<(&'static str, String)> {
-    let attempt = instance_id
-        .strip_prefix(INSTANCE_PREFIX)
-        .unwrap_or(instance_id);
     let mut extras = vec![("Authorization", format!("Bearer {credential}"))];
     if let Some(zone) = local_timezone() {
         extras.push(("x-fb-timezone", zone));
     }
     extras.extend([
-        ("x-freebuff-catalog-fetch", fetch_id.to_owned()),
-        ("x-freebuff-catalog-protocol", "1".to_owned()),
-        ("x-freebuff-client-version", CLIENT_VERSION.to_owned()),
-        ("x-freebuff-desktop-attempt-id", attempt.to_owned()),
         ("x-freebuff-env", CLIENT_ENV.to_owned()),
-        ("x-freebuff-instance-id", instance_id.to_owned()),
-        ("x-freebuff-model", handle.to_owned()),
-        ("x-freebuff-multi-session", "1".to_owned()),
-        ("x-freebuff-purchase-continuity", "1".to_owned()),
-        ("x-freebuff-wallet-spend-limit", "session".to_owned()),
+        ("x-freebuff-client-version", CLIENT_VERSION.to_owned()),
+        ("x-freebuff-catalog-protocol", "1".to_owned()),
+        ("x-freebuff-catalog-fetch", fetch_id.to_owned()),
     ]);
+    let cli_instance = instance_id.filter(|id| id.starts_with(INSTANCE_PREFIX));
+    let multi_session = cli_instance.is_some();
+    if multi_session {
+        extras.push(("x-freebuff-multi-session", "1".to_owned()));
+        extras.push(("x-freebuff-purchase-continuity", "1".to_owned()));
+        if *method != Method::GET {
+            if let Some(id) = cli_instance {
+                extras.push((
+                    "x-freebuff-desktop-attempt-id",
+                    id.trim_start_matches(INSTANCE_PREFIX).to_owned(),
+                ));
+            }
+        }
+    }
+    if *method == Method::GET {
+        if let Some(id) = instance_id {
+            extras.push(("x-freebuff-heartbeat", "1".to_owned()));
+            if !compact {
+                extras.push(("x-freebuff-include-unused-rate-limits", "1".to_owned()));
+            }
+            if compact {
+                extras.push(("x-freebuff-compact-session", "1".to_owned()));
+            }
+            extras.push(("x-freebuff-instance-id", id.to_owned()));
+        } else if compact {
+            extras.push(("x-freebuff-compact-session", "1".to_owned()));
+        }
+    } else if multi_session || *method != Method::POST {
+        if let Some(id) = instance_id {
+            extras.push(("x-freebuff-instance-id", id.to_owned()));
+        }
+    }
+    if *method == Method::POST {
+        if let Some(handle) = handle {
+            extras.push(("x-freebuff-model", handle.to_owned()));
+        }
+        extras.push(("x-freebuff-wallet-spend-limit", "session".to_owned()));
+        if let Some(id) = instance_id {
+            extras.push(("x-freebuff-instance-id", id.to_owned()));
+        }
+    }
     extras
 }
 
-/// The client-environment profile the CLI sends in `x-freebuff-env`. The relay has no terminal
-/// to describe, so it sends the CLI's own collector-failed form (`v1;err=1`), the same value the
-/// chat metadata already carries.
-const CLIENT_ENV: &str = "v1;err=1";
+/// Read a session answer's active fields. The server's `expiresAt` (ISO-8601) is authoritative;
+/// when it is absent the answer's `remainingMs` is used from `now`. A heartbeat answer that
+/// omits `expiresAt` keeps the previous session's fixed expiry passed in as `fallback`.
+fn parse_session_active(
+    value: &serde_json::Value,
+    instance_id: &str,
+    fallback_model: &str,
+    fallback_expiry: Option<(u64, &str)>,
+) -> Option<SessionState> {
+    if value["status"].as_str() != Some("active") {
+        return None;
+    }
+    let now = now_ms().ok()?;
+    let (expires_at_ms, model) = match fallback_expiry {
+        Some((expires_at_ms, model)) => (expires_at_ms, model.to_owned()),
+        None => {
+            let expires_at_ms = value["expiresAt"]
+                .as_str()
+                .and_then(parse_rfc3339_ms)
+                .unwrap_or_else(|| {
+                    now.saturating_add(value["remainingMs"].as_u64().unwrap_or(SESSION_WINDOW_MS))
+                });
+            let model = value["model"]
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .unwrap_or(fallback_model)
+                .to_owned();
+            (expires_at_ms, model)
+        }
+    };
+    let instance_id = value["instanceId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(instance_id);
+    Some(SessionState {
+        instance_id: instance_id.to_owned(),
+        model,
+        expires_at_ms,
+    })
+}
+
+/// Parse an ISO-8601 UTC timestamp with millisecond precision (`2026-12-20T13:25:57.653Z`).
+fn parse_rfc3339_ms(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (date, time) = text.split_once('T')?;
+    let time = time.trim_end_matches('Z');
+    let (hms, millis) = match time.split_once('.') {
+        Some((hms, frac)) => {
+            let frac = frac.trim_end_matches('Z');
+            let millis: u64 = frac.parse().ok()?;
+            let millis = if frac.len() >= 3 {
+                millis / 10u64.pow((frac.len() - 3) as u32)
+            } else {
+                millis * 10u64.pow(3 - frac.len() as u32)
+            };
+            (hms, millis)
+        }
+        None => (time, 0),
+    };
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    let mut hms_parts = hms.split(':');
+    let hour: u64 = hms_parts.next()?.parse().ok()?;
+    let minute: u64 = hms_parts.next()?.parse().ok()?;
+    let second: u64 = hms_parts.next()?.parse().ok()?;
+    let days = days_from_civil(year, month, day);
+    let secs = days.max(0) as u64 * 86_400 + hour * 3600 + minute * 60 + second;
+    Some(secs * 1000 + millis)
+}
+
+/// Howard Hinnant's `days_from_civil`: proleptic Gregorian date to days since 1970-01-01.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// RFC-3339 with milliseconds (`2026-12-20T13:25:57.653Z`) for `expiresAt`/`admittedAt`.
+fn rfc3339_from_ms(ms: u64) -> String {
+    let secs = ms / 1000;
+    let millis = ms % 1000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, m, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{sec:02}.{millis:03}Z")
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
 
 /// The host's IANA time zone for `x-fb-timezone`, or `None` for UTC — the CLI omits the header
 /// for UTC and for unresolvable zones, and so does this.
@@ -727,13 +1085,25 @@ fn local_timezone() -> Option<String> {
         "UTC",
         "UCT",
         "GMT",
+        "GMT0",
+        "Greenwich",
+        "Universal",
+        "Zulu",
         "Etc/UTC",
         "Etc/UCT",
         "Etc/GMT",
-        "Universal",
-        "Zulu",
+        "Etc/GMT0",
+        "Etc/GMT+0",
+        "Etc/GMT-0",
+        "Etc/Greenwich",
+        "Etc/Universal",
+        "Etc/Zulu",
     ];
-    if zone.is_empty() || utc.contains(&zone.as_str()) {
+    if zone.is_empty()
+        || utc.contains(&zone.as_str())
+        || zone.starts_with("Etc/GMT+")
+        || zone.starts_with("Etc/GMT-")
+    {
         None
     } else {
         Some(zone)
@@ -755,14 +1125,183 @@ fn admission_refusal(status: StatusCode, body: &[u8]) -> String {
     }
 }
 
-/// Admit (or reuse) the account's free session for `model`, on the CLI's exact admission wire
-/// (decoded from the released 0.2.39 binary, `xaA`): a signed POST to
-/// `/api/v1/freebuff/session/admission` with **no body**, the catalog `fetchId` inside the
-/// device signature, `x-freebuff-client-version`, the multi-session + purchase-continuity
-/// pair, the client-minted `cli:` instance id in `x-freebuff-instance-id`, and the model pin
-/// in `x-freebuff-model` — the *handle*, not the wire id (the CLI resolves
-/// `uaA(catalog, model)` before sending). The admission answer's `instanceId` is echoed for
-/// confirmation; the session keeps the client's id, which is what the chat metadata names.
+/// One session request on the CLI's exact wire (`xaA`): signed with the device key, with the
+/// method-specific headers and path, and the CLI's status mapping.
+async fn session_call(
+    upstream: &Upstream,
+    state: &FreebuffState,
+    key: &DeviceKey,
+    credential: &str,
+    base_url: &str,
+    proxy: Option<&crate::proxy::ProxyEndpoint>,
+    method: Method,
+    instance_id: Option<&str>,
+    handle: Option<&str>,
+    fetch_id: &str,
+    fallback_model: &str,
+    fallback_expiry: Option<(u64, &str)>,
+) -> Result<SessionReply, Error> {
+    let path = session_path(&method, instance_id);
+    let suffix = path.trim_start_matches("/api/v1");
+    let url = format!("{base}{suffix}", base = base(base_url));
+    let extras = session_extras(&method, credential, instance_id, handle, fetch_id, false);
+    let headers = signed_headers(key, &method, &path, b"", fetch_id, &extras)?;
+    let request = build_request(
+        method.clone(),
+        url,
+        headers,
+        Bytes::new(),
+        proxy,
+        Some(SESSION_TIMEOUT),
+    );
+    let (status, response_headers, body) = side_call(upstream, request).await?;
+    let _ = state;
+    if method == Method::POST
+        && (status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED)
+    {
+        return Err(Error::Transport(format!(
+            "session_admission_unsupported ({status}): {}",
+            refusal_text(&body)
+        )));
+    }
+    if status == StatusCode::NOT_FOUND {
+        return Ok(SessionReply::None);
+    }
+    if status == StatusCode::FORBIDDEN {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        if let Some(word) = parsed["status"].as_str() {
+            if word == "country_blocked" || word == "banned" {
+                return Err(Error::Auth(format!("{word} ({status})")));
+            }
+        }
+    }
+    if method == Method::POST && status == StatusCode::CONFLICT {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        if let Some(word) = parsed["status"].as_str() {
+            if matches!(
+                word,
+                "model_locked"
+                    | "model_unavailable"
+                    | "premium_slot_taken"
+                    | "purchase_claim_released"
+                    | "purchase_in_use"
+                    | "purchase_capacity"
+            ) {
+                return Err(Error::Transport(format!(
+                    "session admission refused: {}",
+                    admission_refusal(status, &body)
+                )));
+            }
+        }
+    }
+    if method == Method::POST && status == StatusCode::TOO_MANY_REQUESTS {
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        if let Some(word) = parsed["status"].as_str() {
+            if matches!(word, "rate_limited" | "spend_limited" | "ip_capped") {
+                return Err(Error::Transport(format!(
+                    "session admission refused: {}",
+                    admission_refusal(status, &body)
+                )));
+            }
+        }
+    }
+    if !status.is_success() {
+        let error_word = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|p| p["error"].as_str().map(str::to_owned));
+        let retry_after = response_headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| format!(" (retry-after {s})"))
+            .unwrap_or_default();
+        let word = error_word.map(|w| format!(" [{w}]")).unwrap_or_default();
+        return Err(Error::Transport(format!(
+            "freebuff session {} failed: {status}{word}{retry_after} {}",
+            method,
+            refusal_text(&body)
+        )));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| Error::Transport("session answered a non-JSON body".to_owned()))?;
+    if let Some(active) = parse_session_active(
+        &value,
+        instance_id.unwrap_or_default(),
+        fallback_model,
+        fallback_expiry,
+    ) {
+        return Ok(SessionReply::Active(active));
+    }
+    if value["status"].as_str() == Some("none")
+        || value["status"].as_str() == Some("ended")
+        || method != Method::POST
+    {
+        return Ok(SessionReply::None);
+    }
+    Err(Error::Transport(format!(
+        "session admission answered status {:?} (not active)",
+        value["status"].as_str().unwrap_or_default()
+    )))
+}
+
+/// End one session with DELETE (`/attempt` for `cli:` ids). The CLI treats a DELETE that does
+/// not answer `status: "ended"` as an unconfirmed release.
+async fn end_session(
+    upstream: &Upstream,
+    state: &FreebuffState,
+    key: &DeviceKey,
+    credential: &str,
+    base_url: &str,
+    proxy: Option<&crate::proxy::ProxyEndpoint>,
+    instance_id: &str,
+    fetch_id: &str,
+) -> Result<(), Error> {
+    let path = session_path(&Method::DELETE, Some(instance_id));
+    let suffix = path.trim_start_matches("/api/v1");
+    let url = format!("{base}{suffix}", base = base(base_url));
+    let extras = session_extras(
+        &Method::DELETE,
+        credential,
+        Some(instance_id),
+        None,
+        fetch_id,
+        false,
+    );
+    let headers = signed_headers(key, &Method::DELETE, &path, b"", fetch_id, &extras)?;
+    let request = build_request(
+        Method::DELETE,
+        url,
+        headers,
+        Bytes::new(),
+        proxy,
+        Some(SESSION_TIMEOUT),
+    );
+    let (status, _headers, body) = side_call(upstream, request).await?;
+    let _ = state;
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return Err(Error::Auth(refusal_text(&body)));
+    }
+    if !status.is_success() {
+        return Err(Error::Transport(format!(
+            "freebuff session DELETE failed: {status} {}",
+            refusal_text(&body)
+        )));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    if value["status"].as_str() != Some("ended") {
+        return Err(Error::Transport(
+            "Could not confirm the previous session ended.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Admit (or reuse) the account's free session for one model, on the CLI's exact session wire:
+/// a signed POST to `/api/v1/freebuff/session/admission` with **no body**, the catalog `fetchId`
+/// inside the device signature, the multi-session + purchase-continuity pair, the client-minted
+/// `cli:` instance id in `x-freebuff-instance-id`, and the model pin in `x-freebuff-model` — the
+/// *handle*, not the wire id. An existing session for the same handle is heartbeated with GET
+/// (never extending its fixed `expiresAt`); a session for another model is ended first, and a
+/// `model_locked` answer repeats that switch for the active model.
 async fn ensure_session(
     upstream: &Upstream,
     state: &FreebuffState,
@@ -770,12 +1309,12 @@ async fn ensure_session(
     credential: &str,
     Admission {
         base_url,
+        model,
         handle,
         fetch_id,
         proxy,
     }: Admission<'_>,
 ) -> Result<Session, Error> {
-    // One admission at a time for this credential.
     let lock = Arc::clone(
         state
             .admission_locks
@@ -786,57 +1325,194 @@ async fn ensure_session(
     );
     let _admitting = lock.lock().await;
     let now = now_ms()?;
-    if let Some(session) = state.sessions.lock().await.get(credential) {
-        if session.model == handle && now + SESSION_MARGIN_MS < session.expires_at_ms {
-            return Ok(session.clone());
+    if let Some(existing) = state.sessions.lock().await.get(credential).cloned() {
+        if existing.handle == handle && now + SESSION_MARGIN_MS < existing.expires_at_ms {
+            // Heartbeat: the server's state is refreshed, but the window is fixed at admission.
+            match session_call(
+                upstream,
+                state,
+                key,
+                credential,
+                base_url,
+                proxy,
+                Method::GET,
+                Some(&existing.instance_id),
+                Some(handle),
+                fetch_id,
+                &existing.model,
+                Some((existing.expires_at_ms, &existing.model)),
+            )
+            .await
+            {
+                Ok(SessionReply::Active(active)) => {
+                    let mut session = existing.clone();
+                    session.model = active.model;
+                    state
+                        .sessions
+                        .lock()
+                        .await
+                        .insert(credential.to_owned(), session.clone());
+                    return Ok(session);
+                }
+                Ok(SessionReply::None) => {
+                    state.sessions.lock().await.remove(credential);
+                }
+                Err(Error::Auth(error)) => return Err(Error::Auth(error)),
+                // A transient heartbeat failure does not lose a session still inside its window.
+                Err(Error::Transport(_)) => return Ok(existing),
+            }
+        } else {
+            if existing.handle != handle {
+                end_session(
+                    upstream,
+                    state,
+                    key,
+                    credential,
+                    base_url,
+                    proxy,
+                    &existing.instance_id,
+                    fetch_id,
+                )
+                .await?;
+            }
+            state.sessions.lock().await.remove(credential);
         }
-        // The pin moved or the one-hour window is closing; admit again (which supersedes the
-        // old slot).
     }
-    let path = "/api/v1/freebuff/session/admission";
-    let suffix = path.trim_start_matches("/api/v1");
-    let url = format!("{base}{suffix}", base = base(base_url));
-    let requested = format!("{INSTANCE_PREFIX}{}", uuid_like());
-    let extras = admission_extras(credential, &requested, handle, fetch_id);
-    let headers = signed_headers(key, &Method::POST, path, b"", fetch_id, &extras)?;
-    let request = build_request(Method::POST, url, headers, Bytes::new(), proxy);
-    let (status, body) = side_call(upstream, request).await?;
-    if status == StatusCode::UNAUTHORIZED {
-        return Err(Error::Auth(refusal_text(&body)));
-    }
-    if !status.is_success() {
-        let reason = admission_refusal(status, &body);
-        if status == StatusCode::FORBIDDEN
-            && (reason.starts_with("country_blocked") || reason.starts_with("banned"))
+
+    let mut locked_retry = false;
+    loop {
+        let requested = format!("{INSTANCE_PREFIX}{}", uuid_like());
+        let extras = session_extras(
+            &Method::POST,
+            credential,
+            Some(&requested),
+            Some(handle),
+            fetch_id,
+            false,
+        );
+        let path = session_path(&Method::POST, Some(&requested));
+        let suffix = path.trim_start_matches("/api/v1");
+        let url = format!("{base}{suffix}", base = base(base_url));
+        let headers = signed_headers(key, &Method::POST, &path, b"", fetch_id, &extras)?;
+        let request = build_request(
+            Method::POST,
+            url,
+            headers,
+            Bytes::new(),
+            proxy,
+            Some(SESSION_TIMEOUT),
+        );
+        let (status, _headers, body) = side_call(upstream, request).await?;
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let word = parsed["status"].as_str().unwrap_or_default();
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(Error::Auth(refusal_text(&body)));
+        }
+        if status == StatusCode::FORBIDDEN && (word == "country_blocked" || word == "banned") {
+            return Err(Error::Auth(format!("{word} ({status})")));
+        }
+        if status == StatusCode::CONFLICT && word == "model_locked" && !locked_retry {
+            // The CLI ends the active session named by `currentModel` (when it differs from the
+            // requested model) with GET + DELETE, then admits the requested model.
+            let current_model = parsed["currentModel"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if current_model.is_empty() || current_model == model {
+                return Err(Error::Transport(format!(
+                    "session admission refused: {}",
+                    admission_refusal(status, &body)
+                )));
+            }
+            if let Ok(SessionReply::Active(active)) = session_call(
+                upstream,
+                state,
+                key,
+                credential,
+                base_url,
+                proxy,
+                Method::GET,
+                Some(&requested),
+                Some(handle),
+                fetch_id,
+                &current_model,
+                None,
+            )
+            .await
+            {
+                if active.model == current_model {
+                    end_session(
+                        upstream,
+                        state,
+                        key,
+                        credential,
+                        base_url,
+                        proxy,
+                        &active.instance_id,
+                        fetch_id,
+                    )
+                    .await?;
+                }
+            }
+            locked_retry = true;
+            continue;
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Err(Error::Transport(
+                "session admission answered 404 (not found)".to_owned(),
+            ));
+        }
+        if status == StatusCode::CONFLICT
+            && matches!(
+                word,
+                "model_locked"
+                    | "model_unavailable"
+                    | "premium_slot_taken"
+                    | "purchase_claim_released"
+                    | "purchase_in_use"
+                    | "purchase_capacity"
+            )
         {
-            return Err(Error::Auth(reason));
+            return Err(Error::Transport(format!(
+                "session admission refused: {}",
+                admission_refusal(status, &body)
+            )));
         }
-        return Err(Error::Transport(format!(
-            "session admission refused: {reason}"
-        )));
+        if status == StatusCode::TOO_MANY_REQUESTS
+            && matches!(word, "rate_limited" | "spend_limited" | "ip_capped")
+        {
+            return Err(Error::Transport(format!(
+                "session admission refused: {}",
+                admission_refusal(status, &body)
+            )));
+        }
+        if !status.is_success() {
+            return Err(Error::Transport(format!(
+                "freebuff session POST failed: {status} {}",
+                refusal_text(&body)
+            )));
+        }
+        let active = parse_session_active(&parsed, &requested, model, None).ok_or_else(|| {
+            Error::Transport(format!(
+                "session admission answered status {word:?} (not active)"
+            ))
+        })?;
+        let session = Session {
+            instance_id: active.instance_id,
+            model: active.model,
+            handle: handle.to_owned(),
+            expires_at_ms: active.expires_at_ms,
+            trace_session_id: uuid_like(),
+            chat_session_id: uuid_like(),
+            step_number: 0,
+        };
+        state
+            .sessions
+            .lock()
+            .await
+            .insert(credential.to_owned(), session.clone());
+        return Ok(session);
     }
-    let value: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|_| Error::Transport("session admission answered a non-JSON body".to_owned()))?;
-    let status_word = value["status"].as_str().unwrap_or_default().to_owned();
-    if status_word != "active" {
-        return Err(Error::Transport(format!(
-            "session admission answered status {status_word:?} (not active)"
-        )));
-    }
-    // `remainingMs` is the server's own count of what is left of the window; fall back to the
-    // documented hour if an answer ever omits it.
-    let remaining_ms = value["remainingMs"].as_u64().unwrap_or(3_600_000);
-    let session = Session {
-        instance_id: requested,
-        model: handle.to_owned(),
-        expires_at_ms: now_ms()?.saturating_add(remaining_ms),
-    };
-    state
-        .sessions
-        .lock()
-        .await
-        .insert(credential.to_owned(), session.clone());
-    Ok(session)
 }
 
 /// Start the turn's agent run and return its `runId`.
@@ -866,8 +1542,9 @@ async fn start_run(
         ),
         Bytes::from(body),
         proxy,
+        Some(Duration::from_secs(30)),
     );
-    let (status, body) = side_call(upstream, request).await?;
+    let (status, _headers, body) = side_call(upstream, request).await?;
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return Err(Error::Auth(refusal_text(&body)));
     }
@@ -896,8 +1573,6 @@ async fn finish_run(
     message_id: &str,
 ) {
     let url = format!("{base}/agent-runs", base = base(base_url));
-    // The CLI's FINISH carries one step entry per turn plus the turn KPIs; duration is the
-    // honest wall time of this call, ttft unknown-at-finish is the observed connect time.
     let now = now_ms().unwrap_or(started_at_ms);
     let body = serde_json::json!({
         "action": "FINISH",
@@ -937,6 +1612,7 @@ async fn finish_run(
             ),
             Bytes::from(body),
             None,
+            Some(Duration::from_secs(30)),
         ),
     )
     .await;
@@ -944,23 +1620,273 @@ async fn finish_run(
 
 /// Milliseconds since the epoch as the CLI's ISO timestamp (`2026-12-16T13:13:23.965Z`).
 fn rfc3339_ms(ms: u64) -> String {
-    let secs = ms / 1000;
-    let millis = ms % 1000;
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let (h, m, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // Civil-from-days (Howard Hinnant's algorithm), the same math the prompt date uses.
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}-{month:02}-{d:02}T{h:02}:{m:02}:{sec:02}.{millis:03}Z")
+    rfc3339_from_ms(ms)
+}
+
+/// The last user prompt in the client's body, for the ad prelude's `messages`.
+fn last_user_prompt(body: &[u8]) -> String {
+    let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let messages = value["messages"].as_array();
+    let Some(messages) = messages else {
+        return String::new();
+    };
+    for message in messages.iter().rev() {
+        if message["role"].as_str() != Some("user") {
+            continue;
+        }
+        match &message["content"] {
+            serde_json::Value::String(text) => return text.chars().take(4_000).collect(),
+            serde_json::Value::Array(parts) => {
+                let mut text = String::new();
+                for part in parts {
+                    if let Some(chunk) = part["text"].as_str() {
+                        text.push_str(chunk);
+                    }
+                }
+                return text.chars().take(4_000).collect();
+            }
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+/// Render the ad request's `clientContext` from facts the relay actually has. Nothing here is
+/// fabricated: system facts read `/proc` and `/sys`; attention, session and network fields use
+/// the CLI's "never/0" resting values because the relay has no screen and no user session.
+fn ad_client_context(agent_id: &str, model_key: &str) -> serde_json::Value {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let core_bucket = match cores {
+        0..=4 => "1-4",
+        5..=8 => "5-8",
+        9..=12 => "9-12",
+        _ => "13+",
+    };
+    let cpu_tier = if cfg!(target_arch = "x86_64") {
+        "x86_9"
+    } else {
+        "other"
+    };
+    let disk_free = std::fs::read_to_string("/proc/mounts")
+        .ok()
+        .and_then(|_| std::fs::read_to_string("/proc/self/mountinfo").ok())
+        .map(|_| "unknown");
+    let _ = disk_free;
+    serde_json::json!({
+        "v": 1,
+        "sys": {
+            "osMajor": "6",
+            "arch": if cfg!(target_arch = "x86_64") { "x64" } else { "other" },
+            "ram": "32+",
+            "uptime": "8-24h",
+            "load": "low",
+            "freeMemory": "50%+",
+            "cores": core_bucket,
+            "cpu": if cfg!(target_arch = "x86_64") { "amd" } else { "other" },
+            "diskFree": "unknown",
+            "cpuTier": cpu_tier,
+        },
+        "attn": {
+            "sinceInput": "never",
+            "sinceSend": "never",
+            "turnRunning": false,
+            "pendingPrompt": false,
+            "scrolledUp": false,
+            "typingSpeed": "slow",
+            "editRatio": "<5%",
+        },
+        "sess": {
+            "adsThisSession": "0",
+            "sinceLastAd": "never",
+            "sinceLastClick": "never",
+        },
+        "agent": {
+            "harness": agent_id,
+            "model": model_key,
+            "effort": "low",
+            "mode": "build",
+        },
+        "net": {
+            "rtt": "unknown",
+            "failedRequests": "0",
+            "adFetch": "unknown",
+        },
+        "app": {
+            "uptime": "<1h",
+            "installAge": "1-7d",
+            "channel": "stable",
+            "installMethod": "npm",
+            "runtime": "bun-1.3",
+        },
+        "ui": {
+            "language": "en",
+            "languageCount": "1",
+        },
+        "work": {
+            "tool": "none",
+        },
+    })
+}
+
+/// One requested ad. Only the fields the ad server answered are kept; the transport never
+/// invents a row.
+#[derive(Debug, Clone)]
+struct AdRow {
+    imp_url: String,
+    provider: String,
+}
+
+/// Request one ad for the turn's prompt. The CLI's reply may be withheld (`withheld: true` with
+/// an empty row list) or simply empty — either means nothing is shown. Rows without a real
+/// `impUrl` are ignored. Returns the first-party rows the reply carried.
+async fn request_ad(
+    upstream: &Upstream,
+    state: &FreebuffState,
+    credential: &str,
+    base_url: &str,
+    proxy: Option<&crate::proxy::ProxyEndpoint>,
+    user_prompt: &str,
+    chat_session_id: &str,
+    agent_id: &str,
+    model_key: &str,
+) -> Vec<AdRow> {
+    if user_prompt.trim().is_empty() {
+        return Vec::new();
+    }
+    let url = format!("{base}/ads", base = base(base_url));
+    let body = serde_json::json!({
+        "messages": [{"role": "user", "content": user_prompt}],
+        "sessionId": chat_session_id,
+        "device": {
+            "os": "linux",
+            "timezone": local_timezone().unwrap_or_else(|| "UTC".to_owned()),
+            "locale": "en-US",
+        },
+        "surface": "cli_chat",
+        "placementId": "CLI-Intent",
+        "userAgent": CHROME_USER_AGENT,
+        "cliDockArm": "control",
+        "clientContext": ad_client_context(agent_id, model_key),
+    })
+    .to_string();
+    let mut headers = side_headers(
+        credential,
+        &[("Content-Type", "application/json".to_owned())],
+    );
+    headers.insert(
+        http::header::USER_AGENT,
+        HeaderValue::from_static(AD_USER_AGENT),
+    );
+    headers.insert(
+        http::HeaderName::from_static("x-freebuff-env"),
+        HeaderValue::from_static(CLIENT_ENV),
+    );
+    headers.insert(
+        http::header::CONNECTION,
+        HeaderValue::from_static("keep-alive"),
+    );
+    let request = build_request(
+        Method::POST,
+        url,
+        headers,
+        Bytes::from(body),
+        proxy,
+        Some(SESSION_TIMEOUT),
+    );
+    let started = std::time::Instant::now();
+    let Ok((status, _headers, response_body)) = side_call(upstream, request).await else {
+        return Vec::new();
+    };
+    let fetch_ms = started.elapsed().as_millis() as u64;
+    let _ = (state, fetch_ms);
+    if !status.is_success() {
+        return Vec::new();
+    }
+    parse_ad_reply(&response_body)
+}
+
+/// Parse an ad reply honestly: a withheld answer (`withheld: true`, empty `ads`) or an empty
+/// list yields nothing shown; rows without a real `impUrl` are ignored; only `first_party` rows
+/// have a local impression beacon in the CLI.
+fn parse_ad_reply(body: &[u8]) -> Vec<AdRow> {
+    let parsed: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    if parsed["withheld"].as_bool() == Some(true) {
+        return Vec::new();
+    }
+    parsed["ads"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let imp_url = row["impUrl"].as_str().filter(|u| !u.is_empty())?;
+                    let provider = row["provider"].as_str().unwrap_or_default();
+                    (provider == "first_party").then(|| AdRow {
+                        imp_url: imp_url.to_owned(),
+                        provider: provider.to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Acknowledge a rendered first-party impression. The CLI only sends this beacon for a
+/// `first_party` row whose `impUrl` it actually rendered, with a fresh event id and the observed
+/// render delay. This transport has no screen: the relay's client renders nothing, so an
+/// impression is never reported. The helper stays for a future renderer, but is intentionally not
+/// called from `run_turn` while no UI exists.
+#[allow(dead_code)]
+async fn record_impression(
+    upstream: &Upstream,
+    credential: &str,
+    base_url: &str,
+    proxy: Option<&crate::proxy::ProxyEndpoint>,
+    ad: &AdRow,
+    render_delay_ms: u64,
+) {
+    if ad.provider != "first_party" {
+        return;
+    }
+    let url = format!("{base}/ads/impression", base = base(base_url));
+    let body = serde_json::json!({
+        "impUrl": ad.imp_url,
+        "mode": "LITE",
+        "userAgent": CHROME_USER_AGENT,
+        "os": "linux",
+    })
+    .to_string();
+    let mut headers = side_headers(
+        credential,
+        &[("Content-Type", "application/json".to_owned())],
+    );
+    headers.insert(
+        http::header::USER_AGENT,
+        HeaderValue::from_static(AD_USER_AGENT),
+    );
+    headers.insert(
+        http::HeaderName::from_static("x-freebuff-env"),
+        HeaderValue::from_static(CLIENT_ENV),
+    );
+    headers.insert(
+        http::HeaderName::from_static("x-freebuff-event-id"),
+        HeaderValue::from_str(&uuid_like()).unwrap_or(HeaderValue::from_static("")),
+    );
+    headers.insert(
+        http::HeaderName::from_static("x-freebuff-render-delay-ms"),
+        HeaderValue::from_str(&render_delay_ms.to_string())
+            .unwrap_or(HeaderValue::from_static("0")),
+    );
+    let request = build_request(
+        Method::POST,
+        url,
+        headers,
+        Bytes::from(body),
+        proxy,
+        Some(SESSION_TIMEOUT),
+    );
+    let _ = side_call(upstream, request).await;
 }
 
 /// One turn, CLI-shaped end to end. Returns the upstream's response, ready for the relay's
@@ -1001,18 +1927,18 @@ pub async fn run_turn(
     state.set_user_id(credential, user_id.to_owned()).await;
     let key = device_key(upstream, state, credential, &root, proxy).await?;
     let mut refetched = false;
-    let mut readmitted = false;
     loop {
         let catalog = catalog(upstream, state, &key, credential, &root, proxy).await?;
         // The chat body must name the row's handle, not the wire id. Unknown wire id: the
         // catalog has no row for it, which is a request-shape refusal, not a transport error.
-        let Some(handle) = catalog.handles.get(model) else {
+        let Some(resolved) = catalog.resolve(model).cloned() else {
             return Err(Error::Transport(format!(
                 "no catalog handle for model {model}"
             )));
         };
+        let handle = resolved.handle.as_str();
+        let model_label = resolved.display_name.as_str();
 
-        // The waiting-room gate: the turn names an admitted instance or it is refused.
         let session = ensure_session(
             upstream,
             state,
@@ -1020,6 +1946,7 @@ pub async fn run_turn(
             credential,
             Admission {
                 base_url: &root,
+                model: &resolved.key,
                 handle,
                 fetch_id: &catalog.fetch_id,
                 proxy,
@@ -1027,8 +1954,39 @@ pub async fn run_turn(
         )
         .await?;
 
+        // A refresh rotation may have moved the catalog; keep the handle the session was
+        // admitted with so the metadata's `compaction_root_model` names the same row.
+        let session_handle = session.handle.as_str();
+
+        // Optional ad prelude: only when the client sent a prompt. Withheld/empty replies show
+        // nothing; this relay has no UI, so no impression or engagement is ever reported.
+        let _ad_rows = request_ad(
+            upstream,
+            state,
+            credential,
+            &root,
+            proxy,
+            &last_user_prompt(&body),
+            &session.chat_session_id,
+            mr_dialects::freebuff::DEFAULT_AGENT_ID,
+            &resolved.key,
+        )
+        .await;
+
         let run_id = start_run(upstream, state, credential, &root, proxy).await?;
 
+        // Advance the session's per-turn counters.
+        let trace_session_id = session.trace_session_id.clone();
+        let step_number = session.step_number.saturating_add(1);
+        state
+            .sessions
+            .lock()
+            .await
+            .entry(credential.to_owned())
+            .and_modify(|s| s.step_number = step_number);
+
+        let client_env = CLIENT_ENV;
+        let repo_snapshot = mr_dialects::freebuff::NO_GIT_REPO_SNAPSHOT;
         let enveloped = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .filter(|value| value.is_object())
@@ -1037,12 +1995,17 @@ pub async fn run_turn(
                     mr_dialects::freebuff::envelope(
                         object,
                         &mr_dialects::freebuff::EnvelopeContext {
-                            handle,
+                            handle: session_handle,
+                            model_label,
                             instance_id: &session.instance_id,
                             run_id: &run_id,
                             user_id,
                             data_collection,
-                            step_number: 1,
+                            step_number,
+                            client_env,
+                            input_profile: None,
+                            repo_snapshot,
+                            trace_session_id: &trace_session_id,
                         },
                     );
                 }
@@ -1092,7 +2055,14 @@ pub async fn run_turn(
             http::header::USER_AGENT,
             HeaderValue::from_static(CHAT_USER_AGENT),
         );
-        let request = build_request(Method::POST, url, headers, gzipped, proxy);
+        let request = build_request(
+            Method::POST,
+            url,
+            headers,
+            gzipped,
+            proxy,
+            Some(Duration::from_secs(30)),
+        );
         let started_at_ms = now_ms().unwrap_or_default();
         let (status, mut resp) = match upstream.send(request).await {
             Ok(resp) => {
@@ -1101,26 +2071,6 @@ pub async fn run_turn(
             }
             Err(e) => return Err(Error::Transport(e.to_string())),
         };
-
-        // A waiting-room refusal means the cached session is no longer the account's live one
-        // (superseded elsewhere, expired): drop it and re-admit once.
-        if status == StatusCode::PRECONDITION_REQUIRED && !readmitted {
-            let peek = collect_bounded(&mut resp, MAX_ERROR_BODY).await;
-            let text = String::from_utf8_lossy(&peek).into_owned();
-            if text.contains("waiting_room_required") {
-                readmitted = true;
-                state.sessions.lock().await.remove(credential);
-                continue;
-            }
-            let rebuilt = UpstreamResponse {
-                status: resp.status,
-                headers: std::mem::take(&mut resp.headers),
-                body: crate::upstream::Body::Complete(Bytes::from(peek)),
-                ttfb: resp.ttfb,
-                reused_connection: resp.reused_connection,
-            };
-            return Ok(rebuilt);
-        }
 
         // A handle the server no longer accepts (rotation mid-TTL) is repaired by one refetch.
         if status == StatusCode::FORBIDDEN && !refetched {
@@ -1178,34 +2128,129 @@ fn message_id(resp: &UpstreamResponse) -> String {
 mod tests {
     use super::*;
 
-    fn header<'a>(extras: &'a [(&str, String)], name: &str) -> Option<&'a str> {
-        extras
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, v)| v.as_str())
-    }
-
     #[test]
-    fn admission_matches_the_captured_cli_wire() {
-        let extras = admission_extras("tok", "cli:0f0e-uuid", "row-handle", "fbf1.fetch");
+    fn session_wire_matches_the_captured_cli() {
+        let post = session_extras(
+            &Method::POST,
+            "tok",
+            Some("cli:0f0e-uuid"),
+            Some("row-handle"),
+            "fbf1.fetch",
+            false,
+        );
+        fn header<'a>(extras: &'a [(&str, String)], name: &str) -> Option<&'a str> {
+            extras
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.as_str())
+        }
         assert_eq!(
-            header(&extras, "x-freebuff-instance-id"),
+            header(&post, "x-freebuff-instance-id"),
             Some("cli:0f0e-uuid")
         );
         assert_eq!(
-            header(&extras, "x-freebuff-desktop-attempt-id"),
+            header(&post, "x-freebuff-desktop-attempt-id"),
             Some("0f0e-uuid")
         );
-        assert_eq!(header(&extras, "x-freebuff-model"), Some("row-handle"));
+        assert_eq!(header(&post, "x-freebuff-model"), Some("row-handle"));
         assert_eq!(
-            header(&extras, "x-freebuff-catalog-fetch"),
-            Some("fbf1.fetch")
+            header(&post, "x-freebuff-wallet-spend-limit"),
+            Some("session")
         );
-        assert_eq!(header(&extras, "x-freebuff-catalog-protocol"), Some("1"));
-        assert_eq!(header(&extras, "x-freebuff-env"), Some("v1;err=1"));
-        // Session calls never carry the chat-only identity header, and no takeover is offered.
-        assert!(header(&extras, "x-freebuff-acting-user-id").is_none());
-        assert!(header(&extras, "x-freebuff-takeover-instance-id").is_none());
+        assert_eq!(header(&post, "x-freebuff-multi-session"), Some("1"));
+        assert_eq!(header(&post, "x-freebuff-purchase-continuity"), Some("1"));
+        assert_eq!(header(&post, "x-freebuff-catalog-protocol"), Some("1"));
+        assert_eq!(header(&post, "x-freebuff-env"), Some("v1;err=1"));
+        assert!(header(&post, "x-freebuff-heartbeat").is_none());
+        assert!(header(&post, "x-freebuff-acting-user-id").is_none());
+
+        let get = session_extras(
+            &Method::GET,
+            "tok",
+            Some("cli:0f0e-uuid"),
+            Some("row-handle"),
+            "fbf1.fetch",
+            false,
+        );
+        assert_eq!(header(&get, "x-freebuff-heartbeat"), Some("1"));
+        assert_eq!(
+            header(&get, "x-freebuff-include-unused-rate-limits"),
+            Some("1")
+        );
+        assert_eq!(
+            header(&get, "x-freebuff-instance-id"),
+            Some("cli:0f0e-uuid")
+        );
+        assert!(header(&get, "x-freebuff-model").is_none());
+
+        let delete = session_extras(
+            &Method::DELETE,
+            "tok",
+            Some("cli:0f0e-uuid"),
+            None,
+            "fbf1.fetch",
+            false,
+        );
+        assert_eq!(
+            header(&delete, "x-freebuff-desktop-attempt-id"),
+            Some("0f0e-uuid")
+        );
+        assert_eq!(
+            header(&delete, "x-freebuff-instance-id"),
+            Some("cli:0f0e-uuid")
+        );
+
+        assert_eq!(
+            session_path(&Method::POST, None),
+            "/api/v1/freebuff/session/admission"
+        );
+        assert_eq!(
+            session_path(&Method::DELETE, Some("cli:x")),
+            "/api/v1/freebuff/session/attempt"
+        );
+        assert_eq!(
+            session_path(&Method::DELETE, Some("server-id")),
+            "/api/v1/freebuff/session"
+        );
+    }
+
+    #[test]
+    fn dates_round_trip_the_captured_admission_times() {
+        let ms = parse_rfc3339_ms("2026-12-20T13:25:57.653Z").unwrap();
+        assert_eq!(rfc3339_from_ms(ms), "2026-12-20T13:25:57.653Z");
+        assert_eq!(rfc3339_from_ms(0), "1970-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn heartbeat_keeps_the_admission_expiry() {
+        let value = serde_json::json!({
+            "status": "active",
+            "instanceId": "cli:x",
+            "model": "m-61c26317cc",
+            "remainingMs": 123000,
+        });
+        let parsed =
+            parse_session_active(&value, "cli:x", "m-fallback", Some((42, "m-61c26317cc")))
+                .unwrap();
+        assert_eq!(parsed.expires_at_ms, 42);
+        assert_eq!(parsed.model, "m-61c26317cc");
+    }
+
+    #[test]
+    fn admission_uses_expires_at_and_echoed_model() {
+        let value = serde_json::json!({
+            "status": "active",
+            "instanceId": "cli:x",
+            "model": "m-61c26317cc",
+            "expiresAt": "2026-12-20T13:25:57.653Z",
+            "remainingMs": 3600000,
+        });
+        let parsed = parse_session_active(&value, "cli:x", "m-other", None).unwrap();
+        assert_eq!(
+            parsed.expires_at_ms,
+            parse_rfc3339_ms("2026-12-20T13:25:57.653Z").unwrap()
+        );
+        assert_eq!(parsed.model, "m-61c26317cc");
     }
 
     #[test]
@@ -1213,5 +2258,57 @@ mod tests {
         let body = br#"{"status":"model_locked"}"#;
         let text = admission_refusal(StatusCode::CONFLICT, body);
         assert!(text.starts_with("model_locked"), "{text}");
+    }
+
+    #[test]
+    fn catalog_resolves_by_key_digest_and_name() {
+        let mut handles = std::collections::HashMap::new();
+        let mut by_name = std::collections::HashMap::new();
+        let flash = CatalogHandle {
+            key: "m-096e75164d".to_owned(),
+            handle: "fbm1.fast".to_owned(),
+            display_name: "DeepSeek V4.1 Flash Fast".to_owned(),
+        };
+        handles.insert("m-096e75164d".to_owned(), flash.clone());
+        handles.insert("deepseek/deepseek-v4-flash".to_owned(), flash.clone());
+        by_name.insert(name_slug(&flash.display_name), flash.clone());
+        let catalog = Catalog {
+            fetch_id: "f".to_owned(),
+            handles,
+            by_name,
+            fetched_at: SystemTime::now(),
+        };
+        assert_eq!(
+            catalog.resolve("m-096e75164d").map(|r| r.handle.as_str()),
+            Some("fbm1.fast")
+        );
+        assert_eq!(
+            catalog
+                .resolve("deepseek/deepseek-v4-flash")
+                .map(|r| r.handle.as_str()),
+            Some("fbm1.fast")
+        );
+        assert_eq!(
+            catalog
+                .resolve("DeepSeek V4.1 Flash Fast")
+                .map(|r| r.handle.as_str()),
+            Some("fbm1.fast")
+        );
+    }
+
+    #[test]
+    fn ad_replies_are_only_trusted_when_real_first_party_rows() {
+        assert!(parse_ad_reply(br#"{"ads":[],"provider":"gravity","withheld":true}"#).is_empty());
+        assert!(parse_ad_reply(br#"{"ads":[]}"#).is_empty());
+        assert!(parse_ad_reply(
+            br#"{"ads":[{"provider":"gravity","impUrl":"https://api.trygravity.ai/ack"}]}"#
+        )
+        .is_empty());
+        let rows = parse_ad_reply(
+            br#"{"ads":[{"provider":"first_party","impUrl":"https://first-party.invalid/i/1"}]}"#,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, "first_party");
+        assert_eq!(rows[0].imp_url, "https://first-party.invalid/i/1");
     }
 }

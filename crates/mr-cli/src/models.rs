@@ -491,26 +491,9 @@ async fn sync_one(
         .map(|path| path.trim_end_matches('/').to_owned())
         .unwrap_or_else(|| "models".to_owned());
     let url = if let Some(tokens) = freecode_tokens {
-        let url = mr_core::oauth::freecode::MODELS_URL.to_owned();
-        headers = mr_core::oauth::freecode::request_headers(&tokens, "GET", &url)
-            .map_err(|_| CliError::failure("Freecode request signing failed"))?
-            .into_iter()
-            .map(|(name, value)| {
-                (
-                    name.to_string(),
-                    value.to_str().unwrap_or_default().to_owned(),
-                )
-            })
-            .collect();
+        let (url, mut headers) = mr_core::oauth::freecode::models_request(&tokens)
+            .map_err(|_| CliError::failure("Freecode request signing failed"))?;
         headers.push(("x-freecode-ember-fallback-v1".into(), "1".into()));
-        if let Some(platform) = mr_core::oauth::platform("freecode") {
-            headers.extend(
-                platform
-                    .fingerprint_headers()
-                    .iter()
-                    .map(|(name, value)| ((*name).into(), (*value).into())),
-            );
-        }
         url
     } else {
         format!("{base}/{models_path}{query}")

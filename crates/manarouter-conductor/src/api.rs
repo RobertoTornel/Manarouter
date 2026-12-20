@@ -2916,24 +2916,33 @@ async fn delete_account(
     State(state): State<AppState>,
     Path((id, account_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    let _mutation = state.mutation_lock.lock().await;
-    let mut config = state.current_config().await;
-    let provider = config
-        .providers
-        .iter_mut()
-        .find(|p| p.id.as_str() == id)
-        .ok_or_else(|| ApiError::not_found(format!("no provider with id {id}")))?;
-    let position = provider
-        .accounts
-        .iter()
-        .position(|a| a.id.as_str() == account_id)
-        .ok_or_else(|| ApiError::not_found(format!("no account with id {account_id}")))?;
-    let removed = provider.accounts.remove(position);
-    // Deleting the *last* account is the operation that leaves an advisory behind ("provider <id>:
-    // provider has no accounts, so it can never serve a request"). That is a warning, not an
-    // error: the delete is what the operator asked for, and the panel's own provider-creation flow
-    // produces exactly this state. The commit succeeds and the advisory comes back in the body.
-    let outcome = state.commit_locked_traced(config).await?;
+    // Read the OAuth platform and credential before the commit so a remote sign-out can run
+    // after the mutation lock is released (a slow provider must not stall other edits).
+    let (removed, oauth_platform_id, outcome) = {
+        let _mutation = state.mutation_lock.lock().await;
+        let mut config = state.current_config().await;
+        let provider = config
+            .providers
+            .iter_mut()
+            .find(|p| p.id.as_str() == id)
+            .ok_or_else(|| ApiError::not_found(format!("no provider with id {id}")))?;
+        let position = provider
+            .accounts
+            .iter()
+            .position(|a| a.id.as_str() == account_id)
+            .ok_or_else(|| ApiError::not_found(format!("no account with id {account_id}")))?;
+        let platform = match &provider.auth {
+            AuthKind::OAuth { platform } => Some(platform.clone()),
+            _ => None,
+        };
+        let removed = provider.accounts.remove(position);
+        // Deleting the *last* account is the operation that leaves an advisory behind ("provider <id>:
+        // provider has no accounts, so it can never serve a request"). That is a warning, not an
+        // error: the delete is what the operator asked for, and the panel's own provider-creation flow
+        // produces exactly this state. The commit succeeds and the advisory comes back in the body.
+        let outcome = state.commit_locked_traced(config).await?;
+        (removed, platform, outcome)
+    };
 
     // After the commit, so a rejected edit can never have destroyed the credential.
     if let Some(vault_id) = removed.secret_ref {
@@ -2941,6 +2950,24 @@ async fn delete_account(
     }
     if let Some(oauth_id) = removed.oauth_ref {
         if let Ok(Some(record)) = state.store.get_oauth_credential(&oauth_id) {
+            // Remote sign-out (`Ec` for Freecode): best-effort, never blocks the local delete.
+            if let Some(platform_id) = oauth_platform_id.as_deref() {
+                if let Some(platform) = oauth_platform(platform_id) {
+                    let tokens = {
+                        let mut vault = state.vault.lock().await;
+                        let raw = vault.get(&record.vault_ref).ok().flatten().or_else(|| {
+                            vault.reload_from_disk().ok()?;
+                            vault.get(&record.vault_ref).ok().flatten()
+                        });
+                        raw.and_then(|text| {
+                            serde_json::from_str::<mr_core::oauth::TokenSet>(&text).ok()
+                        })
+                    };
+                    if let Some(tokens) = tokens {
+                        let _ = platform.logout(&tokens).await;
+                    }
+                }
+            }
             let _ = state
                 .store
                 .delete_oauth_credential(&oauth_id, Millis::now());
@@ -3170,26 +3197,12 @@ async fn sync_models(
             let tokens = crate::oauth_token::tokens("freecode", &record.vault_ref)
                 .await
                 .map_err(ApiError::bad_gateway)?;
-            url = mr_core::oauth::freecode::MODELS_URL.into();
-            headers = mr_core::oauth::freecode::request_headers(&tokens, "GET", &url)
-                .map_err(|_| ApiError::bad_gateway("Freecode request signing failed"))?
-                .into_iter()
-                .map(|(name, value)| {
-                    (
-                        name.to_string(),
-                        value.to_str().unwrap_or_default().to_owned(),
-                    )
-                })
-                .collect();
+            let (models_url, mut models_headers) =
+                mr_core::oauth::freecode::models_request(&tokens)
+                    .map_err(|_| ApiError::bad_gateway("Freecode request signing failed"))?;
+            url = models_url;
+            headers = models_headers;
             headers.push(("x-freecode-ember-fallback-v1".into(), "1".into()));
-            if let Some(platform) = mr_core::oauth::platform("freecode") {
-                headers.extend(
-                    platform
-                        .fingerprint_headers()
-                        .iter()
-                        .map(|(name, value)| ((*name).into(), (*value).into())),
-                );
-            }
         }
         AuthKind::OAuth { .. } => {}
         AuthKind::Modal => {

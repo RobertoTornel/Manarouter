@@ -20,7 +20,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
-use http::{Method, Uri};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use http_body_util::{BodyExt as _, Full};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -159,6 +159,27 @@ pub struct HttpReply {
     /// `Content-Type`, so a platform can choose JSON vs form decoding (GitHub's device
     /// endpoints answer either).
     pub content_type: Option<String>,
+    /// All response headers, lowercased names, first value wins. Freecode reads its
+    /// `Date` and `x-freecode-server-time` headers to align refresh timing with the server.
+    pub headers: Vec<(String, String)>,
+    /// Whether the transport followed a redirect before producing this reply.
+    ///
+    /// The plain [`Http`] client never follows redirects, so it always reports `false` and a
+    /// `3xx` reaches the platform as a non-success status — which is exactly the
+    /// `rejectRedirects` behaviour Freecode's token and session calls rely on. The
+    /// impersonated client does follow them, so it reports the truth and a platform that must
+    /// not accept a redirected reply can check this flag.
+    pub redirected: bool,
+}
+
+impl HttpReply {
+    /// One response header by case-insensitive name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 type HttpsClient = LegacyClient<HttpsConnector<HttpConnector>, Full<Bytes>>;
@@ -188,6 +209,45 @@ pub trait OAuthHttp: Send + Sync {
         body: String,
     ) -> Result<HttpReply>;
     async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply>;
+    async fn head(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply>;
+    /// `GET` with a caller-supplied deadline (server-time probes use a short one).
+    async fn get_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        _timeout: Duration,
+    ) -> Result<HttpReply> {
+        self.get(url, headers).await
+    }
+    /// `HEAD` with a caller-supplied deadline.
+    async fn head_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        _timeout: Duration,
+    ) -> Result<HttpReply> {
+        self.head(url, headers).await
+    }
+    /// Form `POST` with a caller-supplied deadline (refresh grants use the long one).
+    async fn post_form_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        pairs: &[(&str, &str)],
+        _timeout: Duration,
+    ) -> Result<HttpReply> {
+        self.post_form(url, headers, pairs).await
+    }
+    /// JSON `POST` with a caller-supplied deadline.
+    async fn post_json_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: String,
+        _timeout: Duration,
+    ) -> Result<HttpReply> {
+        self.post_json(url, headers, body).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -210,6 +270,64 @@ impl OAuthHttp for Http {
     }
     async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply> {
         Http::get(self, url, headers).await
+    }
+    async fn head(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply> {
+        Http::head(self, url, headers).await
+    }
+    async fn get_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<HttpReply> {
+        Http::send(self, Method::GET, url, None, None, headers, timeout, None).await
+    }
+    async fn head_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<HttpReply> {
+        Http::send(self, Method::HEAD, url, None, None, headers, timeout, None).await
+    }
+    async fn post_form_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        pairs: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<HttpReply> {
+        let body = form_body(pairs);
+        Http::send(
+            self,
+            Method::POST,
+            url,
+            Some("application/x-www-form-urlencoded"),
+            Some(body),
+            headers,
+            timeout,
+            None,
+        )
+        .await
+    }
+    async fn post_json_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: String,
+        timeout: Duration,
+    ) -> Result<HttpReply> {
+        Http::send(
+            self,
+            Method::POST,
+            url,
+            Some("application/json"),
+            Some(body),
+            headers,
+            timeout,
+            None,
+        )
+        .await
     }
 }
 
@@ -261,6 +379,8 @@ impl Http {
             Some("application/x-www-form-urlencoded"),
             Some(form_body(pairs)),
             headers,
+            REQUEST_TIMEOUT,
+            Some(1024 * 1024),
         )
         .await
     }
@@ -279,13 +399,38 @@ impl Http {
             Some("application/json"),
             Some(body),
             headers,
+            REQUEST_TIMEOUT,
+            Some(1024 * 1024),
         )
         .await
     }
 
     /// Plain `GET`, for identity endpoints.
     pub async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply> {
-        self.send(Method::GET, url, None, None, headers).await
+        self.send(
+            Method::GET,
+            url,
+            None,
+            None,
+            headers,
+            REQUEST_TIMEOUT,
+            Some(1024 * 1024),
+        )
+        .await
+    }
+
+    /// Plain `HEAD`, for server-time probes.
+    pub async fn head(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply> {
+        self.send(
+            Method::HEAD,
+            url,
+            None,
+            None,
+            headers,
+            REQUEST_TIMEOUT,
+            Some(1024 * 1024),
+        )
+        .await
     }
 
     async fn send(
@@ -295,6 +440,8 @@ impl Http {
         content_type: Option<&str>,
         body: Option<String>,
         headers: &[(&str, &str)],
+        timeout: Duration,
+        max_reply: Option<usize>,
     ) -> Result<HttpReply> {
         // Query strings are never logged or echoed in errors: a URL can always end up carrying
         // something sensitive, and the host is what an operator needs to diagnose a failure.
@@ -303,28 +450,51 @@ impl Http {
             .map_err(|_| oauth_error(format!("invalid {method} url for OAuth")))?;
         let host = uri.host().unwrap_or("<no host>").to_string();
 
-        let mut builder = hyper::Request::builder().method(method).uri(uri);
-        // GitHub's REST surfaces refuse a request with no `User-Agent` outright (HTTP 403,
-        // "Request forbidden by administrative rules"), so the client carries a default. A
-        // platform that needs to present a captured CLI identity sets its own header, which
-        // wins over this one.
-        builder = builder.header("user-agent", "manarouter-oauth/1.0");
+        // Build the header map explicitly so a platform-supplied `User-Agent` or
+        // `Content-Type` replaces the default instead of being appended as a duplicate.
+        let mut map = HeaderMap::new();
+        map.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static("manarouter-oauth/1.0"),
+        );
         for (name, value) in headers {
-            builder = builder.header(*name, *value);
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| oauth_error(format!("invalid OAuth header name for {host}")))?;
+            let value = HeaderValue::from_str(value)
+                .map_err(|_| oauth_error(format!("invalid OAuth header value for {host}")))?;
+            map.insert(name, value);
         }
         if let Some(content_type) = content_type {
-            builder = builder.header(CONTENT_TYPE, content_type);
+            map.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_str(content_type)
+                    .map_err(|_| oauth_error(format!("invalid content type for {host}")))?,
+            );
+        }
+        let mut builder = hyper::Request::builder().method(method).uri(uri);
+        if let Some(target) = builder.headers_mut() {
+            *target = map;
         }
         let request = builder
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|e| oauth_error(format!("building OAuth request for {host}: {e}")))?;
 
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, self.client.request(request))
+        let response = tokio::time::timeout(timeout, self.client.request(request))
             .await
             .map_err(|_| oauth_error(format!("timed out contacting {host}")))?
             .map_err(|e| Error::Io(io::Error::other(format!("OAuth request to {host}: {e}"))))?;
 
         let status = response.status().as_u16();
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
+            })
+            .collect();
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
@@ -334,9 +504,9 @@ impl Http {
         // Bound the reply: a bare `collect()` under a timeout lets a hostile or broken
         // token endpoint stream gigabytes into RAM before the deadline fires. Token replies
         // are a few kilobytes; one mebibyte is well above any legitimate error body.
-        const MAX_REPLY: usize = 1024 * 1024;
-        let reply = http_body_util::Limited::new(response.into_body(), MAX_REPLY);
-        let collected = tokio::time::timeout(REQUEST_TIMEOUT, reply.collect())
+        let max_reply = max_reply.unwrap_or(1024 * 1024);
+        let reply = http_body_util::Limited::new(response.into_body(), max_reply);
+        let collected = tokio::time::timeout(timeout, reply.collect())
             .await
             .map_err(|_| oauth_error(format!("timed out reading the reply from {host}")))?
             .map_err(|e| Error::Io(io::Error::other(format!("OAuth reply from {host}: {e}"))))?
@@ -346,6 +516,8 @@ impl Http {
             status,
             body: String::from_utf8_lossy(&collected).into_owned(),
             content_type,
+            headers,
+            redirected: false,
         })
     }
 }
@@ -380,6 +552,7 @@ impl ImpersonatingHttp {
         content_type: Option<&str>,
         body: Option<String>,
         headers: &[(&str, &str)],
+        timeout: Duration,
     ) -> Result<HttpReply> {
         let host = url
             .split("://")
@@ -388,25 +561,38 @@ impl ImpersonatingHttp {
             .unwrap_or("<no host>")
             .to_string();
         let mut builder = self.client.request(method.clone(), url);
-        for (name, value) in headers {
-            builder = builder.header(*name, *value);
-        }
+        // The default Content-Type goes down first so a platform-supplied one replaces it
+        // rather than being appended as a duplicate.
         if let Some(content_type) = content_type {
             builder = builder.header(CONTENT_TYPE, content_type);
         }
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
         builder = builder.body(body.unwrap_or_default());
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, builder.send())
+        let response = tokio::time::timeout(timeout, builder.send())
             .await
             .map_err(|_| oauth_error(format!("timed out contacting {host}")))?
             .map_err(|e| Error::Io(io::Error::other(format!("OAuth request to {host}: {e}"))))?;
         let status = response.status().as_u16();
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
+            })
+            .collect();
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
+        let redirected = response.url().as_str().trim_end_matches('/') != url.trim_end_matches('/');
         const MAX_REPLY: usize = 1024 * 1024;
-        let body = tokio::time::timeout(REQUEST_TIMEOUT, response.text())
+        let body = tokio::time::timeout(timeout, response.text())
             .await
             .map_err(|_| oauth_error(format!("timed out reading the reply from {host}")))?
             .map_err(|e| Error::Io(io::Error::other(format!("OAuth reply from {host}: {e}"))))?;
@@ -414,6 +600,8 @@ impl ImpersonatingHttp {
             status,
             body: body.chars().take(MAX_REPLY).collect(),
             content_type,
+            headers,
+            redirected,
         })
     }
 }
@@ -432,6 +620,7 @@ impl OAuthHttp for ImpersonatingHttp {
             Some("application/x-www-form-urlencoded"),
             Some(form_body(pairs)),
             headers,
+            REQUEST_TIMEOUT,
         )
         .await
     }
@@ -447,11 +636,69 @@ impl OAuthHttp for ImpersonatingHttp {
             Some("application/json"),
             Some(body),
             headers,
+            REQUEST_TIMEOUT,
         )
         .await
     }
     async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply> {
-        self.send(Method::GET, url, None, None, headers).await
+        self.send(Method::GET, url, None, None, headers, REQUEST_TIMEOUT)
+            .await
+    }
+    async fn head(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply> {
+        self.send(Method::HEAD, url, None, None, headers, REQUEST_TIMEOUT)
+            .await
+    }
+    async fn get_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<HttpReply> {
+        self.send(Method::GET, url, None, None, headers, timeout)
+            .await
+    }
+    async fn head_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<HttpReply> {
+        self.send(Method::HEAD, url, None, None, headers, timeout)
+            .await
+    }
+    async fn post_form_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        pairs: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<HttpReply> {
+        self.send(
+            Method::POST,
+            url,
+            Some("application/x-www-form-urlencoded"),
+            Some(form_body(pairs)),
+            headers,
+            timeout,
+        )
+        .await
+    }
+    async fn post_json_with_timeout(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: String,
+        timeout: Duration,
+    ) -> Result<HttpReply> {
+        self.send(
+            Method::POST,
+            url,
+            Some("application/json"),
+            Some(body),
+            headers,
+            timeout,
+        )
+        .await
     }
 }
 
@@ -1036,6 +1283,22 @@ impl DeviceSchedule {
                     .interval
                     .saturating_add(Self::SLOW_DOWN_STEP)
                     .max(self.base.saturating_add(Self::SLOW_DOWN_STEP));
+                if self.expired() {
+                    PollPlan::Stop(DevicePoll::ExpiredToken)
+                } else {
+                    PollPlan::Wait(self.interval)
+                }
+            }
+            DevicePoll::Waiting {
+                interval_seconds,
+                slow_down,
+            } => {
+                let next = Duration::from_secs((*interval_seconds).max(1));
+                self.interval = if *slow_down {
+                    self.interval.saturating_add(Self::SLOW_DOWN_STEP).max(next)
+                } else {
+                    next
+                };
                 if self.expired() {
                     PollPlan::Stop(DevicePoll::ExpiredToken)
                 } else {

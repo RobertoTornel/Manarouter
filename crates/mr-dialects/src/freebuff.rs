@@ -29,29 +29,6 @@ use serde_json::{json, Map, Value};
 /// Captured from the released CLI: one agent for every model, chosen server-side by the handle.
 pub const DEFAULT_AGENT_ID: &str = "base3-free-catalog";
 
-/// The context-pruner child agent the CLI chains under every root run. The catalog-era CLI no
-/// longer opens this child on the captured path (the START chain is a single
-/// [`DEFAULT_AGENT_ID`] run), so the transport does not chain it; the constant stays so a
-/// caller's existing payload keeps compiling.
-pub const CONTEXT_PRUNER_AGENT_ID: &str = "context-pruner";
-
-/// The root agent id a chat turn for `model` runs on: the catalog-era CLI starts the same root
-/// for every model, the server picking the model from the request's catalog handle.
-pub fn agent_for_model(_model: &str) -> &'static str {
-    DEFAULT_AGENT_ID
-}
-
-/// Whether a model id is one of Gemini's. The catalog-era CLI chains no per-model parents —
-/// every turn is one [`DEFAULT_AGENT_ID`] run — so this is false for everything now; it stays
-/// so existing callers keep compiling.
-pub fn is_gemini_model(_model: &str) -> bool {
-    false
-}
-
-/// The parent agent a Gemini turn's root run opens with. Unused on the catalog-era wire; kept
-/// for compilation of existing callers.
-pub const GEMINI_PARENT_AGENT_ID: &str = "base2-free-gemini";
-
 /// The digest upstream computes over a legacy model id (`freebuffLegacyModelDigest`).
 ///
 /// Two interleaved hash lanes over `freebuff-legacy-model:<id>`: `h1` is plain FNV-1a, `h2`
@@ -76,40 +53,92 @@ pub fn legacy_model_digest(model_id: &str) -> String {
 /// `free_mode_cli_required`; a request that does, whatever rides after, is admitted.
 pub const SYSTEM_PROMPT_MARKER: &str = "You are Buffy, the coding agent behind Freebuff.";
 
-/// The CLI's system prompt, with the two runtime slots the CLI itself fills at call time left
-/// as `{date}` and `{model}` placeholders.
+/// The CLI's system prompt, with the runtime slots the CLI fills at call time left as
+/// placeholders: `{date}`, `{model}`, `{os}`, `{shell}`, `{chrome}` and `{files}`.
 ///
-/// The verified gate: any *prefix* of the real prompt is admitted (`marker` at byte 0 is what
-/// matters, plus enough of the body that a bare first line is not — a first-line-only prompt
-/// earned a different refusal, `third_party_client_warning`). Shipping the full prompt, as the
-/// CLI does, is the one shape verified end to end. Client instructions ride *after* the prompt,
-/// never before it.
+/// The layout is the captured CLI 0.2.39 prompt (4717 bytes for the captured session, matching
+/// `/tmp/fb/prompt_exact.txt` byte for byte once the slots are filled): the Buffy marker, the
+/// current date, the body (`# Rules` through `# Working with the user`), then `# Freebuff` with
+/// the model label, `# System Info` and the recent-file list. Client instructions ride *after*
+/// the prompt, never before it.
 pub const SYSTEM_PROMPT: &str = concat!(
-    "You are Buffy, the coding agent behind Freebuff.\n\nCurrent date: {date}.\n",
+    "You are Buffy, the coding agent behind Freebuff.\n\nCurrent date: {date}.\n\n",
     include_str!("freebuff_prompt_body.txt"),
-    "{model}",
     include_str!("freebuff_prompt_tail.txt"),
 );
+
+/// The runtime slots to fill the CLI prompt. Defaults are the host Linux shape the CLI sends
+/// (linux/bash, no Chrome, no recent files); a caller that knows a terminal's real values can
+/// override them.
+#[derive(Debug, Clone)]
+pub struct PromptInputs {
+    /// `Month D, YYYY`, UTC or the CLI's local date.
+    pub date: String,
+    /// The catalog row's display name, e.g. `DeepSeek V4.1 Flash Efficient`.
+    pub model: String,
+    /// `linux`, `darwin`, or `win32`.
+    pub os: String,
+    /// Shell name, usually `bash`.
+    pub shell: String,
+    /// Chrome availability: `installed` or `not found`.
+    pub chrome: String,
+    /// Most recently read project file paths, relative to the project root, newest first.
+    pub recent_files: Vec<String>,
+}
+
+impl PromptInputs {
+    /// Build the prompt with the captured Linux defaults and the given date/model/files.
+    pub fn linux(
+        date: impl Into<String>,
+        model: impl Into<String>,
+        recent_files: Vec<String>,
+    ) -> Self {
+        Self {
+            date: date.into(),
+            model: model.into(),
+            os: "linux".to_owned(),
+            shell: "bash".to_owned(),
+            chrome: "not found".to_owned(),
+            recent_files,
+        }
+    }
+}
+
+/// Render the CLI's system prompt with [`PromptInputs`] filled into [`SYSTEM_PROMPT`].
+///
+/// The recent-file block is always emitted with the `<recently_read_file_paths...>` tags, joined
+/// by newlines, matching the CLI's `# System Info` section. An empty list leaves an empty line
+/// between the tags, exactly as the template's `${f.join("\n")}` does.
+pub fn render_prompt(inputs: &PromptInputs) -> String {
+    let files = inputs.recent_files.join("\n");
+    SYSTEM_PROMPT
+        .replace("{date}", &inputs.date)
+        .replace("{model}", &inputs.model)
+        .replace("{os}", &inputs.os)
+        .replace("{shell}", &inputs.shell)
+        .replace("{chrome}", &inputs.chrome)
+        .replace("{files}", &files)
+}
 
 /// Shape a chat body into the CLI's catalog-era envelope.
 ///
 /// `handle` is the account's catalog handle for this turn's model — the transport resolved it
-/// from the live catalog; this function only names it. `instance_id` is the *server-minted* id
-/// from the session's admission (a bare UUID; a client-minted `cli:` id is refused with
-/// `waiting_room_required` until admitted). `run_id` is the id the transport's
-/// `agent-runs START` minted. `data_collection` mirrors the CLI's `provider` object: the
-/// reference client sends `'deny'`, and the value is the operator's privacy choice recorded per
-/// turn, not something the upstream confirms.
+/// from the live catalog; this function only names it. `label` is the catalog row's display name
+/// for the prompt's `Model:` line (the live capture carries `DeepSeek V4.1 Flash Efficient`, not
+/// the handle). `instance_id` is the admitted session's instance id (`cli:<uuid>` in the
+/// multi-session flow). `run_id` is the id the transport's `agent-runs START` minted.
+/// `data_collection` mirrors the CLI's `provider` object: the reference client sends `'deny'`.
 ///
-/// The system prompt: the client's own first system message (if any) rides *after*
-/// [`SYSTEM_PROMPT`] with the slots filled — the gate reads the prompt's opening, the client
-/// keeps its instructions. Fields the CLI deletes before sending (`codebuff`, a client-supplied
-/// `codebuff_metadata`, the OpenAI `provider` string) are removed here too.
+/// The system prompt: the client's own first system message (if any) rides *after* the rendered
+/// CLI prompt — the gate reads the prompt's opening, the client keeps its instructions. Fields the
+/// CLI deletes before sending (`codebuff`, a client-supplied `codebuff_metadata`, the OpenAI
+/// `provider` string) are removed here too.
 pub struct EnvelopeContext<'a> {
     /// The account's catalog handle for this turn's model.
     pub handle: &'a str,
-    /// The live session's instance id (the id admitted at `/freebuff/session/admission` —
-    /// for the CLI's multi-session flow, the `cli:` id the client minted).
+    /// The catalog row's display name for the prompt's `Model:` line. Falls back to `handle`.
+    pub model_label: &'a str,
+    /// The live session's instance id (`cli:<uuid>` or a server-minted id).
     pub instance_id: &'a str,
     /// The `agent-runs START` id for this turn.
     pub run_id: &'a str,
@@ -121,25 +150,38 @@ pub struct EnvelopeContext<'a> {
     pub data_collection: &'a str,
     /// One turn past the session's root — the CLI's `llm_step_number` (1-based per session).
     pub step_number: u32,
+    /// The CLI's client-environment collector string (`v1;in=1;...`), or the collector-failed
+    /// form (`v1;err=1`) when the relay has no terminal facts to report.
+    pub client_env: &'a str,
+    /// The CLI's input-profile string (`v1;tc=...`) for this prompt, or `None` to omit it.
+    pub input_profile: Option<&'a str>,
+    /// The CLI's repo-snapshot JSON (real git facts when available, or the no-git shape).
+    pub repo_snapshot: &'a str,
+    /// The session's trace id (`trace_session_id`) — stable across a session's turns.
+    pub trace_session_id: &'a str,
 }
 
 pub fn envelope(body: &mut Map<String, Value>, context: &EnvelopeContext<'_>) {
     let EnvelopeContext {
         handle,
+        model_label,
         instance_id,
         run_id,
         user_id,
         data_collection,
         step_number,
+        client_env,
+        input_profile,
+        repo_snapshot,
+        trace_session_id,
     } = *context;
     let date = current_date();
-    // The CLI's Model line names the model; the handle (what this body carries) is what we have
-    // here. The server's gate does not read this line — it verified any prompt prefix — so the
-    // handle is an honest value for it.
-    let model = body.get("model").and_then(Value::as_str).unwrap_or(handle);
-    let prompt = SYSTEM_PROMPT
-        .replace("{date}", &date)
-        .replace("{model}", model);
+    let label = if model_label.is_empty() {
+        handle
+    } else {
+        model_label
+    };
+    let prompt = render_prompt(&PromptInputs::linux(date, label, Vec::new()));
     // Prepend the CLI prompt to the first system message's content; when the client sent none,
     // insert one — the gate reads the prompt's opening, so the body must carry it. String and
     // content-parts shapes are both accepted by the upstream; the CLI sends a plain string for
@@ -188,10 +230,10 @@ pub fn envelope(body: &mut Map<String, Value>, context: &EnvelopeContext<'_>) {
     body.remove("codebuff_metadata");
     body.remove("provider");
     // The metadata, key for key the captured CLI turn (0.2.39): the instance (multi-session
-    // pair only on a `cli:`-prefixed one — the CLI's `jWA`), the env block (`yWA`/`_VH`: the
-    // `v1;err=1` fallback shape the CLI emits whenever its collector fails or is skipped),
-    // the repo snapshot (the CLI's no-git shape), the compaction identity, and the per-turn
-    // counters. `trace_session_id` is per session; `client_id` is the CLI's install id —
+    // pair only on a `cli:`-prefixed one — the CLI's `jWA`), the env block (`yWA`: the real
+    // collector string when available, or `v1;err=1` when the collector failed), the repo
+    // snapshot (real git facts or the CLI's no-git shape), the compaction identity, and the
+    // per-turn counters. `trace_session_id` is per session; `client_id` is the CLI's install id —
     // the account's Freebuff user id stands in for it so an account keeps one stable id.
     let mut metadata = serde_json::Map::new();
     metadata.insert("freebuff_instance_id".to_owned(), json!(instance_id));
@@ -199,16 +241,12 @@ pub fn envelope(body: &mut Map<String, Value>, context: &EnvelopeContext<'_>) {
         metadata.insert("freebuff_multi_session".to_owned(), json!("1"));
         metadata.insert("surface".to_owned(), json!("cli"));
     }
-    metadata.insert("freebuff_client_env".to_owned(), json!("v1;err=1"));
-    metadata.insert(
-        "freebuff_input_profile".to_owned(),
-        json!("v1;tc=0;ke=0;mc=0;pc=0;pe=0;ms=0;cps=0"),
-    );
-    metadata.insert("trace_session_id".to_owned(), json!(uuid_v4()));
-    metadata.insert(
-        "repo_snapshot".to_owned(),
-        json!(r#"{"gitAvailable":false,"repositoryVisibility":"unknown","fileCount":0,"fileCountIsLowerBound":false,"testFileCount":0,"changedFileCount":0,"changedFileScanTruncated":false}"#),
-    );
+    metadata.insert("freebuff_client_env".to_owned(), json!(client_env));
+    if let Some(input_profile) = input_profile.filter(|value| !value.is_empty()) {
+        metadata.insert("freebuff_input_profile".to_owned(), json!(input_profile));
+    }
+    metadata.insert("trace_session_id".to_owned(), json!(trace_session_id));
+    metadata.insert("repo_snapshot".to_owned(), json!(repo_snapshot));
     metadata.insert("compaction_version".to_owned(), json!("summary-v1"));
     metadata.insert("compaction_root_model".to_owned(), json!(handle));
     metadata.insert("compaction_root_version".to_owned(), json!("summary-v1"));
@@ -231,6 +269,15 @@ pub fn envelope(body: &mut Map<String, Value>, context: &EnvelopeContext<'_>) {
     // else with `free_mode_invalid_agent_model`.
     body.insert("model".to_owned(), json!(handle));
 }
+
+/// The CLI's no-git `repo_snapshot` shape: the exact keys the CLI emits when its project has no
+/// usable git repository (or when the collector failed), used by the relay when it has nothing
+/// honest to report. Real git data is preferred; see the transport's snapshot builder.
+pub const NO_GIT_REPO_SNAPSHOT: &str = r#"{"gitAvailable":false,"changedFiles":[],"changedFileCount":0,"changedFileScanTruncated":false,"repositoryVisibility":"unknown","fileCount":0,"fileCountIsLowerBound":false,"testFileCount":0}"#;
+
+/// The CLI's collector-failed client-env string. Used only when no real terminal facts can be
+/// collected; the transport prefers a built `v1;...` string from the relay's actual platform.
+pub const CLIENT_ENV_FALLBACK: &str = "v1;err=1";
 
 /// Today's date in the CLI's `Month D, YYYY` form, UTC. The prompt's date slot.
 fn current_date() -> String {
@@ -271,84 +318,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
     (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-/// The `POST /api/v1/ads` body the CLI sends before a turn, with `surface: "waiting_room"`.
-///
-/// The ad contract has two halves and this is the visible one: the reply's ad rows are what the
-/// CLI renders in its waiting room. `device` is deliberately the CLI's own fingerprint (Windows,
-/// zh-CN) rather than this host's — the ad server meters the CLI's population, and a router that
-/// invented its own device profile would be a population the upstream never agreed to serve.
-pub fn ads_request_body(session_id: &str) -> Value {
-    json!({
-        "provider": "gravity",
-        "messages": [],
-        "sessionId": session_id,
-        "device": { "os": "windows", "timezone": "Asia/Shanghai", "locale": "zh-CN" },
-        "surface": "waiting_room",
-        "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    })
-}
-
-/// Extract the impression targets an ads reply carries.
-///
-/// The reply shape seen in the wild is a list of ad rows, each with either an `impUrl` (the
-/// Codebuff-hosted impression beacon) or nested zeroclick `ids`. Both halves are reported by the
-/// CLI — the beacon via `POST /api/v1/ads/impression`, the ids to `zeroclick.dev` — and skipping
-/// the report is what makes an ad *not count*, which is the one way this transport could quietly
-/// stop paying for the free pool. An unrecognised shape yields nothing: there is nothing to
-/// report, and inventing a URL would be worse.
-pub fn ad_impressions(reply: &Value) -> (Vec<String>, Vec<String>) {
-    let rows = match reply {
-        Value::Array(rows) => rows.clone(),
-        Value::Object(map) => match map.get("ads").or_else(|| map.get("items")) {
-            Some(Value::Array(rows)) => rows.clone(),
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
-    let mut imp_urls = Vec::new();
-    let mut zeroclick_ids = Vec::new();
-    for row in &rows {
-        if let Some(url) = row.get("impUrl").and_then(Value::as_str) {
-            imp_urls.push(url.to_owned());
-        }
-        if let Some(ids) = row.get("ids").and_then(Value::as_array) {
-            for id in ids {
-                if let Some(id) = id.as_str() {
-                    zeroclick_ids.push(id.to_owned());
-                }
-            }
-        }
-        if let Some(url) = row.get("impressionUrl").and_then(Value::as_str) {
-            imp_urls.push(url.to_owned());
-        }
-    }
-    (imp_urls, zeroclick_ids)
-}
-
-/// The agent definitions payload the CLI validates before its first turn
-/// (`POST /api/agents/validate`). The server rejects a run whose agent it has not seen, so the
-/// transport performs this once per credential.
-pub fn agent_validation_payload(model: &str) -> Value {
-    json!({
-        "agentDefinitions": [{
-            "id": DEFAULT_AGENT_ID,
-            "publisher": "codebuff",
-            "model": model,
-            "displayName": format!("Freebuff {model}"),
-            "spawnerPrompt": "Freebuff OpenAI-compatible orchestrator",
-            "inputSchema": {
-                "prompt": { "type": "string", "description": "A coding task to complete" },
-                "params": { "type": "object", "properties": {}, "required": [] },
-            },
-            "outputMode": "last_message",
-            "includeMessageHistory": true,
-            "toolNames": ["spawn_agents"],
-            "spawnableAgents": [CONTEXT_PRUNER_AGENT_ID],
-            "systemPrompt": "Act as a helpful coding assistant.",
-        }],
-    })
 }
 
 /// A UUID v4 in the CLI's lowercase hyphenated form.
@@ -421,5 +390,98 @@ mod install_id_tests {
             .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()));
         assert_eq!(id, install_id("8b47093c-f486-4fd0-beb1-60b24958ee71"));
         assert_ne!(id, install_id("another-account"));
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn rendered_prompt_matches_the_captured_cli_prompt_byte_for_byte() {
+        let files = vec![
+            "rs/src/main.rs",
+            "rs/Cargo.toml",
+            "rs/Cargo.lock",
+            "position-wallpaper.js",
+            "README.md",
+            "logo.txt",
+            "plan.md",
+            "wallpaperd.py",
+            "setup.sh",
+            "wallpaper.txt",
+            ".freebuff/project-id",
+            ".gitignore",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let prompt = render_prompt(&PromptInputs::linux(
+            "December 19, 2026",
+            "DeepSeek V4.1 Flash Efficient",
+            files,
+        ));
+        assert_eq!(prompt.len(), 4717);
+        // sha256 of /tmp/fb/prompt_exact.txt from the captured CLI 0.2.39 session.
+        assert_eq!(
+            hex(&Sha256::digest(prompt.as_bytes())),
+            "7ee5e78cc2ff2d37a36a0eb44fb19e51673555bad1fb556a29c494f9f18cdefb"
+        );
+    }
+
+    #[test]
+    fn envelope_names_handle_metadata_and_appends_client_system_instructions() {
+        let mut body = Map::new();
+        body.insert(
+            "messages".to_owned(),
+            json!([
+                {"role": "system", "content": "Client instructions."},
+                {"role": "user", "content": "hi"}
+            ]),
+        );
+        envelope(
+            &mut body,
+            &EnvelopeContext {
+                handle: "fbm1.handle",
+                model_label: "DeepSeek V4.1 Flash Efficient",
+                instance_id: "cli:0f0e",
+                run_id: "run-1",
+                user_id: "user-1",
+                data_collection: "deny",
+                step_number: 1,
+                client_env: "v1;in=1;out=1",
+                input_profile: Some("v1;tc=1;ke=1;mc=0;pc=0;pe=0;ms=100;cps=1"),
+                repo_snapshot: NO_GIT_REPO_SNAPSHOT,
+                trace_session_id: "trace-1",
+            },
+        );
+        assert_eq!(body["model"], json!("fbm1.handle"));
+        assert_eq!(body["provider"], json!({"data_collection": "deny"}));
+        let messages = body["messages"].as_array().unwrap();
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.starts_with(SYSTEM_PROMPT_MARKER));
+        assert!(system.starts_with(&format!("{SYSTEM_PROMPT_MARKER}\n\nCurrent date: ")));
+        assert!(system.contains("# Freebuff\n\nModel: DeepSeek V4.1 Flash Efficient. Freebuff is a free AI coding tool (freebuff.com)."));
+        assert!(system.ends_with("\n\nClient instructions."));
+        let metadata = &body["codebuff_metadata"];
+        assert_eq!(metadata["freebuff_instance_id"], json!("cli:0f0e"));
+        assert_eq!(metadata["freebuff_multi_session"], json!("1"));
+        assert_eq!(metadata["surface"], json!("cli"));
+        assert_eq!(metadata["freebuff_client_env"], json!("v1;in=1;out=1"));
+        assert_eq!(
+            metadata["freebuff_input_profile"],
+            json!("v1;tc=1;ke=1;mc=0;pc=0;pe=0;ms=100;cps=1")
+        );
+        assert_eq!(metadata["trace_session_id"], json!("trace-1"));
+        assert_eq!(metadata["compaction_root_model"], json!("fbm1.handle"));
+        assert_eq!(metadata["compaction_root_run_id"], json!("run-1"));
+        assert_eq!(metadata["run_id"], json!("run-1"));
+        assert_eq!(metadata["llm_step_number"], json!("1"));
+        assert_eq!(metadata["cost_mode"], json!("free"));
     }
 }

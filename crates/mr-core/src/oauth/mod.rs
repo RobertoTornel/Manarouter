@@ -495,6 +495,15 @@ pub enum DevicePoll {
     Pending,
     /// The provider asked us to slow down: back off by *increasing* the interval (RFC 8628).
     SlowDown,
+    /// The provider supplied an explicit next poll interval. `slow_down` grows the current
+    /// interval (`max(current + 5s, interval_seconds)`), while a normal wait adopts
+    /// `interval_seconds` directly.
+    Waiting {
+        /// Delay in seconds requested for the next poll.
+        interval_seconds: u64,
+        /// Whether the provider asked the client to slow down.
+        slow_down: bool,
+    },
     /// The human approved and the token came back.
     Success(TokenSet),
     /// The device code outlived its `expires_in`; restarting the whole flow is the only remedy.
@@ -512,7 +521,7 @@ pub enum DevicePoll {
 impl DevicePoll {
     /// Whether the poll should be repeated (the human is still working on it).
     pub const fn is_continue(&self) -> bool {
-        matches!(self, Self::Pending | Self::SlowDown)
+        matches!(self, Self::Pending | Self::SlowDown | Self::Waiting { .. })
     }
 
     /// Whether the human refused — the only outcome the panel words as a denial.
@@ -664,8 +673,32 @@ pub trait OAuthPlatform: Send + Sync {
     /// so the URL can only point at a listener that actually exists.
     fn authorization_url(&self, state: &str, pkce: Option<&Pkce>, port: u16) -> Result<String>;
 
+    /// Build the browser authorize URL and retain an opaque, server-side flow secret (for
+    /// platforms that bind a per-attempt DPoP key to the authorize request and its exchange).
+    fn authorization_url_with_secret(
+        &self,
+        state: &str,
+        pkce: Option<&Pkce>,
+        port: u16,
+    ) -> Result<(String, Option<String>)> {
+        Ok((self.authorization_url(state, pkce, port)?, None))
+    }
+
     /// Redeem the authorization code the loopback listener received for a token set.
     async fn exchange_code(&self, code: &str, pkce: Option<&Pkce>, port: u16) -> Result<TokenSet>;
+
+    /// Redeem an authorization code while handing back the opaque secret returned by
+    /// [`authorization_url_with_secret`](Self::authorization_url_with_secret).
+    async fn exchange_code_with_secret(
+        &self,
+        code: &str,
+        state: &str,
+        pkce: Option<&Pkce>,
+        port: u16,
+        _secret: Option<&str>,
+    ) -> Result<TokenSet> {
+        self.exchange_code_with_state(code, state, pkce, port).await
+    }
 
     /// Redeem an authorization code while also handing the exchange the `state` it was issued for.
     ///
@@ -709,6 +742,15 @@ pub trait OAuthPlatform: Send + Sync {
     /// and a diagnostic that only wants to *check* a credential should use the refresher with
     /// `force = false`, which returns the stored token without a network call when it is not due.
     async fn refresh(&self, refresh_token: &str) -> Result<TokenSet>;
+
+    /// Sign out on the provider side — revoke the remote session and/or refresh token.
+    ///
+    /// Returns `true` when the provider accepted a remote revocation. The default is a no-op
+    /// (`false`): most platforms have no logout endpoint, and a local credential delete is all
+    /// their sign-out means. Callers still delete the local credential either way.
+    async fn logout(&self, _tokens: &TokenSet) -> bool {
+        false
+    }
 
     /// Refresh with access to the prior provider context. The default delegates to `refresh`;
     /// implementations that bind durable account metadata may preserve only approved fields.
@@ -782,6 +824,11 @@ pub trait OAuthPlatform: Send + Sync {
         )))
     }
 
+    /// Start the device-code flow and retain an opaque, server-side flow secret for the polls.
+    async fn device_start_with_secret(&self) -> Result<(DeviceAuthorization, Option<String>)> {
+        Ok((self.device_start().await?, None))
+    }
+
     /// One poll of the device-code endpoint. Platforms that start with a loopback listener
     /// inherit this error.
     ///
@@ -798,6 +845,16 @@ pub trait OAuthPlatform: Send + Sync {
             "{} does not use the device-code flow",
             self.id()
         )))
+    }
+
+    /// Poll the device-code endpoint with the opaque secret from
+    /// [`device_start_with_secret`](Self::device_start_with_secret).
+    async fn device_poll_with_secret(
+        &self,
+        authorization: &DeviceAuthorization,
+        _secret: Option<&str>,
+    ) -> Result<DevicePoll> {
+        self.device_poll(authorization).await
     }
 
     /// Whether login starts by sending the human to the provider's page with nothing to retype and
@@ -836,12 +893,10 @@ pub trait OAuthPlatform: Send + Sync {
 
 // The registry. Each platform type carries its own `pub const ID` (see the trait docs); the
 // statics below exist so `platforms()` can hand out `&'static dyn OAuthPlatform`.
-use antigravity::Antigravity;
 use claude::Claude;
 use codex::Codex;
 use copilot::Copilot;
 use cursor::Cursor;
-use freebuff::Freebuff;
 use freecode::Freecode;
 use mistral_api::MistralApi;
 mod colab;
@@ -856,26 +911,37 @@ static CLAUDE: Claude = Claude;
 static COLAB: Colab = Colab::new();
 static CODEX: Codex = Codex;
 static COPILOT: Copilot = Copilot;
-static ANTIGRAVITY: Antigravity = Antigravity::ide();
 static CURSOR: Cursor = Cursor;
-static FREEBUFF: Freebuff = Freebuff;
 static FREECODE: Freecode = Freecode;
 static MISTRAL_API: MistralApi = MistralApi;
 static ZCODE: Zcode = Zcode;
 
 /// Registration order for implemented platforms, matching `catalog/providers.toml`.
-static PLATFORMS: [&'static dyn OAuthPlatform; 10] = [
+///
+/// Retired platforms (`antigravity`, `freebuff`) are deliberately absent: their modules remain
+/// compiled only so legacy configurations and stored credentials can still be read and repaired,
+/// but no new login can start and the panel no longer offers them.
+static PLATFORMS: [&'static dyn OAuthPlatform; 8] = [
     &CODEX,
     &COPILOT,
-    &ANTIGRAVITY,
     &CURSOR,
-    &FREEBUFF,
     &FREECODE,
     &MISTRAL_API,
     &ZCODE,
     &CLAUDE,
     &COLAB,
 ];
+
+/// Platforms that have been retired from public use.
+///
+/// `enabled` providers naming one of these are rejected by validation; disabled providers remain
+/// loadable so an operator can repair the configuration through the panel.
+pub const RETIRED_PLATFORMS: &[&str] = &["antigravity", "freebuff"];
+
+/// Whether `id` names a retired OAuth platform.
+pub fn is_retired(id: &str) -> bool {
+    RETIRED_PLATFORMS.contains(&id)
+}
 
 /// Registered platforms that serve a **lane** rather than a chat provider.
 ///

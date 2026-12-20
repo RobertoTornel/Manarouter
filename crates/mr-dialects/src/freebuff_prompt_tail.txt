@@ -1,17 +1,15 @@
 # Freebuff
 
-Model: {model}
+Model: {model}. Freebuff is a free AI coding tool (freebuff.com).
 
 # System Info
 
-Operating System: linux
+Operating System: {os}
 
-Shell: bash
-Chrome: not found
+Shell: {shell}
+Chrome: {chrome}
 
 Files read most recently (OS atime, at the start of this conversation):
 <recently_read_file_paths_most_recent_first>
-cli3.out
-cli2.out
-cli.out
+{files}
 </recently_read_file_paths_most_recent_first>

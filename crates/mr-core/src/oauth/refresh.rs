@@ -297,6 +297,10 @@ pub trait CredentialStore: Send + Sync {
     fn load(&self, key: &str) -> Result<Option<TokenSet>>;
     /// Persist `tokens` under `key` and flush to disk before returning.
     fn save(&self, key: &str, tokens: &TokenSet) -> Result<()>;
+    /// Remove the credential under `key`, flushing the deletion before returning.
+    fn delete(&self, _key: &str) -> Result<()> {
+        Ok(())
+    }
     /// Directory for cross-process refresh locks, if the store is shared between processes.
     fn refresh_lock_directory(&self) -> Option<std::path::PathBuf> {
         None
@@ -346,6 +350,14 @@ impl CredentialStore for VaultStore {
         let mut vault = lock_std(&self.vault);
         let encoded = serde_json::to_string(tokens)?;
         vault.put_and_flush(key, &encoded)?;
+        Ok(())
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        let mut vault = lock_std(&self.vault);
+        if vault.delete(key) {
+            vault.flush()?;
+        }
         Ok(())
     }
 }
@@ -669,6 +681,12 @@ impl Refresher {
                     platform: self.platform.id(),
                     message: error.to_string(),
                 };
+                if refresh_failure.class.is_permanent()
+                    && refresh_failure.message.contains("invalid_grant")
+                {
+                    let _ = self.store.delete(credential);
+                    lock_std(&self.last_refreshed).remove(credential);
+                }
                 self.remember_failure(credential, &refresh_failure, (self.now)(), &tokens);
                 return Err(refresh_failure);
             }

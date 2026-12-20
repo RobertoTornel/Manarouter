@@ -520,7 +520,7 @@ async fn fetch_and_store(
     // A key-based account hands over its stored secret; an OAuth account has no secret to hand
     // over, so the conductor mints the same short-lived token the relay would. Until this existed
     // every OAuth provider's quota panel was a dead end.
-    let (credential, minted_context) = crate::oauth_token::credential_and_context(
+    let (credential, minted_context, dpop_key) = crate::oauth_token::credential_and_dpop(
         state,
         provider,
         account,
@@ -545,6 +545,9 @@ async fn fetch_and_store(
         .with_quota_probe(state.current_config().await.quota_probe.clone());
     if let Some(secret) = credential {
         context = context.with_credential(secret);
+    }
+    if let Some(key) = dpop_key {
+        context = context.with_dpop_key(key);
     }
     let quota = default_registry()
         .fetch(&context)
