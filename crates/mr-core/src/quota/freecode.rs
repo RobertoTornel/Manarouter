@@ -16,7 +16,7 @@ use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::oauth::freecode;
 use crate::oauth::TokenSet;
-use crate::quota::http::{QuotaRequest, QuotaResponse};
+use crate::quota::http::QuotaRequest;
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::{parse_reset_time, UsageQuota};
 
@@ -125,7 +125,7 @@ pub fn parse_usage(body: &Value) -> Result<UsageQuota> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quota::http::{QuotaHttp, QuotaRequest};
+    use crate::quota::http::{QuotaHttp, QuotaRequest, QuotaResponse};
     use std::sync::{Arc, Mutex};
 
     #[derive(Debug)]

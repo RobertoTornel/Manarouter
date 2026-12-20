@@ -433,6 +433,7 @@ impl Http {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
         method: Method,
@@ -545,6 +546,7 @@ impl ImpersonatingHttp {
         Ok(Self { client })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
         method: Method,

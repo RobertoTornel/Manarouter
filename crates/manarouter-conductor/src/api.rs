@@ -3197,9 +3197,8 @@ async fn sync_models(
             let tokens = crate::oauth_token::tokens("freecode", &record.vault_ref)
                 .await
                 .map_err(ApiError::bad_gateway)?;
-            let (models_url, mut models_headers) =
-                mr_core::oauth::freecode::models_request(&tokens)
-                    .map_err(|_| ApiError::bad_gateway("Freecode request signing failed"))?;
+            let (models_url, models_headers) = mr_core::oauth::freecode::models_request(&tokens)
+                .map_err(|_| ApiError::bad_gateway("Freecode request signing failed"))?;
             url = models_url;
             headers = models_headers;
             headers.push(("x-freecode-ember-fallback-v1".into(), "1".into()));
