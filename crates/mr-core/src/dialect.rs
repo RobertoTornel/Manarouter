@@ -225,8 +225,8 @@ impl Dialect {
     /// whose `kebab-case` rename produces `open-ai` where this returns `openai`. The two differ
     /// exactly once, for [`Dialect::OpenAi`], and the divergence is deliberate: `parse` is the
     /// permissive human-facing parser, serde is the strict wire form. A cross-language test
-    /// (`the_panel_offers_only_dialects_this_binary_deserialises`) pins the panel's list to the
-    /// serde form so the stricter of the two cannot be forgotten.
+    /// (`crates/mr-core/tests/contracts.rs`) pins the panel's list to the serde form so the
+    /// stricter of the two cannot be forgotten.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
@@ -388,12 +388,6 @@ impl Dialect {
             | Self::ClaudeCli
             // Freecode's surface is the Messages body, thinking block included.
             | Self::Freecode => &ReasoningLevel::ALL,
-            // The agent wire format has no reasoning-effort field and no thinking budget: the model
-            // is chosen by id and the server decides how much to think. Offering `none` alone is
-            // the honest answer — every other tier would be a promise this dialect cannot keep, and
-            // the compiler would happily advertise it. A model routed here keeps its default
-            // behaviour; a request for a named tier is rerouted by the ordinary `-<level>` rule
-            // rather than silently sent as something else.
             // The agent wire format has no reasoning-effort field and no thinking budget: the model
             // is chosen by id and the server decides how much to think. Offering `none` alone is
             // the honest answer — every other tier would be a promise this dialect cannot keep, and

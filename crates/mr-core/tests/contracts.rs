@@ -1,7 +1,9 @@
 use std::{fs, path::Path};
 
 use mr_core::{
+    catalog::catalog,
     config::Config,
+    dialect::{Capability, Dialect},
     file_signature::FileSignature,
     model::ModelEntry,
     pricing::apply_reference_price,
@@ -10,7 +12,7 @@ use mr_core::{
 };
 use serde_json::{json, Value};
 
-fn catalog() -> Value {
+fn config_catalog() -> Value {
     json!({
         "providers": [{
             "id": "local", "base_url": "http://127.0.0.1:1", "dialect": "open-ai",
@@ -36,7 +38,7 @@ fn config(document: Value) -> Config {
 fn config_and_snapshot_round_trip_public_routes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let loaded = config(catalog());
+    let loaded = config(config_catalog());
     loaded.save(&path).unwrap();
     let snapshot = RoutingSnapshot::compile(&Config::load(path).unwrap()).unwrap();
     let bytes = snapshot.encode().unwrap();
@@ -68,7 +70,7 @@ fn ownership_and_proxy_precedence_keep_disabled_assignments_visible() {
         (None, Some("disabled"), Some("operator"), "disabled", false),
         (Some(""), Some("home"), None, "home", true),
     ] {
-        let mut document = catalog();
+        let mut document = config_catalog();
         document["providers"][0]["accounts"][0]["owner"] = json!(owner);
         document["providers"][0]["accounts"][0]["proxy"] = json!(override_proxy);
         let config = config(document);
@@ -371,4 +373,311 @@ fn llama_notebook_emits_the_supported_single_turn_flag_and_validates_gguf_paths(
     }
     assert!(mr_core::notebook::valid_gguf_file("Qwen3.5-4B-Q4_K_M.gguf"));
     assert!(mr_core::notebook::valid_gguf_file("weights/model.gguf"));
+}
+
+fn panel_source() -> Option<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../panel/view-providers.js");
+    fs::read_to_string(path).ok()
+}
+
+fn balanced_after<'a>(source: &'a str, opener: &str) -> &'a str {
+    let start = source
+        .find(opener)
+        .unwrap_or_else(|| panic!("{opener} not found in panel/view-providers.js"));
+    let bytes = source.as_bytes();
+    let open = *opener.as_bytes().last().unwrap();
+    let close = match open {
+        b'{' => b'}',
+        b'[' => b']',
+        _ => panic!("unsupported opener {opener}"),
+    };
+    let mut depth = 0_usize;
+    let mut index = start + opener.len() - 1;
+    let mut quote = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+        } else if matches!(byte, b'\'' | b'"' | b'`') {
+            quote = Some(byte);
+        } else if byte == open {
+            depth += 1;
+        } else if byte == close {
+            depth -= 1;
+            if depth == 0 {
+                return &source[start..=index];
+            }
+        }
+        index += 1;
+    }
+    panic!("unterminated {opener}");
+}
+
+fn without_line_comments(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn panel_dialects_match_the_serde_dialect_enum() {
+    let Some(source) = panel_source() else {
+        return;
+    };
+    let literal = balanced_after(&source, "const DIALECTS = [");
+    let list = literal
+        .split_once('[')
+        .and_then(|(_, rest)| rest.rsplit_once(']'))
+        .map(|(body, _)| body)
+        .unwrap();
+    let offered: Vec<&str> = list
+        .split(',')
+        .map(|entry| entry.trim().trim_matches('\''))
+        .filter(|entry| !entry.is_empty())
+        .collect();
+
+    for spelling in &offered {
+        let parsed: Dialect =
+            serde_json::from_str(&format!("\"{spelling}\"")).unwrap_or_else(|error| {
+                panic!(
+                    "the panel offers `{spelling}`, which the config cannot deserialise: {error}"
+                )
+            });
+        assert!(Dialect::ALL.contains(&parsed), "{spelling} -> {parsed:?}");
+    }
+    let mut unique = offered.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        offered.len(),
+        "DIALECTS has a duplicate: {literal}"
+    );
+    for dialect in Dialect::ALL {
+        let spelling = serde_json::to_value(dialect).unwrap();
+        let spelling = spelling.as_str().unwrap();
+        assert!(
+            offered.contains(&spelling),
+            "{dialect:?} ({spelling}) is missing from the panel's DIALECTS"
+        );
+    }
+    assert_eq!(offered.len(), Dialect::ALL.len());
+}
+
+#[test]
+fn panel_dialect_capabilities_match_the_backend_validation_matrix() {
+    let Some(source) = panel_source() else {
+        return;
+    };
+    let source = without_line_comments(&source);
+    let literal = balanced_after(&source, "const DIALECT_CAPABILITIES = {");
+    let body = literal
+        .strip_prefix("const DIALECT_CAPABILITIES = {")
+        .unwrap()
+        .strip_suffix('}')
+        .unwrap();
+    let mut rows: Vec<(Dialect, Vec<Capability>)> = Vec::new();
+    for line in body.lines() {
+        let line = line.trim().trim_end_matches(',');
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line
+            .split_once(':')
+            .unwrap_or_else(|| panic!("malformed DIALECT_CAPABILITIES row: {line}"));
+        let spelling = key.trim().trim_matches('\'');
+        let dialect: Dialect =
+            serde_json::from_str(&format!("\"{spelling}\"")).unwrap_or_else(|error| {
+                panic!("DIALECT_CAPABILITIES key `{spelling}` is not a config dialect: {error}")
+            });
+        let value = value.trim().trim_start_matches('[').trim_end_matches(']');
+        let served: Vec<Capability> = value
+            .split(',')
+            .map(|entry| entry.trim().trim_matches('\''))
+            .filter(|entry| !entry.is_empty())
+            .map(|id| {
+                serde_json::from_str::<Capability>(&format!("\"{id}\"")).unwrap_or_else(|error| {
+                    panic!("capability `{id}` for {spelling} is not deserialisable: {error}")
+                })
+            })
+            .collect();
+        let mut unique = served.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            served.len(),
+            "{spelling} lists a capability twice"
+        );
+        rows.push((dialect, served));
+    }
+
+    assert_eq!(
+        rows.len(),
+        Dialect::ALL.len(),
+        "every dialect needs exactly one DIALECT_CAPABILITIES row"
+    );
+    for dialect in Dialect::ALL {
+        let (_, served) = rows
+            .iter()
+            .find(|(row, _)| *row == dialect)
+            .unwrap_or_else(|| panic!("{dialect:?} has no DIALECT_CAPABILITIES row"));
+        for capability in Capability::ALL {
+            let mut provider =
+                mr_core::model::Provider::new("audit", dialect, "https://example.invalid/v1");
+            provider.capabilities = vec![capability];
+            let rejected = !provider.dialect_capability_mismatches().is_empty();
+            let ticked = served.contains(&capability);
+            assert_eq!(
+                rejected,
+                !ticked,
+                "{dialect:?} + {capability:?}: the panel {} it while the backend {}",
+                if ticked { "ticks" } else { "omits" },
+                if rejected { "rejects it" } else { "accepts it" },
+            );
+        }
+    }
+}
+
+#[test]
+fn shipped_catalog_parses_validates_and_freecode_offers_chat() {
+    use mr_core::{
+        catalog::load_error,
+        dialect::AuthKind,
+        ids::{AccountId, OAuthCredentialId},
+        model::Account,
+    };
+
+    assert_eq!(load_error(), None, "the shipped catalog must parse");
+    let shipped = catalog();
+    assert!(!shipped.is_empty());
+    for template in shipped.all() {
+        let problems = template.validate();
+        assert!(
+            problems.is_empty(),
+            "{} failed self-check: {problems:?}",
+            template.id
+        );
+
+        let mut provider = template.to_provider();
+        let mut account = Account::new("test");
+        account.id = AccountId::from_raw("test-account");
+        if template.auth.is_oauth() {
+            account.oauth_ref = Some(OAuthCredentialId::from_raw("test-oauth"));
+        } else {
+            account.secret_ref = Some("test-secret".to_string());
+        }
+        provider.accounts.push(account);
+        let problems = provider.validate();
+        assert!(
+            problems.is_empty(),
+            "{} produced an invalid provider: {problems:?}",
+            template.id
+        );
+    }
+
+    let freecode = shipped.get("freecode").expect("Freecode must be shipped");
+    assert_eq!(freecode.dialect, Dialect::Freecode);
+    assert_eq!(
+        freecode.auth,
+        AuthKind::OAuth {
+            platform: "freecode".to_string()
+        }
+    );
+    assert_eq!(freecode.oauth_platform.as_deref(), Some("freecode"));
+    assert!(freecode.capabilities.contains(&Capability::Chat));
+    for capability in [
+        Capability::Chat,
+        Capability::Messages,
+        Capability::Models,
+        Capability::ToolCalling,
+        Capability::Reasoning,
+        Capability::Vision,
+    ] {
+        assert!(
+            freecode.capabilities.contains(&capability),
+            "{capability:?}"
+        );
+    }
+    let mut provider = freecode.to_provider();
+    provider.capabilities = vec![Capability::Chat];
+    assert!(provider.dialect_capability_mismatches().is_empty());
+    for capability in [
+        Capability::Embeddings,
+        Capability::AudioTranscription,
+        Capability::AudioSpeech,
+        Capability::ImagesGenerations,
+        Capability::AudioTranslation,
+        Capability::ImagesEdits,
+        Capability::ImagesVariations,
+        Capability::Moderations,
+        Capability::Video,
+        Capability::Realtime,
+        Capability::VectorStores,
+        Capability::Containers,
+        Capability::FineTuning,
+        Capability::Evals,
+        Capability::Search,
+        Capability::Ocr,
+    ] {
+        provider.capabilities = vec![capability];
+        assert!(
+            !provider.dialect_capability_mismatches().is_empty(),
+            "Freecode must refuse {capability:?}"
+        );
+    }
+}
+
+#[test]
+fn oauth_fingerprint_headers_are_valid_http_and_present_in_the_catalog() {
+    use http::{HeaderName, HeaderValue};
+    use mr_core::oauth::platforms;
+
+    for platform in platforms() {
+        let pairs = platform.fingerprint_headers();
+        if platform.id() != "antigravity"
+            && !mr_core::oauth::LANE_PLATFORMS.contains(&platform.id())
+        {
+            assert!(
+                !pairs.is_empty(),
+                "{}: no fingerprint headers",
+                platform.id()
+            );
+        }
+        if mr_core::oauth::LANE_PLATFORMS.contains(&platform.id()) {
+            continue;
+        }
+        let template = catalog()
+            .all()
+            .iter()
+            .find(|provider| provider.oauth_platform.as_deref() == Some(platform.id()))
+            .unwrap_or_else(|| panic!("platform {} has no catalogue entry", platform.id()));
+        for (name, value) in pairs {
+            assert!(
+                HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                "{}/invalid header name {name:?}",
+                platform.id()
+            );
+            assert!(
+                HeaderValue::from_str(value).is_ok(),
+                "{}/invalid header value for {name:?}",
+                platform.id()
+            );
+            assert!(
+                template
+                    .headers
+                    .iter()
+                    .any(|(key, expected)| key.eq_ignore_ascii_case(name) && expected == value),
+                "{}: fingerprint header {name:?} = {value:?} does not match the catalogue",
+                platform.id()
+            );
+        }
+    }
 }

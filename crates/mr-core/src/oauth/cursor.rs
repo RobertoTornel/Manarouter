@@ -422,7 +422,8 @@ impl OAuthPlatform for Cursor {
     }
 
     fn fingerprint_headers(&self) -> &'static [(&'static str, &'static str)] {
-        // Byte-identical to the catalogue's `[providers.headers]`; a golden test holds them together.
+        // Byte-identical to the catalogue's `[providers.headers]`; the fingerprint-header contract
+        // test holds them together.
         //
         // These four are the *stable* half of the CLI's header set. The volatile half —
         // `x-request-id`, `x-original-request-id`, `backend-traceparent`/`traceparent` — is built

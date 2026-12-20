@@ -40,8 +40,8 @@
 //! * on failure the cell holds an empty catalogue and the error string is kept in a second
 //!   [`OnceLock`], retrievable with [`load_error()`] so the panel and the CLI can print it.
 //!
-//! So the failure is loud (the shipped test `a_malformed_shipped_catalogue_would_be_recorded`
-//! asserts the real file parses, and every consumer can call [`load_error()`]) but never fatal to
+//! So the failure is loud (the shipped `contracts` test asserts the real file parses, and every
+//! consumer can call [`load_error()`]) but never fatal to
 //! an unrelated request. The alternative — `expect()` in `catalog()` — would turn a bad data file
 //! into a panicking panel; silently returning empty without recording anything would hide the
 //! defect entirely. This module deliberately does neither.
@@ -160,7 +160,7 @@ impl ProviderTemplate {
     /// The result is a provider the panel could have produced by hand: the template's dialect, base
     /// URL, auth, capabilities, headers and quota are copied across, and `accounts` is left empty
     /// because only the operator has a credential. Adding an account and saving is all that remains
-    /// — see the test `to_provider_passes_validation_once_an_account_is_added`.
+    /// — see the `contracts` test that validates every shipped template.
     pub fn to_provider(&self) -> Provider {
         let mut provider = Provider::new(self.id.clone(), self.dialect, self.base_url.clone());
         provider.label = Some(self.label.clone());

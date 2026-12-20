@@ -746,7 +746,8 @@ pub trait OAuthPlatform: Send + Sync {
     fn apply_credential(&self, tokens: &TokenSet) -> Vec<(HeaderName, HeaderValue)>;
 
     /// The exact static name/value pairs this client's upstream expects. The relay applies these
-    /// under provider headers, and the golden-header test compares them against the catalogue.
+    /// under provider headers, and the fingerprint-header contract test compares them against the
+    /// catalogue.
     fn fingerprint_headers(&self) -> &'static [(&'static str, &'static str)];
 
     /// How long before `expires_at` a proactive refresh should run.
