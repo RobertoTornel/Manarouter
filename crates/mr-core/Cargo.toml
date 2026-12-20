@@ -40,6 +40,7 @@ password-hash = { workspace = true }
 tracing = { workspace = true }
 http = { workspace = true }
 httpdate = { workspace = true }
+url = { workspace = true }
 # OAuth (crates/mr-core/src/oauth) and quota probing (crates/mr-core/src/quota/http.rs) are the
 # only parts of this crate that reach the network: the authorization-code exchange, refresh,
 # device-code polls and quota reads all speak HTTPS. These are workspace dependencies, so nothing

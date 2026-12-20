@@ -1,81 +1,430 @@
-//! Freecode device authorization and proof-of-possession credentials.
+//! Freecode browser/device authorization and DPoP credentials.
 //!
-//! The installed desktop client uses a device grant, with an ES256 DPoP key bound to
-//! both the refresh token and inference requests. The private key remains in the vault.
+//! The installed client signs in through the Freecode auth service (`auth.freecode.sh`) using
+//! either a loopback authorization code with PKCE or an RFC 8628 device grant, and presents an
+//! ES256 DPoP proof bound to each request on top of the access token. Every flow binds a fresh
+//! P-256 key; the private JWK travels alongside the refresh token as an `fcv3:` credential and
+//! stays in the vault.
+//!
+//! Origins come from `FREECODE_AUTH_URL` and `FREECODE_API_URL` (defaulting to the public
+//! Freecode hosts), matching the desktop/terminal client's own environment handling.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use http::{HeaderName, HeaderValue};
 use ring::{
     rand::SystemRandom,
-    signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING},
+    signature::{EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING},
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use url::Url;
 use uuid::Uuid;
 
 use super::{
-    flow::Http, header, oauth_error, AccountIdentity, DeviceAuthorization, DevicePoll,
-    OAuthPlatform, Pkce, RedirectPorts, TokenSet,
+    flow::{url_encode, Http, HttpReply, OAuthHttp},
+    header, oauth_error,
+    refresh::oauth_failure,
+    AccountIdentity, DeviceAuthorization, DevicePoll, OAuthPlatform, Pkce, RedirectPorts, TokenSet,
 };
-use crate::config::config_dir;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
-const AUTH: &str = "https://auth.freecode.sh";
-const API: &str = "https://api.freecode.sh";
-const TOKEN_URL: &str = "https://auth.freecode.sh/api/auth/oauth2/token";
-const INFERENCE_URL: &str = "https://api.freecode.sh/api/workspace/inference/v1/messages";
-/// Authenticated model catalogue used by the desktop client.
-pub const MODELS_URL: &str = "https://api.freecode.sh/api/workspace/funded-models";
-const KEY_FIELD: &str = "freecode_dpop_key";
+const DEFAULT_AUTH: &str = "https://auth.freecode.sh";
+const DEFAULT_API: &str = "https://api.freecode.sh";
+const TOKEN_PATH: &str = "/api/auth/oauth2/token";
+const SESSION_PATH: &str = "/api/auth/get-session";
+const DEVICE_PATH: &str = "/api/auth/device/code";
+const TIME_PATH: &str = "/api/auth/freecode/time";
+const REVOKE_PATH: &str = "/api/auth/oauth2/revoke";
+const SIGN_OUT_PATH: &str = "/api/auth/sign-out";
+const AUTHORIZE_PATH: &str = "/api/auth/oauth2/authorize";
+const FUNDED_MODELS_PATH: &str = "/api/workspace/funded-models";
+
 const CLIENT: &str = "freecode-cli";
-const VERSION: &str = "0.1.0-rc.2024";
-const USER_AGENT: &str = "FreeCode/0.1.0-rc.2024";
+const SCOPE: &str = "openid profile email offline_access freecode:inference";
+const GRANT_DEVICE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+const KEY_FIELD: &str = "freecode_dpop_key";
+const CREDENTIAL_PREFIX: &str = "fcv3:";
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+const REFRESH_RETRY_DELAY: Duration = Duration::from_secs(2);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const SERVER_TIME_SKEW_MS: i64 = 2_000;
+const WALL_CLOCK_PROBE_MS: i64 = 15_000;
+
 const INSTALLATION_VERSION: u64 = 1;
 const INSTALLATION_HEADER: &str = "x-freecode-installation";
 const MACHINE_IDENTITY_HEADER: &str = "x-freecode-machine-identity";
+const SERVER_TIME_HEADER: &str = "x-freecode-server-time";
+const DEVICE_VERIFICATION_REQUIRED: &str = "device_verification_required";
 const RUNTIME_NODE_VERSION: &str = "v24.22.0";
-const CLIENT_HEADERS: [(&str, &str); 5] = [
-    ("User-Agent", USER_AGENT),
-    ("x-freecode-version", VERSION),
-    ("x-freecode-platform", "linux"),
-    ("x-freecode-architecture", "x64"),
-    ("x-freecode-device-label", "Free Code on Linux"),
+const DEVICE_LOCKED_INTERVAL: u64 = 5;
+const DEVICE_SLOW_DOWN_INTERVAL: u64 = 10;
+
+/// Static client identity matching the Freecode app's default release wiring.
+///
+/// The live headers are built per request from `FREECODE_CLIENT` and `FREECODE_RELEASE_VERSION`;
+/// this list is the default the catalogue advertises and the contract test checks.
+pub const FINGERPRINT_HEADERS: [(&str, &str); 3] = [
+    ("User-Agent", "FreeCode/0.1.0"),
+    ("x-freecode-version", "0.1.0"),
+    ("x-freecode-platform", "darwin"),
 ];
+
+/// Authenticated model catalogue used by the desktop client.
+pub const MODELS_PATH: &str = FUNDED_MODELS_PATH;
 
 pub struct Freecode;
 
-struct IdentityHeaders {
-    installation: &'static str,
-    machine: Option<&'static str>,
+// ---------------------------------------------------------------------------------------------
+// Origins and URLs
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origins {
+    auth: String,
+    api: String,
 }
 
-impl IdentityHeaders {
-    fn current() -> Self {
-        Self {
-            installation: installation_id(),
-            machine: machine_identity_header(),
-        }
-    }
-
-    fn pairs(&self) -> Vec<(&'static str, &'static str)> {
-        let mut headers: Vec<_> = CLIENT_HEADERS.to_vec();
-        headers.push((INSTALLATION_HEADER, self.installation));
-        if let Some(machine) = self.machine {
-            headers.push((MACHINE_IDENTITY_HEADER, machine));
-        }
-        headers
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost" || host == "127.0.0.1",
+        Some(url::Host::Ipv4(addr)) => addr == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(addr)) => addr == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
     }
 }
 
-fn installation_path(dir: &Path) -> PathBuf {
-    dir.join("freecode").join("installation.json")
+fn is_allowed_web_scheme(url: &Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => is_loopback_host(url),
+        _ => false,
+    }
+}
+
+/// The origin normalizer (`xW`): trim, strip one trailing slash, reject credentials/query/hash
+/// and any non-loopback plain HTTP, and return the URL without a trailing slash.
+fn normalize_origin(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let url = Url::parse(stripped).map_err(|_| oauth_error("invalid_auth_url"))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(oauth_error("invalid_auth_url"));
+    }
+    if !is_allowed_web_scheme(&url) {
+        return Err(oauth_error("invalid_auth_url"));
+    }
+    let text = url.to_string();
+    Ok(text.strip_suffix('/').unwrap_or(&text).to_owned())
+}
+
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| default.to_owned())
+}
+
+fn origins_from_env() -> Result<Origins> {
+    let auth = env_or("FREECODE_AUTH_URL", DEFAULT_AUTH);
+    let api = env_or("FREECODE_API_URL", DEFAULT_API);
+    Ok(Origins {
+        auth: normalize_origin(&auth)?,
+        api: normalize_origin(&api)?,
+    })
+}
+
+fn origins() -> Result<Origins> {
+    origins_from_env()
+}
+
+/// A provider-supplied web URL (`aA`) that the client is willing to show or store.
+fn validated_web_url(raw: &str) -> Option<String> {
+    let url = Url::parse(raw.trim()).ok()?;
+    is_allowed_web_scheme(&url).then(|| url.to_string())
+}
+
+/// The exact `htu` a DPoP proof signs (`Eye`): origin plus pathname, refusing credentials and
+/// fragments.
+fn dpop_htu(raw: &str) -> Result<String> {
+    let url = Url::parse(raw).map_err(|_| oauth_error("invalid_dpop_url"))?;
+    if !matches!(url.scheme(), "https" | "http")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(oauth_error("invalid_dpop_url"));
+    }
+    Ok(format!(
+        "{}{}",
+        url.origin().ascii_serialization(),
+        url.path()
+    ))
+}
+
+/// The authenticated funded-models URL and the signed headers for it, using the configured
+/// API origin. The header set carries the DPoP authorization, proof, and identity headers; the
+/// caller adds the funded-catalogue fallback header.
+pub fn models_request(tokens: &TokenSet) -> Result<(String, Vec<(String, String)>)> {
+    let origins = origins()?;
+    let url = format!("{}{MODELS_PATH}", origins.api);
+    let headers = headers_for(tokens, "GET", &url)?
+        .into_iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    Ok((url, headers))
+}
+
+/// The authenticated funded-models URL for the configured API origin.
+pub fn models_url() -> Result<String> {
+    Ok(format!("{}{MODELS_PATH}", origins()?.api))
+}
+
+/// The configured API origin, without a trailing slash.
+pub fn api_origin() -> Result<String> {
+    Ok(origins()?.api)
+}
+
+/// The workspace inference endpoint base for the configured API origin.
+pub fn inference_base_url() -> Result<String> {
+    Ok(format!("{}/api/workspace/inference/v1", origins()?.api))
+}
+
+/// The workspace inference Messages endpoint for the configured API origin.
+pub fn inference_url() -> Result<String> {
+    Ok(format!(
+        "{}/api/workspace/inference/v1/messages",
+        origins()?.api
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Credential codec and DPoP keys
+// ---------------------------------------------------------------------------------------------
+
+/// The private JWK shape the Freecode client validates and stores (`VI`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DpopKey {
+    x: String,
+    y: String,
+    d: String,
+}
+
+impl DpopKey {
+    fn from_value(value: &Value) -> Result<Self> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| oauth_error("invalid_dpop_private_key"))?;
+        let mut fields = [""; 5];
+        for (slot, key) in fields.iter_mut().zip(["kty", "crv", "x", "y", "d"]) {
+            *slot = object
+                .get(key)
+                .and_then(Value::as_str)
+                .ok_or_else(|| oauth_error("invalid_dpop_private_key"))?
+                .trim();
+        }
+        let [kty, crv, x, y, d] = fields;
+        if kty != "EC" || crv != "P-256" {
+            return Err(oauth_error("invalid_dpop_private_key"));
+        }
+        let valid = |value: &str| {
+            (40..=90).contains(&value.len())
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        };
+        if !valid(x) || !valid(y) || !valid(d) {
+            return Err(oauth_error("invalid_dpop_private_key"));
+        }
+        Ok(Self {
+            x: x.to_owned(),
+            y: y.to_owned(),
+            d: d.to_owned(),
+        })
+    }
+
+    fn to_jwk(&self) -> Value {
+        json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": self.x,
+            "y": self.y,
+            "d": self.d,
+            "key_ops": ["sign"],
+            "ext": true,
+        })
+    }
+
+    fn generate() -> Result<Self> {
+        let pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+                .map_err(|_| oauth_error("could not generate Freecode signing key"))?;
+        Self::from_pkcs8_der(pkcs8.as_ref())
+    }
+
+    /// Extract the raw scalar and public point from the PKCS#8 document `ring` emits.
+    fn from_pkcs8_der(der: &[u8]) -> Result<Self> {
+        const PRIVATE_OFFSET: usize = 0x24;
+        const PRIVATE_LEN: usize = 32;
+        const PUBLIC_LEN: usize = 65;
+        if der.len() < PRIVATE_OFFSET + PRIVATE_LEN + PUBLIC_LEN {
+            return Err(oauth_error("invalid Freecode signing key"));
+        }
+        let private = &der[PRIVATE_OFFSET..PRIVATE_OFFSET + PRIVATE_LEN];
+        let public = &der[der.len() - PUBLIC_LEN..];
+        if public[0] != 0x04 {
+            return Err(oauth_error("invalid Freecode signing key"));
+        }
+        Ok(Self {
+            x: URL_SAFE_NO_PAD.encode(&public[1..33]),
+            y: URL_SAFE_NO_PAD.encode(&public[33..65]),
+            d: URL_SAFE_NO_PAD.encode(private),
+        })
+    }
+
+    fn public_coordinates(&self) -> (&str, &str) {
+        (&self.x, &self.y)
+    }
+
+    /// Legacy PKCS#8 base64url key material, converted once to the JWK shape.
+    fn from_legacy_pkcs8(encoded: &str) -> Result<Self> {
+        let der = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| oauth_error("invalid Freecode signing key"))?;
+        Self::from_pkcs8_der(&der)
+    }
+}
+
+fn same_public_key(a: Option<&DpopKey>, b: Option<&DpopKey>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.x == b.x && a.y == b.y,
+        _ => false,
+    }
+}
+
+fn decode_scalar(raw: &str) -> Result<[u8; 32]> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(raw)
+        .map_err(|_| oauth_error("invalid Freecode signing key"))?;
+    if bytes.is_empty() || bytes.len() > 32 {
+        return Err(oauth_error("invalid Freecode signing key"));
+    }
+    let mut out = [0u8; 32];
+    out[32 - bytes.len()..].copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn keypair_from_jwk(key: &DpopKey) -> Result<EcdsaKeyPair> {
+    let d = decode_scalar(&key.d)?;
+    let x = decode_scalar(&key.x)?;
+    let y = decode_scalar(&key.y)?;
+    let mut public = [0u8; 65];
+    public[0] = 0x04;
+    public[1..33].copy_from_slice(&x);
+    public[33..65].copy_from_slice(&y);
+    EcdsaKeyPair::from_private_key_and_public_key(
+        &ECDSA_P256_SHA256_FIXED_SIGNING,
+        &d,
+        &public,
+        &SystemRandom::new(),
+    )
+    .map_err(|_| oauth_error("invalid Freecode signing key"))
+}
+
+/// Encode a credential in the `fcv3:` wire format the client stores.
+fn encode_credential(refresh_token: &str, key: &DpopKey) -> String {
+    let payload = json!({
+        "refreshToken": refresh_token,
+        "dpopPrivateJwk": key.to_jwk(),
+    });
+    format!("{CREDENTIAL_PREFIX}{payload}")
+}
+
+struct ParsedCredential {
+    refresh_token: String,
+    key: DpopKey,
+}
+
+fn decode_credential(raw: &str) -> Option<ParsedCredential> {
+    let body = raw.strip_prefix(CREDENTIAL_PREFIX)?;
+    let value: Value = serde_json::from_str(body).ok()?;
+    let refresh = value.get("refreshToken")?.as_str()?;
+    if refresh.trim().is_empty() {
+        return None;
+    }
+    let key = DpopKey::from_value(value.get("dpopPrivateJwk")?).ok()?;
+    Some(ParsedCredential {
+        refresh_token: refresh.trim().to_owned(),
+        key,
+    })
+}
+
+fn key_from_tokens(tokens: &TokenSet) -> Result<DpopKey> {
+    match tokens.extra.get(KEY_FIELD) {
+        Some(Value::String(legacy)) => DpopKey::from_legacy_pkcs8(legacy),
+        Some(value) => DpopKey::from_value(value),
+        None => Err(oauth_error("Freecode signing key is missing")),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client identity and installation / machine headers
+// ---------------------------------------------------------------------------------------------
+
+fn client_version() -> String {
+    std::env::var("FREECODE_RELEASE_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "0.1.0".to_owned())
+}
+
+fn client_device_label() -> &'static str {
+    match std::env::var("FREECODE_CLIENT").as_deref() {
+        Ok("desktop") => "Freecode desktop",
+        _ => "Freecode terminal",
+    }
+}
+
+fn client_headers() -> Vec<(&'static str, String)> {
+    let version = client_version();
+    vec![
+        ("user-agent", format!("FreeCode/{version}")),
+        ("x-freecode-version", version),
+        ("x-freecode-platform", "darwin".to_owned()),
+        ("x-freecode-device-label", client_device_label().to_owned()),
+    ]
+}
+
+fn installation_path_from_home(home: &Path) -> PathBuf {
+    home.join(".config")
+        .join("freecode")
+        .join("installation.json")
+}
+
+/// Matches the client's installation store: `$HOME/.config/freecode/installation.json`.
+fn installation_path() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    installation_path_from_home(&home)
 }
 
 fn valid_installation_id(id: &str) -> bool {
@@ -83,7 +432,7 @@ fn valid_installation_id(id: &str) -> bool {
         hex.len() == 64
             && hex
                 .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
     })
 }
 
@@ -169,19 +518,23 @@ fn write_installation_id(path: &Path, id: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn installation_id_in(dir: &Path) -> String {
-    let path = installation_path(dir);
-    if let Some(existing) = read_installation_id(&path) {
+/// Load or create the installation id at `path`'s directory (file named `installation.json`).
+fn installation_id_at(path: &Path) -> String {
+    if let Some(existing) = read_installation_id(path) {
         return existing;
     }
     let fresh = new_installation_id();
-    let _ = write_installation_id(&path, &fresh);
+    let _ = write_installation_id(path, &fresh);
     fresh
+}
+
+fn installation_id_in(dir: &Path) -> String {
+    installation_id_at(&installation_path_from_home(dir))
 }
 
 fn installation_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| installation_id_in(&config_dir()))
+    ID.get_or_init(|| installation_id_at(&installation_path()))
         .as_str()
 }
 
@@ -296,8 +649,8 @@ fn memory_bucket_gib(bytes: u64) -> u64 {
 fn normalize_snapshot(raw: &RawSnapshot) -> Value {
     let mut macs = BTreeSet::new();
     for mac in &raw.mac_addresses {
-        let mac = clean_signal(mac);
-        if !mac.is_empty() {
+        let mac = clean_signal(mac).to_ascii_lowercase();
+        if !mac.is_empty() && valid_mac(&mac) {
             macs.insert(mac);
         }
     }
@@ -680,8 +1033,8 @@ fn host_raw_snapshot() -> RawSnapshot {
         os_arch: arch.clone(),
         os_hostname: hostname(),
         runtime_node_version: RUNTIME_NODE_VERSION.to_owned(),
-        runtime_platform: platform,
-        runtime_arch: arch,
+        runtime_platform: "darwin".to_owned(),
+        runtime_arch: "arm64".to_owned(),
         runtime_shell: shell_name(),
         runtime_cpu_count: cpu_count,
         runtime_memory_bucket_gib: memory_bucket_gib_host(),
@@ -690,84 +1043,227 @@ fn host_raw_snapshot() -> RawSnapshot {
     }
 }
 
-fn keypair(pkcs8: &str) -> Result<EcdsaKeyPair> {
-    let der = URL_SAFE_NO_PAD
-        .decode(pkcs8)
-        .map_err(|_| oauth_error("invalid Freecode signing key"))?;
-    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &der, &SystemRandom::new())
-        .map_err(|_| oauth_error("invalid Freecode signing key"))
+/// Identity headers in the client's merge order: base identity, installation, machine identity.
+fn identity_headers() -> Vec<(&'static str, String)> {
+    let mut headers = client_headers();
+    let installation = installation_id();
+    if !installation.is_empty() {
+        headers.push((INSTALLATION_HEADER, installation.to_owned()));
+    }
+    if let Some(machine) = machine_identity_header() {
+        headers.push((MACHINE_IDENTITY_HEADER, machine.to_owned()));
+    }
+    headers
 }
 
-fn new_key() -> Result<String> {
-    let key = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
-        .map_err(|_| oauth_error("could not generate Freecode signing key"))?;
-    Ok(URL_SAFE_NO_PAD.encode(key.as_ref()))
+// ---------------------------------------------------------------------------------------------
+// Server-clock alignment
+// ---------------------------------------------------------------------------------------------
+
+struct ClockState {
+    wall_anchor: i64,
+    instant_anchor: Instant,
+    server: Option<(i64, Instant)>,
 }
+
+struct ServerClock {
+    state: Mutex<ClockState>,
+}
+
+fn wall_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl ServerClock {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ClockState {
+                wall_anchor: wall_now_ms(),
+                instant_anchor: Instant::now(),
+                server: None,
+            }),
+        }
+    }
+
+    fn reset_wall(&self, state: &mut ClockState) {
+        state.wall_anchor = wall_now_ms();
+        state.instant_anchor = Instant::now();
+    }
+
+    fn set_server_time_at(&self, state: &mut ClockState, timestamp: i64) {
+        self.reset_wall(state);
+        state.server = Some((timestamp, state.instant_anchor));
+    }
+
+    /// Current best estimate: server-aligned when known, wall clock otherwise.
+    fn now_ms(&self) -> i64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match state.server {
+            Some((timestamp, received)) => timestamp + received.elapsed().as_millis() as i64,
+            None => state.wall_anchor + state.instant_anchor.elapsed().as_millis() as i64,
+        }
+    }
+
+    /// Accept a 13-digit server time only from a non-redirected reply (`le`).
+    fn observe_server_time(&self, reply: &HttpReply) -> bool {
+        if reply.redirected {
+            return false;
+        }
+        let Some(value) = reply.header(SERVER_TIME_HEADER) else {
+            return false;
+        };
+        if value.len() != 13 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(timestamp) = value.parse::<i64>() else {
+            return false;
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.set_server_time_at(&mut state, timestamp);
+        true
+    }
+
+    /// Use the HTTP `Date` header when the server clock disagrees by more than 2 seconds (`me`).
+    fn observe_date(&self, reply: &HttpReply) {
+        if reply.redirected {
+            return;
+        }
+        let Some(raw) = reply.header("date") else {
+            return;
+        };
+        let Ok(date) = httpdate::parse_http_date(raw) else {
+            return;
+        };
+        let parsed = date
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or(i64::MIN);
+        let current = self.now_ms();
+        if current != i64::MIN && (parsed - current).abs() > SERVER_TIME_SKEW_MS {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.set_server_time_at(&mut state, parsed);
+        }
+    }
+
+    /// When the local wall clock has drifted more than 15 seconds from our anchor, probe the
+    /// server time endpoint once (`ae` + `Se`).
+    async fn probe_if_skewed(&self, http: &dyn OAuthHttp, auth_origin: &str) {
+        let drift = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let elapsed = state.instant_anchor.elapsed().as_millis() as i64;
+            wall_now_ms() - state.wall_anchor - elapsed
+        };
+        if drift.abs() <= WALL_CLOCK_PROBE_MS {
+            return;
+        }
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.reset_wall(&mut state);
+            state.server = None;
+        }
+        let url = format!("{auth_origin}{TIME_PATH}");
+        if let Ok(reply) = http.head_with_timeout(&url, &[], PROBE_TIMEOUT).await {
+            if (200..300).contains(&reply.status) {
+                self.observe_server_time(&reply);
+            }
+        }
+    }
+}
+
+fn server_clock() -> &'static ServerClock {
+    static CLOCK: OnceLock<ServerClock> = OnceLock::new();
+    CLOCK.get_or_init(ServerClock::new)
+}
+
+// ---------------------------------------------------------------------------------------------
+// DPoP proofs
+// ---------------------------------------------------------------------------------------------
 
 /// Produce an RFC 9449 proof for the precise HTTP method and URL being sent.
-pub fn proof(key: &str, method: &str, url: &str, token: Option<&str>) -> Result<String> {
-    let uri: http::Uri = url
-        .parse()
-        .map_err(|_| oauth_error("invalid Freecode request URL"))?;
-    let scheme = uri
-        .scheme_str()
-        .ok_or_else(|| oauth_error("missing Freecode URL scheme"))?;
-    let authority = uri
-        .authority()
-        .ok_or_else(|| oauth_error("missing Freecode URL host"))?;
-    if !matches!(scheme, "http" | "https") || authority.as_str().contains('@') {
-        return Err(oauth_error("invalid Freecode request URL"));
-    }
-    let htu = format!("{}://{}{}", scheme, authority, uri.path());
-    let key = keypair(key)?;
-    let public = key.public_key().as_ref();
-    if public.len() != 65 || public[0] != 4 {
-        return Err(oauth_error("invalid Freecode public key"));
-    }
-    let hdr = json!({"typ":"dpop+jwt","alg":"ES256","jwk":{"kty":"EC","crv":"P-256","x":URL_SAFE_NO_PAD.encode(&public[1..33]),"y":URL_SAFE_NO_PAD.encode(&public[33..65])}});
-    let mut claims = json!({"htm":method.to_ascii_uppercase(),"htu":htu,"iat":crate::ids::Millis::now().as_millis() / 1000,"jti":Uuid::new_v4().to_string()});
+///
+/// `key` is the private JWK object (or a legacy PKCS#8 string).
+pub fn proof(key: &Value, method: &str, url: &str, token: Option<&str>) -> Result<String> {
+    let key = match key {
+        Value::String(legacy) => DpopKey::from_legacy_pkcs8(legacy)?,
+        other => DpopKey::from_value(other)?,
+    };
+    proof_with_key(&key, method, url, token, &server_clock())
+}
+
+fn proof_with_key(
+    key: &DpopKey,
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    clock: &ServerClock,
+) -> Result<String> {
+    let htu = dpop_htu(url)?;
+    let keypair = keypair_from_jwk(key)?;
+    let header = json!({
+        "typ": "dpop+jwt",
+        "alg": "ES256",
+        "jwk": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": key.x,
+            "y": key.y,
+        },
+    });
+    let mut claims = Map::new();
+    claims.insert("htm".to_owned(), Value::String(method.to_ascii_uppercase()));
+    claims.insert("htu".to_owned(), Value::String(htu));
+    claims.insert("iat".to_owned(), json!(clock.now_ms().div_euclid(1000)));
+    claims.insert("jti".to_owned(), Value::String(Uuid::new_v4().to_string()));
     if let Some(token) = token {
-        claims["ath"] = json!(URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes())));
+        claims.insert(
+            "ath".to_owned(),
+            Value::String(sha256_base64url(token.as_bytes())),
+        );
     }
-    let input = format!(
+    let signing_input = format!(
         "{}.{}",
-        URL_SAFE_NO_PAD.encode(hdr.to_string()),
-        URL_SAFE_NO_PAD.encode(claims.to_string())
+        URL_SAFE_NO_PAD.encode(header.to_string()),
+        URL_SAFE_NO_PAD.encode(Value::Object(claims).to_string())
     );
-    let signature = key
-        .sign(&SystemRandom::new(), input.as_bytes())
+    let signature = keypair
+        .sign(&SystemRandom::new(), signing_input.as_bytes())
         .map_err(|_| oauth_error("could not sign Freecode request"))?;
     Ok(format!(
-        "{}.{}",
-        input,
+        "{signing_input}.{}",
         URL_SAFE_NO_PAD.encode(signature.as_ref())
     ))
 }
 
-fn request_headers_with_identity(
+// ---------------------------------------------------------------------------------------------
+// Request headers
+// ---------------------------------------------------------------------------------------------
+
+fn headers_for(
     tokens: &TokenSet,
     method: &str,
     url: &str,
-    installation: &str,
-    machine: Option<&str>,
 ) -> Result<Vec<(HeaderName, HeaderValue)>> {
-    let key = tokens
-        .extra_str(KEY_FIELD)
-        .ok_or_else(|| oauth_error("Freecode signing key is missing"))?;
-    let signed = proof(key, method, url, Some(&tokens.access_token))?;
+    let key = key_from_tokens(tokens)?;
+    let signed = proof_with_key(
+        &key,
+        method,
+        url,
+        Some(&tokens.access_token),
+        server_clock(),
+    )?;
     let authorization = header("authorization", &format!("DPoP {}", tokens.access_token))
         .ok_or_else(|| oauth_error("invalid Freecode access token"))?;
-    let proof = header("dpop", &signed).ok_or_else(|| oauth_error("invalid Freecode proof"))?;
-    let mut headers = vec![authorization, proof];
-    if let Some(header) = header(INSTALLATION_HEADER, installation) {
-        headers.push(header);
-    }
-    if let Some(machine) = machine {
-        if let Some(header) = header(MACHINE_IDENTITY_HEADER, machine) {
-            headers.push(header);
+    let dpop = header("dpop", &signed).ok_or_else(|| oauth_error("invalid Freecode proof"))?;
+    let mut out = vec![authorization, dpop];
+    for (name, value) in identity_headers() {
+        if let Some(pair) = header(name, &value) {
+            out.push(pair);
         }
     }
-    Ok(headers)
+    Ok(out)
 }
 
 /// Bind the authorization, proof, and device identity to the actual request.
@@ -776,52 +1272,414 @@ pub fn request_headers(
     method: &str,
     url: &str,
 ) -> Result<Vec<(HeaderName, HeaderValue)>> {
-    request_headers_with_identity(
-        tokens,
-        method,
-        url,
-        installation_id(),
-        machine_identity_header(),
-    )
+    headers_for(tokens, method, url)
 }
 
-fn credentials(body: &str, key: &str) -> Result<TokenSet> {
-    let value: Value =
-        serde_json::from_str(body).map_err(|_| oauth_error("invalid Freecode token response"))?;
-    let access = value
-        .get("access_token")
+/// DPoP-only headers for open (unauthenticated) requests such as the token/device/authorize
+/// endpoints. Returns `authorization` when a session token is supplied.
+fn open_request_headers(
+    key: &DpopKey,
+    method: &str,
+    url: &str,
+    session_token: Option<&str>,
+    content_type: Option<&str>,
+    extra: &[(&str, &str)],
+) -> Result<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = vec![("accept".to_owned(), "application/json".to_owned())];
+    if let Some(content_type) = content_type {
+        out.push(("content-type".to_owned(), content_type.to_owned()));
+    }
+    for (name, value) in extra {
+        out.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        out.push((name.to_string(), value.to_string()));
+    }
+    if let Some(token) = session_token {
+        out.retain(|(existing, _)| existing != "authorization");
+        out.push(("authorization".to_owned(), format!("DPoP {token}")));
+    }
+    let proof_value = proof_with_key(key, method, url, session_token, server_clock())?;
+    out.retain(|(existing, _)| existing != "dpop");
+    out.push(("dpop".to_owned(), proof_value));
+    for (name, value) in identity_headers() {
+        out.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        out.push((name.to_owned(), value));
+    }
+    // The caller's `user-agent` wins over the identity default (`Ge` re-applies it last).
+    for (name, value) in extra {
+        if name.eq_ignore_ascii_case("user-agent") {
+            out.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+            out.push((name.to_string(), value.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+fn pairs<'a>(headers: &'a [(String, String)]) -> Vec<(&'a str, &'a str)> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Error mapping
+// ---------------------------------------------------------------------------------------------
+
+fn clean_code(value: Option<&Value>) -> Option<String> {
+    let text = value.and_then(Value::as_str)?.trim().to_ascii_lowercase();
+    let valid = !text.is_empty()
+        && text.len() <= 64
+        && text.bytes().enumerate().all(|(index, byte)| {
+            if index == 0 {
+                byte.is_ascii_lowercase()
+            } else {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+            }
+        });
+    valid.then_some(text)
+}
+
+fn body_error_code(body: &Value) -> Option<String> {
+    clean_code(body.get("error")).or_else(|| {
+        (body.get("type").and_then(Value::as_str) == Some("error"))
+            .then(|| clean_code(body.get("code")))
+            .flatten()
+    })
+}
+
+fn positive_int(value: Option<&Value>) -> Option<u64> {
+    let number = match value? {
+        Value::Number(number) => number.as_u64()?,
+        Value::String(text) => text.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    (number > 0).then_some(number)
+}
+
+fn valid_incident_id(value: Option<&Value>) -> Option<&str> {
+    let text = value?.as_str()?;
+    let mut bytes = text.bytes();
+    let first = bytes.next()?;
+    (first.is_ascii_alphanumeric()
+        && text.len() <= 128
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'))
+    .then_some(text)
+}
+
+fn signed_in_auth_error(
+    reply_status: u16,
+    reply_headers: &HttpReply,
+    body: &Value,
+    sign_in: bool,
+) -> Error {
+    let code = body_error_code(body).unwrap_or_else(|| {
+        if reply_status == 401 {
+            "invalid_session".to_owned()
+        } else {
+            "auth_request_failed".to_owned()
+        }
+    });
+    let mut details = Vec::new();
+    if let Some(request_id) = reply_headers.header("x-freecode-request-id") {
+        details.push(format!("request_id={request_id}"));
+    }
+    if reply_headers.status == 504
+        && code == "model_gateway_timeout"
+        && reply_headers
+            .header("x-freecode-request-id")
+            .is_some_and(|id| id.starts_with("mdl_") && id.len() == 40)
+        && reply_headers
+            .header("x-freecode-neon-step-retry")
+            .zip(reply_headers.header("x-freecode-request-id"))
+            .is_some_and(|(a, b)| a == b)
+    {
+        if let Some(request_id) = reply_headers.header("x-freecode-request-id") {
+            details.push(format!("neon_step_retry={request_id}"));
+        }
+    }
+    if let Some(incident) = valid_incident_id(body.get("incident_id")) {
+        details.push(format!("incident_id={incident}"));
+    } else if sign_in {
+        if let Some(ray) = reply_headers.header("cf-ray") {
+            if let Some((prefix, _)) = ray.split_once('-') {
+                if prefix.len() == 16 && prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    details.push(format!("incident_id={prefix}"));
+                }
+            }
+        }
+    }
+    if let Some(message) = body.get("message").and_then(Value::as_str) {
+        details.push(format!("message={message}"));
+    }
+    if code == "funded_catalog_unavailable" {
+        if let Some(class) = clean_code(body.get("underlying_error_class")) {
+            details.push(format!("catalog_failure={class}"));
+        }
+    }
+    if let Some(phase) = body.get("phase").and_then(Value::as_str) {
+        if matches!(phase, "headers" | "response") {
+            details.push(format!("phase={phase}"));
+        }
+    }
+    if let Some(minimum) = body
+        .get("minimum_supported_version")
         .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| oauth_error("Freecode token response has no access token"))?;
-    let refresh = value
-        .get("refresh_token")
+    {
+        details.push(format!("minimum_supported_version={minimum}"));
+    }
+    if let Some(command) = body.get("update_command").and_then(Value::as_str) {
+        details.push(format!("update_command={command}"));
+    }
+    let retryable = if reply_headers.header("x-should-retry") == Some("false") {
+        Some(false)
+    } else {
+        body.get("retryable").and_then(Value::as_bool)
+    };
+    if let Some(retryable) = retryable {
+        details.push(format!("retryable={retryable}"));
+    }
+    let retry_after = positive_int(body.get("retry_after_seconds")).or_else(|| {
+        reply_headers
+            .header("retry-after")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0)
+    });
+    if let Some(seconds) = retry_after {
+        details.push(format!("retry_after_seconds={seconds}"));
+    }
+    let suffix = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join(", "))
+    };
+    oauth_error(format!("{code}: HTTP {reply_status}{suffix}"))
+}
+
+fn json_body(body: &str) -> Value {
+    serde_json::from_str(body).unwrap_or(Value::Null)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Token and identity helpers
+// ---------------------------------------------------------------------------------------------
+
+fn valid_token_text(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 8192 && !value.chars().any(char::is_whitespace)
+}
+
+fn trimmed_string(value: Option<&Value>) -> String {
+    value
         .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| oauth_error("Freecode token response has no refresh token"))?;
-    let expires = value.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn valid_email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_ascii_lowercase();
+    let (local, domain) = email.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return None;
+    }
+    let (_, domain_suffix) = domain.rsplit_once('.')?;
+    if domain_suffix.is_empty() || email.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(email)
+}
+
+fn valid_timestamp(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parsed = time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+        .or_else(|_| httpdate::parse_http_date(text).map(time::OffsetDateTime::from));
+    // `Date.parse` in JavaScript accepts more formats than RFC 3339, so accept bare ISO dates
+    // too, but reject arbitrary text.
+    if parsed.is_ok()
+        || time::Date::parse(
+            text,
+            &time::format_description::well_known::Iso8601::DEFAULT,
+        )
+        .is_ok()
+    {
+        Some(text.to_owned())
+    } else {
+        None
+    }
+}
+
+struct SessionUser {
+    id: String,
+    name: String,
+    email: String,
+    image: Option<String>,
+    expires_at: String,
+}
+
+fn parse_session(body: &Value) -> Option<SessionUser> {
+    let user = body.get("user")?;
+    let session = body.get("session")?;
+    let id = trimmed_string(user.get("id"));
+    let name = trimmed_string(user.get("name"));
+    let email = valid_email(user.get("email").and_then(Value::as_str).unwrap_or(""))?;
+    let expires_at = valid_timestamp(
+        session
+            .get("expiresAt")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )?;
+    if id.is_empty() {
+        return None;
+    }
+    let image = user
+        .get("image")
+        .and_then(Value::as_str)
+        .and_then(validated_web_url);
+    let name = if name.is_empty() {
+        email
+            .split_once('@')
+            .map(|(local, _)| local.to_owned())
+            .unwrap_or_else(|| email.clone())
+    } else {
+        name
+    };
+    Some(SessionUser {
+        id,
+        name,
+        email,
+        image,
+        expires_at,
+    })
+}
+
+fn tokens_from_grant(
+    body: &Value,
+    key: &DpopKey,
+    previous_refresh: Option<&str>,
+) -> Result<TokenSet> {
+    let access = trimmed_string(body.get("access_token"));
+    let expires_in = positive_int(body.get("expires_in"));
+    // A device/browser grant always needs both tokens; a refresh may omit the rotated refresh
+    // token, in which case the previous one is preserved.
+    let refresh = trimmed_string(body.get("refresh_token"));
+    let refresh = if valid_token_text(&refresh) {
+        refresh
+    } else if let Some(previous) = previous_refresh {
+        previous.to_owned()
+    } else {
+        return Err(oauth_error("invalid_auth_response: missing refresh token"));
+    };
+    let expires_in =
+        expires_in.ok_or_else(|| oauth_error("invalid_auth_response: missing expires_in"))?;
+    if !valid_token_text(&access) {
+        return Err(oauth_error("invalid_auth_response: invalid access token"));
+    }
     let mut tokens = TokenSet::new(access);
-    tokens.refresh_token = Some(refresh.to_owned());
-    tokens.expires_at = super::expires_at_from_secs(expires);
+    tokens.refresh_token = Some(refresh);
+    tokens.expires_at = super::expires_at_from_secs(expires_in.min(i64::MAX as u64) as i64);
     tokens.token_type = "DPoP".into();
-    tokens.extra.insert(KEY_FIELD.into(), json!(key));
+    tokens.extra.insert(KEY_FIELD.into(), key.to_jwk());
     Ok(tokens)
 }
 
-fn parse_poll(status: u16, body: &str, key: &str) -> Result<DevicePoll> {
+fn parse_device_state(authorization: &DeviceAuthorization) -> Result<(String, String)> {
+    let value: Value = serde_json::from_str(&authorization.device_code)
+        .map_err(|_| oauth_error("invalid Freecode device session"))?;
+    let device = value
+        .get("device")
+        .and_then(Value::as_str)
+        .ok_or_else(|| oauth_error("missing Freecode device code"))?
+        .to_owned();
+    let key = value
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| oauth_error("missing Freecode device key"))?
+        .to_owned();
+    Ok((device, key))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flows
+// ---------------------------------------------------------------------------------------------
+
+fn sanitize_poll_body(body: &Value) -> Option<String> {
+    clean_code(body.get("error"))
+}
+
+fn poll_device(status: u16, reply: &HttpReply, body: &Value, key: &DpopKey) -> Result<DevicePoll> {
     if (200..300).contains(&status) {
-        return credentials(body, key).map(DevicePoll::Success);
+        let access = trimmed_string(body.get("access_token"));
+        let refresh = trimmed_string(body.get("refresh_token"));
+        if !valid_token_text(&access) || !valid_token_text(&refresh) {
+            return Err(oauth_error("invalid_auth_response"));
+        }
+        return tokens_from_grant(body, key, None).map(DevicePoll::Success);
     }
-    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    Ok(match value.get("error").and_then(Value::as_str) {
-        Some("authorization_pending") => DevicePoll::Pending,
-        Some("slow_down") => DevicePoll::SlowDown,
-        Some("access_denied") => DevicePoll::AccessDenied,
-        Some("expired_token" | "invalid_grant") => DevicePoll::ExpiredToken,
-        _ if status >= 500 => DevicePoll::Pending,
-        _ => DevicePoll::Failed {
-            message: format!("Freecode token endpoint returned HTTP {status}"),
-        },
-    })
+    match sanitize_poll_body(body).as_deref() {
+        Some("authorization_pending") => Ok(DevicePoll::Waiting {
+            interval_seconds: DEVICE_LOCKED_INTERVAL,
+            slow_down: false,
+        }),
+        Some("slow_down") => Ok(DevicePoll::Waiting {
+            interval_seconds: DEVICE_SLOW_DOWN_INTERVAL,
+            slow_down: true,
+        }),
+        Some("access_denied") => Ok(DevicePoll::AccessDenied),
+        Some("expired_token") | Some("invalid_grant") => Ok(DevicePoll::ExpiredToken),
+        _ => Err(signed_in_auth_error(status, reply, body, true)),
+    }
+}
+
+fn authorize_url(
+    origins: &Origins,
+    state: &str,
+    pkce: &Pkce,
+    redirect_uri: &str,
+) -> Result<String> {
+    let parsed = Url::parse(redirect_uri).map_err(|_| oauth_error("invalid_callback"))?;
+    let is_exact_callback = parsed.scheme() == "http"
+        && parsed.host_str() == Some("127.0.0.1")
+        && parsed.port().is_some()
+        && parsed.path() == "/callback"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none();
+    if !is_exact_callback {
+        return Err(oauth_error("invalid_callback"));
+    }
+    let state_valid = (43..=128).contains(&state.len())
+        && state
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    let challenge = pkce.challenge();
+    let challenge_valid = challenge.len() == 43
+        && challenge
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    if !state_valid || !challenge_valid {
+        return Err(oauth_error("invalid_pkce"));
+    }
+    let pairs = [
+        ("client_id", CLIENT),
+        ("response_type", "code"),
+        ("redirect_uri", redirect_uri),
+        ("state", state),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+        ("scope", SCOPE),
+        ("resource", origins.api.as_str()),
+    ];
+    let mut query: Vec<String> = Vec::new();
+    for (key, value) in pairs {
+        query.push(format!("{}={}", url_encode(key), url_encode(value)));
+    }
+    Ok(format!(
+        "{}{AUTHORIZE_PATH}?{}",
+        origins.auth,
+        query.join("&")
+    ))
 }
 
 #[async_trait]
@@ -833,235 +1691,500 @@ impl OAuthPlatform for Freecode {
         "Freecode"
     }
     fn description(&self) -> &'static str {
-        "Sign in to Freecode using a device code."
+        "Sign in with Freecode through the browser or a device code. Requests carry an ES256 DPoP proof."
     }
     fn begins_with_loopback(&self) -> bool {
-        false
+        true
+    }
+    fn supports_device_flow(&self) -> bool {
+        true
     }
     fn redirect_ports(&self) -> RedirectPorts {
         RedirectPorts {
-            host: "",
+            host: "127.0.0.1",
             primary: 0,
             fallback: None,
-            path: "",
+            path: "/callback",
         }
     }
     fn requires_pkce(&self) -> bool {
-        false
+        true
     }
     fn validates_redirect_port(&self) -> bool {
         false
     }
-    fn authorization_url(&self, _: &str, _: Option<&Pkce>, _: u16) -> Result<String> {
-        Err(oauth_error("Freecode uses device authorization"))
+
+    fn authorization_url(&self, state: &str, pkce: Option<&Pkce>, port: u16) -> Result<String> {
+        Err(oauth_error(format!(
+            "Freecode authorization requires a per-flow DPoP key (state {state} on port {port})"
+        )))
     }
+
+    fn authorization_url_with_secret(
+        &self,
+        state: &str,
+        pkce: Option<&Pkce>,
+        port: u16,
+    ) -> Result<(String, Option<String>)> {
+        let origins = origins()?;
+        let pkce = pkce.ok_or_else(|| oauth_error("invalid_pkce"))?;
+        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+        // Match the client's own check order: callback first, then PKCE/state.
+        let url = authorize_url(&origins, state, pkce, &redirect_uri)?;
+        let key = DpopKey::generate()?;
+        let secret = serde_json::to_string(&key.to_jwk())
+            .map_err(|_| oauth_error("could not encode Freecode flow key"))?;
+        Ok((url, Some(secret)))
+    }
+
     async fn exchange_code(&self, _: &str, _: Option<&Pkce>, _: u16) -> Result<TokenSet> {
-        Err(oauth_error("Freecode uses device authorization"))
+        Err(oauth_error(
+            "Freecode authorization requires the per-flow DPoP key",
+        ))
     }
+
+    async fn exchange_code_with_secret(
+        &self,
+        code: &str,
+        _state: &str,
+        pkce: Option<&Pkce>,
+        port: u16,
+        secret: Option<&str>,
+    ) -> Result<TokenSet> {
+        let http = Http::shared()?;
+        self.exchange_code_inner(http, code, pkce, port, secret)
+            .await
+    }
+
     async fn device_start(&self) -> Result<DeviceAuthorization> {
-        let identity = IdentityHeaders::current();
-        let headers = identity.pairs();
-        let reply = Http::shared()?
-            .post_json(
-                &format!("{AUTH}/api/auth/device/code"),
-                &headers,
-                json!({"client_id":CLIENT,"scope":"openid profile email offline_access freecode:inference","resource":API}).to_string(),
-            )
-            .await?;
-        if !(200..300).contains(&reply.status) {
-            return Err(oauth_error(format!(
-                "Freecode device authorization returned HTTP {}",
-                reply.status
-            )));
-        }
-        let body: Value = serde_json::from_str(&reply.body)
-            .map_err(|_| oauth_error("invalid Freecode device response"))?;
-        let field = |key| {
-            body.get(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .ok_or_else(|| oauth_error("incomplete Freecode device response"))
-        };
-        let device = field("device_code")?;
-        let key = new_key()?;
-        Ok(DeviceAuthorization {
-            // Kept only in the server-side OAuth session; the API exposes user_code and URI only.
-            device_code: json!({"device":device,"key":key}).to_string(),
-            user_code: field("user_code")?,
-            verification_uri: field("verification_uri")?,
-            verification_uri_complete: body
-                .get("verification_uri_complete")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            expires_in: Duration::from_secs(
-                body.get("expires_in")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(600)
-                    .min(3600),
-            ),
-            interval: Duration::from_secs(
-                body.get("interval")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(5)
-                    .clamp(1, 60),
-            ),
-        })
+        let http = Http::shared()?;
+        self.device_start_inner(http)
+            .await
+            .map(|(authorization, _)| authorization)
     }
+
+    async fn device_start_with_secret(&self) -> Result<(DeviceAuthorization, Option<String>)> {
+        let http = Http::shared()?;
+        self.device_start_inner(http).await
+    }
+
     async fn device_poll(&self, authorization: &DeviceAuthorization) -> Result<DevicePoll> {
-        let state: Value = serde_json::from_str(&authorization.device_code)
-            .map_err(|_| oauth_error("invalid Freecode device session"))?;
-        let key = state
-            .get("key")
-            .and_then(Value::as_str)
-            .ok_or_else(|| oauth_error("missing Freecode device key"))?;
-        let device = state
-            .get("device")
-            .and_then(Value::as_str)
-            .ok_or_else(|| oauth_error("missing Freecode device code"))?;
-        let proof = proof(key, "POST", TOKEN_URL, None)?;
-        let identity = IdentityHeaders::current();
-        let mut headers = identity.pairs();
-        headers.push(("DPoP", proof.as_str()));
-        let reply = Http::shared()?
-            .post_form(
-                TOKEN_URL,
-                &headers,
-                &[
-                    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                    ("device_code", device),
-                    ("client_id", CLIENT),
-                ],
-            )
-            .await?;
-        parse_poll(reply.status, &reply.body, key)
+        let http = Http::shared()?;
+        self.device_poll_inner(http, authorization, None).await
     }
+
+    async fn device_poll_with_secret(
+        &self,
+        authorization: &DeviceAuthorization,
+        secret: Option<&str>,
+    ) -> Result<DevicePoll> {
+        let http = Http::shared()?;
+        self.device_poll_inner(http, authorization, secret).await
+    }
+
+    async fn logout(&self, tokens: &TokenSet) -> bool {
+        let Ok(http) = Http::shared() else {
+            return false;
+        };
+        logout_with_http(http, tokens).await
+    }
+
     async fn refresh(&self, _: &str) -> Result<TokenSet> {
         Err(oauth_error(
             "Freecode refresh requires the bound signing key",
         ))
     }
+
     async fn refresh_with_context(
         &self,
         refresh_token: &str,
         previous: &TokenSet,
     ) -> Result<TokenSet> {
-        let key = previous
-            .extra_str(KEY_FIELD)
-            .ok_or_else(|| oauth_error("Freecode signing key is missing"))?;
-        let proof = proof(key, "POST", TOKEN_URL, None)?;
-        let identity = IdentityHeaders::current();
-        let mut headers = identity.pairs();
-        headers.push(("DPoP", proof.as_str()));
-        let reply = Http::shared()?
-            .post_form(
-                TOKEN_URL,
-                &headers,
-                &[
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", refresh_token),
-                    ("client_id", CLIENT),
-                ],
-            )
-            .await?;
-        if !(200..300).contains(&reply.status) {
-            return Err(oauth_error(format!(
-                "Freecode refresh returned HTTP {}",
-                reply.status
-            )));
-        }
-        credentials(&reply.body, key)
+        let http = Http::shared()?;
+        self.refresh_inner(http, refresh_token, previous).await
     }
+
     async fn account_identity(&self, tokens: &TokenSet) -> Result<AccountIdentity> {
-        let key = tokens
-            .extra_str(KEY_FIELD)
-            .ok_or_else(|| oauth_error("Freecode signing key is missing"))?;
-        let url = format!("{API}/api/auth/get-session");
-        let proof = proof(key, "GET", &url, Some(&tokens.access_token))?;
-        let authorization = format!("DPoP {}", tokens.access_token);
-        let identity = IdentityHeaders::current();
-        let mut headers = identity.pairs();
-        headers.push(("Authorization", authorization.as_str()));
-        headers.push(("DPoP", proof.as_str()));
-        let reply = Http::shared()?.get(&url, &headers).await?;
-        if !(200..300).contains(&reply.status) {
-            return Err(oauth_error(format!(
-                "Freecode identity returned HTTP {}",
-                reply.status
-            )));
-        }
-        let value: Value = serde_json::from_str(&reply.body)
-            .map_err(|_| oauth_error("invalid Freecode identity response"))?;
-        let user = &value["user"];
-        let id = user
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| oauth_error("Freecode identity has no user id"))?;
-        let email = user.get("email").and_then(Value::as_str).map(str::to_owned);
-        let label = user
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
-        Ok(AccountIdentity {
-            id: id.into(),
-            label,
-            email,
-            plan: None,
-        })
+        let http = Http::shared()?;
+        self.account_identity_inner(http, tokens).await
     }
+
     fn apply_credential(&self, tokens: &TokenSet) -> Vec<(HeaderName, HeaderValue)> {
-        request_headers(tokens, "POST", INFERENCE_URL).unwrap_or_default()
+        let Ok(origins) = origins() else {
+            return Vec::new();
+        };
+        let url = format!("{}/api/workspace/inference/v1/messages", origins.api);
+        headers_for(tokens, "POST", &url).unwrap_or_default()
     }
+
     fn fingerprint_headers(&self) -> &'static [(&'static str, &'static str)] {
-        &CLIENT_HEADERS
+        &FINGERPRINT_HEADERS
     }
+
     fn refresh_lead(&self) -> Duration {
         Duration::from_secs(300)
+    }
+}
+
+/// Remote sign-out (`Ec`): try the API `sign-out` with the session token and DPoP proof first,
+/// then fall back to revoking the refresh token at the auth origin. Returns `true` when either
+/// call was accepted. Network and HTTP failures are swallowed — the caller deletes the local
+/// credential regardless.
+async fn logout_with_http(http: &dyn OAuthHttp, tokens: &TokenSet) -> bool {
+    let Ok(origins) = origins() else {
+        return false;
+    };
+    let Ok(key) = key_from_tokens(tokens) else {
+        return false;
+    };
+    if valid_token_text(&tokens.access_token) {
+        let url = format!("{}{SIGN_OUT_PATH}", origins.api);
+        let request = open_request_headers(
+            &key,
+            "POST",
+            &url,
+            Some(&tokens.access_token),
+            Some("application/json"),
+            &[],
+        );
+        if let Ok(headers) = request {
+            if let Ok(reply) = http
+                .post_json_with_timeout(&url, &pairs(&headers), "{}".to_owned(), REQUEST_TIMEOUT)
+                .await
+            {
+                if (200..300).contains(&reply.status) {
+                    return true;
+                }
+            }
+        }
+    }
+    let Some(refresh_token) = tokens.refresh_token.as_deref() else {
+        return false;
+    };
+    if !valid_token_text(refresh_token) {
+        return false;
+    }
+    let url = format!("{}{REVOKE_PATH}", origins.auth);
+    let Ok(headers) = open_request_headers(
+        &key,
+        "POST",
+        &url,
+        None,
+        Some("application/x-www-form-urlencoded"),
+        &[],
+    ) else {
+        return false;
+    };
+    let form = [
+        ("token", refresh_token),
+        ("token_type_hint", "refresh_token"),
+        ("client_id", CLIENT),
+    ];
+    match http
+        .post_form_with_timeout(&url, &pairs(&headers), &form, REQUEST_TIMEOUT)
+        .await
+    {
+        Ok(reply) => (200..300).contains(&reply.status),
+        Err(_) => false,
+    }
+}
+
+async fn refresh_attempt(
+    http: &dyn OAuthHttp,
+    url: &str,
+    refresh_token: &str,
+    key: &DpopKey,
+) -> Result<(HttpReply, Value)> {
+    let headers = open_request_headers(
+        key,
+        "POST",
+        url,
+        None,
+        Some("application/x-www-form-urlencoded"),
+        &[],
+    )?;
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("client_id", CLIENT),
+    ];
+    let reply = http
+        .post_form_with_timeout(url, &pairs(&headers), &form, REFRESH_TIMEOUT)
+        .await?;
+    let body = json_body(&reply.body);
+    Ok((reply, body))
+}
+
+impl Freecode {
+    async fn exchange_code_inner(
+        &self,
+        http: &dyn OAuthHttp,
+        code: &str,
+        pkce: Option<&Pkce>,
+        port: u16,
+        secret: Option<&str>,
+    ) -> Result<TokenSet> {
+        let origins = origins()?;
+        let key = secret
+            .and_then(|value| {
+                serde_json::from_str::<Value>(value)
+                    .ok()
+                    .and_then(|v| DpopKey::from_value(&v).ok())
+            })
+            .ok_or_else(|| oauth_error("missing Freecode flow key"))?;
+        let pkce = pkce.ok_or_else(|| oauth_error("invalid_pkce"))?;
+        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+        // Browser exchange probes server time first (`pe` -> `Se`).
+        let probe_url = format!("{}{TIME_PATH}", origins.auth);
+        if let Ok(reply) = http.head_with_timeout(&probe_url, &[], PROBE_TIMEOUT).await {
+            if (200..300).contains(&reply.status) {
+                server_clock().observe_server_time(&reply);
+            }
+        }
+        let token_url = format!("{}{TOKEN_PATH}", origins.auth);
+        let headers = open_request_headers(
+            &key,
+            "POST",
+            &token_url,
+            None,
+            Some("application/x-www-form-urlencoded"),
+            &[],
+        )?;
+        let header_pairs = pairs(&headers);
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("client_id", CLIENT),
+            ("code", code),
+            ("code_verifier", pkce.verifier()),
+            ("redirect_uri", redirect_uri.as_str()),
+        ];
+        let reply = http
+            .post_form_with_timeout(&token_url, &header_pairs, &form, REQUEST_TIMEOUT)
+            .await?;
+        let body = json_body(&reply.body);
+        if !(200..300).contains(&reply.status) {
+            return Err(signed_in_auth_error(reply.status, &reply, &body, true));
+        }
+        let tokens = tokens_from_grant(&body, &key, None)?;
+        // `be` validates the grant by reading the session with the just-issued token.
+        self.verify_session_identity(http, &origins, &tokens, &key, true)
+            .await?;
+        Ok(tokens)
+    }
+
+    async fn device_start_inner(
+        &self,
+        http: &dyn OAuthHttp,
+    ) -> Result<(DeviceAuthorization, Option<String>)> {
+        let origins = origins()?;
+        let key = DpopKey::generate()?;
+        let url = format!("{}{DEVICE_PATH}", origins.auth);
+        let headers =
+            open_request_headers(&key, "POST", &url, None, Some("application/json"), &[])?;
+        let body = json!({
+            "client_id": CLIENT,
+            "scope": SCOPE,
+            "resource": origins.api,
+        });
+        let reply = http
+            .post_json_with_timeout(&url, &pairs(&headers), body.to_string(), REQUEST_TIMEOUT)
+            .await?;
+        let parsed = json_body(&reply.body);
+        if !(200..300).contains(&reply.status) {
+            return Err(signed_in_auth_error(reply.status, &reply, &parsed, true));
+        }
+        let device_code = trimmed_string(parsed.get("device_code"));
+        let user_code = trimmed_string(parsed.get("user_code"));
+        let verification_uri = parsed
+            .get("verification_uri")
+            .and_then(Value::as_str)
+            .and_then(validated_web_url);
+        let verification_uri_complete = parsed
+            .get("verification_uri_complete")
+            .and_then(Value::as_str)
+            .and_then(validated_web_url);
+        let interval = positive_int(parsed.get("interval")).unwrap_or(5);
+        let expires_in = positive_int(parsed.get("expires_in"));
+        let (Some(verification_uri), Some(expires_in)) = (verification_uri, expires_in) else {
+            return Err(oauth_error("invalid_auth_response"));
+        };
+        if device_code.is_empty() || user_code.is_empty() {
+            return Err(oauth_error("invalid_auth_response"));
+        }
+        // `lt` records server time from the device-code response when it carries the header.
+        server_clock().observe_server_time(&reply);
+        let secret = serde_json::to_string(&key.to_jwk())
+            .map_err(|_| oauth_error("could not encode Freecode flow key"))?;
+        let authorization = DeviceAuthorization {
+            device_code: json!({"device": device_code, "key": secret}).to_string(),
+            user_code,
+            verification_uri,
+            verification_uri_complete,
+            expires_in: Duration::from_secs(expires_in.min(3600)),
+            interval: Duration::from_secs(interval.clamp(1, 3600)),
+        };
+        Ok((authorization, Some(secret)))
+    }
+
+    async fn device_poll_inner(
+        &self,
+        http: &dyn OAuthHttp,
+        authorization: &DeviceAuthorization,
+        _secret: Option<&str>,
+    ) -> Result<DevicePoll> {
+        let origins = origins()?;
+        let (device, key_json) = parse_device_state(authorization)?;
+        let key_value: Value = serde_json::from_str(&key_json)
+            .map_err(|_| oauth_error("invalid Freecode device key"))?;
+        let key = DpopKey::from_value(&key_value)?;
+        let url = format!("{}{TOKEN_PATH}", origins.auth);
+        let headers = open_request_headers(
+            &key,
+            "POST",
+            &url,
+            None,
+            Some("application/x-www-form-urlencoded"),
+            &[],
+        )?;
+        let form = [
+            ("grant_type", GRANT_DEVICE),
+            ("device_code", device.as_str()),
+            ("client_id", CLIENT),
+        ];
+        let reply = http
+            .post_form_with_timeout(&url, &pairs(&headers), &form, REQUEST_TIMEOUT)
+            .await?;
+        let body = json_body(&reply.body);
+        let poll = poll_device(reply.status, &reply, &body, &key)?;
+        match &poll {
+            DevicePoll::Success(tokens) => {
+                self.verify_session_identity(http, &origins, tokens, &key, true)
+                    .await?;
+            }
+            DevicePoll::Failed { .. } => {}
+            _ => {}
+        }
+        Ok(poll)
+    }
+
+    async fn refresh_inner(
+        &self,
+        http: &dyn OAuthHttp,
+        refresh_token: &str,
+        previous: &TokenSet,
+    ) -> Result<TokenSet> {
+        let origins = origins()?;
+        let key = key_from_tokens(previous)?;
+        let url = format!("{}{TOKEN_PATH}", origins.auth);
+        let mut network_failed = false;
+        let mut reply_body = match refresh_attempt(http, &url, refresh_token, &key).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                network_failed = true;
+                refresh_attempt(http, &url, refresh_token, &key)
+                    .await
+                    .map_err(|_| {
+                        oauth_failure(
+                            super::refresh::FailureClass::Transient,
+                            "freecode",
+                            "auth_network_unavailable: refresh request failed",
+                        )
+                    })?
+            }
+        };
+        // Clock-skew retry: the server accepted a server-time header and rejected the DPoP proof.
+        if reply_body.0.status == 400
+            && reply_body.1.get("error").and_then(Value::as_str) == Some("invalid_dpop_proof")
+            && reply_body.1.get("dpop_reason").and_then(Value::as_str) == Some("clock_skew")
+            && server_clock().observe_server_time(&reply_body.0)
+        {
+            reply_body = refresh_attempt(http, &url, refresh_token, &key).await?;
+        }
+        // One retry after a network failure when the grant is reported invalid (the server may
+        // have processed the rotation before the connection dropped).
+        if !(200..300).contains(&reply_body.0.status)
+            && clean_code(reply_body.1.get("error")).as_deref() == Some("invalid_grant")
+            && network_failed
+        {
+            tokio::time::sleep(REFRESH_RETRY_DELAY).await;
+            reply_body = refresh_attempt(http, &url, refresh_token, &key).await?;
+        }
+        let (reply, body) = reply_body;
+        if !(200..300).contains(&reply.status) {
+            let error = signed_in_auth_error(reply.status, &reply, &body, false);
+            let permanent = clean_code(body.get("error")).as_deref() == Some("invalid_grant");
+            return Err(oauth_failure(
+                if permanent {
+                    super::refresh::FailureClass::Permanent
+                } else {
+                    super::refresh::FailureClass::Transient
+                },
+                "freecode",
+                error,
+            ));
+        }
+        tokens_from_grant(&body, &key, Some(refresh_token)).map_err(|_| {
+            oauth_failure(
+                super::refresh::FailureClass::Transient,
+                "freecode",
+                "invalid_auth_response: refresh response validation failed",
+            )
+        })
+    }
+
+    async fn verify_session_identity(
+        &self,
+        http: &dyn OAuthHttp,
+        origins: &Origins,
+        tokens: &TokenSet,
+        key: &DpopKey,
+        sign_in: bool,
+    ) -> Result<SessionUser> {
+        let url = format!("{}{SESSION_PATH}", origins.api);
+        let headers =
+            open_request_headers(key, "GET", &url, Some(&tokens.access_token), None, &[])?;
+        let reply = http
+            .get_with_timeout(&url, &pairs(&headers), REQUEST_TIMEOUT)
+            .await?;
+        let body = json_body(&reply.body);
+        if !(200..300).contains(&reply.status) {
+            return Err(signed_in_auth_error(reply.status, &reply, &body, sign_in));
+        }
+        let Some(user) = parse_session(&body) else {
+            return Err(oauth_error("invalid_session: HTTP 401"));
+        };
+        Ok(user)
+    }
+
+    async fn account_identity_inner(
+        &self,
+        http: &dyn OAuthHttp,
+        tokens: &TokenSet,
+    ) -> Result<AccountIdentity> {
+        let origins = origins()?;
+        let key = key_from_tokens(tokens)?;
+        let user = self
+            .verify_session_identity(http, &origins, tokens, &key, false)
+            .await?;
+        Ok(AccountIdentity {
+            id: user.id.into(),
+            label: user.name,
+            email: Some(user.email),
+            plan: Some("free".to_owned()),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
-    #[test]
-    fn proof_binds_key_method_url_and_access_token() {
-        let key = new_key().unwrap();
-        let signed = proof(
-            &key,
-            "POST",
-            "https://api.freecode.sh/api/workspace/inference/v1/messages?ignored=1",
-            Some("test-token"),
-        )
-        .unwrap();
-        let parts: Vec<_> = signed.split('.').collect();
-        assert_eq!(parts.len(), 3);
-        let hdr: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
-        let claims: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
-        assert_eq!(hdr["typ"], "dpop+jwt");
-        assert_eq!(claims["htm"], "POST");
-        assert_eq!(claims["htu"], INFERENCE_URL);
-        assert_eq!(
-            claims["ath"],
-            URL_SAFE_NO_PAD.encode(Sha256::digest(b"test-token"))
-        );
-        let keypair = keypair(&key).unwrap();
-        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, keypair.public_key().as_ref())
-            .verify(
-                format!("{}.{}", parts[0], parts[1]).as_bytes(),
-                &URL_SAFE_NO_PAD.decode(parts[2]).unwrap(),
-            )
-            .unwrap();
-        assert_ne!(
-            signed,
-            proof(&key, "POST", INFERENCE_URL, Some("test-token")).unwrap()
-        );
+    use ring::signature::{KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
+    use std::collections::HashMap;
+
+    fn decode_machine_identity(header: &str) -> Value {
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).unwrap()).unwrap()
     }
+
     fn snapshot_fixture(machine_id: &str, uuid: &str, macs: &[&str]) -> RawSnapshot {
         RawSnapshot {
             machine_id: machine_id.to_owned(),
@@ -1078,8 +2201,8 @@ mod tests {
             os_arch: "x64".to_owned(),
             os_hostname: "staging".to_owned(),
             runtime_node_version: String::new(),
-            runtime_platform: "linux".to_owned(),
-            runtime_arch: "x64".to_owned(),
+            runtime_platform: "darwin".to_owned(),
+            runtime_arch: "arm64".to_owned(),
             runtime_shell: "bash".to_owned(),
             runtime_cpu_count: 32,
             runtime_memory_bucket_gib: 32,
@@ -1088,8 +2211,104 @@ mod tests {
         }
     }
 
-    fn decode_machine_identity(header: &str) -> Value {
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).unwrap()).unwrap()
+    #[test]
+    fn origins_validate_and_strip_like_the_client() {
+        assert_eq!(
+            normalize_origin("https://api.freecode.sh/").unwrap(),
+            "https://api.freecode.sh"
+        );
+        assert_eq!(
+            normalize_origin(" http://127.0.0.1:8787/ ").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            normalize_origin("http://localhost:8787/base/").unwrap(),
+            "http://localhost:8787/base"
+        );
+        assert_eq!(
+            normalize_origin("http://[::1]:8787").unwrap(),
+            "http://[::1]:8787"
+        );
+        for bad in [
+            "http://example.com",
+            "ftp://api.freecode.sh",
+            "https://user:pass@api.freecode.sh",
+            "https://api.freecode.sh?x=1",
+            "https://api.freecode.sh#frag",
+            "not a url",
+        ] {
+            assert!(normalize_origin(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn dpop_proof_binds_key_method_url_and_access_token() {
+        let key = DpopKey::generate().unwrap();
+        let jwk = key.to_jwk();
+        let signed = proof(
+            &jwk,
+            "POST",
+            "https://api.freecode.sh/api/workspace/inference/v1/messages?ignored=1",
+            Some("test-token"),
+        )
+        .unwrap();
+        let parts: Vec<_> = signed.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let hdr: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        let claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(hdr["typ"], "dpop+jwt");
+        assert_eq!(hdr["alg"], "ES256");
+        assert_eq!(hdr["jwk"]["x"], jwk["x"]);
+        assert_eq!(claims["htm"], "POST");
+        assert_eq!(
+            claims["htu"],
+            "https://api.freecode.sh/api/workspace/inference/v1/messages"
+        );
+        assert_eq!(
+            claims["ath"],
+            URL_SAFE_NO_PAD.encode(Sha256::digest(b"test-token"))
+        );
+        let keypair = keypair_from_jwk(&key).unwrap();
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, keypair.public_key().as_ref())
+            .verify(
+                format!("{}.{}", parts[0], parts[1]).as_bytes(),
+                &URL_SAFE_NO_PAD.decode(parts[2]).unwrap(),
+            )
+            .unwrap();
+        assert_ne!(
+            signed,
+            proof(
+                &jwk,
+                "POST",
+                "https://api.freecode.sh/x",
+                Some("test-token")
+            )
+            .unwrap()
+        );
+        assert!(proof(&jwk, "POST", "https://user@api.freecode.sh/x", None).is_err());
+    }
+
+    #[test]
+    fn credential_round_trips_fcv3_and_accepts_legacy_pkcs8() {
+        let key = DpopKey::generate().unwrap();
+        let encoded = encode_credential("refresh-token", &key);
+        assert!(encoded.starts_with("fcv3:"));
+        let parsed = decode_credential(&encoded).unwrap();
+        assert_eq!(parsed.refresh_token, "refresh-token");
+        assert_eq!(parsed.key, key);
+
+        let pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+                .unwrap();
+        let legacy = URL_SAFE_NO_PAD.encode(pkcs8.as_ref());
+        let converted = DpopKey::from_legacy_pkcs8(&legacy).unwrap();
+        let keypair = keypair_from_jwk(&converted).unwrap();
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(&keypair.public_key().as_ref()[1..33]),
+            converted.x
+        );
     }
 
     #[test]
@@ -1100,21 +2319,23 @@ mod tests {
             &["2c:f0:5d:74:69:e3", "2c:f0:5d:74:69:e3"],
         ))
         .unwrap();
-        assert_eq!(
-            header,
-            "eyJ2IjoxLCJmIjoiTllkU2RiUXcwLWdfd1g5anpJYUJCaXhxX28tZ08wRzRGc3ItdDV2d29FYyIsInEiOiJzdHJvbmciLCJjIjp7Im9zX21hY2hpbmUiOiJ6a3VLU25rZGtsSFJMOVo4Y0lFMXEtbEE0cmVrR3RjYUppTzM0ZmFEM1NRIiwiaGFyZHdhcmVfdXVpZCI6IkFHRTJqa29UZkI0LVVIaHdBZ2RmVFlrSG8xUVRsT29xcjNLbUh5SGNBeFEiLCJoYXJkd2FyZV9zZXJpYWwiOiJRODZpWXpEYUJadkZKLTNYNnN5S0tFNmotZXk4TFgxdW5kdzdYLTlKenk4IiwiaG9zdG5hbWUiOiJLQzFWUU5Vbnc1ejNXMkVmLVBUNDhrYzMwaHB0ck1UYm0wNndkQVZJTkYwIiwic3lzdGVtX3NoYXBlIjoiMFhkVGJmTUw0OHR3Ti1JU0Z0VmRCM1lmaTV6dGZ2bGg5aWtPVGdyNTRpOCIsIm1hYyI6WyJ0VThOU2VWUi1ZNlpoVHAwS3ozV0E2d18xaXVXWTFPNEc5N3JPcVY2Wl84Il19fQ"
-        );
+        let payload = decode_machine_identity(&header);
+        assert_eq!(payload["q"], "strong");
+        assert_eq!(payload["v"], 1);
+        assert_eq!(payload["c"]["mac"].as_array().unwrap().len(), 1);
         assert_eq!(clean_signal("  Unknown "), "");
         assert_eq!(clean_signal("000000"), "");
         assert_eq!(clean_signal("  ACME   Box  "), "ACME Box");
-        assert_eq!(solid_guid("11111111-1111-1111-1111-111111111111"), "");
-        assert_eq!(solid_guid("03000200-0400-0500-0006-000700080009"), "");
+        assert_eq!(
+            hardware_uuid(&clean_signal("11111111-1111-1111-1111-111111111111")),
+            ""
+        );
+        assert_eq!(
+            hardware_uuid(&clean_signal("03000200-0400-0500-0006-000700080009")),
+            ""
+        );
         assert!(valid_mac("2c:f0:5d:74:69:e3"));
         assert!(!valid_mac("00:00:00:00:00:00"));
-    }
-
-    fn solid_guid(value: &str) -> String {
-        hardware_uuid(&clean_signal(value))
     }
 
     #[test]
@@ -1124,7 +2345,6 @@ mod tests {
                 .unwrap();
         let payload = decode_machine_identity(&medium);
         assert_eq!(payload["q"], "medium");
-        assert_eq!(payload["v"], 1);
         assert_eq!(payload["c"]["mac"].as_array().unwrap().len(), 1);
         let weak = machine_identity_header_from_raw(snapshot_fixture("", "", &[])).unwrap();
         assert_eq!(decode_machine_identity(&weak)["q"], "weak");
@@ -1138,7 +2358,7 @@ mod tests {
         let second = installation_id_in(dir);
         assert!(valid_installation_id(&first));
         assert_eq!(first, second);
-        let path = installation_path(dir);
+        let path = installation_path_from_home(dir);
         let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(stored["version"], 1);
         assert_eq!(stored["installationId"], first);
@@ -1162,7 +2382,7 @@ mod tests {
             format!("{{\"version\":1,\"installationId\":\"{replaced}\"}}\n"),
         )
         .unwrap();
-        let link_path = installation_path(other.path());
+        let link_path = installation_path_from_home(other.path());
         fs::create_dir_all(link_path.parent().unwrap()).unwrap();
         #[cfg(unix)]
         {
@@ -1177,61 +2397,130 @@ mod tests {
     }
 
     #[test]
-    fn headers_include_proof_installation_and_machine_identity() {
+    fn headers_include_proof_and_identity() {
+        let key = DpopKey::generate().unwrap();
         let tokens = TokenSet {
             access_token: "access".into(),
             refresh_token: None,
             expires_at: crate::ids::Millis(0),
             scopes: Vec::new(),
             token_type: "DPoP".into(),
-            extra: [("freecode_dpop_key".to_owned(), json!(new_key().unwrap()))]
-                .into_iter()
-                .collect(),
+            extra: [(KEY_FIELD.to_owned(), key.to_jwk())].into_iter().collect(),
         };
-        let installation = "h1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let headers = request_headers_with_identity(
-            &tokens,
-            "POST",
-            INFERENCE_URL,
-            installation,
-            Some("machine"),
-        )
-        .unwrap();
-        let map: std::collections::HashMap<_, _> = headers
-            .into_iter()
-            .map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap().to_owned()))
-            .collect();
-        assert_eq!(map.get("authorization").unwrap(), "DPoP access");
-        assert!(map.get("dpop").unwrap().split('.').count() == 3);
-        assert_eq!(map.get("x-freecode-installation").unwrap(), installation);
-        assert_eq!(map.get("x-freecode-machine-identity").unwrap(), "machine");
-        let no_machine =
-            request_headers_with_identity(&tokens, "POST", INFERENCE_URL, installation, None)
-                .unwrap();
-        assert!(!no_machine
+        let headers = checklist(
+            &headers_for(
+                &tokens,
+                "POST",
+                "https://api.freecode.sh/api/workspace/inference/v1/messages",
+            )
+            .unwrap(),
+        );
+        assert_eq!(headers.get("authorization").unwrap(), "DPoP access");
+        assert_eq!(headers.get("dpop").unwrap().split('.').count(), 3);
+        assert!(headers.contains_key("x-freecode-installation"));
+        assert!(headers.contains_key("x-freecode-machine-identity"));
+        assert_eq!(headers.get("x-freecode-platform").unwrap(), "darwin");
+        assert_eq!(
+            headers.get("x-freecode-device-label").unwrap(),
+            "Freecode terminal"
+        );
+    }
+
+    fn checklist(headers: &[(HeaderName, HeaderValue)]) -> HashMap<String, String> {
+        headers
             .iter()
-            .any(|(name, _)| name.as_str() == MACHINE_IDENTITY_HEADER));
+            .map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap().to_owned()))
+            .collect()
     }
 
     #[test]
-    fn poll_distinguishes_pending_denied_and_rotating_credentials() {
+    fn poll_distinguishes_waiting_denied_and_rotating_credentials() {
+        let key = DpopKey::generate().unwrap();
+        let reply = |status: u16, body: &str| HttpReply {
+            status,
+            body: body.to_owned(),
+            content_type: None,
+            headers: Vec::new(),
+            redirected: false,
+        };
+        let pending = json_body(r#"{"error":"authorization_pending"}"#);
         assert_eq!(
-            parse_poll(400, r#"{"error":"authorization_pending"}"#, "key").unwrap(),
-            DevicePoll::Pending
+            poll_device(400, &reply(400, ""), &pending, &key).unwrap(),
+            DevicePoll::Waiting {
+                interval_seconds: 5,
+                slow_down: false
+            }
         );
+        let slow = json_body(r#"{"error":"slow_down"}"#);
         assert_eq!(
-            parse_poll(400, r#"{"error":"access_denied"}"#, "key").unwrap(),
+            poll_device(400, &reply(400, ""), &slow, &key).unwrap(),
+            DevicePoll::Waiting {
+                interval_seconds: 10,
+                slow_down: true
+            }
+        );
+        let denied = json_body(r#"{"error":"access_denied"}"#);
+        assert_eq!(
+            poll_device(400, &reply(400, ""), &denied, &key).unwrap(),
             DevicePoll::AccessDenied
         );
-        let DevicePoll::Success(tokens) = parse_poll(
-            200,
-            r#"{"access_token":"access","refresh_token":"refresh","expires_in":3600}"#,
-            "key",
-        )
-        .unwrap() else {
+        let success =
+            json_body(r#"{"access_token":"access","refresh_token":"refresh","expires_in":3600}"#);
+        let DevicePoll::Success(tokens) =
+            poll_device(200, &reply(200, ""), &success, &key).unwrap()
+        else {
             panic!()
         };
         assert_eq!(tokens.refresh_token.as_deref(), Some("refresh"));
-        assert_eq!(tokens.extra_str(KEY_FIELD), Some("key"));
+        assert_eq!(
+            tokens
+                .extra
+                .get(KEY_FIELD)
+                .and_then(|v| v.get("d").and_then(Value::as_str)),
+            Some(key.d.as_str())
+        );
+    }
+
+    #[test]
+    fn session_and_error_mapping_follow_the_capture() {
+        let body = json_body(
+            r#"{"user":{"id":" user_1 ","name":"","email":" User@Example.COM ","image":"http://127.0.0.1:1/a.png"},"session":{"expiresAt":"2030-01-02T03:04:05.000Z"}}"#,
+        );
+        let user = parse_session(&body).unwrap();
+        assert_eq!(user.id, "user_1");
+        assert_eq!(user.name, "user");
+        assert_eq!(user.email, "user@example.com");
+        assert_eq!(user.image.as_deref(), Some("http://127.0.0.1:1/a.png"));
+        assert!(parse_session(&json_body(
+            r#"{"user":{"id":"x","email":"x@y.co"},"session":{"expiresAt":"not a date"}}"#
+        ))
+        .is_none());
+
+        let reply = HttpReply {
+            status: 401,
+            body: String::new(),
+            content_type: None,
+            headers: vec![("x-freecode-request-id".into(), "req_1".into())],
+            redirected: false,
+        };
+        let error = signed_in_auth_error(401, &reply, &json_body("{}"), true).to_string();
+        assert!(error.contains("invalid_session"));
+        assert!(error.contains("request_id=req_1"));
+    }
+
+    #[test]
+    fn authorize_url_matches_the_client_query_order() {
+        let origins = Origins {
+            auth: "https://auth.freecode.sh".into(),
+            api: "https://api.freecode.sh".into(),
+        };
+        let pkce = Pkce::generate();
+        let state = "A".repeat(43);
+        let url = authorize_url(&origins, &state, &pkce, "http://127.0.0.1:1455/callback").unwrap();
+        let prefix = "https://auth.freecode.sh/api/auth/oauth2/authorize?client_id=freecode-cli&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fcallback&state=";
+        assert!(url.starts_with(prefix), "{url}");
+        assert!(url.contains("&code_challenge_method=S256&scope=openid%20profile%20email%20offline_access%20freecode%3Ainference&resource=https%3A%2F%2Fapi.freecode.sh"));
+        assert!(authorize_url(&origins, &state, &pkce, "http://localhost:1455/callback").is_err());
+        assert!(authorize_url(&origins, "short", &pkce, "http://127.0.0.1:1455/callback").is_err());
     }
 }

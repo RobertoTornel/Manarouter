@@ -226,11 +226,19 @@ test('panel dialect spellings match the Rust dialect enum', () => {
   );
 });
 
+const retiredDialectBlock = dialectRust.slice(
+  dialectRust.indexOf('pub const RETIRED:'),
+  dialectRust.indexOf('];', dialectRust.indexOf('pub const RETIRED:')) + 2,
+);
+const retiredDialectSpellings = new Set(
+  [...retiredDialectBlock.matchAll(/Self::([A-Z][A-Za-z0-9]*)/g)].map((match) => kebabVariant(match[1])),
+);
 const DialectSpellings = new Set(
   [...dialectRust.matchAll(/^\s{4}([A-Z][A-Za-z0-9]*) = \d+,$/gm)]
     .filter((match) => dialectRust.indexOf('pub enum Dialect {') < match.index)
     .filter((match) => match.index < dialectRust.indexOf('\n}', dialectRust.indexOf('pub enum Dialect {')))
-    .map((match) => kebabVariant(match[1])),
+    .map((match) => kebabVariant(match[1]))
+    .filter((spelling) => !retiredDialectSpellings.has(spelling)),
 );
 
 test('capability ids match the Rust enum in order, with complete groups', () => {
@@ -367,7 +375,6 @@ test('provider presets agree with the matching catalog templates', () => {
     ['Google Gemini', 'gemini'],
     ['Codex', 'openai-codex'],
     ['Copilot', 'github-copilot'],
-    ['Antigravity', 'antigravity'],
     ['Z Code', 'zcode'],
     ['Claude Code', 'claude-code'],
   ]);

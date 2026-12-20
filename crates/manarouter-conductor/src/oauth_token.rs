@@ -127,6 +127,55 @@ pub async fn credential_for(
         .0)
 }
 
+/// The credential together with any private proof-of-possession key it carries.
+///
+/// Only the quota reader needs the key; [`credential_for`] and [`credential_and_context`] keep
+/// their two-tuple shape so ordinary requests never see the private material.
+pub async fn credential_and_dpop(
+    state: &crate::state::AppState,
+    provider: &mr_core::model::Provider,
+    account: &mr_core::model::Account,
+    usage: TokenUse,
+) -> Result<
+    (
+        Option<String>,
+        BTreeMap<String, serde_json::Value>,
+        Option<serde_json::Value>,
+    ),
+    String,
+> {
+    if let (mr_core::dialect::AuthKind::OAuth { platform }, Some(reference)) =
+        (&provider.auth, account.oauth_ref.as_ref())
+    {
+        let id = mr_core::OAuthCredentialId::from_raw(reference.as_str());
+        let record = state
+            .store
+            .get_oauth_credential(&id)
+            .map_err(|e| format!("could not read the OAuth credential metadata: {e}"))?
+            .ok_or_else(|| {
+                "the OAuth credential metadata is missing; sign the account in again".to_string()
+            })?;
+        if record.platform != *platform {
+            return Err(format!(
+                "the stored credential belongs to `{}`, not `{platform}`",
+                record.platform
+            ));
+        }
+        let minted = tokens(platform, &record.vault_ref).await?;
+        let credential = select_token(&minted, platform, usage);
+        let dpop_key = minted.extra.get("freecode_dpop_key").cloned();
+        let context = minted
+            .extra
+            .iter()
+            .filter(|(key, _)| key.as_str() != "freecode_dpop_key")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        return Ok((Some(credential), context, dpop_key));
+    }
+    let (credential, context) = credential_and_context(state, provider, account, usage).await?;
+    Ok((credential, context, None))
+}
+
 /// The credential *and* the non-secret context the token carries with it.
 ///
 /// The context matters because it is where an OAuth grant states which upstream project it speaks

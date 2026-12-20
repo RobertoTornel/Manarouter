@@ -72,7 +72,7 @@ export function accountPrioritiesForOrder(ids) {
 // `open-ai`, `parse` wants `openai`. A value here that the backend rejects turns "Add provider"
 // into a save-time error, which is how the pre-rename `command-code` spelling was caught. The Rust
 // contract test in `crates/mr-core/tests/contracts.rs` pins this list to serde's spellings.
-const DIALECTS = ['open-ai', 'anthropic', 'google', 'google-ai-studio', 'codex', 'copilot', 'antigravity', 'command-code-go', 'modal-vllm', 'cursor', 'zcode', 'claude-cli', 'freebuff', 'mistral-vibe-api', 'freecode'];
+const DIALECTS = ['open-ai', 'anthropic', 'google', 'google-ai-studio', 'codex', 'copilot', 'command-code-go', 'modal-vllm', 'cursor', 'zcode', 'claude-cli', 'mistral-vibe-api', 'freecode'];
 // Must list exactly the capability spellings the backend *deserialises* (mr-core `dialect.rs`,
 // serde kebab-case) and in the enum's order: `panel/test/contracts.test.mjs` pins the ids to
 // the Rust variants. A checkbox spelling the server refuses turns "Create provider" into a
@@ -127,7 +127,7 @@ const DEFAULT_CAPABILITIES = [
 // the Anthropic Messages family (anthropic, claude-cli, zcode, freecode) and codex serve exactly
 // the prompt-in/tokens-out text capabilities; command-code-go also claims the three audio/image
 // upstreams the backend leaves open; modal-vllm serves only chat-shaped routes; the Google,
-// Antigravity, Copilot and Cursor rows drop the eleven OpenAI-only endpoint families.
+// Copilot and Cursor rows drop the eleven OpenAI-only endpoint families.
 // `panel/test/contracts.test.mjs` requires one row per offered dialect, so adding a dialect to
 // DIALECTS without deciding what it can serve fails the panel tests rather than producing a form
 // whose ticks the server refuses at save time.
@@ -143,14 +143,8 @@ const DIALECT_CAPABILITIES = {
   'modal-vllm': ['chat', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
   'google': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
   'google-ai-studio': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
-  'antigravity': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
   'copilot': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
   'cursor': ['chat', 'responses', 'embeddings', 'audio-transcription', 'audio-speech', 'images-generations', 'models', 'messages', 'tool-calling', 'reasoning', 'vision'],
-  // Freebuff has one endpoint: the enveloped chat turn. No embeddings, no models sync (the
-  // upstream picker's rows are hardcoded server-side; name model rows by hand), none of the
-  // OpenAI-only families. The Rust contract test re-derives this row from
-  // `dialect_capability_mismatches`.
-  'freebuff': ['chat', 'responses', 'audio-transcription', 'audio-speech', 'images-generations', 'messages', 'tool-calling', 'reasoning', 'vision'],
 };
 
 /// Capabilities in `ids` the dialect has no endpoint for, in the stable CAPABILITIES order.
@@ -282,7 +276,7 @@ function storeIdList(key, ids) {
 // Sourced from catalog/providers.toml and the OAuth dialect docs. These are documented production
 // endpoints, but remain suggestions: account-specific gateways or a deliberate proxy can differ.
 // Provider presets, split into two clearly separated categories so that NVIDIA NIM, Codex,
-// Copilot, Antigravity and Command Code (developer platforms / enterprise endpoints) are never
+// Copilot and Command Code (developer platforms / enterprise endpoints) are never
 // mixed together with the standard OpenAI/Anthropic LLM APIs and the single-endpoint media APIs.
 // Selecting one pre-fills dialect, base URL, auth kind, capabilities and, where the catalog names
 // one, the route override that makes an OpenAI-shaped dialect hit the real endpoint. You still
@@ -315,12 +309,10 @@ const PROVIDER_PRESETS = {
     { name: 'NVIDIA NIM', dialect: 'open-ai', baseUrl: 'https://integrate.api.nvidia.com/v1', auth: 'bearer', capabilities: ['chat', 'embeddings', 'models', 'tool-calling', 'reasoning', 'vision'], hint: 'NVIDIA NIM inference endpoints. Add your NVIDIA API key as an account secret after saving.' },
     { name: 'Codex', dialect: 'codex', baseUrl: 'https://chatgpt.com/backend-api/codex', auth: 'oauth', platform: 'openai-codex', capabilities: ['chat', 'responses', 'tool-calling', 'reasoning', 'vision'], hint: 'OpenAI Codex — OAuth sign-in from the panel.' },
     { name: 'Copilot', dialect: 'copilot', baseUrl: 'https://api.githubcopilot.com', auth: 'oauth', platform: 'github-copilot', capabilities: ['chat', 'responses', 'messages', 'embeddings', 'models', 'tool-calling', 'reasoning', 'vision'], hint: 'GitHub Copilot — OAuth sign-in from the panel.' },
-    { name: 'Antigravity', dialect: 'antigravity', baseUrl: 'https://daily-cloudcode-pa.googleapis.com', auth: 'oauth', platform: 'antigravity', capabilities: ['chat', 'models', 'tool-calling', 'reasoning', 'vision'], hint: 'Google Antigravity / Cloud Code — OAuth sign-in from the panel.' },
     { name: 'Cursor', dialect: 'cursor', baseUrl: 'https://api2.cursor.sh', auth: 'oauth', platform: 'cursor', capabilities: ['chat', 'tool-calling'], hint: 'Cursor — OAuth sign-in from the panel. The sign-in finishes in Cursor’s own tab and the panel learns of it by polling, so nothing is ever pasted back here.' },
     { name: 'Z Code', dialect: 'zcode', baseUrl: 'https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1', auth: 'oauth', platform: 'zcode', capabilities: ['messages', 'tool-calling', 'reasoning'], hint: 'Z.ai coding plan — sign in with the ZCode desktop app’s own login flow; the link opens at zcode.z.ai and the panel waits for the browser.' },
     { name: 'Claude Code', dialect: 'claude-cli', baseUrl: 'https://api.anthropic.com/v1', auth: 'oauth', platform: 'claude', capabilities: ['messages', 'models', 'tool-calling', 'reasoning', 'vision'], hint: 'Claude Code with a Claude subscription (Pro/Max) — sign-in happens on claude.ai and Anthropic shows a one-time code; the panel asks you to paste it. Do not add an API key: the subscription token is the credential, and an sk-ant-api… key is refused on this surface.' },
     { name: 'Freecode', dialect: 'freecode', baseUrl: 'https://api.freecode.sh/api/workspace/inference/v1', auth: 'oauth', platform: 'freecode', capabilities: ['chat', 'messages', 'models', 'tool-calling', 'reasoning', 'vision'], hint: 'Sign in with your Freecode account through the loopback browser flow or device code, then sync the available funded models. Requests carry an Anthropic Messages body and a per-request DPoP proof; chat requests are translated to that surface.' },
-    { name: 'Freebuff', dialect: 'freebuff', baseUrl: 'https://www.codebuff.com/api/v1', auth: 'oauth', platform: 'freebuff', capabilities: ['chat', 'tool-calling'], hint: 'Freebuff (Codebuff) — free ad-supported coding agent. OAuth sign-in at freebuff.com from the panel; the token is used against www.codebuff.com with the CLI envelope and device key. The relay does not list the picker\'s rows through /v1/models, so add model rows by hand: deepseek/deepseek-v4-flash (which serves DeepSeek V4.1 Flash — the wire id kept its old name), mimo/mimo-v2.5 (serves MiMo 2.6 Flash), minimax/minimax-m3. One account holds one 60-minute free window locked to one model, so add one account per model.' },
 
     { name: 'Command Code', dialect: 'command-code-go', baseUrl: 'https://api.commandcode.ai', auth: 'bearer', capabilities: ['chat', 'models', 'tool-calling', 'reasoning'], hint: 'Command Code — bearer auth.' },
     { name: 'Modal vLLM', dialect: 'modal-vllm', baseUrl: '', auth: 'modal', hint: 'Enter your Modal app’s HTTPS public URL (for example https://your-app--serve.modal.run). Add the Modal Token ID.Token Secret as the account secret after saving; the panel sends it as Modal-Key and Modal-Secret headers.' },
@@ -334,13 +326,11 @@ const DIALECT_BASE_URLS = {
   'google-ai-studio': 'https://generativelanguage.googleapis.com/v1beta',
   google: 'https://generativelanguage.googleapis.com/v1beta',
   codex: 'https://chatgpt.com/backend-api/codex',
-  antigravity: 'https://daily-cloudcode-pa.googleapis.com',
   'command-code-go': 'https://api.commandcode.ai',
   copilot: 'https://api.githubcopilot.com',
   cursor: 'https://api2.cursor.sh',
   'claude-cli': 'https://api.anthropic.com/v1',
   freecode: 'https://api.freecode.sh/api/workspace/inference/v1',
-  freebuff: 'https://www.codebuff.com/api/v1',
 };
 // The dialects that have no API-key path: their request builders expect the header an OAuth
 // login produces, and the Cursor transport refuses a turn before opening a socket when no such
@@ -425,7 +415,7 @@ export function buildOAuthAccountForm(p, ctx, onConnected, isDrawerOpen = () => 
         ' ',
         copyButton(link.href, { label: 'Copy URL', title: 'Copy the authorization URL' }),
       );
-      paste.show(attempt, { codeOnly: flow === 'paste', acceptAnyPaste: platformId === 'antigravity' });
+      paste.show(attempt, { codeOnly: flow === 'paste', acceptAnyPaste: false });
       return post(attempt, 'complete');
     },
     retire: (id, signal) => api.del(path(id), { body: provider, signal }),
@@ -973,7 +963,7 @@ export async function renderProviders(mount, ctx) {
       }, icon('grip'));
       const pinCell = h('td', { class: 'pin-col' }, grip, pinBtn);
 
-      // A dialect that just repeats the id is noise: "antigravity" twice tells you nothing. Keep
+      // A dialect that just repeats the id is noise: "cursor" twice tells you nothing. Keep
       // the reserved meta line so rows stay the same height, but leave it empty in that case.
       const dialect = String(p.dialect ?? '').trim();
       const showDialect = dialect !== '' && dialect.toLowerCase() !== String(p.id).toLowerCase();
@@ -3306,7 +3296,7 @@ export async function renderProviders(mount, ctx) {
         field('Header name', authName), field('Prefix (optional)', authPrefix, { hint: 'e.g. “Bearer ”' })));
       else if (t === 'query-param') authBox.append(field('Query parameter', authParam));
       else if (t === 'oauth') authBox.append(field('Platform', authPlatform, {
-        hint: 'OAuth platform id — codex, copilot, antigravity, cursor, claude, zcode, freecode or freebuff. The Connect button starts this platform’s login; an empty or unknown id leaves the provider with no way to obtain a credential.',
+        hint: 'OAuth platform id — codex, copilot, cursor, claude, zcode or freecode. The Connect button starts this platform’s login; an empty or unknown id leaves the provider with no way to obtain a credential.',
       }));
       renderAuthWarn();
     }
@@ -3559,7 +3549,7 @@ export async function renderProviders(mount, ctx) {
         applyFieldErrors(form, {
           details: [{
             field: 'platform',
-            message: 'Name the OAuth platform this provider signs in through (codex, copilot, antigravity, cursor, claude, zcode, freecode, freebuff). ' +
+            message: 'Name the OAuth platform this provider signs in through (codex, copilot, cursor, claude, zcode, freecode). ' +
               'Without it there is no login to start, so the provider can never hold a credential.',
           }],
         });

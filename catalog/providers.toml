@@ -98,45 +98,6 @@ copilot_integration_id = "vscode-chat"
 "x-vscode-user-agent-library-version" = "electron-fetch"
 
 [[providers]]
-id = "antigravity"
-label = "Google Antigravity / Gemini Code Assist"
-dialect = "antigravity"
-# Inference lives on the *daily* host. The production host answers onboardUser and
-# loadCodeAssist, but it refuses a project minted on the daily host: generateContent there
-# returns 429 RESOURCE_EXHAUSTED for every account and every model family, which reads as an
-# exhausted quota and is not one. Verified 2026-11-07 against five working accounts.
-base_url = "https://daily-cloudcode-pa.googleapis.com"
-auth = { type = "oauth", platform = "antigravity" }
-oauth_platform = "antigravity"
-capabilities = ["chat", "models", "tool-calling", "reasoning", "vision"]
-note = "OAuth code exchange, refresh and standard Google userinfo identity are implemented. Antigravity IDE (T2) client metadata, PKCE and Cloud Code project onboarding remain reverse-engineered/unverified; the Gemini CLI T1 identity is selectable in code but does not impersonate the IDE. Cloud Code inference is an internal API and is experimental; login supports free-tier onboardUser and bounded operation polling; paid-tier onboarding fails closed unless an explicit project is supplied, so validate account/project eligibility before production use."
-oauth_generate_path = "/v1internal:generateContent"
-oauth_stream_path = "/v1internal:streamGenerateContent?alt=sse"
-oauth_onboard_path = "/v1internal:onboardUser"
-oauth_project_required = true
-
-[providers.headers]
-# The CLI's `codeassistclient.setHeaders` sets exactly three things: this `User-Agent`, an
-# optional `X-Goog-Request-Reason`, and `Content-Type: application/json` on POST. It sends no
-# `X-Goog-Api-Client` and no `Client-Metadata` header — neither name occurs anywhere in the
-# installed binary, and the client metadata belongs in the `loadCodeAssist` / `onboardUser` body,
-# which is where this platform already puts it. Two headers claiming an identity the CLI never
-# presents are how a request gets classified as a client the backend has not onboarded, and the
-# answer to that is `404 NOT_FOUND`, not anything about quota.
-#
-# The identity is the CLI's own shape, not the IDE's browser string:
-# `antigravity/cli/<version> (aidev_client; os_type=..; arch=..; auth_method=consumer)`. The relay
-# rewrites the version token from the release feed on every request, so this literal may lag the
-# installed build without tripping the out-of-date-client rejection.
-"User-Agent" = "antigravity/cli/1.5.18 (aidev_client; os_type=linux; arch=amd64; auth_method=consumer)"
-
-[[providers.quota]]
-name = "weekly"
-kind = "provider-declared"
-seconds = 604800
-reset_only = true
-
-[[providers]]
 id = "cursor"
 label = "Cursor"
 dialect = "cursor"
@@ -279,7 +240,7 @@ auth = { type = "oauth", platform = "freecode" }
 oauth_platform = "freecode"
 capabilities = ["chat", "messages", "models", "tool-calling", "reasoning", "vision"]
 note = "Sign in with Freecode's own OAuth login (loopback browser or device code), then sync the available funded models. The workspace surface is Anthropic Messages; `chat` lets OpenAI-shaped clients reach it through the relay's translation. Requests carry an ES256 DPoP proof bound to the method and URL."
-headers = { "User-Agent" = "FreeCode/0.1.0-rc.2024", "x-freecode-version" = "0.1.0-rc.2024", "x-freecode-platform" = "linux", "x-freecode-architecture" = "x64", "x-freecode-device-label" = "Free Code on Linux" }
+headers = { "User-Agent" = "FreeCode/0.1.0", "x-freecode-version" = "0.1.0", "x-freecode-platform" = "darwin" }
 
 [[providers]]
 id = "gemini"
@@ -1120,23 +1081,6 @@ base_url = "https://api.featherless.ai/v1"
 auth = { type = "bearer" }
 capabilities = ["chat", "models", "tool-calling"]
 note = "UNCERTAIN: recorded from the reference router's registry, not confirmed against the vendor's own documentation; capabilities are declared conservatively because the reference does not record per-provider reasoning or vision support."
-[[providers]]
-id = "freebuff"
-label = "Freebuff"
-dialect = "freebuff"
-base_url = "https://www.codebuff.com/api/v1"
-auth = { type = "oauth", platform = "freebuff" }
-oauth_platform = "freebuff"
-capabilities = ["chat", "tool-calling"]
-
-[providers.headers]
-# The inference host (www.codebuff.com) is the OpenAI-compatible surface; the login flow runs
-# on freebuff.com and is implemented in `mr-core/src/oauth/freebuff.rs`. The user agent is what
-# the captured 0.2.39 CLI sends; the fingerprint-header contract test keeps the code and this
-# row identical.
-"User-Agent" = "ai-sdk/openai-compatible/0.0.0-test/codebuff ai-sdk/provider-utils/3.0.25 runtime/browser"
-
-note = "Freebuff is the free, ad-supported Codebuff coding agent. Login is the Freebuff CLI's fingerprint flow on freebuff.com (no refresh grant — an expired credential is repaired by signing in again); inference answers on www.codebuff.com with the same bearer and the CLI's own system prompt, catalog handle, device-key signature and agent-run envelope. One account holds one 60-minute free window fixed at admission and locked to one model: a different model while a session is active is refused with `model_locked`, and heartbeats refresh state without extending the window. Synonyms for the catalog's wire ids are named by hand because the relay does not expose the picker's rows through `/v1/models`."
 [[providers]]
 id = "freeinference"
 label = "FreeInference"

@@ -521,6 +521,8 @@ mod tests {
                 status: 200,
                 body: body.to_string(),
                 content_type: None,
+                headers: Vec::new(),
+                redirected: false,
             })
         }
     }
@@ -529,6 +531,10 @@ mod tests {
     impl OAuthHttp for Replies {
         async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply> {
             self.reply("GET", url, headers)
+        }
+
+        async fn head(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply> {
+            self.reply("HEAD", url, headers)
         }
 
         async fn post_json(

@@ -460,7 +460,11 @@ fn panel_dialects_match_the_serde_dialect_enum() {
         offered.len(),
         "DIALECTS has a duplicate: {literal}"
     );
-    for dialect in Dialect::ALL {
+    let offered_by_panel: Vec<Dialect> = Dialect::ALL
+        .into_iter()
+        .filter(|dialect| !dialect.is_retired())
+        .collect();
+    for dialect in &offered_by_panel {
         let spelling = serde_json::to_value(dialect).unwrap();
         let spelling = spelling.as_str().unwrap();
         assert!(
@@ -468,7 +472,15 @@ fn panel_dialects_match_the_serde_dialect_enum() {
             "{dialect:?} ({spelling}) is missing from the panel's DIALECTS"
         );
     }
-    assert_eq!(offered.len(), Dialect::ALL.len());
+    for retired in Dialect::RETIRED {
+        let spelling = serde_json::to_value(retired).unwrap();
+        let spelling = spelling.as_str().unwrap();
+        assert!(
+            !offered.contains(&spelling),
+            "retired dialect {retired:?} ({spelling}) must not be offered by the panel"
+        );
+    }
+    assert_eq!(offered.len(), offered_by_panel.len());
 }
 
 #[test]
@@ -519,12 +531,16 @@ fn panel_dialect_capabilities_match_the_backend_validation_matrix() {
         rows.push((dialect, served));
     }
 
+    let current_dialects: Vec<Dialect> = Dialect::ALL
+        .into_iter()
+        .filter(|dialect| !dialect.is_retired())
+        .collect();
     assert_eq!(
         rows.len(),
-        Dialect::ALL.len(),
-        "every dialect needs exactly one DIALECT_CAPABILITIES row"
+        current_dialects.len(),
+        "every current dialect needs exactly one DIALECT_CAPABILITIES row"
     );
-    for dialect in Dialect::ALL {
+    for dialect in current_dialects {
         let (_, served) = rows
             .iter()
             .find(|(row, _)| *row == dialect)
@@ -632,6 +648,66 @@ fn shipped_catalog_parses_validates_and_freecode_offers_chat() {
             !provider.dialect_capability_mismatches().is_empty(),
             "Freecode must refuse {capability:?}"
         );
+    }
+}
+
+#[test]
+fn retired_providers_are_not_shipped_and_enabled_ones_are_rejected() {
+    let shipped = catalog();
+    for id in ["antigravity", "freebuff"] {
+        assert!(
+            shipped.get(id).is_none(),
+            "{id} must not be offered by the shipped catalog"
+        );
+        assert!(
+            mr_core::oauth::platform(id).is_none(),
+            "{id} must not be an available OAuth platform"
+        );
+        assert!(mr_core::oauth::is_retired(id));
+    }
+
+    for (dialect, platform) in [("antigravity", "antigravity"), ("freebuff", "freebuff")] {
+        let mut document = config_catalog();
+        document["providers"][0]["dialect"] = json!(dialect);
+        document["providers"][0]["auth"] = json!({"type": "oauth", "platform": platform});
+        document["providers"][0]["enabled"] = json!(true);
+        let enabled = config(document.clone());
+        let problems = enabled.validate();
+        assert!(
+            problems.iter().any(|p| p.contains("retired")),
+            "{dialect} should be rejected while enabled: {problems:?}"
+        );
+
+        document["providers"][0]["enabled"] = json!(false);
+        let disabled = config(document);
+        assert!(
+            disabled.validate().iter().all(|p| !p.contains("retired")),
+            "{dialect} must remain loadable while disabled"
+        );
+    }
+}
+
+#[test]
+fn freecode_quota_uses_verified_fields_only() {
+    use mr_core::quota::freecode::parse_usage;
+
+    let quota = parse_usage(&json!({
+        "usage": {"today": {"usedRatio": 0.4, "resetsAt": "2030-01-02T03:04:05Z"}}
+    }))
+    .unwrap();
+    assert_eq!(quota.used, 60.0);
+    assert_eq!(quota.remaining_percentage, 40.0);
+    assert!(quota.reset_at.is_some());
+    assert_eq!(quota.source.as_deref(), Some("freecode"));
+
+    for missing in [
+        json!({}),
+        json!({"usage": {}}),
+        json!({"usage": {"today": {}}}),
+        json!({"usage": {"today": {"usedRatio": null}}}),
+        json!({"usage": {"today": {"usedRatio": 1.2}}}),
+    ] {
+        assert!(parse_usage(&missing).is_err(), "{missing}");
     }
 }
 

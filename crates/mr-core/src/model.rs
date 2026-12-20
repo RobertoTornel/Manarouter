@@ -1191,6 +1191,31 @@ impl Provider {
                 self.base_url
             ));
         }
+        if self.enabled {
+            if let Some(name) = self.dialect.retirement() {
+                problems.push(format!(
+                    "provider {:?} is enabled but uses the retired {name} dialect; {name} is no \
+                     longer supported by this build. Disable or remove the provider, or move it \
+                     to another dialect.",
+                    self.id.as_str()
+                ));
+            }
+            if let AuthKind::OAuth { platform } = &self.auth {
+                let platform = platform.trim();
+                if let Some(name) = match platform {
+                    "antigravity" => Some("Google Antigravity"),
+                    "freebuff" => Some("Freebuff"),
+                    _ => None,
+                } {
+                    problems.push(format!(
+                        "provider {:?} is enabled but uses the retired {name} OAuth platform \
+                         ({platform:?}); {name} is no longer supported by this build. Disable or \
+                         remove the provider, or move it to another platform.",
+                        self.id.as_str()
+                    ));
+                }
+            }
+        }
         if self.accounts.is_empty() {
             problems.push("provider has no accounts, so it can never serve a request".into());
         }
