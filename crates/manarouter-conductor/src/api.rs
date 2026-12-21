@@ -318,6 +318,15 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
     ) && !is_relay_path(&path)
     {
         let headers = req.headers();
+        if let Some(fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if fetch_site.eq_ignore_ascii_case("cross-site") {
+                return ApiError::forbidden(
+                    "origin_rejected",
+                    "cross-site state-changing requests are refused",
+                )
+                .into_response();
+            }
+        }
         let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
         let referer = headers.get(header::REFERER).and_then(|v| v.to_str().ok());
         // The port the browser would have had to match: the one in this request's Host header,
