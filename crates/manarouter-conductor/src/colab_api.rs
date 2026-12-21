@@ -1040,7 +1040,9 @@ impl ColabState {
 
     /// Convenience constructor for the vault-backed resolver over the documented grant document.
     pub fn with_vault_resolver(vault: Arc<tokio::sync::Mutex<mr_core::secret::Vault>>) -> Self {
-        Self::new().with_resolver(Arc::new(VaultCredentialResolver::new(vault)))
+        Self::new()
+            .with_resolver(Arc::new(VaultCredentialResolver::new(vault)))
+            .with_executor(Arc::new(JupyterRuntimeExecutor))
     }
 
     /// Name a different vault id for the grant, for deployments that keep more than one.
@@ -1477,6 +1479,8 @@ pub struct SessionContext {
     pub connection: ConnectionInfo,
     /// The Google runtime resource name, for the record.
     pub runtime: String,
+    /// Remote script path uploaded to the Jupyter server for execution.
+    pub remote_path: Option<String>,
 }
 
 /// The Jupyter steps a job performs, in order.
@@ -1556,6 +1560,273 @@ impl RuntimeExecutor for NullRuntimeExecutor {
         Err(ColabError::Internal(
             "no runtime executor is wired into this build".to_owned(),
         ))
+    }
+}
+
+/// Real Jupyter Server executor talking directly to the Colab runtime's `connectionInfo`.
+///
+/// Uses only documented Jupyter Server endpoints (`/api/kernels`, `/api/contents/{path}`,
+/// `/api/kernels/{kernel_id}/channels`, `/files/{path}`) authenticated with
+/// `X-Colab-Runtime-Proxy-Token`.
+pub struct JupyterRuntimeExecutor;
+
+fn jupyter_ws_url(base_url: &str, kernel_id: &str) -> Result<String, ColabError> {
+    let trimmed = base_url.trim_end_matches('/');
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        return Err(ColabError::Jupyter(format!(
+            "unsupported runtime connection URL scheme: {trimmed}"
+        )));
+    };
+    Ok(format!(
+        "{ws_base}/api/kernels/{}/channels",
+        urlencoding::encode(kernel_id)
+    ))
+}
+
+async fn jupyter_request(
+    ctx: &SessionContext,
+    method: http::Method,
+    path: &str,
+    body: Option<Vec<u8>>,
+) -> Result<(http::StatusCode, bytes::Bytes), ColabError> {
+    let url = format!("{}{path}", ctx.connection.url.trim_end_matches('/'));
+    let mut builder = http::Request::builder().method(method).uri(&url);
+    for (name, value) in ctx.connection.jupyter_headers() {
+        builder = builder.header(name, value);
+    }
+    if body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let payload = body.unwrap_or_default();
+    let request = builder
+        .body(http_body_util::Full::new(bytes::Bytes::from(payload)))
+        .map_err(|e| ColabError::Jupyter(format!("cannot build Jupyter request: {e}")))?;
+    let client = sync_client().map_err(ColabError::Internal)?;
+    let response = tokio::time::timeout(UPSTREAM_TIMEOUT, client.request(request))
+        .await
+        .map_err(|_| ColabError::Jupyter("Jupyter runtime timed out".to_owned()))?
+        .map_err(|e| ColabError::Jupyter(format!("cannot reach Jupyter runtime: {e}")))?;
+    let status = response.status();
+    let bytes = tokio::time::timeout(UPSTREAM_TIMEOUT, response.into_body().collect())
+        .await
+        .map_err(|_| ColabError::Jupyter("Jupyter response body timed out".to_owned()))?
+        .map_err(|e| ColabError::Jupyter(format!("cannot read Jupyter response: {e}")))?
+        .to_bytes();
+    Ok((status, bytes))
+}
+
+#[async_trait::async_trait]
+impl RuntimeExecutor for JupyterRuntimeExecutor {
+    async fn start_kernel(&self, ctx: &SessionContext) -> Result<String, ColabError> {
+        let body = serde_json::to_vec(&json!({ "name": "python3" }))
+            .map_err(|e| ColabError::Jupyter(format!("cannot encode kernel request: {e}")))?;
+        let (status, bytes) =
+            jupyter_request(ctx, http::Method::POST, "/api/kernels", Some(body)).await?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&bytes);
+            return Err(ColabError::Jupyter(format!(
+                "POST /api/kernels returned {status}: {}",
+                text.chars().take(300).collect::<String>()
+            )));
+        }
+        let parsed: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| ColabError::Jupyter(format!("invalid /api/kernels JSON: {e}")))?;
+        parsed
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| ColabError::Jupyter("Jupyter /api/kernels returned no id".to_owned()))
+    }
+
+    async fn upload_script(
+        &self,
+        ctx: &SessionContext,
+        remote_path: &str,
+        script: &str,
+    ) -> Result<(), ColabError> {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+        let payload = json!({
+            "type": "file",
+            "format": "base64",
+            "content": encoded,
+        });
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| ColabError::Jupyter(format!("cannot encode upload payload: {e}")))?;
+        let path = format!("/api/contents/{}", urlencoding::encode(remote_path));
+        let (status, bytes) = jupyter_request(ctx, http::Method::PUT, &path, Some(body)).await?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&bytes);
+            return Err(ColabError::Jupyter(format!(
+                "PUT {path} returned {status}: {}",
+                text.chars().take(300).collect::<String>()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn execute(&self, ctx: &SessionContext, kernel_id: &str) -> Result<(), ColabError> {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let remote_path = ctx.remote_path.as_deref().ok_or_else(|| {
+            ColabError::Jupyter("missing uploaded script path for execution".to_owned())
+        })?;
+        let path_literal = serde_json::to_string(remote_path)
+            .map_err(|e| ColabError::Jupyter(format!("cannot encode script path: {e}")))?;
+        let code = format!("exec(compile(open({path_literal}).read(), {path_literal}, 'exec'))");
+
+        let ws_url = jupyter_ws_url(&ctx.connection.url, kernel_id)?;
+        let mut request = ws_url
+            .into_client_request()
+            .map_err(|e| ColabError::Jupyter(format!("cannot build WebSocket request: {e}")))?;
+        for (name, value) in ctx.connection.jupyter_headers() {
+            let header_name = http::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| ColabError::Jupyter(format!("invalid header name: {e}")))?;
+            let header_value = http::header::HeaderValue::from_str(&value)
+                .map_err(|e| ColabError::Jupyter(format!("invalid header value: {e}")))?;
+            request.headers_mut().insert(header_name, header_value);
+        }
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|e| ColabError::Jupyter(format!("WebSocket connect failed: {e}")))?;
+
+        let msg_id = Uuid::new_v4().to_string();
+        let session_id = Uuid::new_v4().to_string();
+        let execute_request = json!({
+            "header": {
+                "msg_id": msg_id,
+                "username": "manarouter",
+                "session": session_id,
+                "msg_type": "execute_request",
+                "version": "5.3",
+            },
+            "parent_header": {},
+            "metadata": {},
+            "content": {
+                "code": code,
+                "silent": false,
+                "store_history": false,
+                "user_expressions": {},
+                "allow_stdin": false,
+                "stop_on_error": true,
+            },
+            "channel": "shell",
+        });
+        ws.send(Message::Text(execute_request.to_string().into()))
+            .await
+            .map_err(|e| ColabError::Jupyter(format!("cannot send execute_request: {e}")))?;
+
+        let mut exec_error: Option<String> = None;
+        while let Some(frame) = ws.next().await {
+            let frame =
+                frame.map_err(|e| ColabError::Jupyter(format!("WebSocket read failed: {e}")))?;
+            let Message::Text(text) = frame else {
+                continue;
+            };
+            let Ok(msg) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let parent_id = msg
+                .get("parent_header")
+                .and_then(|p| p.get("msg_id"))
+                .and_then(Value::as_str);
+            if parent_id != Some(msg_id.as_str()) {
+                continue;
+            }
+            let msg_type = msg
+                .get("msg_type")
+                .or_else(|| msg.get("header").and_then(|h| h.get("msg_type")))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match msg_type {
+                "error" => {
+                    let ename = msg
+                        .get("content")
+                        .and_then(|c| c.get("ename"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Error");
+                    let evalue = msg
+                        .get("content")
+                        .and_then(|c| c.get("evalue"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    exec_error = Some(format!("{ename}: {evalue}"));
+                }
+                "execute_reply" => {
+                    if msg
+                        .get("content")
+                        .and_then(|c| c.get("status"))
+                        .and_then(Value::as_str)
+                        == Some("error")
+                        && exec_error.is_none()
+                    {
+                        let evalue = msg
+                            .get("content")
+                            .and_then(|c| c.get("evalue"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("execution failed");
+                        exec_error = Some(evalue.to_owned());
+                    }
+                }
+                "status"
+                    if msg
+                        .get("content")
+                        .and_then(|c| c.get("execution_state"))
+                        .and_then(Value::as_str)
+                        == Some("idle") =>
+                {
+                    let _ = ws.close(None).await;
+                    return match exec_error {
+                        Some(err) => Err(ColabError::Jupyter(err)),
+                        None => Ok(()),
+                    };
+                }
+                _ => {}
+            }
+        }
+        Err(exec_error
+            .map(ColabError::Jupyter)
+            .unwrap_or_else(|| ColabError::Jupyter("kernel channel closed before idle".to_owned())))
+    }
+
+    async fn fetch_file(&self, ctx: &SessionContext, path: &str) -> Result<Vec<u8>, ColabError> {
+        let trimmed = path.trim_start_matches('/');
+        let encoded_path = trimmed
+            .split('/')
+            .map(urlencoding::encode)
+            .collect::<Vec<_>>()
+            .join("/");
+        let uri_path = format!("/files/{encoded_path}");
+        let (status, bytes) = jupyter_request(ctx, http::Method::GET, &uri_path, None).await?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&bytes);
+            return Err(ColabError::Jupyter(format!(
+                "GET {uri_path} returned {status}: {}",
+                text.chars().take(300).collect::<String>()
+            )));
+        }
+        Ok(bytes.to_vec())
+    }
+
+    async fn delete_kernel(&self, ctx: &SessionContext, kernel_id: &str) -> Result<(), ColabError> {
+        let path = format!("/api/kernels/{}", urlencoding::encode(kernel_id));
+        let (status, bytes) = jupyter_request(ctx, http::Method::DELETE, &path, None).await?;
+        if !status.is_success() && status != http::StatusCode::NOT_FOUND {
+            let text = String::from_utf8_lossy(&bytes);
+            return Err(ColabError::Jupyter(format!(
+                "DELETE {path} returned {status}: {}",
+                text.chars().take(300).collect::<String>()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -2544,11 +2815,12 @@ async fn create_session(
         request.runtime.clone(),
         output_paths,
     );
+    let remote_path = format!("manarouter_{}.py", &id[..8.min(id.len())]);
     let ctx = SessionContext {
         connection,
         runtime: request.runtime.clone(),
+        remote_path: Some(remote_path.clone()),
     };
-    let remote_path = format!("manarouter_{}.py", &id[..8.min(id.len())]);
     let outcome = run_job(&state, &ctx, &mut record, &remote_path, &script).await;
     if let Err(e) = &outcome {
         record.transition("failed", Some(e.to_string()));
@@ -2635,6 +2907,7 @@ async fn delete_session(
                 let ctx = SessionContext {
                     connection,
                     runtime: record.runtime.clone(),
+                    remote_path: None,
                 };
                 interrupted = state.executor.delete_kernel(&ctx, kernel_id).await.is_ok();
             }
@@ -2701,3 +2974,188 @@ async fn fetch_runtime_resource(state: &ColabState, id: &str) -> ColabResult<Val
 // ---------------------------------------------------------------------------
 // Tests — offline only: no Google call, no network, no real credential anywhere
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod jupyter_executor_tests {
+    use super::*;
+    use axum::{
+        body::Bytes,
+        http::{HeaderMap, StatusCode},
+        routing::{delete, get, post, put},
+    };
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    #[tokio::test]
+    async fn jupyter_executor_rest_lifecycle_directly() {
+        let app = Router::new()
+            .route(
+                "/api/contents/{path}",
+                put(|headers: HeaderMap, _body: Bytes| async move {
+                    assert_eq!(
+                        headers
+                            .get("x-colab-runtime-proxy-token")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("tok-123")
+                    );
+                    (StatusCode::CREATED, Json(json!({ "ok": true })))
+                }),
+            )
+            .route(
+                "/api/kernels",
+                post(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get("x-colab-runtime-proxy-token")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("tok-123")
+                    );
+                    (StatusCode::CREATED, Json(json!({ "id": "kern-42" })))
+                }),
+            )
+            .route(
+                "/files/{path}",
+                get(|| async { (StatusCode::OK, b"artifact-bytes".to_vec()) }),
+            )
+            .route(
+                "/api/kernels/{id}",
+                delete(|| async { StatusCode::NO_CONTENT }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ctx = SessionContext {
+            connection: ConnectionInfo {
+                url: format!("http://{addr}"),
+                proxy_token: "tok-123".to_owned(),
+                expire_time: None,
+            },
+            runtime: "runtimes/rt-1".to_owned(),
+            remote_path: Some("manarouter_test.py".to_owned()),
+        };
+
+        let exec = JupyterRuntimeExecutor;
+        exec.upload_script(&ctx, "manarouter_test.py", "print('ok')")
+            .await
+            .unwrap();
+        let kernel_id = exec.start_kernel(&ctx).await.unwrap();
+        assert_eq!(kernel_id, "kern-42");
+        let data = exec.fetch_file(&ctx, "out.bin").await.unwrap();
+        assert_eq!(data, b"artifact-bytes");
+        exec.delete_kernel(&ctx, &kernel_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jupyter_executor_ws_execute_succeeds_on_idle() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = {
+                #[allow(clippy::result_large_err)]
+                let callback = |req: &http::Request<()>, resp| {
+                    assert_eq!(
+                        req.headers()
+                            .get("x-colab-runtime-proxy-token")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("tok-ws")
+                    );
+                    assert_eq!(req.uri().path(), "/api/kernels/kern-9/channels");
+                    Ok(resp)
+                };
+                tokio_tungstenite::accept_hdr_async(stream, callback)
+                    .await
+                    .unwrap()
+            };
+            if let Some(Ok(WsMessage::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let msg_id = req["header"]["msg_id"].as_str().unwrap().to_owned();
+                let reply = json!({
+                    "header": { "msg_type": "execute_reply" },
+                    "parent_header": { "msg_id": msg_id },
+                    "msg_type": "execute_reply",
+                    "content": { "status": "ok" },
+                });
+                let idle = json!({
+                    "header": { "msg_type": "status" },
+                    "parent_header": { "msg_id": msg_id },
+                    "msg_type": "status",
+                    "content": { "execution_state": "idle" },
+                });
+                ws.send(WsMessage::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+                ws.send(WsMessage::Text(idle.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let ctx = SessionContext {
+            connection: ConnectionInfo {
+                url: format!("http://{addr}"),
+                proxy_token: "tok-ws".to_owned(),
+                expire_time: None,
+            },
+            runtime: "runtimes/rt-ws".to_owned(),
+            remote_path: Some("manarouter_ws.py".to_owned()),
+        };
+
+        JupyterRuntimeExecutor
+            .execute(&ctx, "kern-9")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn jupyter_executor_ws_execute_reports_kernel_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(WsMessage::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let msg_id = req["header"]["msg_id"].as_str().unwrap().to_owned();
+                let err = json!({
+                    "header": { "msg_type": "error" },
+                    "parent_header": { "msg_id": msg_id },
+                    "msg_type": "error",
+                    "content": { "ename": "RuntimeError", "evalue": "boom" },
+                });
+                let idle = json!({
+                    "header": { "msg_type": "status" },
+                    "parent_header": { "msg_id": msg_id },
+                    "msg_type": "status",
+                    "content": { "execution_state": "idle" },
+                });
+                ws.send(WsMessage::Text(err.to_string().into()))
+                    .await
+                    .unwrap();
+                ws.send(WsMessage::Text(idle.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let ctx = SessionContext {
+            connection: ConnectionInfo {
+                url: format!("http://{addr}"),
+                proxy_token: "tok-err".to_owned(),
+                expire_time: None,
+            },
+            runtime: "runtimes/rt-err".to_owned(),
+            remote_path: Some("manarouter_err.py".to_owned()),
+        };
+
+        let err = JupyterRuntimeExecutor
+            .execute(&ctx, "kern-err")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("RuntimeError: boom"), "{err}");
+    }
+}

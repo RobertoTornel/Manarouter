@@ -1917,32 +1917,7 @@ async fn serve_kaggle(
 
 /// The kernel slug for a serve job: the GGUF stem, lower-cased, serve- prefixed.
 fn serve_kernel_slug(model_file: &str) -> String {
-    let stem = model_file
-        .rsplit('/')
-        .next()
-        .unwrap_or(model_file)
-        .trim_end_matches(".gguf");
-    let mut slug: String = stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    while slug.contains("--") {
-        slug = slug.replace("--", "-");
-    }
-    let slug = slug.trim_matches('-');
-    let prefixed = format!("serve-{}", if slug.is_empty() { "model" } else { slug });
-    prefixed
-        .chars()
-        .take(63)
-        .collect::<String>()
-        .trim_end_matches('-')
-        .to_owned()
+    mr_core::lane::serve::serve_kernel_slug(model_file)
 }
 
 /// The save_notebook payload for a serve job: the fine-tune shape, with the rendered serve kernel
@@ -1953,44 +1928,7 @@ fn serve_notebook_request(
     script: &str,
     deadline_secs: u64,
 ) -> Result<Value, KaggleError> {
-    if !slug.contains('/') || slug.split('/').any(str::is_empty) {
-        return Err(KaggleError::Api(ApiError::bad(
-            "slug_without_owner",
-            format!("{slug} is not a full Kaggle notebook slug"),
-        )));
-    }
-    // The notebook *title* has to follow the slug, not the weight file. Kaggle rejects a save
-    // whose title is already used by another notebook, and the weight file name is the same for
-    // every run of the same model - so titling by it made the second serve of any model fail with
-    // "title ... is already in use", even when the slug was fresh. Deriving it from the slug
-    // keeps title and slug in step: a re-run of the same slug updates that notebook in place,
-    // which is what a restart should do, and a differently-named run gets its own title.
-    let title = slug
-        .rsplit('/')
-        .next()
-        .unwrap_or(&job.model_file)
-        .to_owned();
-    let gym = FineTuneJob {
-        model: title,
-        // A serve kernel mounts no dataset: the weights arrive over the network. This is honest
-        // now that the training-only rule lives in validate_as_training - the placeholder that
-        // used to be passed and then overwritten is gone.
-        dataset_sources: Vec::new(),
-        script: script.to_owned(),
-        language: "python".to_owned(),
-        enable_internet: true,
-        // Kaggle spells the machine shape in SCREAMING_SNAKE. "NvidiaTeslaT4" is the *display*
-        // spelling the accelerator picker shows, and the API accepts it into the notebook
-        // record without complaint -- then never schedules the kernel, which is the silent
-        // "saved but hasLog=True, log empty, enableGpu=false" state the serve runs sat in.
-        // The training path has always sent NVIDIA_TESLA_T4 (see the machine-shape test in
-        // mr-core lane/kaggle.rs), so a serve kernel is the only submit that ever used the
-        // display form. Send the machine shape.
-        accelerator: Some("NVIDIA_TESLA_T4".to_owned()),
-    };
-    // The session dies with the run's own deadline, so an abandoned serve does not hold a GPU
-    // slot for Kaggle's 12 h maximum.
-    save_notebook_request_with_timeout(&gym, slug, deadline_secs)
+    mr_core::lane::serve::serve_notebook_request(job, slug, script, deadline_secs)
         .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))
 }
 

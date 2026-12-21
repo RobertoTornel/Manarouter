@@ -527,6 +527,10 @@ pub struct ProviderPlan {
     /// about that Kaggle account alone, and re-submitting immediately is what turns a single death
     /// into a burst of doomed submissions. `None` for a hosted API, which has no platform to park.
     pub rental_platform: Option<String>,
+    /// Serve metadata copied from `provider.extra["serve"]` so the relay can wake a Kaggle serve
+    /// kernel directly without hopping through the conductor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve: Option<serde_json::Value>,
     /// One step per visible model, so a `provider/model` or bare-model request can be served
     /// without a combo. Hidden models are absent.
     pub steps: Vec<StepPlan>,
@@ -901,6 +905,7 @@ impl RoutingSnapshot {
                         (provider.dialect == crate::dialect::Dialect::ModalVllm)
                             .then(|| "modal".to_owned())
                     }),
+                serve: provider.extra.get("serve").cloned(),
                 steps: Vec::new(),
                 hidden_models: provider
                     .models

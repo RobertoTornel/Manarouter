@@ -1770,6 +1770,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite 0.29.0",
  "tokio-util",
  "toml",
  "tower",
