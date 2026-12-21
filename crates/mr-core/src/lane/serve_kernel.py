@@ -192,7 +192,7 @@ if not url:
     sys.exit(1)
 
 endpoint = {"base_url": url + "/v1", "endpoint": url, "health": url + "/health",
-            "model": model_path.name, "spec": SPEC, "ctx": CTX, "idle_secs": IDLE_SECS}
+            "model": model_path.name, "spec": SPEC, "ctx": int(CTX), "idle_secs": IDLE_SECS}
 (pathlib.Path("/kaggle/working") / "endpoint.json").write_text(json.dumps(endpoint, indent=1))
 say("ENDPOINT " + json.dumps(endpoint))
 

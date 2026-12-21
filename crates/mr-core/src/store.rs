@@ -2923,6 +2923,12 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Another process (the relay and the conductor share this file) may have migrated while this
+    // one waited for the write lock; re-read under the lock so no migration runs twice.
+    let current: u32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if (current as usize) >= MIGRATIONS.len() {
+        return Ok(());
+    }
     // See `set_user_version`: zeroing first makes the subsequent bump unconditional on disk.
     set_user_version(&tx, 0)?;
     let mut applied = current;

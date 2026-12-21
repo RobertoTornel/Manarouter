@@ -276,8 +276,14 @@ fn anthropic_to_openai_response_keeps_input_and_cache_tokens() {
     assert_eq!(answer["usage"]["prompt_tokens"], 1052);
     assert_eq!(answer["usage"]["completion_tokens"], 7);
     assert_eq!(answer["usage"]["total_tokens"], 1059);
-    assert_eq!(answer["usage"]["prompt_tokens_details"]["cached_tokens"], 1000);
-    assert_eq!(answer["usage"]["prompt_tokens_details"]["cache_write_tokens"], 40);
+    assert_eq!(
+        answer["usage"]["prompt_tokens_details"]["cached_tokens"],
+        1000
+    );
+    assert_eq!(
+        answer["usage"]["prompt_tokens_details"]["cache_write_tokens"],
+        40
+    );
 }
 
 #[test]
@@ -300,7 +306,10 @@ fn anthropic_to_openai_stream_carries_input_and_cache_usage_on_the_finish_chunk(
     ];
     let mut chunks = Vec::new();
     for frame in &frames {
-        for wire in mr_dialects::translate_sse_data_for(&context, &frame.to_string(), Some(&mut state)).unwrap() {
+        for wire in
+            mr_dialects::translate_sse_data_for(&context, &frame.to_string(), Some(&mut state))
+                .unwrap()
+        {
             if let Some(data) = wire.trim().strip_prefix("data:") {
                 if data.trim() != "[DONE]" {
                     chunks.push(serde_json::from_str::<Value>(data.trim()).unwrap());
@@ -317,5 +326,11 @@ fn anthropic_to_openai_stream_carries_input_and_cache_usage_on_the_finish_chunk(
     assert_eq!(usage["total_tokens"], 1019);
     assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 1000);
     // Only the finish chunk may carry usage; an earlier chunk must not repeat a partial object.
-    assert_eq!(chunks.iter().filter(|c| c.get("usage").is_some_and(|u| !u.is_null())).count(), 1);
+    assert_eq!(
+        chunks
+            .iter()
+            .filter(|c| c.get("usage").is_some_and(|u| !u.is_null()))
+            .count(),
+        1
+    );
 }

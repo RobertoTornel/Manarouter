@@ -207,6 +207,9 @@ pub struct KaggleState {
     /// Where a live serve is written down, so restarting the conductor does not orphan a kernel
     /// that is still running and still billing. See `mr_core::rental_journal`.
     journal: Arc<Mutex<Option<mr_core::rental_journal::RentalJournal>>>,
+    /// Serialises wakes: the "is a serve already live" check and the submit that follows it must
+    /// not interleave, or a burst of client requests starts one billable kernel each.
+    wake_lock: Arc<Mutex<()>>,
 }
 
 impl KaggleState {
@@ -663,6 +666,7 @@ fn validated_kernel_ref(slug: &str) -> Result<String, KaggleError> {
         !part.is_empty()
             && part != "."
             && part != ".."
+            && !part.starts_with('-')
             && part
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -720,18 +724,21 @@ async fn save_and_start_session(
     save_request: Value,
     slug: &str,
     enable_internet: bool,
+    machine_shape: &str,
 ) -> Result<(Value, Option<i64>), KaggleError> {
     let saved = mcp_call(token, TOOL_SAVE_NOTEBOOK, save_request).await?;
     if save_notebook_refusal(&saved).is_some() {
         return Ok((saved, None));
     }
     // The machine shape is what decides whether Kaggle will schedule the kernel at all; the
-    // SCREAMING_SNAKE spelling is the API's, not the picker's display form.
+    // SCREAMING_SNAKE spelling is the API's, not the picker's display form. It is the caller's
+    // shape, not a fixed one: a CPU job (empty shape) must not be started on a GPU, and a job
+    // that saved one accelerator must not run on another.
     let request = create_session_request(
         slug,
         "python",
         "script",
-        Some("NVIDIA_TESLA_T4"),
+        Some(machine_shape.trim()),
         enable_internet,
     );
     match mcp_call(token, TOOL_CREATE_SESSION, request).await {
@@ -875,7 +882,9 @@ fn kernel_slug_from_model(model: &str) -> String {
 /// required username plus a model-derived kernel slug. A bare slug is refused, never completed
 /// with an invented username.
 fn full_slug(job: &KaggleJobSpec) -> Result<String, KaggleError> {
-    match &job.slug {
+    // The slug is spliced into Kaggle URLs and tool arguments, so whatever produced it is held to
+    // the same `owner/kernel-slug` character rules as a delete ref.
+    let slug = match &job.slug {
         Some(slug) => {
             if slug.contains('/') && !slug.split('/').any(str::is_empty) {
                 Ok(slug.clone())
@@ -893,7 +902,8 @@ fn full_slug(job: &KaggleJobSpec) -> Result<String, KaggleError> {
             job.username,
             kernel_slug_from_model(&job.model)
         )),
-    }
+    }?;
+    validated_kernel_ref(&slug)
 }
 
 /// The job fine-tune payload, validated. Err is a 400 naming the missing contract field.
@@ -1074,8 +1084,14 @@ async fn run_kaggle(
     let slug = full_slug(&job_spec)?;
     let request = fine_tune_request(&job_spec, &slug, deadline_secs)?;
 
-    let (result, _session_id) =
-        save_and_start_session(&token, request, &slug, job_spec.enable_internet).await?;
+    let (result, session_id) = save_and_start_session(
+        &token,
+        request,
+        &slug,
+        job_spec.enable_internet,
+        &job_spec.accelerator,
+    )
+    .await?;
     if let Some(refusal) = save_notebook_refusal(&result) {
         return Err(KaggleError::Api(ApiError::bad(
             "kaggle_refused_submission",
@@ -1110,7 +1126,9 @@ async fn run_kaggle(
             submitted_at: epoch_secs,
             submitted_instant: Instant::now(),
             slug: slug.clone(),
-            kernel_session_id: None,
+            // The id `create_notebook_session` returned is the only handle that can cancel the
+            // run before its first poll; dropping it left a fresh run uncancellable.
+            kernel_session_id: session_id,
             state: RunStateEnum::Submitted,
         })
         .await;
@@ -1745,7 +1763,8 @@ async fn collect_log_body(
         }
         // The sentinel is an SSE event name, so it is matched on the raw bytes rather than on the
         // parsed payloads: `sse_data_lines` drops non-data lines, and the name is one of them.
-        if is_event_stream && collected.windows(9).any(|w| w == b"END_OF_LOG") {
+        const SENTINEL: &[u8] = b"END_OF_LOG";
+        if is_event_stream && collected.windows(SENTINEL.len()).any(|w| w == SENTINEL) {
             break;
         }
         if collected.len() >= MAX_LOG_BYTES {
@@ -1839,11 +1858,14 @@ async fn serve_kaggle(
         ),
     };
 
+    let slug = validated_kernel_ref(&slug)?;
+
     let script = mr_core::lane::serve::render_serve_script(&spec.job)
         .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))?;
     let request = serve_notebook_request(&spec.job, &slug, &script, deadline_secs)?;
     let token = kaggle_credential(&app_state, &spec.account).await?;
-    let (result, session_id) = save_and_start_session(&token, request, &slug, true).await?;
+    let (result, session_id) =
+        save_and_start_session(&token, request, &slug, true, "NVIDIA_TESLA_T4").await?;
     // Refuse before anything is recorded. A serve record is a claim that a kernel exists and is
     // billing; writing one for a submission Kaggle declined is worse than answering with the
     // refusal, because nothing can ever cancel a session that was never created.
@@ -2058,6 +2080,12 @@ async fn get_serve_status(
             ..run.clone()
         };
         app_state.kaggle.serves.update(&run.run_id, expired).await;
+        // Past its deadline the session is over: end its journal record too, so a restart does
+        // not reinstate it as running and route to a tunnel that no longer exists.
+        app_state
+            .kaggle
+            .forget_serve(&run.run_id, mr_core::rental_journal::STATE_FAILED)
+            .await;
         return Err(KaggleError::DeadlineExceeded);
     }
 
@@ -2264,6 +2292,10 @@ pub fn spawn_serve_supervisor(state: AppState) {
                         ..run.clone()
                     };
                     state.kaggle.serves.update(&run.run_id, expired).await;
+                    state
+                        .kaggle
+                        .forget_serve(&run.run_id, mr_core::rental_journal::STATE_FAILED)
+                        .await;
                     tracing::info!(run_id = %run.run_id, slug = %run.slug, "serve run passed its deadline unpolled; marked expired");
                     continue;
                 }
@@ -2320,6 +2352,7 @@ async fn wake_serve(
     State(app_state): State<AppState>,
     TypedJson(body): TypedJson<WakeServeSpec>,
 ) -> Result<Json<Value>, KaggleError> {
+    let _wake = Arc::clone(&app_state.kaggle.wake_lock).lock_owned().await;
     let config = app_state.current_config().await;
     let provider = config
         .providers

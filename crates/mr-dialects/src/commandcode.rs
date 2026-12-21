@@ -890,15 +890,8 @@ pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes> {
 
 /// Build one `chat.completion` object from the accumulated stream.
 fn completion_object(state: &StreamState) -> Value {
-    let message = if state.tool_calls.is_empty() {
-        let mut message = json!({"role": "assistant", "content": state.content});
-        // The deliberation the model produced on the way to the answer. Absent when there was
-        // none, rather than an empty string: a client that renders `reasoning_content` should not
-        // be handed a blank thinker.
-        if !state.reasoning.is_empty() {
-            message["reasoning_content"] = json!(state.reasoning);
-        }
-        message
+    let mut message = if state.tool_calls.is_empty() {
+        json!({"role": "assistant", "content": state.content})
     } else {
         let tool_calls: Vec<Value> = state
             .tool_calls
@@ -911,9 +904,21 @@ fn completion_object(state: &StreamState) -> Value {
                 })
             })
             .collect();
-        // `content` is null whenever `tool_calls` is present — the client's own rule, restated.
-        json!({"role": "assistant", "content": Value::Null, "tool_calls": tool_calls})
+        // `content` is null only when the model said nothing before calling: text that preceded
+        // the calls is part of the answer and is kept.
+        let content = if state.content.is_empty() {
+            Value::Null
+        } else {
+            json!(state.content)
+        };
+        json!({"role": "assistant", "content": content, "tool_calls": tool_calls})
     };
+    // The deliberation the model produced on the way to the answer. Absent when there was
+    // none, rather than an empty string: a client that renders `reasoning_content` should not
+    // be handed a blank thinker.
+    if !state.reasoning.is_empty() {
+        message["reasoning_content"] = json!(state.reasoning);
+    }
 
     json!({
         "id": state.id,
@@ -1056,6 +1061,11 @@ pub fn translate(
     // Disjoint borrows of the two fields, so the Anthropic framing below can run while `state` is
     // still borrowed for the chunk building above.
     let Translator { state, anthropic } = translator;
+    // `Translator::new` has no context to seed the Anthropic framing state from, so it starts
+    // with an empty message id and model; without this `message_start` would carry both blank.
+    if anthropic.message_id.is_empty() {
+        *anthropic = AnthropicStreamState::new(ctx.upstream_model);
+    }
     let state = state.get_or_insert_with(|| StreamState::new(ctx));
     let step = classify(state, &v);
     let mut out: Vec<String> = Vec::new();

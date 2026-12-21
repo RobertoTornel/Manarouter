@@ -32,6 +32,9 @@ use crate::modal_wake::{WakeOutcome, MIN_DEPLOY_INTERVAL};
 /// How long one MCP call may take.
 const MCP_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// The most bytes of one MCP reply this module will buffer.
+const MAX_MCP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 /// `Accept` header required by Kaggle's Streamable HTTP MCP endpoint.
 const MCP_ACCEPT: &str = "application/json, text/event-stream";
 
@@ -275,16 +278,21 @@ async fn mcp_call(
         })?
         .map_err(|e| format!("could not reach {endpoint}: {e}"))?;
     let status = response.status();
-    let collected = tokio::time::timeout(MCP_TIMEOUT, response.into_body().collect())
-        .await
-        .map_err(|_| {
-            format!(
-                "{endpoint} did not finish answering within {}s",
-                MCP_TIMEOUT.as_secs()
-            )
-        })?
-        .map_err(|e| format!("could not read MCP response: {e}"))?
-        .to_bytes();
+    // Capped like the other rental calls: the reply is a small JSON-RPC envelope, so a body past
+    // the cap is a misbehaving endpoint, not something to buffer whole.
+    let collected = tokio::time::timeout(
+        MCP_TIMEOUT,
+        http_body_util::Limited::new(response.into_body(), MAX_MCP_RESPONSE_BYTES).collect(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "{endpoint} did not finish answering within {}s",
+            MCP_TIMEOUT.as_secs()
+        )
+    })?
+    .map_err(|e| format!("could not read MCP response: {e}"))?
+    .to_bytes();
     if !status.is_success() {
         let snippet: String = String::from_utf8_lossy(&collected)
             .chars()

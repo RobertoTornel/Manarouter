@@ -38,8 +38,9 @@ export function formatDuration(secs) {
 export function formatCompact(n) {
   if (!Number.isFinite(n)) return '—';
   if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${trim1(n / 1000)} k`;
-  if (n < 1_000_000_000) return `${trim1(n / 1_000_000)} M`;
+  // Switch units at 999.95 of the lower one, so rounding never prints "1000 k" for 999 950.
+  if (n < 999_950) return `${trim1(n / 1000)} k`;
+  if (n < 999_950_000) return `${trim1(n / 1_000_000)} M`;
   return `${trim1(n / 1_000_000_000)} G`;
 }
 

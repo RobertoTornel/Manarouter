@@ -184,13 +184,17 @@ export async function renderCombos(mount, ctx, selectedId) {
     renderEmptyDetail();
   }
 
+  // Last-request-wins: a slow poll must not land after a newer one (the interval does not wait).
+  let activitySeq = 0;
   const activityTimer = setInterval(() => { void refreshActivity(); }, 5000);
   async function refreshActivity() {
     if (!mount.isConnected) { clearInterval(activityTimer); return; }
     if (document.hidden) return;
+    const seq = ++activitySeq;
     try {
       const payload = await api.get('/api/activity');
       if (!mount.isConnected) { clearInterval(activityTimer); return; }
+      if (seq !== activitySeq) return;
       setActivity(extractList(payload, 'entries'));
     } catch {
       // Activity is an enhancement; a gap in it must never disturb the list an operator is editing.

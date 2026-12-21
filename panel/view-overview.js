@@ -361,14 +361,21 @@ export async function renderOverview(mount, ctx) {
     renderRelay();
   }
 
+  // Health ticks arrive every 5 s and do not wait for this fetch, so a slow round can overlap the
+  // next one. Last-request-wins: an older round that finishes late must not overwrite newer data.
+  let dataSeq = 0;
   async function refreshData() {
     if (!mount.isConnected) return;
-    [cachedProviders, cachedCombos, cachedActivity] = await Promise.all([
+    const seq = ++dataSeq;
+    const [providers, combos, activity] = await Promise.all([
       ctx.loadProviders().catch(() => cachedProviders),
       api.get('/api/combos').then((d) => extractList(d, 'combos')).catch(() => cachedCombos),
       api.get('/api/activity').then((d) => extractList(d, 'entries')).catch(() => cachedActivity),
     ]);
-    if (!mount.isConnected) return;
+    if (seq !== dataSeq || !mount.isConnected) return;
+    cachedProviders = providers;
+    cachedCombos = combos;
+    cachedActivity = activity;
     renderStats(ctx.state.health);
     renderCombos();
     renderActivity();

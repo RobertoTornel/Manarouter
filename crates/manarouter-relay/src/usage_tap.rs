@@ -215,7 +215,13 @@ pub struct UsageTap {
     framer: Framer,
     /// Whether an explicit end-of-stream signal was seen. Advisory.
     saw_done: bool,
+    /// Whether raw-byte observation was abandoned because the unframed tail outgrew
+    /// [`MAX_PENDING_BYTES`].
+    gave_up: bool,
 }
+
+/// The most unframed bytes [`UsageTap::observe_chunk`] holds before it stops observing.
+const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
 impl UsageTap {
     /// A tap that has observed nothing yet.
@@ -263,6 +269,9 @@ impl UsageTap {
     /// A chunk may split a frame anywhere, so the framer retains the partial tail for the next call
     /// and [`Self::finish`] drains whatever is left.
     pub fn observe_chunk(&mut self, bytes: &[u8]) {
+        if self.gave_up {
+            return;
+        }
         self.framer.push(bytes);
         while let Some((frame, raw)) = self.framer.next_raw() {
             let at = Instant::now();
@@ -275,6 +284,14 @@ impl UsageTap {
             } else {
                 self.ingest_text(&frame.data, at);
             }
+        }
+        // A body with no blank-line boundaries (a large non-streaming document, audio, an image)
+        // would otherwise be copied whole into the framer, and re-scanned from its start on every
+        // chunk. Usage rides in small frames or near a document's end, so past this bound the tap
+        // stops observing rather than buffering a response it was only meant to watch.
+        if self.framer.pending().len() > MAX_PENDING_BYTES {
+            let _ = self.framer.take_tail();
+            self.gave_up = true;
         }
     }
 

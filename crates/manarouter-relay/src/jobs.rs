@@ -230,7 +230,9 @@ impl JobLane {
             .map_err(|e| Refusal::internal(format!("could not create job directory: {e}")))?;
         let bytes = serde_json::to_vec_pretty(rec)
             .map_err(|e| Refusal::internal(format!("could not encode job record: {e}")))?;
-        std::fs::write(self.record_path(&rec.id), bytes)
+        // Atomic: the driver and `cancel` write the same record from different tasks, and a reader
+        // must never see half of one.
+        crate::local_api::write_atomic(&self.record_path(&rec.id), &bytes)
             .map_err(|e| Refusal::internal(format!("could not write job record: {e}")))
     }
 
@@ -373,8 +375,16 @@ impl JobLane {
         if !rec.artifacts.iter().any(|a| a == name) {
             return Err(Refusal::not_found("artifact", name));
         }
-        let bytes = std::fs::read(self.job_dir(id).join(name))
-            .map_err(|_| Refusal::not_found("artifact", name))?;
+        let path = self.job_dir(id).join(name);
+        // Size first: reading an oversized artifact into memory only to refuse it would defeat the cap.
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_ARTIFACT_BYTES as u64) {
+            return Err(Refusal::with_status(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "artifact exceeds the readable size limit",
+            ));
+        }
+        let bytes = std::fs::read(&path).map_err(|_| Refusal::not_found("artifact", name))?;
         if bytes.len() > MAX_ARTIFACT_BYTES {
             return Err(Refusal::with_status(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -500,20 +510,29 @@ async fn driver(lane: Arc<JobLane>, id: String) {
     let deadline = now_ms() + rec.spec.max_seconds.saturating_mul(1000);
 
     loop {
-        if let Err(save) = lane.save(&rec) {
-            tracing::warn!(job = %id, ?save, "could not persist the job record mid-run");
-        }
+        // Look for a cancellation *before* writing: `cancel` persists its record from another task
+        // while this one sleeps or polls, and saving this task's stale copy first would overwrite
+        // the cancellation and let the job carry on.
         match lane.load(&id) {
             Ok(current) if current.cancelled => {
+                // A cancel that arrived while the backend was launching could not name the new
+                // instance; this copy of the record can, so terminate it here (best effort, and a
+                // second terminate of an already-gone instance is harmless).
+                let _ = backend.cancel(&rec).await;
                 rec = current;
                 break;
             }
             _ => {}
         }
+        if let Err(save) = lane.save(&rec) {
+            tracing::warn!(job = %id, ?save, "could not persist the job record mid-run");
+        }
         if now_ms() >= deadline {
             rec.status = JobStatus::Failed;
             rec.error = Some("the job exceeded its max_seconds budget".to_owned());
             rec.finished_at_ms = Some(now_ms());
+            // Failing the job must not leave a rental billing: terminate it, best effort.
+            let _ = backend.cancel(&rec).await;
             break;
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -533,11 +552,14 @@ async fn driver(lane: Arc<JobLane>, id: String) {
                 rec.status = JobStatus::Failed;
                 rec.error = Some(e);
                 rec.finished_at_ms = Some(now_ms());
+                let _ = backend.cancel(&rec).await;
                 break;
             }
         }
     }
-    if !rec.cancelled {
+    // A cancellation that landed during the last poll is the final word: do not overwrite it.
+    let cancelled_meanwhile = matches!(lane.load(&id), Ok(current) if current.cancelled);
+    if !rec.cancelled && !cancelled_meanwhile {
         if let Err(save) = lane.save(&rec) {
             tracing::warn!(job = %id, ?save, "could not persist the finished job record");
         }

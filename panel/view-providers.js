@@ -775,13 +775,19 @@ export async function renderProviders(mount, ctx) {
     if (p && drawerId === providerId && body) { renderDetail(body, p); }
   }
 
+  // Last-request-wins: a digest-triggered reload and an operator-triggered one can overlap, and the
+  // slower, older response must not land on top of the newer list.
+  let reloadSeq = 0;
   async function reload(force = false) {
+    const seq = ++reloadSeq;
     try {
       // Keep the server's config order: it is what "Date added" sorts by, and re-sorting here
       // would silently destroy that order before the operator ever chose a sort mode.
-      providers = (await ctx.loadProviders(force)).slice();
+      const next = (await ctx.loadProviders(force)).slice();
+      if (seq !== reloadSeq) return;
+      providers = next;
     } catch (err) {
-      tableWrap.replaceChildren(errorBlock(err));
+      if (seq === reloadSeq) tableWrap.replaceChildren(errorBlock(err));
       return;
     }
     renderTable();

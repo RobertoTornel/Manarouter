@@ -454,9 +454,21 @@ async fn read_batch_file(app: &AppState, file_id: &str) -> Result<Vec<u8>, Refus
     }
 
     for path in candidates {
-        let read = tokio::task::spawn_blocking(move || std::fs::read(&path))
-            .await
-            .map_err(|error| Refusal::internal(format!("the file read task failed: {error}")))?;
+        let read = tokio::task::spawn_blocking(move || {
+            // A deleted file keeps its bytes on disk (a batch may still need them to resume) but
+            // is hidden from the API, so its record is consulted before its bytes are served.
+            let deleted = std::fs::read(path.with_extension("json"))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                .and_then(|meta| meta.get("deleted").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if deleted {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+            }
+            std::fs::read(&path)
+        })
+        .await
+        .map_err(|error| Refusal::internal(format!("the file read task failed: {error}")))?;
         match read {
             Ok(bytes) => return Ok(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,

@@ -1685,8 +1685,10 @@ impl StreamState {
     fn on_server_error(&mut self, message: &str, mut effects: Effects) -> Effects {
         if self.text_seen {
             // The client already has text. Cutting it off with an error object would discard an
-            // answer the user can see, so the turn is finished normally and the stream ends.
-            effects.sse.extend(self.finish("stop"));
+            // answer the user can see, so the turn is finished normally and the stream ends. A call
+            // already surfaced still ends the turn as `tool_calls`, or the client never answers it.
+            let reason = self.stop_reason();
+            effects.sse.extend(self.finish(reason));
         } else {
             effects
                 .sse
@@ -1708,7 +1710,10 @@ impl StreamState {
         if self.ended {
             return effects;
         }
-        effects.sse.extend(self.finish("stop"));
+        // A tool call already handed to the client must still end the turn as `tool_calls`: that is
+        // the only reason an OpenAI client answers the call.
+        let reason = self.stop_reason();
+        effects.sse.extend(self.finish(reason));
         effects.ended = true;
         self.ended = true;
         self.end_reason = Some(EndReason::ServerEnd);

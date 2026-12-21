@@ -29,8 +29,11 @@ export async function renderPeers(mount, ctx) {
     return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
   }
 
-  function formatPayload(raw) {
+  function formatPayload(raw, entityType) {
     if (!raw) return '(deleted / absent)';
+    // Vault secrets travel in the conflict payload as plaintext ({"value": "..."}). Never draw
+    // them: the operator picks a side by entity, and a provider key on screen is a leak.
+    if (entityType === 'secret') return '(secret value hidden)';
     try {
       return JSON.stringify(JSON.parse(raw), null, 2);
     } catch {
@@ -110,8 +113,10 @@ export async function renderPeers(mount, ctx) {
             danger: false,
           });
           if (!ok) return;
-          await runAction('Promote to lead', () => api.post('/api/peers/promote', {}));
-          ctx.toast.success('This peer is now the lead.');
+          await runAction('Promote to lead', async () => {
+            await api.post('/api/peers/promote', {});
+            ctx.toast.success('This peer is now the lead.');
+          });
         },
       }, status.enabled ? 'Promote to lead' : 'Start as lead'));
     }
@@ -167,11 +172,11 @@ export async function renderPeers(mount, ctx) {
       h('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:12px 0;' },
         h('div', {},
           h('div', { class: 'hint', style: 'margin-bottom:4px;' }, 'Local version'),
-          h('pre', { class: 'mono', style: 'max-height:180px;overflow:auto;padding:8px;background:var(--bg-subtle, rgba(255,255,255,0.04));border-radius:6px;font-size:0.8rem;' }, formatPayload(c.local_payload)),
+          h('pre', { class: 'mono', style: 'max-height:180px;overflow:auto;padding:8px;background:var(--bg-subtle, rgba(255,255,255,0.04));border-radius:6px;font-size:0.8rem;' }, formatPayload(c.local_payload, c.entity_type)),
         ),
         h('div', {},
           h('div', { class: 'hint', style: 'margin-bottom:4px;' }, 'Remote version'),
-          h('pre', { class: 'mono', style: 'max-height:180px;overflow:auto;padding:8px;background:var(--bg-subtle, rgba(255,255,255,0.04));border-radius:6px;font-size:0.8rem;' }, formatPayload(c.remote_payload)),
+          h('pre', { class: 'mono', style: 'max-height:180px;overflow:auto;padding:8px;background:var(--bg-subtle, rgba(255,255,255,0.04));border-radius:6px;font-size:0.8rem;' }, formatPayload(c.remote_payload, c.entity_type)),
         ),
       ),
       h('div', { class: 'toolbar' },

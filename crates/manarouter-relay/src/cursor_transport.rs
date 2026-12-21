@@ -78,6 +78,16 @@ const FIRST_ANSWER_GRACE: Duration = Duration::from_secs(5);
 /// misbehaving host spend the relay's memory, and the relay's error path only looks at the text.
 const MAX_ERROR_BODY: usize = 64 * 1024;
 
+/// How long opening a stream may take: the TCP connect, the TLS and h2 handshakes and the response
+/// head. The turn's own [`TOTAL_TIMEOUT`] only starts once the head has arrived, so without this a
+/// host that accepts the connection and then goes silent would hold the request forever.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one `BidiAppend` may take, from its request to the end of its (tiny) reply. The reply is
+/// read to the end, so a server that answers the head and never closes the stream would otherwise
+/// stall the pump on its first append.
+const APPEND_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Anything that stops a Cursor turn.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -545,17 +555,29 @@ impl ClientSink for AppendSink {
             let seqno = self.seqno;
             self.seqno = self.seqno.saturating_add(1);
             let body = cursor::bidi_append_request(&self.request_id, seqno, &payload);
-            let opened = self
-                .exchange
-                .open(ExchangeRequest {
-                    origin: self.origin.clone(),
-                    path: cursor::BIDI_APPEND_PATH,
-                    headers: self.headers.clone(),
-                    body: Bytes::from(body),
-                })
-                .await?;
-            let status = opened.status;
-            let (reply, _) = collect(opened.stream, MAX_ERROR_BODY).await?;
+            let call = async {
+                let opened = self
+                    .exchange
+                    .open(ExchangeRequest {
+                        origin: self.origin.clone(),
+                        path: cursor::BIDI_APPEND_PATH,
+                        headers: self.headers.clone(),
+                        body: Bytes::from(body),
+                    })
+                    .await?;
+                let status = opened.status;
+                let (reply, _) = collect(opened.stream, MAX_ERROR_BODY).await?;
+                Ok::<_, Error>((status, reply))
+            };
+            let (status, reply) =
+                tokio::time::timeout(APPEND_TIMEOUT, call)
+                    .await
+                    .map_err(|_| {
+                        Error::Transport(format!(
+                            "the client message timed out after {}s (append {seqno})",
+                            APPEND_TIMEOUT.as_secs()
+                        ))
+                    })??;
             if status.is_success() {
                 tracing::debug!(
                     bytes = payload.len(),
@@ -635,6 +657,11 @@ async fn pump(
     let mut decoder = FrameDecoder::new();
     let mut grace: Option<Instant> = None;
     'turn: loop {
+        // The client hung up: nothing can be delivered any more, and reading on would keep a turn
+        // (and its provider-side work) alive until the deadline for nobody.
+        if answers.tx.is_closed() {
+            break;
+        }
         let now = Instant::now();
         if now >= deadline {
             let effects = state.on_timeout();
@@ -887,6 +914,21 @@ impl Exchange for DirectH2Exchange {
         request: ExchangeRequest,
     ) -> BoxFuture<'a, Result<ExchangeResponse, Error>> {
         Box::pin(async move {
+            match tokio::time::timeout(OPEN_TIMEOUT, self.open_stream(request)).await {
+                Ok(opened) => opened,
+                Err(_) => Err(Error::Transport(format!(
+                    "opening the stream timed out after {}s",
+                    OPEN_TIMEOUT.as_secs()
+                ))),
+            }
+        })
+    }
+}
+
+impl DirectH2Exchange {
+    /// Connect, handshake, send the request and wait for the response head.
+    async fn open_stream(&self, request: ExchangeRequest) -> Result<ExchangeResponse, Error> {
+        {
             let authority = request.origin.clone();
             let (host, port) = split_origin(&authority)?;
             let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
@@ -946,7 +988,7 @@ impl Exchange for DirectH2Exchange {
                 headers: head.headers,
                 stream: Box::new(H2Stream { _send: send, recv }),
             })
-        })
+        }
     }
 }
 

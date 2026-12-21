@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -336,7 +337,10 @@ def run_job(command, image="torch", timeout_s=3600, env_json="{}", script="", fi
     env["JOB_DIR"] = job_dir
     try:
         for rel, content in json.loads(files_json or "{}").items():
-            dest = os.path.join(job_dir, rel.lstrip("/"))
+            dest = os.path.normpath(os.path.join(job_dir, rel.lstrip("/")))
+            # The docstring promises files under $JOB_DIR; a "../" path would write elsewhere.
+            if not dest.startswith(job_dir + os.sep):
+                raise ValueError("path escapes the job directory: %s" % rel)
             os.makedirs(os.path.dirname(dest) or job_dir, exist_ok=True)
             with open(dest, "w") as f:
                 f.write(content)
@@ -346,6 +350,7 @@ def run_job(command, image="torch", timeout_s=3600, env_json="{}", script="", fi
                 f.write(script)
             env["JOB_SCRIPT"] = script_path
     except Exception as e:
+        shutil.rmtree(job_dir, ignore_errors=True)
         return {"ok": False, "error": "could not stage the job files: %s" % e}
 
     try:
@@ -386,6 +391,9 @@ def run_job(command, image="torch", timeout_s=3600, env_json="{}", script="", fi
             "seconds": round(time.time() - started, 2),
             "stdout": out[-8000:],
         }
+    finally:
+        # The docstring promises the temp tree is removed; warm containers would otherwise keep it.
+        shutil.rmtree(job_dir, ignore_errors=True)
 
 
 def _collect_outputs(job_dir, limit=64 * 1024):

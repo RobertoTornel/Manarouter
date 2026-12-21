@@ -297,16 +297,26 @@ impl ServeJob {
 /// The kernel program for a job, with its parameters bound in front of the fixed body.
 ///
 /// The env prelude is generated from the job's own environment table and uses only
-/// os.environ assignments of Rust-debug-escaped string literals, so no value can terminate the
+/// os.environ assignments of JSON-escaped string literals, so no value can terminate the
 /// literal it sits in. The body is the embedded kernel, unchanged.
 pub fn render_serve_script(job: &ServeJob) -> Result<String, String> {
     job.validate()?;
     let mut script = String::from("import os\n");
     for (key, value) in job.kernel_env() {
-        script.push_str(&format!("os.environ[{key:?}] = {value:?}\n"));
+        script.push_str(&format!(
+            "os.environ[{}] = {}\n",
+            python_string(&key),
+            python_string(&value)
+        ));
     }
     script.push_str(SERVE_KERNEL);
     Ok(script)
+}
+
+/// A string as a Python literal. JSON string syntax is valid Python; Rust's `{:?}` is not (it
+/// writes `\u{..}` for non-printable characters, which Python rejects as a syntax error).
+fn python_string(value: &str) -> String {
+    serde_json::to_string(value).expect("strings serialize to a Python-compatible literal")
 }
 
 /// The endpoint a running kernel published, as the log harvest reads it back.
@@ -326,8 +336,26 @@ pub struct ServeEndpoint {
     #[serde(default)]
     pub spec: String,
     /// The context size the server was started with.
-    #[serde(default)]
+    ///
+    /// Older kernels printed it as a string (`"8192"`, straight from the environment), and a strict
+    /// `u32` made the whole endpoint line unreadable, so the session ran and billed while the
+    /// router never learned its address. A number and a numeric string are both accepted.
+    #[serde(default, deserialize_with = "lenient_u32")]
     pub ctx: u32,
+}
+
+fn lenient_u32<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Count {
+        Number(u32),
+        Text(String),
+    }
+    match Option::<Count>::deserialize(deserializer)? {
+        None => Ok(0),
+        Some(Count::Number(n)) => Ok(n),
+        Some(Count::Text(text)) => text.trim().parse().map_err(serde::de::Error::custom),
+    }
 }
 
 /// Read the published endpoint out of a kernel's log text.
@@ -403,4 +431,22 @@ pub fn serve_notebook_request(
         accelerator: Some("NVIDIA_TESLA_T4".to_owned()),
     };
     super::kaggle::save_notebook_request_with_timeout(&gym, slug, deadline_secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harvest_accepts_a_string_ctx() {
+        let log = r#"[serve] ENDPOINT {"base_url":"https://x.trycloudflare.com/v1","endpoint":"https://x.trycloudflare.com","ctx":"8192"}"#;
+        assert_eq!(harvest_endpoint(log).expect("endpoint").ctx, 8192);
+        let log = r#"ENDPOINT {"base_url":"b","endpoint":"e","ctx":4096}"#;
+        assert_eq!(harvest_endpoint(log).expect("endpoint").ctx, 4096);
+    }
+
+    #[test]
+    fn python_literals_are_valid_python_for_odd_characters() {
+        assert_eq!(python_string("a\u{1}\"\n"), "\"a\\u0001\\\"\\n\"");
+    }
 }

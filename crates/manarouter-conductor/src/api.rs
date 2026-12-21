@@ -413,7 +413,8 @@ fn host_port(headers: &HeaderMap) -> Option<u16> {
 /// Everything else (a random host on the LAN, anything routed from the internet) is refused
 /// before the origin check ever runs.
 fn is_trusted_control_peer(peer: SocketAddr) -> bool {
-    let ip = peer.ip();
+    // A dual-stack listener reports an IPv4 client as `::ffff:a.b.c.d`; judge the IPv4 address.
+    let ip = peer.ip().to_canonical();
     if ip.is_loopback() {
         return true;
     }
@@ -1398,6 +1399,12 @@ async fn login(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    // Count the attempt before the slow verification, not after it: a burst of concurrent guesses
+    // would otherwise all pass the `is_limited` check above before any failure was recorded. A
+    // successful login clears the count again.
+    if let Some(ip) = peer_ip {
+        crate::auth::login_limiter().record_failure(ip);
+    }
     let ok = match stored_hash {
         Some(stored) => {
             tokio::task::spawn_blocking(move || crate::auth::verify_password(&password, &stored))
@@ -1415,9 +1422,6 @@ async fn login(
         append_cookie(&mut response, &session_cookie(&token, secure))?;
         Ok(response)
     } else {
-        if let Some(ip) = peer_ip {
-            crate::auth::login_limiter().record_failure(ip);
-        }
         tokio::time::sleep(Duration::from_millis(crate::auth::LOGIN_FAILURE_DELAY_MS)).await;
         Err(ApiError::unauthorized("the password is incorrect"))
     }
@@ -1473,6 +1477,19 @@ async fn change_password(
         }
     };
 
+    let peer_ip = peer.as_ref().map(|p| p.0 .0.ip());
+    // The current-password check is a password oracle for anyone holding a session, so it shares
+    // the login limiter (the limiter's own docs say it covers `/api/password`).
+    if let Some(ip) = peer_ip {
+        if crate::auth::login_limiter().is_limited(ip) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+                "too many failed password attempts; wait a minute and try again",
+            ));
+        }
+    }
+
     let _mutation = state.mutation_lock.lock().await;
 
     let stored_hash = {
@@ -1494,6 +1511,9 @@ async fn change_password(
                 .await
                 .unwrap_or(false);
         if !ok {
+            if let Some(ip) = peer_ip {
+                crate::auth::login_limiter().record_failure(ip);
+            }
             tokio::time::sleep(Duration::from_millis(crate::auth::LOGIN_FAILURE_DELAY_MS)).await;
             return Err(ApiError::bad(
                 "wrong_current_password",
@@ -1799,6 +1819,14 @@ async fn put_ports(
                         format!("{side}.host must be a non-empty string"),
                     )
                 })?;
+            // The listener resolves this exact string at the next restart, and a control plane
+            // that cannot bind exits instead of serving; refuse a host that cannot resolve now.
+            if tokio::net::lookup_host((host, 0)).await.is_err() {
+                return Err(ApiError::bad(
+                    "invalid_ports",
+                    format!("{side}.host {host:?} is not an address this service can bind"),
+                ));
+            }
             if side == "relay" {
                 next.relay.host = host.to_owned();
             } else {
@@ -4031,3 +4059,19 @@ fn resolve_doc(dir: Option<&FsPath>, name: &str) -> ApiResult<std::path::PathBuf
 }
 
 // ---8<--- tests appended below ---
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn trusted_peers_include_mapped_loopback_and_tailnet() {
+        let peer = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 1);
+        assert!(is_trusted_control_peer(peer("127.0.0.1")));
+        assert!(is_trusted_control_peer(peer("::1")));
+        assert!(is_trusted_control_peer(peer("::ffff:127.0.0.1")));
+        assert!(is_trusted_control_peer(peer("::ffff:100.100.1.1")));
+        assert!(!is_trusted_control_peer(peer("::ffff:192.168.1.5")));
+        assert!(!is_trusted_control_peer(peer("100.128.0.1")));
+    }
+}

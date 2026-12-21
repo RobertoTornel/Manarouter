@@ -64,9 +64,12 @@ pub fn is_metadata_host(host: &str) -> bool {
             std::net::IpAddr::V4(v4) => v4.is_link_local(),
             std::net::IpAddr::V6(v6) => {
                 let segs = v6.segments();
-                // fe80::/10 link-local or AWS IMDSv6 fd00:ec2::254
+                // fe80::/10 link-local or AWS IMDSv6 fd00:ec2::254. An IPv4-mapped literal
+                // (`::ffff:169.254.169.254`) reaches the IPv4 metadata address on a dual-stack
+                // socket, so it is judged by its IPv4 form.
                 (segs[0] & 0xffc0) == 0xfe80
                     || v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
+                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
             }
         };
     }

@@ -43,7 +43,7 @@ use http::Method;
 use mr_core::dialect::AuthKind;
 use mr_core::model::Provider;
 
-use crate::output::{require_provider, CliError, Table};
+use crate::output::{redact_text, require_provider, CliError, Table};
 use crate::provider::net;
 use crate::Ctx;
 
@@ -240,7 +240,7 @@ async fn send(ctx: &Ctx, a: SendArgs) -> Result<(), CliError> {
             "status": reply.status.as_u16(),
             "ok": reply.status.is_success(),
             "latency_ms": reply.elapsed.as_millis(),
-            "body": reply.body,
+            "body": redact_text(&reply.body),
         }))?;
         // A non-2xx is a failed *request*, not a failed command: the body is the answer.
         return if reply.status.is_success() {
@@ -274,7 +274,7 @@ async fn send(ctx: &Ctx, a: SendArgs) -> Result<(), CliError> {
 
     if !reply.body.trim().is_empty() {
         println!();
-        println!("{}", reply.body);
+        println!("{}", redact_text(&reply.body));
     }
 
     if reply.status.is_success() {

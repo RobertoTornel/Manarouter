@@ -329,7 +329,10 @@ impl VaultStore {
 
 impl CredentialStore for VaultStore {
     fn refresh_lock_directory(&self) -> Option<std::path::PathBuf> {
-        Some(lock_std(&self.vault).directory().to_owned())
+        let vault = lock_std(&self.vault);
+        // The degraded in-memory vault has no directory; a relative lock path would land in the
+        // working directory.
+        (!vault.is_in_memory()).then(|| vault.directory().to_owned())
     }
     fn load(&self, key: &str) -> Result<Option<TokenSet>> {
         // A poisoned mutex means *some* holder panicked while holding it; the vault data
@@ -395,7 +398,7 @@ fn lock_refresh_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 fn lock_refresh_file(_: &std::path::Path) -> std::io::Result<std::fs::File> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "cross-process Freecode refresh locking is unavailable",
+        "cross-process credential refresh locking is unavailable",
     ))
 }
 
@@ -552,34 +555,39 @@ impl Refresher {
             message,
         };
 
-        // Freecode refresh tokens rotate. Relay and conductor run independently and can both
-        // discover an expired grant, so their per-process mutexes are insufficient. Hold a
-        // separate advisory lock over the read, exchange, and durable write.
-        let prior = if self.platform.id() == "freecode" && force {
+        // Refresh tokens rotate, and the relay, the conductor and the CLI run as independent
+        // processes over the same vault, so their per-process mutexes are insufficient: two
+        // processes that both find a grant due would each spend the same single-use refresh
+        // token, and the loser would sign the account out. Hold a separate advisory lock over the
+        // read, exchange, and durable write.
+        let freecode = self.platform.id() == "freecode";
+        let prior = if force {
             self.store
                 .load(credential)
                 .map_err(|e| failure(format!("stored credential could not be read: {e}")))?
         } else {
             None
         };
-        let _process_lock = if self.platform.id() == "freecode" {
-            if let Some(dir) = self.store.refresh_lock_directory() {
-                use sha2::{Digest, Sha256};
-                let name = format!(
-                    "oauth-refresh-{:x}.lock",
-                    Sha256::digest(credential.as_bytes())
-                );
-                let path = dir.join(name);
-                Some(
-                    tokio::task::spawn_blocking(move || lock_refresh_file(&path))
-                        .await
-                        .map_err(|_| failure("could not acquire credential refresh lock".into()))?
-                        .map_err(|e| {
-                            failure(format!("could not acquire credential refresh lock: {e}"))
-                        })?,
-                )
-            } else {
-                None
+        let _process_lock = if let Some(dir) = self.store.refresh_lock_directory() {
+            use sha2::{Digest, Sha256};
+            let name = format!(
+                "oauth-refresh-{:x}.lock",
+                Sha256::digest(credential.as_bytes())
+            );
+            let path = dir.join(name);
+            match tokio::task::spawn_blocking(move || lock_refresh_file(&path))
+                .await
+                .map_err(|_| failure("could not acquire credential refresh lock".into()))?
+            {
+                Ok(file) => Some(file),
+                // Freecode has always required the lock. Elsewhere a platform without advisory
+                // locks degrades to the in-process slot rather than refusing to refresh at all.
+                Err(e) if !freecode && e.kind() == std::io::ErrorKind::Unsupported => None,
+                Err(e) => {
+                    return Err(failure(format!(
+                        "could not acquire credential refresh lock: {e}"
+                    )))
+                }
             }
         } else {
             None
@@ -684,7 +692,16 @@ impl Refresher {
                 if refresh_failure.class.is_permanent()
                     && refresh_failure.message.contains("invalid_grant")
                 {
-                    let _ = self.store.delete(credential);
+                    // Delete only the grant that was just refused. A sign-in (or another
+                    // process's rotation) may have replaced it while the request was in flight,
+                    // and deleting that replacement would destroy a working credential.
+                    let unchanged = matches!(
+                        self.store.load(credential),
+                        Ok(Some(current)) if grant_fingerprint(&current) == grant_fingerprint(&tokens)
+                    );
+                    if unchanged {
+                        let _ = self.store.delete(credential);
+                    }
                     lock_std(&self.last_refreshed).remove(credential);
                 }
                 self.remember_failure(credential, &refresh_failure, (self.now)(), &tokens);

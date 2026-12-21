@@ -34,15 +34,20 @@ const toast = createToasts(document.getElementById('toasts'));
 
 // Load-once provider cache with in-flight de-duplication: several views want the same list and
 // providers are the heaviest collection the control plane serves.
+let providersSeq = 0;
 async function loadProviders(force = false) {
   if (!force && state.providers) return state.providers;
   if (state.providersPromise && !force) return state.providersPromise;
+  // A forced read supersedes any read still in flight: only the newest may fill the cache, or an
+  // older response that lands late would put back the list the forced read was meant to replace.
+  const seq = ++providersSeq;
   state.providersPromise = api.get('/api/providers')
     .then((data) => {
-      state.providers = extractList(data, 'providers');
-      return state.providers;
+      const list = extractList(data, 'providers');
+      if (seq === providersSeq) state.providers = list;
+      return list;
     })
-    .finally(() => { state.providersPromise = null; });
+    .finally(() => { if (seq === providersSeq) state.providersPromise = null; });
   return state.providersPromise;
 }
 
@@ -56,13 +61,20 @@ function emitHealth() {
   }
 }
 
+let healthSeq = 0;
 async function refreshHealth() {
+  // Refreshes can overlap (the poll tick, a settings save, a restart): only the newest one may
+  // write, or a slow earlier answer would overwrite the state a later one already put on screen.
+  const seq = ++healthSeq;
   const previous = state.health?.snapshot?.digest ?? null;
+  let health = null;
   try {
-    state.health = await api.get('/api/health');
+    health = await api.get('/api/health');
   } catch {
-    state.health = null; // rendered as "control plane unreachable", never as fake data
+    health = null; // rendered as "control plane unreachable", never as fake data
   }
+  if (seq !== healthSeq) return;
+  state.health = health;
   // The control plane rebuilds its routing snapshot on every configuration write, so a new digest
   // means the provider list cached at page load no longer describes this router. Dropping it here
   // is what makes a provider added outside the panel (mr provider add, another tab) reach every
@@ -488,6 +500,15 @@ onUnauthorized(() => {
 
 document.getElementById('topbar-health').addEventListener('click', () => {
   location.hash = '#/overview';
+});
+
+// The skip link focuses <main> in place and leaves the hash alone: a plain `#main` link would
+// change the route, and the router would fall back to Overview. Inline scripts cannot do this
+// job, because the panel's CSP (script-src 'self') blocks them, so it lives here.
+document.querySelector('a.skip-link')?.addEventListener('click', (e) => {
+  e.preventDefault();
+  const main = document.getElementById('main');
+  if (main) { main.focus(); main.scrollIntoView({ block: 'start' }); }
 });
 
 const updateBtn = document.getElementById('topbar-update');

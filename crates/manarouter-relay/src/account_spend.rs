@@ -633,29 +633,45 @@ impl AccountSpendTicket {
                 return;
             }
         };
-        // The pool verdict wins when both are full: it names the narrower allowance, and parking
-        // until the latest of the two resets is the same latest-reset rule the generic path uses.
-        let hit = pool_exhaustion_for_model(
-            self.model.as_deref(),
-            &self.windows,
-            &events,
-            self.occurred_at_ms,
-        )
-        .or_else(|| exhaustion(&self.windows, &events, self.occurred_at_ms));
-        if let Some(hit) = hit {
-            tracing::info!(
-                account = %self.account_id,
-                model = self.model.as_deref().unwrap_or(""),
-                window = hit.window_index,
-                reset_at_ms = hit.reset_at_ms,
-                "account parked: a declared quota window is full"
-            );
-            self.health.cool_down(
-                self.account_id.as_str(),
-                hit.reset_at_ms,
-                CooldownReason::QuotaExhausted,
-            );
-        }
+        // A full generic (unpooled) window takes the whole account out of rotation. A full *pooled*
+        // window only exhausts the pool this model draws from: parking the account would also
+        // refuse models of every other pool, which the ordering path (`OrderingQuota`) and
+        // `all_pools_usable` deliberately keep serving. That case parks the model-shaped key only.
+        let generic = exhaustion(&self.windows, &events, self.occurred_at_ms);
+        let pool = if generic.is_none() {
+            pool_exhaustion_for_model(
+                self.model.as_deref(),
+                &self.windows,
+                &events,
+                self.occurred_at_ms,
+            )
+        } else {
+            None
+        };
+        let (hit, key) = match (generic, pool, self.model.as_deref()) {
+            (Some(hit), _, _) => (hit, self.account_id.as_str().to_owned()),
+            (None, Some(hit), Some(model)) => (
+                hit,
+                crate::select::cooldown_key(
+                    mr_core::model::CooldownScope::Model,
+                    &self.provider_id,
+                    self.account_id.as_str(),
+                    model,
+                    CooldownReason::QuotaExhausted,
+                ),
+            ),
+            (None, Some(hit), None) => (hit, self.account_id.as_str().to_owned()),
+            (None, None, _) => return,
+        };
+        tracing::info!(
+            account = %self.account_id,
+            model = self.model.as_deref().unwrap_or(""),
+            window = hit.window_index,
+            reset_at_ms = hit.reset_at_ms,
+            "account parked: a declared quota window is full"
+        );
+        self.health
+            .cool_down(&key, hit.reset_at_ms, CooldownReason::QuotaExhausted);
     }
 }
 

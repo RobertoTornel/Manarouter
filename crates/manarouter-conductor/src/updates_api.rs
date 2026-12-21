@@ -12,6 +12,7 @@
 //! 5. Restart systemd user services when managed by systemd, or trigger a graceful restart.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -30,6 +31,9 @@ use crate::state::AppState;
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const ALLOWED_REPO: &str = "RobertoTornel/Manarouter";
+/// Set while an install runs (and after one succeeds, until the restart), so two requests cannot
+/// extract and replace the binaries at the same time.
+static INSTALLING: AtomicBool = AtomicBool::new(false);
 const MAX_RELEASE_BYTES: usize = 128 * 1024 * 1024;
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "github.com",
@@ -123,6 +127,7 @@ async fn put_config(
     State(state): State<AppState>,
     Json(body): Json<UpdateConfigBody>,
 ) -> ApiResult<Json<UpdateStatus>> {
+    let _mutation = state.mutation_lock.lock().await;
     let mut next = state.current_config().await;
     if let Some(enabled) = body.enabled {
         next.updates.enabled = enabled;
@@ -193,6 +198,9 @@ async fn post_install(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         .clone()
         .unwrap_or_else(|| "latest".to_owned());
 
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err(ApiError::conflict("an update is already being installed"));
+    }
     {
         let mut st = shared_status().write().await;
         st.state = "installing".to_owned();
@@ -215,6 +223,7 @@ async fn post_install(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             })))
         }
         Err(err) => {
+            INSTALLING.store(false, Ordering::SeqCst);
             {
                 let mut st = shared_status().write().await;
                 st.state = "error".to_owned();
@@ -378,7 +387,10 @@ async fn install_release(
         mr_core::now_millis()
     ));
     let extract_dir = tmp_dir.join("extract");
-    tokio::fs::create_dir_all(&extract_dir)
+    // Created exclusively and owner-only: the name is guessable and lives in a shared temp dir, and
+    // the verified tarball is written here before `tar` reads it back.
+    create_private_dir(&tmp_dir).map_err(|e| format!("could not create staging dir: {e}"))?;
+    tokio::fs::create_dir(&extract_dir)
         .await
         .map_err(|e| format!("could not create staging dir: {e}"))?;
     let tarball = tmp_dir.join(platform_asset_name());
@@ -433,7 +445,8 @@ async fn install_release(
         mr_core::now_millis()
     ));
     let backup_bin = backup_dir.join("bin");
-    tokio::fs::create_dir_all(&backup_bin)
+    create_private_dir(&backup_dir).map_err(|e| format!("could not create backup dir: {e}"))?;
+    tokio::fs::create_dir(&backup_bin)
         .await
         .map_err(|e| format!("could not create backup dir: {e}"))?;
 
@@ -472,6 +485,19 @@ async fn install_release(
 
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     Ok(backup_dir)
+}
+
+/// Create `path` as a new directory only this user can enter; fails if it already exists.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
+    }
 }
 
 async fn atomic_replace(src: &Path, dst: &Path) -> Result<(), String> {

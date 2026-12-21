@@ -1009,8 +1009,8 @@ impl Loopback {
     ///
     /// Requests on other paths get a 404 page and the listener keeps waiting — browsers fetch
     /// `/favicon.ico` eagerly, and letting that consume the single callback would strand every
-    /// login. `state` is checked in constant time ([`state_matches`]); a mismatch discards the
-    /// code entirely. Bounded by `timeout` end to end, including the accept loop.
+    /// login. `state` is checked in constant time ([`state_matches`]); a request with a wrong or
+    /// missing state is answered and ignored, and the listener keeps waiting. Bounded by `timeout` end to end, including the accept loop.
     pub async fn await_callback(
         self,
         expected_state: &str,
@@ -1042,13 +1042,15 @@ impl Loopback {
                 Ok(Ok(pair)) => pair,
             };
 
-            // Read the request head with the same deadline; a stalled client must not hold the
-            // flow open past the timeout.
+            // Read the request head under a short per-connection deadline: browsers open idle
+            // speculative connections to loopback, and one that never sends a byte must not
+            // starve the real callback queued behind it for the whole login window.
+            let conn_deadline = deadline.min(tokio::time::Instant::now() + HEAD_READ_LIMIT);
             let mut head = Vec::with_capacity(1024);
             let mut chunk = [0u8; 1024];
             let head_result: Result<Vec<u8>> = async {
                 loop {
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let left = conn_deadline.saturating_duration_since(tokio::time::Instant::now());
                     if left.is_zero() {
                         return Err(oauth_error("timed out reading the browser callback"));
                     }
@@ -1107,6 +1109,37 @@ impl Loopback {
 
             let params = parse_query(query);
 
+            // Anything that reaches this port is untrusted: any web page the operator has open
+            // can fire a blind GET at a loopback URL. Only a request carrying the right `state`
+            // may end the login, whether it reports a code or a provider refusal; everything else
+            // gets a page and the listener keeps waiting, so a stray request cannot abort a
+            // login the human is still completing.
+            let code = params
+                .iter()
+                .find(|(k, _)| k == "code")
+                .map(|(_, v)| v.clone());
+            let returned_state = params
+                .iter()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.clone());
+
+            let Some(returned_state) = returned_state.filter(|s| state_matches(expected_state, s))
+            else {
+                // Discard the code: accepting it would make the CSRF gate decorative. The page
+                // explains the gate rather than saying "mismatch".
+                write_page(
+                    &mut socket,
+                    "200 OK",
+                    &failure_page(
+                        "State check failed. This login was started somewhere else or has \
+                         already been used; nothing was exchanged. If you are signing in, \
+                         finish in the browser tab the sign-in opened.",
+                    ),
+                )
+                .await;
+                continue;
+            };
+
             // Provider-reported denial arrives as `?error=…`, usually with an
             // `error_description` worth showing the human. Both are attacker-influenced, so
             // they are escaped when the page is built and length-capped so a callback URL
@@ -1133,16 +1166,7 @@ impl Loopback {
                 )));
             }
 
-            let code = params
-                .iter()
-                .find(|(k, _)| k == "code")
-                .map(|(_, v)| v.clone());
-            let returned_state = params
-                .iter()
-                .find(|(k, _)| k == "state")
-                .map(|(_, v)| v.clone());
-
-            let (Some(code), Some(returned_state)) = (code, returned_state) else {
+            let Some(code) = code.filter(|c| !c.is_empty()) else {
                 write_page(
                     &mut socket,
                     "200 OK",
@@ -1150,28 +1174,9 @@ impl Loopback {
                 )
                 .await;
                 return Err(oauth_error(
-                    "loopback callback arrived without a code and state; nothing to exchange",
+                    "loopback callback arrived without a code; nothing to exchange",
                 ));
             };
-
-            if !state_matches(expected_state, &returned_state) {
-                // Discard the code: accepting it would make the CSRF gate decorative. The page
-                // and the error both explain the gate rather than saying "mismatch".
-                write_page(
-                    &mut socket,
-                    "200 OK",
-                    &failure_page(
-                        "State check failed. This login was started somewhere else or has \
-                         already been used; nothing was exchanged. Close this window and start \
-                         again from the terminal.",
-                    ),
-                )
-                .await;
-                return Err(oauth_error(
-                    "callback state mismatch — possible CSRF; the authorization code was \
-                     discarded without being exchanged",
-                ));
-            }
 
             write_page(&mut socket, "200 OK", &success_page(label)).await;
             return Ok(Callback {
@@ -1182,6 +1187,9 @@ impl Loopback {
         }
     }
 }
+
+/// Longest one loopback connection may take to deliver its request head.
+const HEAD_READ_LIMIT: Duration = Duration::from_secs(10);
 
 /// Write one small HTTP response and close. Write failures mean the browser already left —
 /// there is nobody left to tell, so they are not errors.
@@ -1349,5 +1357,47 @@ pub async fn drive_device_polls(
             PollPlan::Wait(_) => {}
             PollPlan::Stop(final_outcome) => return Ok(final_outcome),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn get(port: u16, target: &str) -> String {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        socket
+            .write_all(format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let _ = socket.read_to_end(&mut reply).await;
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_stray_callback_does_not_end_the_login() {
+        let ports = RedirectPorts {
+            host: "127.0.0.1",
+            primary: 0,
+            fallback: None,
+            path: "/cb",
+        };
+        let listener = Loopback::bind(ports, false).await.unwrap();
+        let port = listener.port();
+        let wait =
+            tokio::spawn(listener.await_callback("good-state", "Test", Duration::from_secs(20)));
+
+        assert!(get(port, "/cb?code=x&state=evil")
+            .await
+            .contains("State check failed"));
+        assert!(get(port, "/cb?error=access_denied")
+            .await
+            .contains("State check failed"));
+        assert!(get(port, "/cb?code=real&state=good-state")
+            .await
+            .contains("Sign-in complete"));
+        let callback = wait.await.unwrap().unwrap();
+        assert_eq!(callback.code, "real");
     }
 }

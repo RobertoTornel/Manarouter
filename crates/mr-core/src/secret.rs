@@ -173,6 +173,10 @@ impl Vault {
         let Ok(nonce_bytes) = B64.decode(&entry.nonce) else {
             return false;
         };
+        // `Nonce::from_slice` panics on any other length, and this file is on disk.
+        if nonce_bytes.len() != NONCE_LEN {
+            return false;
+        }
         let Ok(ct) = B64.decode(&entry.ct) else {
             return false;
         };
@@ -243,21 +247,19 @@ impl Vault {
                     if Self::first_entry_opens(&bak_cipher, &file) {
                         // Adopt the parked key: atomically replace the live key, rewrite the
                         // store under it, and drop the backup. The vault is consistent again.
-                        let mut opts = std::fs::OpenOptions::new();
-                        opts.write(true).truncate(true);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::OpenOptionsExt;
-                            opts.mode(0o600);
-                        }
-                        {
-                            use std::io::Write;
-                            opts.open(&key_path)
-                                .and_then(|mut f| f.write_all(&raw).and_then(|()| f.sync_all()))
-                                .map_err(|e| {
-                                    Error::Secret(format!("cannot restore vault key: {e}"))
-                                })?;
-                        }
+                        // Atomic replace: truncating the live key in place would leave a
+                        // zero-length key file if the process died mid-write.
+                        let mut tmp_suffix = [0u8; 8];
+                        rand::rngs::OsRng.fill_bytes(&mut tmp_suffix);
+                        let key_tmp = key_path.with_extension(format!(
+                            "key.{:016x}.tmp",
+                            u64::from_le_bytes(tmp_suffix)
+                        ));
+                        write_private(&key_tmp, &raw)?;
+                        std::fs::rename(&key_tmp, &key_path).map_err(|e| {
+                            let _ = std::fs::remove_file(&key_tmp);
+                            Error::Secret(format!("cannot restore vault key: {e}"))
+                        })?;
                         cipher = bak_cipher;
 
                         let text = serde_json::to_string_pretty(&file).map_err(|e| {

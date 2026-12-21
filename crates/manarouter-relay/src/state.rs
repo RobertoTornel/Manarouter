@@ -697,11 +697,13 @@ impl RelayState {
     }
 
     fn install_reloaded(&self, config: &Config, snapshot: RoutingSnapshot) {
-        self.keys.store(Arc::new(key_ring(config)));
+        // `keys_declared` goes first so a reader never sees the new (possibly empty) ring beside a
+        // stale "no keys declared" flag, which `authenticate` would answer with `Open`.
         self.keys_declared.store(
             !config.client_keys.is_empty(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        self.keys.store(Arc::new(key_ring(config)));
         self.quota_config
             .store(std::sync::Arc::new(config.quota.clone()));
         self.rate_limit_retry
