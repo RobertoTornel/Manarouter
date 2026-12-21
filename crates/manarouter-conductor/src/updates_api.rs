@@ -29,6 +29,13 @@ use crate::api::{ApiError, ApiResult};
 use crate::state::AppState;
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const ALLOWED_REPO: &str = "RobertoTornel/Manarouter";
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 
 /// Cached update state shared between the background checker and API handlers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,12 +128,12 @@ async fn put_config(
     }
     if let Some(repo) = body.repo {
         let trimmed = repo.trim();
-        if !trimmed.is_empty() && trimmed.contains('/') {
+        if trimmed == ALLOWED_REPO {
             next.updates.repo = trimmed.to_owned();
         } else {
             return Err(ApiError::bad(
                 "invalid_repo",
-                "repository must be in owner/name format",
+                format!("only the official repository ({ALLOWED_REPO}) is permitted"),
             ));
         }
     }
@@ -248,6 +255,16 @@ async fn check_once(state: &AppState) -> UpdateStatus {
         return status;
     }
 
+    if cfg.repo != ALLOWED_REPO {
+        status.error = Some(format!(
+            "refusing to check untrusted update repository `{}`; expected `{ALLOWED_REPO}`",
+            cfg.repo
+        ));
+        status.update_available = false;
+        status.state = "error".to_owned();
+        *shared_status().write().await = status.clone();
+        return status;
+    }
     let url = format!("https://api.github.com/repos/{}/releases/latest", cfg.repo);
     let http = match crate::quota_api::shared_http() {
         Ok(h) => h,
@@ -333,29 +350,30 @@ async fn install_release(
     checksum_url: Option<&str>,
     version: &str,
 ) -> Result<PathBuf, String> {
+    let sha_url = checksum_url
+        .ok_or_else(|| "release is missing a required .sha256 checksum asset".to_owned())?;
     let http = crate::quota_api::shared_http().map_err(|e| e.to_string())?;
     let archive_bytes = fetch_following_redirects(&http, asset_url).await?;
 
-    if let Some(sha_url) = checksum_url {
-        let sha_bytes = fetch_following_redirects(&http, sha_url).await?;
-        let expected = String::from_utf8_lossy(&sha_bytes)
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if expected.len() == 64 {
-            let actual = sha256_hex(&archive_bytes);
-            if actual != expected {
-                return Err(format!(
-                    "SHA-256 mismatch for downloaded release (expected {expected}, got {actual})"
-                ));
-            }
-        }
+    let sha_bytes = fetch_following_redirects(&http, sha_url).await?;
+    let expected = String::from_utf8_lossy(&sha_bytes)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("release .sha256 checksum file is malformed".to_owned());
+    }
+    let actual = sha256_hex(&archive_bytes);
+    if !mr_core::peer::constant_time_eq(&actual, &expected) {
+        return Err(format!(
+            "SHA-256 mismatch for downloaded release (expected {expected}, got {actual})"
+        ));
     }
 
+    let safe_version = sanitize_version_segment(version);
     let tmp_dir = std::env::temp_dir().join(format!(
-        "manarouter-update-{}-{}",
-        version.replace('/', "_"),
+        "manarouter-update-{safe_version}-{}",
         mr_core::now_millis()
     ));
     let extract_dir = tmp_dir.join("extract");
@@ -392,8 +410,7 @@ async fn install_release(
         .to_path_buf();
 
     let backup_dir = std::env::temp_dir().join(format!(
-        "manarouter-backup-before-{}-{}",
-        version.replace('/', "_"),
+        "manarouter-backup-before-{safe_version}-{}",
         mr_core::now_millis()
     ));
     let backup_bin = backup_dir.join("bin");
@@ -491,12 +508,48 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn sanitize_version_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "release".to_owned()
+    } else {
+        cleaned.replace("..", "_")
+    }
+}
+
+fn validate_download_url(raw: &str) -> Result<(), String> {
+    let parsed: axum::http::Uri = raw
+        .parse()
+        .map_err(|_| "invalid release download URL".to_owned())?;
+    if parsed.scheme_str() != Some("https") {
+        return Err("release downloads must use HTTPS".to_owned());
+    }
+    if parsed.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err("release download URL must not contain credentials".to_owned());
+    }
+    let host = parsed
+        .host()
+        .ok_or_else(|| "release download URL has no host".to_owned())?
+        .to_ascii_lowercase();
+    if !ALLOWED_DOWNLOAD_HOSTS.contains(&host.as_str()) {
+        return Err(format!(
+            "refusing release download from untrusted host `{host}`"
+        ));
+    }
+    Ok(())
+}
+
 async fn fetch_following_redirects(
     http: &Arc<dyn QuotaHttp>,
     start_url: &str,
 ) -> Result<bytes::Bytes, String> {
     let mut url = start_url.to_owned();
     for _ in 0..6 {
+        validate_download_url(&url)?;
         let req = QuotaRequest::get(url.clone())
             .header("User-Agent", format!("Manarouter/{CURRENT_VERSION}"))
             .timeout(Duration::from_secs(120));

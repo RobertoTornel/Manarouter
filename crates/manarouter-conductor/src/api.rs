@@ -1365,29 +1365,52 @@ async fn login(
     peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Response> {
-    let secure = request_is_https(
-        &headers,
-        &uri,
-        direct_tls.is_some(),
-        peer.map(|p| p.0 .0.ip()),
-    );
-    let auth = state.auth.read().await;
-    if !auth.password_required() {
-        // An open panel (loopback bind, no password): nothing to verify, nothing to issue.
-        return Ok(Json(json!({"authenticated": true})).into_response());
+    let peer_ip = peer.as_ref().map(|p| p.0 .0.ip());
+    let secure = request_is_https(&headers, &uri, direct_tls.is_some(), peer_ip);
+    if let Some(ip) = peer_ip {
+        if crate::auth::login_limiter().is_limited(ip) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+                "too many failed login attempts; wait a minute and try again",
+            ));
+        }
     }
+    let (stored_hash, sessions) = {
+        let auth = state.auth.read().await;
+        if !auth.password_required() {
+            // An open panel (loopback bind, no password): nothing to verify, nothing to issue.
+            return Ok(Json(json!({"authenticated": true})).into_response());
+        }
+        (auth.password_hash.clone(), auth.sessions.clone())
+    };
     let password = body
         .get("password")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    match auth.login(password) {
-        Some(token) => {
-            let mut response =
-                (StatusCode::OK, Json(json!({"authenticated": true}))).into_response();
-            append_cookie(&mut response, &session_cookie(&token, secure))?;
-            Ok(response)
+        .unwrap_or_default()
+        .to_owned();
+    let ok = match stored_hash {
+        Some(stored) => {
+            tokio::task::spawn_blocking(move || crate::auth::verify_password(&password, &stored))
+                .await
+                .unwrap_or(false)
         }
-        None => Err(ApiError::unauthorized("the password is incorrect")),
+        None => false,
+    };
+    if ok {
+        if let Some(ip) = peer_ip {
+            crate::auth::login_limiter().clear(ip);
+        }
+        let token = sessions.issue();
+        let mut response = (StatusCode::OK, Json(json!({"authenticated": true}))).into_response();
+        append_cookie(&mut response, &session_cookie(&token, secure))?;
+        Ok(response)
+    } else {
+        if let Some(ip) = peer_ip {
+            crate::auth::login_limiter().record_failure(ip);
+        }
+        tokio::time::sleep(Duration::from_millis(crate::auth::LOGIN_FAILURE_DELAY_MS)).await;
+        Err(ApiError::unauthorized("the password is incorrect"))
     }
 }
 
@@ -1443,22 +1466,32 @@ async fn change_password(
 
     let _mutation = state.mutation_lock.lock().await;
 
-    let auth = state.auth.read().await;
-    if auth.password_required() {
+    let stored_hash = {
+        let auth = state.auth.read().await;
+        if auth.password_required() {
+            auth.password_hash.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(stored) = stored_hash {
         let current = body
             .get("current")
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        // Verify before anything is rebuilt. The token `login` may issue here dies with the
-        // rebuild below — that is intentional, not a leak.
-        if auth.login(current).is_none() {
+            .unwrap_or_default()
+            .to_owned();
+        let ok =
+            tokio::task::spawn_blocking(move || crate::auth::verify_password(&current, &stored))
+                .await
+                .unwrap_or(false);
+        if !ok {
+            tokio::time::sleep(Duration::from_millis(crate::auth::LOGIN_FAILURE_DELAY_MS)).await;
             return Err(ApiError::bad(
                 "wrong_current_password",
                 "the current password is incorrect",
             ));
         }
     }
-    drop(auth);
 
     let hash = hash_password(&new).map_err(|e| ApiError::bad("invalid_password", e.to_string()))?;
     let mut next = state.current_config().await;
