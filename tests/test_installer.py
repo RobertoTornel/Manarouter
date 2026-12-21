@@ -98,6 +98,20 @@ exec cp "$FIXTURE_ASSETS/$name" "$out"
         self.assertEqual(refused.returncode, 2)
         self.assertIn("Unknown option: --from-checkout", refused.stderr)
 
+    def test_service_units_respect_config_and_state_overrides(self):
+        self.package("custom-paths")
+        config = self.root / "fixture-config"
+        state = self.root / "fixture-state"
+        self.env["MANAROUTER_CONFIG_DIR"] = str(config)
+        self.env["MANAROUTER_STATE_DIR"] = str(state)
+        installed = self.install("--no-start")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        units = self.root / "home/.config/systemd/user"
+        for service in ("manarouter-conductor", "manarouter-relay"):
+            unit = (units / (service + ".service")).read_text()
+            self.assertIn(f"Environment=MANAROUTER_CONFIG_DIR={config}\n", unit)
+            self.assertIn(f"Environment=MANAROUTER_STATE_DIR={state}\n", unit)
+
     def assert_service_pair(self):
         units = self.root / "home/.config/systemd/user"
         conductor = "manarouter-conductor.service"

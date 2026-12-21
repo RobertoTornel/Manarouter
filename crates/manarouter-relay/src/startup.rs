@@ -208,6 +208,12 @@ fn build_state(config: &Config, addr: SocketAddr) -> Result<AppState, StartupErr
     // captured at build, so the waker reads the tree the conductor stages into.
     let waker_dir = mr_core::config::config_dir();
 
+    // Shared internal authentication for the loopback `/control` endpoints. Provisioned before
+    // the listener exists so the conductor can read it at call time; an existing valid token is
+    // reused across relay restarts.
+    let control_token = mr_core::control_auth::provision_token()
+        .map_err(|e| StartupError::new(format!("could not provision the control token: {e}")))?;
+
     let state = AppState {
         relay,
         quota_store: Arc::clone(&oauth_store),
@@ -227,6 +233,7 @@ fn build_state(config: &Config, addr: SocketAddr) -> Result<AppState, StartupErr
         waker: Arc::new(crate::modal_wake::ModalWaker::new(waker_dir)),
         kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         rental_cooldown: config.rental_cooldown.clone(),
+        control_token: Arc::from(control_token),
     };
     if config.auto_start_rentals {
         tracing::info!(

@@ -201,37 +201,47 @@ async fn post_install(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     if INSTALLING.swap(true, Ordering::SeqCst) {
         return Err(ApiError::conflict("an update is already being installed"));
     }
-    {
-        let mut st = shared_status().write().await;
-        st.state = "installing".to_owned();
-        st.error = None;
-    }
-
-    match install_release(&asset_url, checksum_url.as_deref(), &target_version).await {
-        Ok(backup_dir) => {
-            {
-                let mut st = shared_status().write().await;
-                st.state = "restarting".to_owned();
-                st.error = None;
+    // The spawned task owns the gate and completes even if the request future is dropped.
+    tokio::spawn(async move {
+        struct InstallGuard;
+        impl Drop for InstallGuard {
+            fn drop(&mut self) {
+                INSTALLING.store(false, Ordering::SeqCst);
             }
-            let restarted = trigger_restart(&state);
-            Ok(Json(json!({
-                "installed": true,
-                "version": target_version,
-                "backup_dir": backup_dir.to_string_lossy(),
-                "restart_mode": restarted,
-            })))
         }
-        Err(err) => {
-            INSTALLING.store(false, Ordering::SeqCst);
-            {
+        let guard = InstallGuard;
+        {
+            let mut st = shared_status().write().await;
+            st.state = "installing".to_owned();
+            st.error = None;
+        }
+        match install_release(&asset_url, checksum_url.as_deref(), &target_version).await {
+            Ok(backup_dir) => {
+                {
+                    let mut st = shared_status().write().await;
+                    st.state = "restarting".to_owned();
+                    st.error = None;
+                }
+                let restarted = trigger_restart(&state);
+                // Keep the gate until restart; the restart task releases it if systemd fails.
+                std::mem::forget(guard);
+                Ok(Json(json!({
+                    "installed": true,
+                    "version": target_version,
+                    "backup_dir": backup_dir.to_string_lossy(),
+                    "restart_mode": restarted,
+                })))
+            }
+            Err(err) => {
                 let mut st = shared_status().write().await;
                 st.state = "error".to_owned();
                 st.error = Some(err.clone());
+                Err(ApiError::internal(format!("update install failed: {err}")))
             }
-            Err(ApiError::internal(format!("update install failed: {err}")))
         }
-    }
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("update task failed: {e}")))?
 }
 
 /// Spawn the background release checker once the conductor listener is bound.
@@ -261,7 +271,7 @@ async fn check_once(state: &AppState) -> UpdateStatus {
     if !cfg.enabled {
         status.update_available = false;
         status.state = "disabled".to_owned();
-        *shared_status().write().await = status.clone();
+        publish_check_status(&status).await;
         return status;
     }
 
@@ -272,7 +282,7 @@ async fn check_once(state: &AppState) -> UpdateStatus {
         ));
         status.update_available = false;
         status.state = "error".to_owned();
-        *shared_status().write().await = status.clone();
+        publish_check_status(&status).await;
         return status;
     }
     let url = format!("https://api.github.com/repos/{}/releases/latest", cfg.repo);
@@ -281,7 +291,7 @@ async fn check_once(state: &AppState) -> UpdateStatus {
         Err(err) => {
             status.error = Some(err.to_string());
             status.state = "error".to_owned();
-            *shared_status().write().await = status.clone();
+            publish_check_status(&status).await;
             return status;
         }
     };
@@ -351,8 +361,21 @@ async fn check_once(state: &AppState) -> UpdateStatus {
         }
     }
 
-    *shared_status().write().await = status.clone();
+    publish_check_status(&status).await;
     status
+}
+
+// A concurrent release check must not hide an install or pending restart.
+async fn publish_check_status(status: &UpdateStatus) {
+    let mut current = shared_status().write().await;
+    let mut next = status.clone();
+    if INSTALLING.load(Ordering::SeqCst)
+        && matches!(current.state.as_str(), "installing" | "restarting")
+    {
+        next.state = current.state.clone();
+        next.error = current.error.clone();
+    }
+    *current = next;
 }
 
 async fn install_release(
@@ -444,47 +467,129 @@ async fn install_release(
         "manarouter-backup-before-{safe_version}-{}",
         mr_core::now_millis()
     ));
-    let backup_bin = backup_dir.join("bin");
-    create_private_dir(&backup_dir).map_err(|e| format!("could not create backup dir: {e}"))?;
-    tokio::fs::create_dir(&backup_bin)
-        .await
-        .map_err(|e| format!("could not create backup dir: {e}"))?;
-
-    for name in ["mr", "manarouter-relay", "manarouter-conductor"] {
-        let dest = bin_dir.join(name);
-        let src = extract_dir.join("bin").join(name);
-        if dest.exists() {
-            let _ = tokio::fs::copy(&dest, backup_bin.join(name)).await;
-        }
-        if src.exists() {
-            atomic_replace(&src, &dest).await?;
-        }
-    }
-
-    // Update sibling panel/ and docs/ if they sit alongside the source root or exe parent.
-    if let Some(root) = find_asset_root(&bin_dir) {
-        let new_panel = extract_dir.join("panel");
-        if new_panel.is_dir() {
-            let dst_panel = root.join("panel");
-            if dst_panel.exists() {
-                let _ = copy_dir_recursive(&dst_panel, &backup_dir.join("panel"));
-            }
-            let _ = tokio::fs::remove_dir_all(&dst_panel).await;
-            copy_dir_recursive(&new_panel, &dst_panel)?;
-        }
-        let new_docs = extract_dir.join("docs");
-        if new_docs.is_dir() {
-            let dst_docs = root.join("docs");
-            if dst_docs.exists() {
-                let _ = copy_dir_recursive(&dst_docs, &backup_dir.join("docs"));
-            }
-            let _ = tokio::fs::remove_dir_all(&dst_docs).await;
-            copy_dir_recursive(&new_docs, &dst_docs)?;
-        }
-    }
-
+    apply_release(
+        &extract_dir,
+        &bin_dir,
+        find_asset_root(&bin_dir).as_deref(),
+        &backup_dir,
+    )
+    .await?;
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     Ok(backup_dir)
+}
+
+/// Validate the complete package and back up every existing destination before touching any of it.
+async fn apply_release(
+    extract_dir: &Path,
+    bin_dir: &Path,
+    asset_root: Option<&Path>,
+    backup_dir: &Path,
+) -> Result<(), String> {
+    let mut items = Vec::new();
+    for name in ["mr", "manarouter-relay", "manarouter-conductor"] {
+        items.push((
+            extract_dir.join("bin").join(name),
+            bin_dir.join(name),
+            backup_dir.join("bin").join(name),
+            false,
+        ));
+    }
+    for name in ["panel", "docs"] {
+        let src = extract_dir.join(name);
+        if !src.is_dir() {
+            return Err(format!("release is missing directory {}", src.display()));
+        }
+        if let Some(root) = asset_root {
+            items.push((src, root.join(name), backup_dir.join(name), true));
+        }
+    }
+    for (src, _, _, directory) in &items {
+        if if *directory {
+            !src.is_dir()
+        } else {
+            !src.is_file()
+        } {
+            return Err(format!("release is missing {}", src.display()));
+        }
+    }
+    create_private_dir(backup_dir).map_err(|e| format!("could not create backup dir: {e}"))?;
+    std::fs::create_dir(backup_dir.join("bin"))
+        .map_err(|e| format!("could not create backup bin dir: {e}"))?;
+    let mut existed = Vec::new();
+    for (_, dst, backup, directory) in &items {
+        let exists = dst
+            .try_exists()
+            .map_err(|e| format!("could not inspect {}: {e}", dst.display()))?;
+        existed.push(exists);
+        if exists {
+            if *directory {
+                copy_dir_recursive(dst, backup)?;
+            } else {
+                std::fs::copy(dst, backup)
+                    .map_err(|e| format!("could not back up {}: {e}", dst.display()))?;
+            }
+        }
+    }
+    for (index, (src, dst, _, directory)) in items.iter().enumerate() {
+        let result = if *directory {
+            remove_path(dst).and_then(|()| copy_dir_recursive(src, dst))
+        } else {
+            atomic_replace(src, dst).await
+        };
+        if let Err(err) = result {
+            let mut failures = Vec::new();
+            // A failed directory copy may have partially populated its destination. Binary
+            // replacement only changes the destination after its final rename succeeds.
+            let restore_count = index + usize::from(*directory);
+            for i in (0..restore_count).rev() {
+                let (_, dst, backup, directory) = &items[i];
+                let restore = if *directory {
+                    remove_path(dst).and_then(|()| {
+                        if existed[i] {
+                            copy_dir_recursive(backup, dst)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                } else if existed[i] {
+                    atomic_replace(backup, dst).await
+                } else {
+                    remove_path(dst)
+                };
+                if let Err(e) = restore {
+                    failures.push(e);
+                }
+            }
+            return Err(if failures.is_empty() {
+                format!(
+                    "{err}; changes rolled back; backup: {}",
+                    backup_dir.display()
+                )
+            } else {
+                format!(
+                    "{err}; rollback failed: {}; backup: {}",
+                    failures.join("; "),
+                    backup_dir.display()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+fn remove_path(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let result = if meta.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            result.map_err(|e| format!("could not remove {}: {e}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not inspect {}: {e}", path.display())),
+    }
 }
 
 /// Create `path` as a new directory only this user can enter; fails if it already exists.
@@ -662,7 +767,7 @@ fn trigger_restart(state: &AppState) -> &'static str {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(600)).await;
         if has_systemd {
-            let _ = std::process::Command::new("systemctl")
+            let result = std::process::Command::new("systemctl")
                 .args([
                     "--user",
                     "restart",
@@ -670,6 +775,15 @@ fn trigger_restart(state: &AppState) -> &'static str {
                     "manarouter-conductor.service",
                 ])
                 .status();
+            if !matches!(result, Ok(status) if status.success()) {
+                let mut st = shared_status().write().await;
+                st.state = "error".to_owned();
+                st.error = Some(
+                    "update installed, but systemd restart failed; restart services manually"
+                        .to_owned(),
+                );
+                INSTALLING.store(false, Ordering::SeqCst);
+            }
         } else {
             state_clone.restart.request();
         }
@@ -684,6 +798,74 @@ fn trigger_restart(state: &AppState) -> &'static str {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path().join("package");
+        let root = tmp.path().join("active");
+        let bin = root.join("bin");
+        for dir in [
+            package.join("bin"),
+            package.join("panel"),
+            package.join("docs"),
+            bin.clone(),
+            root.join("panel"),
+            root.join("docs"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for name in ["mr", "manarouter-relay", "manarouter-conductor"] {
+            std::fs::write(package.join("bin").join(name), "new").unwrap();
+            std::fs::write(bin.join(name), "old").unwrap();
+        }
+        for name in ["panel", "docs"] {
+            std::fs::write(package.join(name).join("file"), "new").unwrap();
+            std::fs::write(root.join(name).join("file"), "old").unwrap();
+        }
+        (tmp, package, root, bin)
+    }
+
+    #[tokio::test]
+    async fn missing_member_and_failed_backup_leave_active_files_untouched() {
+        let (tmp, package, root, bin) = fixture();
+        std::fs::remove_file(package.join("bin/mr")).unwrap();
+        assert!(
+            apply_release(&package, &bin, Some(&root), &tmp.path().join("backup1"))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(bin.join("mr")).unwrap(), b"old");
+        std::fs::write(package.join("bin/mr"), "new").unwrap();
+        std::fs::remove_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs"), "not a directory").unwrap();
+        assert!(
+            apply_release(&package, &bin, Some(&root), &tmp.path().join("backup2"))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(bin.join("mr")).unwrap(), b"old");
+        assert_eq!(std::fs::read(root.join("panel/file")).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn partial_application_rolls_back_and_success_keeps_backup() {
+        let (tmp, package, root, bin) = fixture();
+        std::fs::create_dir(bin.join("manarouter-relay.new")).unwrap();
+        let error = apply_release(&package, &bin, Some(&root), &tmp.path().join("backup1"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("changes rolled back"), "{error}");
+        assert_eq!(std::fs::read(bin.join("mr")).unwrap(), b"old");
+        std::fs::remove_dir(bin.join("manarouter-relay.new")).unwrap();
+        let backup = tmp.path().join("backup2");
+        apply_release(&package, &bin, Some(&root), &backup)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(bin.join("mr")).unwrap(), b"new");
+        assert_eq!(std::fs::read(root.join("panel/file")).unwrap(), b"new");
+        assert_eq!(std::fs::read(backup.join("bin/mr")).unwrap(), b"old");
+        assert_eq!(std::fs::read(backup.join("docs/file")).unwrap(), b"old");
+    }
 
     #[test]
     fn sanitizes_version_and_blocks_traversal() {

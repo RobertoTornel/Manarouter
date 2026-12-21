@@ -204,6 +204,7 @@ pub struct KaggleState {
     /// checkpoint files. Kept beside the fine-tune registry because they share the credential,
     /// the MCP transport and the slug rules, and differ only in what the kernel is asked to do.
     serves: ServeRegistry,
+    serve_transitions: Arc<Mutex<()>>,
     /// Where a live serve is written down, so restarting the conductor does not orphan a kernel
     /// that is still running and still billing. See `mr_core::rental_journal`.
     journal: Arc<Mutex<Option<mr_core::rental_journal::RentalJournal>>>,
@@ -249,14 +250,7 @@ impl KaggleState {
         }
     }
 
-    /// Rebuild the live serve registry from the journal.
-    ///
-    /// Called once at startup. A serve whose record says it published an endpoint is reinstated as
-    /// a *running* run with that endpoint, so the router can route to a kernel it did not itself
-    /// start in this process and can still stop it. A record without an endpoint was still
-    /// downloading when the process died; it is reinstated as submitted so the next status poll
-    /// picks the log back up, and the deadline is restarted from the record's own age rather than
-    /// from now, so a session that has already outlived its cap is not granted a fresh one.
+    /// Rebuild live sessions with their original routing deadline and cancellation handle.
     pub async fn recover_serves(&self) {
         let recovered = {
             let guard = self.journal.lock().await;
@@ -267,55 +261,11 @@ impl KaggleState {
         };
         let mut reinstated = 0usize;
         for record in recovered {
-            // A record with no slug came from an older or partial write and cannot be polled.
-            let Some(slug) = record.external_id.clone() else {
-                continue;
-            };
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let age = now.saturating_sub(record.created_at);
-            let endpoint =
-                record
-                    .base_url
-                    .clone()
-                    .map(|base_url| mr_core::lane::serve::ServeEndpoint {
-                        endpoint: base_url.trim_end_matches("/v1").to_owned(),
-                        health: String::new(),
-                        model: record.model.clone(),
-                        spec: String::new(),
-                        ctx: 0,
-                        base_url,
-                    });
-            let state = if endpoint.is_some() {
-                RunStateEnum::Running
+            if let Some(run) = ServeRunState::recover(record, epoch_seconds()) {
+                self.serves.insert(run).await;
             } else {
-                RunStateEnum::Submitted
-            };
-            self.serves
-                .insert(ServeRunState {
-                    run_id: record.session_id.clone(),
-                    account: record.account.clone(),
-                    slug,
-                    model: record.model.clone(),
-                    submitted_at: record.created_at,
-                    // Backdate the monotonic clock by the record's real age so the deadline check
-                    // measures the session, not this process.
-                    submitted_instant: Instant::now()
-                        .checked_sub(Duration::from_secs(age))
-                        .unwrap_or_else(Instant::now),
-                    deadline_secs: MAX_DEADLINE_SECS,
-                    // A record recovered from the journal never stored one, so the session it
-                    // describes cannot be cancelled. That is a real gap, recorded here rather
-                    // than papered over: the fix is to persist the id at submit time, which
-                    // new serves now do.
-                    kernel_session_id: None,
-                    endpoint,
-                    state,
-                    detail: Some("recovered from the rental journal after a restart".to_owned()),
-                })
-                .await;
+                continue;
+            }
             reinstated += 1;
         }
         if reinstated > 0 {
@@ -360,7 +310,7 @@ impl KaggleState {
 enum KaggleError {
     /// A rejection from the shared extractor plumbing, passed through untouched.
     Api(ApiError),
-    /// The run passed its deadline; reported as 504 and marked expired.
+    /// The run passed its deadline; reported as 504.
     DeadlineExceeded,
     /// A run id this process does not know about: 404, not a 502.
     NotFound(String),
@@ -387,7 +337,7 @@ impl From<KaggleError> for (StatusCode, Json<Value>) {
             KaggleError::DeadlineExceeded => (
                 StatusCode::GATEWAY_TIMEOUT,
                 "kaggle_deadline_exceeded",
-                "the run passed its deadline and is marked expired; it was not polled",
+                "the run passed its deadline",
             ),
             KaggleError::NotFound(msg) => (StatusCode::NOT_FOUND, "run_not_found", msg.as_str()),
             KaggleError::Unauthenticated => (
@@ -398,10 +348,16 @@ impl From<KaggleError> for (StatusCode, Json<Value>) {
             KaggleError::CancelWithoutSession => (
                 StatusCode::CONFLICT,
                 "session_id_unknown",
-                "this run has no session id yet; poll it once before cancelling",
+                "this run has no cancellation handle",
             ),
-            KaggleError::KaggleApi(msg) => (StatusCode::BAD_GATEWAY, "kaggle_api_error", msg.as_str()),
-            KaggleError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", msg.as_str()),
+            KaggleError::KaggleApi(msg) => {
+                (StatusCode::BAD_GATEWAY, "kaggle_api_error", msg.as_str())
+            }
+            KaggleError::Internal(msg) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                msg.as_str(),
+            ),
         };
         (status, Json(error_body(code, message, Vec::new())))
     }
@@ -1535,18 +1491,98 @@ struct ServeRunState {
     submitted_at: u64,
     submitted_instant: Instant,
     deadline_secs: u64,
-    /// The integer session id `create_notebook_session` returned.
-    ///
-    /// Kept because it is the **only** handle `cancel_notebook_session` accepts. A serve run
-    /// without it can never be stopped: the session keeps billing until Kaggle reaps it, and on a
-    /// capped account it keeps holding a batch slot that no later submit can use. This was
-    /// discarded when the run was recorded, which is why the runs recovered from the journal are
-    /// uncancellable.
+    routing_deadline: Instant,
+    /// The integer handle required by the cancellation tool.
     kernel_session_id: Option<i64>,
     /// The endpoint the kernel published, once its log has been read and it is up.
     endpoint: Option<mr_core::lane::serve::ServeEndpoint>,
     state: RunStateEnum,
     detail: Option<String>,
+}
+
+fn epoch_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl ServeRunState {
+    fn recover(record: mr_core::rental_journal::RentalSession, now: u64) -> Option<Self> {
+        if record.platform != "kaggle" {
+            return None;
+        }
+        let slug = record.external_id?;
+        let instant = Instant::now();
+        let age = now.saturating_sub(record.created_at);
+        let deadline_secs = record.deadline_secs.unwrap_or(MAX_DEADLINE_SECS);
+        let endpoint = record
+            .base_url
+            .map(|base_url| mr_core::lane::serve::ServeEndpoint {
+                endpoint: base_url.trim_end_matches("/v1").to_owned(),
+                health: String::new(),
+                model: record.model.clone(),
+                spec: String::new(),
+                ctx: 0,
+                base_url,
+            });
+        let state = if endpoint.is_some() {
+            RunStateEnum::Running
+        } else {
+            RunStateEnum::Submitted
+        };
+        Some(Self {
+            run_id: record.session_id,
+            account: record.account,
+            slug,
+            model: record.model,
+            submitted_at: record.created_at,
+            submitted_instant: instant
+                .checked_sub(Duration::from_secs(age))
+                .unwrap_or(instant),
+            deadline_secs,
+            routing_deadline: instant
+                + Duration::from_secs(deadline_secs.min(MAX_DEADLINE_SECS).saturating_sub(age)),
+            kernel_session_id: record.kernel_session_id,
+            endpoint,
+            state,
+            detail: Some("recovered from the rental journal after a restart".to_owned()),
+        })
+    }
+
+    fn journal_record(&self) -> mr_core::rental_journal::RentalSession {
+        use mr_core::rental_journal::{RentalSession, STATE_QUEUED, STATE_RUNNING};
+        RentalSession {
+            session_id: self.run_id.clone(),
+            platform: "kaggle".to_owned(),
+            account: self.account.clone(),
+            label: self.slug.clone(),
+            model: self.model.clone(),
+            base_url: self
+                .endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.base_url.clone()),
+            external_id: Some(self.slug.clone()),
+            kernel_session_id: self.kernel_session_id,
+            deadline_secs: Some(self.deadline_secs),
+            created_at: self.submitted_at,
+            state: if self.state == RunStateEnum::Running {
+                STATE_RUNNING
+            } else {
+                STATE_QUEUED
+            }
+            .to_owned(),
+            updated_at: epoch_seconds(),
+        }
+    }
+
+    fn active(&self) -> bool {
+        matches!(self.state, RunStateEnum::Submitted | RunStateEnum::Running)
+    }
+
+    fn routing_expired(&self) -> bool {
+        Instant::now() >= self.routing_deadline
+    }
 }
 
 /// Shared registry of serve runs.
@@ -1588,9 +1624,7 @@ impl ServeRegistry {
             .await
             .iter()
             .find(|r| {
-                r.account == account
-                    && r.model == model
-                    && matches!(r.state, RunStateEnum::Submitted | RunStateEnum::Running)
+                r.account == account && r.model == model && r.active() && !r.routing_expired()
             })
             .cloned()
     }
@@ -1885,48 +1919,23 @@ async fn serve_kaggle(
         .unwrap_or(slug);
 
     let run_id = Uuid::new_v4().to_string();
-    app_state
-        .kaggle
-        .serves
-        .insert(ServeRunState {
-            run_id: run_id.clone(),
-            account: spec.account.clone(),
-            slug: slug.clone(),
-            model: spec.job.model_file.clone(),
-            submitted_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            submitted_instant: Instant::now(),
-            deadline_secs,
-            kernel_session_id: session_id,
-            endpoint: None,
-            state: RunStateEnum::Submitted,
-            detail: None,
-        })
-        .await;
-
-    // Write it down before answering. The kernel is already running at Kaggle and billing from
-    // this moment; if the conductor dies before the record lands, nothing knows to stop it.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    app_state
-        .kaggle
-        .remember_serve(mr_core::rental_journal::RentalSession {
-            session_id: run_id.clone(),
-            platform: mr_core::rental::RentalPlatform::Kaggle.as_str().to_owned(),
-            account: spec.account.clone(),
-            label: slug.clone(),
-            model: spec.job.model_file.clone(),
-            base_url: None,
-            external_id: Some(slug.clone()),
-            created_at: now,
-            state: mr_core::rental_journal::STATE_QUEUED.to_owned(),
-            updated_at: now,
-        })
-        .await;
+    let submitted_instant = Instant::now();
+    let run = ServeRunState {
+        run_id: run_id.clone(),
+        account: spec.account.clone(),
+        slug: slug.clone(),
+        model: spec.job.model_file.clone(),
+        submitted_at: epoch_seconds(),
+        submitted_instant,
+        deadline_secs,
+        routing_deadline: submitted_instant + Duration::from_secs(deadline_secs),
+        kernel_session_id: session_id,
+        endpoint: None,
+        state: RunStateEnum::Submitted,
+        detail: None,
+    };
+    app_state.kaggle.remember_serve(run.journal_record()).await;
+    app_state.kaggle.serves.insert(run).await;
 
     Ok(Json(json!({
         "run_id": run_id,
@@ -1988,23 +1997,37 @@ async fn repoint_serve_provider(
     let _mutation = state.mutation_lock.lock().await;
     let current = state.current_config().await;
 
-    // Already right: the poll is frequent and a no-op write would churn the snapshot, which the
-    // relay hot-reloads on a timer.
-    if let Some(existing) = current
+    let mut next = current.clone();
+    if let Some(provider) = next
         .providers
-        .iter()
+        .iter_mut()
         .find(|p| p.id.as_ref() == provider_id)
     {
-        if existing.base_url.trim().trim_end_matches('/') == base_url {
+        let Some(serve) = provider
+            .extra
+            .get_mut("serve")
+            .and_then(Value::as_object_mut)
+        else {
+            return Err(ApiError::conflict(format!(
+                "provider {provider_id} is not a serve deployment"
+            )));
+        };
+        if provider.base_url == base_url
+            && serve.get("run_id").and_then(Value::as_str) == Some(run.run_id.as_str())
+            && !serve.contains_key("routing_suspended")
+        {
             return Ok(false);
         }
+        provider.base_url = base_url.clone();
+        if serve.remove("routing_suspended") == Some(Value::Bool(true)) {
+            provider.enabled = true;
+        }
+        serve.insert("base_url".to_owned(), json!(base_url));
+        serve.insert("run_id".to_owned(), json!(run.run_id));
+        state.commit_locked(next).await?;
+        return Ok(true);
     }
 
-    let mut next = current.clone();
-    let existing = next
-        .providers
-        .iter()
-        .position(|p| p.id.as_ref() == provider_id);
     let mut provider =
         mr_core::Provider::new(provider_id.clone(), mr_core::Dialect::OpenAi, &base_url);
     provider.label = Some(format!("{model_id} ({platform} tunnel)"));
@@ -2043,10 +2066,7 @@ async fn repoint_serve_provider(
 
     let alias_from = provider_id.clone();
     let alias_to = format!("{provider_id}/{model_id}");
-    match existing {
-        Some(position) => next.providers[position] = provider,
-        None => next.providers.push(provider),
-    }
+    next.providers.push(provider);
     let alias = mr_core::Alias {
         from: alias_from,
         to: alias_to,
@@ -2062,6 +2082,47 @@ async fn repoint_serve_provider(
     Ok(true)
 }
 
+fn withdraw_serve_tunnel(config: &mut mr_core::config::Config, run: &ServeRunState) -> bool {
+    let mut changed = false;
+    for provider in &mut config.providers {
+        let Some(serve) = provider
+            .extra
+            .get_mut("serve")
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        if serve.get("platform").and_then(Value::as_str) != Some("kaggle") {
+            continue;
+        }
+        let owns_tunnel = match serve.get("run_id").and_then(Value::as_str) {
+            Some(id) => id == run.run_id,
+            None => run.endpoint.as_ref().is_some_and(|endpoint| {
+                endpoint.base_url.trim_end_matches('/') == provider.base_url.trim_end_matches('/')
+                    && serve.get("account").and_then(Value::as_str) == Some(run.account.as_str())
+                    && serve.get("model").and_then(Value::as_str) == Some(run.model.as_str())
+            }),
+        };
+        if owns_tunnel && provider.enabled {
+            // Keep the provider and its wake recipe in config. Disabled providers are omitted
+            // from the relay snapshot, and a fresh run can re-enable this provider on publish.
+            provider.enabled = false;
+            serve.insert("routing_suspended".to_owned(), Value::Bool(true));
+            changed = true;
+        }
+    }
+    changed
+}
+
+async fn withdraw_serve_route(state: &AppState, run: &ServeRunState) -> Result<(), ApiError> {
+    let _mutation = state.mutation_lock.lock().await;
+    let mut next = state.current_config().await;
+    if withdraw_serve_tunnel(&mut next, run) {
+        state.commit_locked(next).await?;
+    }
+    Ok(())
+}
+
 async fn get_serve_status(
     State(app_state): State<AppState>,
     Path(run_id): Path<String>,
@@ -2072,22 +2133,6 @@ async fn get_serve_status(
         .get(&run_id)
         .await
         .ok_or_else(|| KaggleError::NotFound(format!("serve run {run_id} not found")))?;
-
-    if Instant::now().duration_since(run.submitted_instant) > Duration::from_secs(run.deadline_secs)
-    {
-        let expired = ServeRunState {
-            state: RunStateEnum::Expired,
-            ..run.clone()
-        };
-        app_state.kaggle.serves.update(&run.run_id, expired).await;
-        // Past its deadline the session is over: end its journal record too, so a restart does
-        // not reinstate it as running and route to a tunnel that no longer exists.
-        app_state
-            .kaggle
-            .forget_serve(&run.run_id, mr_core::rental_journal::STATE_FAILED)
-            .await;
-        return Err(KaggleError::DeadlineExceeded);
-    }
 
     let polled = advance_serve(&app_state, &run).await?;
 
@@ -2116,6 +2161,13 @@ async fn report_rental_death(run: &ServeRunState, detail: Option<&str>) {
         "platform": mr_core::rental::RentalPlatform::Kaggle.as_str(),
         "detail": detail.map(|d| format!("serve run {} ({}) on {}: {}", run.run_id, run.slug, run.account, d)),
     });
+    let control_token = match mr_core::control_auth::load_token() {
+        Ok(token) => token,
+        Err(error) => {
+            tracing::warn!(%error, "could not load the relay control token for rental death");
+            return;
+        }
+    };
     let client = match sync_client() {
         Ok(client) => client,
         Err(error) => {
@@ -2127,6 +2179,7 @@ async fn report_rental_death(run: &ServeRunState, detail: Option<&str>) {
         .method(hyper::Method::POST)
         .uri(RELAY_RENTAL_DEATH_URL)
         .header(header::CONTENT_TYPE, "application/json")
+        .header(mr_core::control_auth::HEADER, control_token.as_str())
         .body(http_body_util::Full::new(hyper::body::Bytes::from(
             body.to_string(),
         ))) {
@@ -2163,79 +2216,55 @@ async fn advance_serve(
     app_state: &AppState,
     run: &ServeRunState,
 ) -> Result<ServePoll, KaggleError> {
+    if let Some(poll) = check_serve_state(app_state, run).await? {
+        return Ok(poll);
+    }
     let token = kaggle_credential(app_state, &run.account).await?;
     let (owner, kernel) = split_slug(&run.slug);
     let read = read_kernel_log(&token, &owner, &kernel).await?;
 
+    let transition = app_state.kaggle.serve_transitions.lock().await;
+    if let Some(poll) = current_serve_poll(app_state, run).await? {
+        return Ok(poll);
+    }
     let (endpoint, state) = serve_step(&read, run.endpoint.clone());
     let detail = if read.finished && endpoint.is_none() {
         Some(last_log_lines(&read.text, 20))
     } else {
         run.detail.clone()
     };
-
     let updated = ServeRunState {
         endpoint: endpoint.clone(),
         state: state.clone(),
         detail: detail.clone(),
         ..run.clone()
     };
-    app_state.kaggle.serves.update(&run.run_id, updated).await;
 
-    // Keep the journal in step with what the log just told us: publish the endpoint the moment the
-    // tunnel exists, and mark the session ended the moment it is gone, so a later restart neither
-    // invents a route to a dead tunnel nor believes a finished session is still billing.
     match state {
         RunStateEnum::Running => {
-            // Re-bind the provider to the tunnel this run just published. The quick tunnel is
-            // minted per session, so the URL the provider was configured with died with the
-            // previous kernel; without this every later request through that provider fails on
-            // a bare connect error that names nothing an operator can act on. Idempotent: a
-            // poll that finds the URL already correct writes nothing, which is what makes it
-            // safe to run from a timer as well as from a handler.
-            if let Some(live) = endpoint.as_ref() {
-                if let Err(error) = repoint_serve_provider(app_state, run, live).await {
-                    tracing::warn!(
-                        run_id = %run.run_id,
-                        model = %run.model,
-                        %error,
-                        "could not point the serve provider at its published tunnel"
-                    );
-                }
-            }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
             app_state
                 .kaggle
-                .remember_serve(mr_core::rental_journal::RentalSession {
-                    session_id: run.run_id.clone(),
-                    platform: mr_core::rental::RentalPlatform::Kaggle.as_str().to_owned(),
-                    account: run.account.clone(),
-                    label: run.slug.clone(),
-                    model: run.model.clone(),
-                    base_url: endpoint.as_ref().map(|e| e.base_url.clone()),
-                    external_id: Some(run.slug.clone()),
-                    created_at: run.submitted_at,
-                    state: mr_core::rental_journal::STATE_RUNNING.to_owned(),
-                    updated_at: now,
-                })
+                .remember_serve(updated.journal_record())
                 .await;
+            if let Some(live) = endpoint.as_ref() {
+                if let Err(error) = repoint_serve_provider(app_state, run, live).await {
+                    tracing::warn!(run_id = %run.run_id, %error, "could not publish the serve tunnel");
+                }
+            }
         }
-        RunStateEnum::Failed | RunStateEnum::Expired => {
+        RunStateEnum::Failed => {
+            withdraw_serve_route(app_state, run).await?;
             app_state
                 .kaggle
                 .forget_serve(&run.run_id, mr_core::rental_journal::STATE_FAILED)
                 .await;
-            // A dead machine is evidence about the whole platform, not about the one account it
-            // ran on. Tell the relay so it parks every Kaggle route for a randomised quiet
-            // period: re-submitting at once is what turns a single death into a burst of doomed
-            // submissions, and on Kaggle that burst is exactly the pattern its abuse filters
-            // exist to catch.
-            report_rental_death(run, detail.as_deref()).await;
         }
         _ => {}
+    }
+    app_state.kaggle.serves.update(&run.run_id, updated).await;
+    drop(transition);
+    if state == RunStateEnum::Failed {
+        report_rental_death(run, detail.as_deref()).await;
     }
 
     Ok(ServePoll {
@@ -2245,6 +2274,41 @@ async fn advance_serve(
         log_ready: !read.not_ready,
         finished: read.finished,
     })
+}
+
+async fn check_serve_state(
+    app_state: &AppState,
+    run: &ServeRunState,
+) -> Result<Option<ServePoll>, KaggleError> {
+    let _transition = app_state.kaggle.serve_transitions.lock().await;
+    current_serve_poll(app_state, run).await
+}
+
+/// Called under the serve transition lock, including after any remote log read.
+async fn current_serve_poll(
+    app_state: &AppState,
+    run: &ServeRunState,
+) -> Result<Option<ServePoll>, KaggleError> {
+    let current = app_state
+        .kaggle
+        .serves
+        .get(&run.run_id)
+        .await
+        .ok_or_else(|| KaggleError::NotFound(format!("serve run {} not found", run.run_id)))?;
+    if current.active() && current.routing_expired() {
+        withdraw_serve_route(app_state, &current).await?;
+        return Err(KaggleError::DeadlineExceeded);
+    }
+    if !current.active() || current.state != run.state {
+        return Ok(Some(ServePoll {
+            finished: !current.active(),
+            endpoint: current.endpoint,
+            state: current.state,
+            detail: current.detail,
+            log_ready: true,
+        }));
+    }
+    Ok(None)
 }
 
 /// How often the supervisor re-reads a serve run that has not published a tunnel yet.
@@ -2273,30 +2337,18 @@ pub fn spawn_serve_supervisor(state: AppState) {
             ticker.tick().await;
             let runs = state.kaggle.serves.all().await;
             for run in runs {
-                // A run that already published its tunnel needs no poll: the re-bind has
-                // happened and the kernel's log is only going to repeat it. A run that ended is
-                // finished with too. What is left is the boot in progress.
-                if run.endpoint.is_some()
-                    || matches!(
-                        run.state,
-                        RunStateEnum::Complete | RunStateEnum::Failed | RunStateEnum::Expired
-                    )
-                {
+                if !run.active() {
                     continue;
                 }
-                if Instant::now().duration_since(run.submitted_instant)
-                    > Duration::from_secs(run.deadline_secs)
-                {
-                    let expired = ServeRunState {
-                        state: RunStateEnum::Expired,
-                        ..run.clone()
-                    };
-                    state.kaggle.serves.update(&run.run_id, expired).await;
-                    state
-                        .kaggle
-                        .forget_serve(&run.run_id, mr_core::rental_journal::STATE_FAILED)
-                        .await;
-                    tracing::info!(run_id = %run.run_id, slug = %run.slug, "serve run passed its deadline unpolled; marked expired");
+                if run.routing_expired() {
+                    if let Err(error) = check_serve_state(&state, &run).await {
+                        if !matches!(error, KaggleError::DeadlineExceeded) {
+                            tracing::warn!(run_id = %run.run_id, ?error, "could not withdraw the expired serve tunnel");
+                        }
+                    }
+                    continue;
+                }
+                if run.endpoint.is_some() {
                     continue;
                 }
                 match advance_serve(&state, &run).await {
@@ -2512,22 +2564,32 @@ async fn cancel_serve(
     )
     .await?;
 
-    // The session is gone, so the run is finished as far as this process is concerned. Recording
-    // Failed rather than deleting the record keeps the journal honest: the kernel existed, and a
-    // reader can still see which account it billed.
+    let _transition = app_state.kaggle.serve_transitions.lock().await;
+    let current = app_state
+        .kaggle
+        .serves
+        .get(&run.run_id)
+        .await
+        .unwrap_or(run);
+    withdraw_serve_route(&app_state, &current).await?;
     let updated = ServeRunState {
         state: RunStateEnum::Failed,
+        endpoint: None,
         detail: Some("cancelled by an operator".to_owned()),
-        ..run.clone()
+        ..current.clone()
     };
-    app_state.kaggle.serves.update(&run.run_id, updated).await;
     app_state
         .kaggle
-        .forget_serve(&run.run_id, mr_core::rental_journal::STATE_FAILED)
+        .serves
+        .update(&current.run_id, updated)
+        .await;
+    app_state
+        .kaggle
+        .forget_serve(&current.run_id, mr_core::rental_journal::STATE_STOPPED)
         .await;
 
     Ok(Json(json!({
-        "run_id": run.run_id,
+        "run_id": current.run_id,
         "state": "failed",
         "cancelled": true,
         "kernel_session_id": session_id,
@@ -2536,8 +2598,7 @@ async fn cancel_serve(
 
 /// GET /api/gpu/lanes/kaggle/serves
 ///
-/// List the serve runs this process knows about. In-process state only: a restart forgets them,
-/// and the endpoint can always be re-read from the kernel's own log.
+/// List serving runs, including live sessions restored from the journal.
 async fn list_serves(State(app_state): State<AppState>) -> Json<Value> {
     let runs = app_state.kaggle.serves.all().await;
     let items: Vec<Value> = runs
@@ -2549,9 +2610,85 @@ async fn list_serves(State(app_state): State<AppState>) -> Json<Value> {
                 "slug": r.slug,
                 "model": r.model,
                 "submitted_at": r.submitted_at,
-                "base_url": r.endpoint.as_ref().map(|e| e.base_url.clone()),
+                "routing_expired": r.active() && r.routing_expired(),
+                "base_url": r.endpoint.as_ref().filter(|_| r.active() && !r.routing_expired()).map(|e| e.base_url.clone()),
             })
         })
         .collect();
     Json(json!({ "serves": items, "count": items.len() }))
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use super::*;
+    use mr_core::rental_journal::{RentalJournal, RentalSession};
+
+    fn recorded_session() -> RentalSession {
+        serde_json::from_value(json!({
+            "session_id": "serve-1",
+            "platform": "kaggle",
+            "account": "fixture",
+            "label": "owner/model",
+            "model": "model.gguf",
+            "base_url": "https://tunnel.invalid/v1",
+            "external_id": "owner/model",
+            "created_at": 100,
+            "state": "running"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn expired_route_withdrawal_preserves_live_session_and_newer_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rentals.jsonl");
+        let mut journal = RentalJournal::open(&path).unwrap();
+        let mut record = recorded_session();
+        record.deadline_secs = Some(60);
+        record.kernel_session_id = Some(42);
+        journal.upsert(record).unwrap();
+
+        let journal = RentalJournal::open(&path).unwrap();
+        assert!(journal.serving().is_empty());
+        let run = ServeRunState::recover(journal.live().pop().unwrap(), 161).unwrap();
+        assert!(run.routing_expired());
+        assert!(run.active());
+        assert_eq!(run.kernel_session_id, Some(42));
+        assert_eq!(run.journal_record().deadline_secs, Some(60));
+
+        let mut config = mr_core::config::Config::default();
+        for (provider_id, run_id) in [("expired", "serve-1"), ("replacement", "serve-2")] {
+            let mut provider = mr_core::Provider::new(
+                provider_id,
+                mr_core::Dialect::OpenAi,
+                "https://tunnel.invalid/v1",
+            );
+            provider.extra.insert(
+                "serve".to_owned(),
+                json!({
+                    "platform": "kaggle", "run_id": run_id, "model_repo": "owner/model"
+                }),
+            );
+            config.providers.push(provider);
+        }
+        assert!(withdraw_serve_tunnel(&mut config, &run));
+        assert!(!withdraw_serve_tunnel(&mut config, &run));
+        assert!(!config.providers[0].enabled);
+        assert!(config.providers[1].enabled);
+        assert_eq!(
+            config.providers[0].extra["serve"]["model_repo"],
+            "owner/model"
+        );
+        assert_eq!(config.providers[1].base_url, "https://tunnel.invalid/v1");
+        assert_eq!(journal.live().len(), 1);
+    }
+
+    #[test]
+    fn legacy_session_keeps_age_and_remains_recoverable_without_a_stop_handle() {
+        let run = ServeRunState::recover(recorded_session(), 100 + MAX_DEADLINE_SECS).unwrap();
+        assert!(run.routing_expired());
+        assert!(run.active());
+        assert_eq!(run.slug, "owner/model");
+        assert_eq!(run.kernel_session_id, None);
+    }
 }

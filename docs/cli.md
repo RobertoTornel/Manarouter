@@ -23,7 +23,8 @@ units without starting them. The release workflow packages and publishes the ass
 - `mr models sync|list PROVIDER` refreshes and displays a provider model catalogue. Sync may contact the provider and consume quota.
 - `mr combo add|list|show|remove ...` manages operator-defined multi-step routes.
 - `mr key create|list|disable ...` manages client keys accepted by the relay. `mr key create --label LABEL --print` prints a key once; save it securely.
-- `mr raw send PROVIDER PATH ...` makes a custom request to one upstream provider using its stored credential.
+- For key creation or rotation with `--json`, add `--print` to receive the new key in the response.
+- `mr raw send PROVIDER PATH ...` makes a custom request to one upstream provider using its stored credential. Use `--allow-origin https://control.example.com` to authorize an additional trusted destination for that request.
 - `mr notebook create` writes a notebook to stdout, offline and without contacting any service; the same file works in Colab or Kaggle, where you import it manually. Redirect the output into a file:
   - `mr notebook create --llama-cpp --model owner/gguf-repo --quant Q4_K_M --cache-quant q8_0 --context 4096 --gpu T4 > model.ipynb` builds the default llama.cpp notebook: it downloads a GGUF model from a public Hugging Face repository and the pinned llama.cpp CUDA 12.8 prebuilt tools, and runs one finite `llama-cli` response per run. `--quant`, `--cache-quant` (both KV caches), `--context`, `--max-tokens`, `--gguf-file` (an exact file, overriding quant matching) and `--revision` adjust the prefilled settings; the defaults match the panel dialog.
   - `mr notebook create --model owner/repo --gpu T4 > model.ipynb` builds a Transformers notebook that runs finite interactive text generation for a Hugging Face model; the existing behavior is unchanged when `--llama-cpp` is absent.

@@ -33,6 +33,7 @@
 pub mod account_quota;
 pub mod catalog;
 pub mod config;
+pub mod control_auth;
 pub mod dialect;
 pub mod error;
 pub mod file_signature;

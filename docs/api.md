@@ -30,6 +30,8 @@ The route table currently mounts these request families:
 | Anthropic Messages | `/v1/messages`, `/v1/messages/count_tokens` |
 | Models | `GET /v1/models`, `GET /v1/models/{provider}/{model}`, `DELETE /v1/models/{provider}/{model}` |
 
+A realtime WebSocket connection counts as one request. Keys with token caps cannot open these sockets until the relay can account for usage across individual turns.
+
 The generic forwarding routes preserve method, path/query, and request body as appropriate for the client surface, then translate to the declared upstream dialect. Model-bearing routes require a model in the body except the three routes that intentionally resolve by capability when the model is omitted: moderation, image edits, and image variations. Provider capability configuration is still required. `/v1/models` lists the compiled snapshot, not a live upstream catalog. Model deletion is refused; it does not delete a provider model. `GET /healthz` and `/api/hello` are unauthenticated liveness routes and do not probe provider health. Route definitions are in [server.rs](../crates/manarouter-relay/src/server.rs#L194); model listing behavior is in [list_models](../crates/manarouter-relay/src/server.rs#L850).
 
 Streaming follows the selected upstream/client dialect. A streaming response is passed through as events where the dialect permits; response storage skips event streams. For hedged streams, if a committed participant dies mid-body, the relay may silently switch before bytes reach the client, or emit a `manarouter.retry` boundary when restart is permitted. It refuses to splice after a tool-call delta. See [recovery behavior](../crates/manarouter-relay/src/recovery.rs#L1) and [Responses storage](../crates/manarouter-relay/src/responses.rs#L120).
@@ -39,6 +41,8 @@ The interactive dispatch body is limited to 32 MiB. Oversized requests receive `
 ## Local persisted APIs
 
 These APIs are implemented by the relay and persist under its configured state directory. They are authenticated local services; they do not imply that a provider supports the corresponding remote feature. Resource IDs are validated before they are joined to filesystem paths. Their API shapes are intentionally bounded and should not be read as complete implementations of every vendor behavior.
+
+Stored objects belong to the relay instance. The caller's key controls access to the API but does not partition its files, jobs, or other stored objects. Use separate instances and state directories for callers who need separate data.
 
 ### Files and batches
 
@@ -69,4 +73,4 @@ Routes include `GET/POST /v1/vector_stores`, `GET/POST/DELETE /v1/vector_stores/
 
 ## Control-only endpoints and unsupported assumptions
 
-`POST /control/probe` runs a real request and may consume provider quota. `GET /control/activity` is loopback-only. `POST /control/rental-death` records a platform cooldown. These are control-plane integration endpoints, not general public APIs; do not call a live probe without operator consent. The Kaggle wake RPC is a conductor endpoint, not a relay API route, and is optional. The complete route table is the authoritative list of mounted paths: a route can still return an unsupported-endpoint error when no configured step declares that capability. See [control handlers](../crates/manarouter-relay/src/server.rs#L400) and [capability gate](../crates/manarouter-relay/src/server.rs#L3219).
+`POST /control/probe` runs a real request and may consume provider quota. `GET /control/activity` reads recent route activity. `POST /control/rental-death` records a platform cooldown. All three require loopback access and the internal token the relay provisions under the shared state directory. Keep these endpoints private and get operator consent before a live probe. The optional Kaggle wake RPC belongs to the conductor. The complete route table lists mounted paths, including routes that require a declared provider capability. See [control handlers](../crates/manarouter-relay/src/server.rs#L400) and [capability gate](../crates/manarouter-relay/src/server.rs#L3219).

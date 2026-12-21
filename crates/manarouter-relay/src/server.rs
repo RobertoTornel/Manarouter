@@ -34,11 +34,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body as AxumBody;
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
-use axum::Json;
 use axum::Router;
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -184,6 +183,11 @@ pub struct AppState {
     /// client may be held and how much of the operator's quota a retry loop may spend, and neither
     /// is something a mid-day hand edit should change silently.
     pub rental_cooldown: mr_core::config::RentalCooldownConfig,
+    /// Shared token authenticating the conductor to the loopback `/control` endpoints.
+    ///
+    /// Provisioned by the relay at startup under the configured state directory and loaded by the
+    /// conductor at call time. Never logged or placed in a URL.
+    pub control_token: Arc<str>,
 }
 
 /// Build the route table.
@@ -237,7 +241,11 @@ pub fn router(state: AppState) -> Router {
         // parameter `{id}`, not `:id`.
         .route(
             "/v1/files",
-            post(crate::batch::create_file).get(crate::batch::list_files),
+            post(crate::batch::create_file)
+                .layer(DefaultBodyLimit::max(
+                    crate::batch::MAX_FILE_BYTES + crate::uploads::MULTIPART_OVERHEAD_BYTES,
+                ))
+                .get(crate::batch::list_files),
         )
         .route(
             "/v1/files/{id}",
@@ -383,6 +391,67 @@ fn probe_route_for_model(model: &str) -> Option<&'static str> {
     None
 }
 
+/// Shared body bound for the local control endpoints. Their payloads are tiny.
+const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
+
+/// Reject a control request that is not both loopback and carrying the relay's internal token.
+///
+/// Runs before the body is read or parsed, so an unauthenticated caller cannot make the relay
+/// parse a payload. The token travels only in a header and is never logged.
+fn control_auth_failure(
+    peer: std::net::SocketAddr,
+    app: &AppState,
+    headers: &HeaderMap,
+    not_local_code: &str,
+    not_local_message: &str,
+) -> Option<Response> {
+    if !peer.ip().is_loopback() {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": {
+                    "code": not_local_code,
+                    "message": not_local_message,
+                }
+            }),
+        ));
+    }
+    let presented = headers
+        .get(mr_core::control_auth::HEADER)
+        .and_then(|value| value.to_str().ok());
+    if !presented.is_some_and(|presented| {
+        mr_core::control_auth::tokens_match(app.control_token.as_ref(), presented)
+    }) {
+        return Some(json_response(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({
+                "error": {
+                    "code": "control_unauthorized",
+                    "message": "the control endpoint requires the relay's internal token",
+                }
+            }),
+        ));
+    }
+    None
+}
+
+async fn control_json<T: serde::de::DeserializeOwned>(body: AxumBody) -> Result<T, Response> {
+    let bytes = read_body(body, MAX_CONTROL_BODY_BYTES)
+        .await
+        .map_err(BodyError::into_response)?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        json_response(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": {
+                    "code": "invalid_body",
+                    "message": format!("the control request body could not be read: {e}"),
+                }
+            }),
+        )
+    })
+}
+
 /// `POST /control/probe` — run one real request for the control plane.
 ///
 /// The panel's "test model" and the combo health check used to speak the OpenAI shape themselves,
@@ -393,22 +462,28 @@ fn probe_route_for_model(model: &str) -> Option<&'static str> {
 /// response, so a check means "this route answers right now" rather than "this route is shaped
 /// like the tester".
 ///
-/// **Loopback only.** The instance binds a LAN or tailnet interface in normal use, and this route
-/// deliberately skips the client-key check, so anything that is not a local caller is refused
-/// before the body is read. A local process already runs as the operator and can read the vault.
+/// **Loopback and internal-token only.** The instance binds a LAN or tailnet interface in normal
+/// use, and this route deliberately skips the client-key check, so anything that is not a local
+/// caller carrying the conductor's shared token is refused before the body is read or parsed.
 async fn control_probe(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     State(app): State<AppState>,
-    Json(body): Json<ProbeRequest>,
+    headers: HeaderMap,
+    body: AxumBody,
 ) -> Response {
-    if !peer.ip().is_loopback() {
-        return (
-            StatusCode::FORBIDDEN,
-            [("content-type", "application/json")],
-            r#"{"error":{"code":"probe_not_local","message":"the probe endpoint only accepts loopback callers"}}"#,
-        )
-            .into_response();
+    if let Some(response) = control_auth_failure(
+        peer,
+        &app,
+        &headers,
+        "probe_not_local",
+        "the probe endpoint only accepts loopback callers",
+    ) {
+        return response;
     }
+    let body: ProbeRequest = match control_json(body).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
     let prompt = body
         .prompt
         .filter(|prompt| !prompt.trim().is_empty())
@@ -537,21 +612,23 @@ async fn control_probe(
 /// that made the decision: only the relay knows which step it committed to, and only the body it
 /// handed to the client knows when it stopped being in flight.
 ///
-/// **Loopback only**, for the same reason as the probe: it bypasses the client-key check, and the
-/// relay may bind a LAN or tailnet interface. What it returns is bounded and boring on purpose —
-/// combo and model names, the step chosen, timestamps, and the account ids currently cooling down.
-/// No credential, no label, no URL, no request body.
+/// **Loopback and internal-token only**, for the same reason as the probe: it bypasses the
+/// client-key check, and the relay may bind a LAN or tailnet interface. What it returns is bounded
+/// and boring on purpose — combo and model names, the step chosen, timestamps, and the account ids
+/// currently cooling down. No credential, no label, no URL, no request body.
 async fn control_activity(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     State(app): State<AppState>,
+    headers: HeaderMap,
 ) -> Response {
-    if !peer.ip().is_loopback() {
-        return (
-            StatusCode::FORBIDDEN,
-            [("content-type", "application/json")],
-            r#"{"error":{"code":"activity_not_local","message":"the activity endpoint only accepts loopback callers"}}"#,
-        )
-            .into_response();
+    if let Some(response) = control_auth_failure(
+        peer,
+        &app,
+        &headers,
+        "activity_not_local",
+        "the activity endpoint only accepts loopback callers",
+    ) {
+        return response;
     }
     let entries: Vec<serde_json::Value> = app
         .activity
@@ -585,21 +662,27 @@ struct PlatformDeath {
 /// component that watches a rental's real state, so it is the only one that can report a death;
 /// the relay owns the park because the relay is what picks an account and holds a request.
 ///
-/// Deliberately loopback-only and unauthenticated, like the rest of `/control`: it spends no
-/// credential and reveals none, and it is reachable only from this machine.
+/// Deliberately loopback-only and token-authenticated, like the rest of `/control`: it spends no
+/// credential and reveals none, and it is reachable only from this machine by the conductor.
 async fn control_rental_death(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     State(app): State<AppState>,
-    Json(death): Json<PlatformDeath>,
+    headers: HeaderMap,
+    body: AxumBody,
 ) -> Response {
-    if !peer.ip().is_loopback() {
-        return (
-            StatusCode::FORBIDDEN,
-            [("content-type", "application/json")],
-            r#"{"error":{"code":"rental_death_not_local","message":"the rental-death endpoint only accepts loopback callers"}}"#,
-        )
-            .into_response();
+    if let Some(response) = control_auth_failure(
+        peer,
+        &app,
+        &headers,
+        "rental_death_not_local",
+        "the rental-death endpoint only accepts loopback callers",
+    ) {
+        return response;
     }
+    let death: PlatformDeath = match control_json(body).await {
+        Ok(death) => death,
+        Err(response) => return response,
+    };
     let config = &app.rental_cooldown;
     if !config.enabled {
         return json_response(
@@ -2427,26 +2510,26 @@ fn merge_reasoning(
     changed
 }
 
-/// The shared path for every model route.
 /// Ask an OpenAI-shaped upstream to report token usage on a stream.
 ///
-/// Without `stream_options.include_usage` the final chunk of a stream carries no usage at all, so a
-/// streamed request is billed as zero tokens against a token cap. A body that is not streaming, or
-/// that already states a preference, is returned untouched — including one that does not parse: it
-/// is the client's request verbatim, and rewriting it into an error because the router could not
-/// see through it would be a worse answer than a miscount.
-fn with_stream_usage(body: Bytes) -> Bytes {
+/// Preserve explicit preferences for requests without a token cap. For a token-budgeted request,
+/// ask for usage internally and return whether the client explicitly opted out of seeing it.
+fn with_stream_usage(body: Bytes, token_budgeted: bool) -> (Bytes, bool) {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return body;
+        return (body, false);
     };
     if value.get("stream") != Some(&serde_json::Value::Bool(true)) {
-        return body;
+        return (body, false);
     }
-    if value.pointer("/stream_options/include_usage").is_some() {
-        return body;
+    let preference = value.pointer("/stream_options/include_usage");
+    if preference == Some(&serde_json::Value::Bool(true))
+        || (!token_budgeted && preference.is_some())
+    {
+        return (body, false);
     }
+    let hide_usage = preference == Some(&serde_json::Value::Bool(false));
     let Some(object) = value.as_object_mut() else {
-        return body;
+        return (body, false);
     };
     match object.get_mut("stream_options") {
         Some(serde_json::Value::Object(options)) => {
@@ -2460,8 +2543,8 @@ fn with_stream_usage(body: Bytes) -> Bytes {
         }
     }
     match serde_json::to_vec(&value) {
-        Ok(encoded) => Bytes::from(encoded),
-        Err(_) => body,
+        Ok(encoded) => (Bytes::from(encoded), hide_usage),
+        Err(_) => (body, false),
     }
 }
 
@@ -5362,18 +5445,27 @@ async fn attempt_step(
     // Does any rewrite below have the right to parse this body at all? A multipart upload or a
     // binary response body is forwarded verbatim, and every pass that assumes JSON is skipped.
     let inspect_json = outgoing_is_json(headers, translated_body, &outgoing);
-    // Ask for usage on streams. An OpenAI-compatible upstream reports none unless it is asked, and
-    // the relay then records the request as costing zero tokens — which the quota layer sums as
-    // zero, so every token cap silently stops binding for streamed traffic. Only a body that is
-    // already streaming is touched.
-    if inspect_json
+    // Keep the existing usage request for omitted stream options. On Chat Completions wire
+    // requests with a token cap, override an explicit opt-out for upstream accounting as well.
+    // A provider that rejects the option follows ordinary failure handling. Retrying without it
+    // would knowingly give up the accounting, and providers that ignore it still may omit usage.
+    let openai_stream_options = inspect_json
         && matches!(
             step.dialect,
             Dialect::OpenAi | Dialect::Copilot | Dialect::MistralVibeApi | Dialect::ModalVllm
-        )
-    {
-        outgoing = with_stream_usage(outgoing);
-    }
+        );
+    let token_budgeted = openai_stream_options
+        && matches!(route, RouteKind::ChatCompletions | RouteKind::Messages)
+        && ticket
+            .as_ref()
+            .is_some_and(|ticket| ticket.is_token_budgeted());
+    let hide_stream_usage = if openai_stream_options {
+        let (body, hide_usage) = with_stream_usage(outgoing, token_budgeted);
+        outgoing = body;
+        hide_usage
+    } else {
+        false
+    };
     // OpenAI's `developer` role, written as `system` for wire-compatible upstreams that predate
     // the rename (Mistral's platform answers `422: Input tag 'developer' … does not match any of
     // the expected tags` and never sees the request at all). Only a passthrough body is touched —
@@ -5503,9 +5595,10 @@ async fn attempt_step(
                 };
             }
         }
-        // The operator's own fields, merged last so they are the final word on the body. A
-        // model with none is the common case and returns immediately without a parse.
+        // The operator's own fields, with upstream usage still required for token caps.
+        // A model with no overrides returns immediately without a parse.
         match apply_request_overrides(&outgoing, step.request_overrides.as_deref()) {
+            Ok(Some(body)) if token_budgeted => outgoing = with_stream_usage(body.into(), true).0,
             Ok(Some(body)) => outgoing = body.into(),
             Ok(None) => {}
             Err(message) => {
@@ -6395,6 +6488,7 @@ async fn attempt_step(
             let client_response = match build_client_response(
                 ctx,
                 response_translated,
+                hide_stream_usage,
                 response,
                 ticket,
                 spend_ticket,
@@ -9579,6 +9673,7 @@ fn wrap_usage_taps(
 async fn build_client_response(
     ctx: TranslateCtx<'_>,
     translated: bool,
+    hide_stream_usage: bool,
     upstream: crate::upstream::UpstreamResponse,
     ticket: Option<std::sync::Arc<crate::quota::QuotaTicket>>,
     spend_ticket: Option<std::sync::Arc<crate::account_spend::AccountSpendTicket>>,
@@ -9589,7 +9684,8 @@ async fn build_client_response(
             Dialect::OpenAi | Dialect::MistralVibeApi
         )
         && ctx.route == RouteKind::ChatCompletions;
-    if !translated && !normalize_openai {
+    let hide_stream_usage = hide_stream_usage && ctx.client_streaming && !translated;
+    if !translated && !normalize_openai && !hide_stream_usage {
         return Ok(build_response_with_spend(upstream, ticket, spend_ticket));
     }
 
@@ -9652,6 +9748,24 @@ async fn build_client_response(
                 ),
             }
         })
+    } else if hide_stream_usage {
+        let mut filter = StreamUsageFilter::default();
+        map_response_stream(tapped, move |pending, chunk, failed| {
+            let chunks = match chunk {
+                Some(chunk) => filter.push(&chunk),
+                None if !failed => filter.finish().into_iter().collect(),
+                None => Vec::new(),
+            };
+            if normalize_openai {
+                chunks
+                    .into_iter()
+                    .flat_map(|chunk| normalize_stream_chunk(pending, &chunk))
+                    .map(Ok)
+                    .collect()
+            } else {
+                chunks.into_iter().map(Ok).collect()
+            }
+        })
     } else {
         map_response_stream(tapped, |pending, chunk, _| {
             chunk.map_or_else(Vec::new, |chunk| {
@@ -9666,15 +9780,79 @@ async fn build_client_response(
     let mut response = Response::new(body);
     *response.status_mut() = upstream.status;
     copy_non_hop_headers(&mut response, &upstream.headers);
-    let content_type = if ctx.client_streaming {
-        "text/event-stream; charset=utf-8"
-    } else {
-        "application/json; charset=utf-8"
-    };
-    response
-        .headers_mut()
-        .insert("content-type", HeaderValue::from_static(content_type));
+    if translated || normalize_openai {
+        let content_type = if ctx.client_streaming {
+            "text/event-stream; charset=utf-8"
+        } else {
+            "application/json; charset=utf-8"
+        };
+        response
+            .headers_mut()
+            .insert("content-type", HeaderValue::from_static(content_type));
+    }
     Ok(response)
+}
+
+/// Forward raw SSE frames except the OpenAI usage-only report. Inspection is bounded even when
+/// the upstream sends a long event or never puts a blank line on the wire.
+#[derive(Default)]
+struct StreamUsageFilter {
+    framer: mr_dialects::sse::Framer,
+    oversized: bool,
+}
+
+const STREAM_USAGE_FRAME_BYTES: usize = 64 * 1024;
+
+impl StreamUsageFilter {
+    fn push(&mut self, chunk: &[u8]) -> Vec<Bytes> {
+        let mut output = Vec::new();
+        for slice in chunk.chunks(STREAM_USAGE_FRAME_BYTES) {
+            self.framer.push(slice);
+            while let Some((frame, raw)) = self.framer.next_raw() {
+                if std::mem::take(&mut self.oversized) || !is_stream_usage_only(&frame) {
+                    output.push(raw);
+                }
+            }
+            if self.framer.pending().len() >= STREAM_USAGE_FRAME_BYTES {
+                // Forward an oversized event as-is. Keep enough bytes to detect a split CRLF
+                // boundary and resume filtering the following event.
+                let pending = self.framer.pending();
+                let split = pending.len() - 2;
+                output.push(Bytes::copy_from_slice(&pending[..split]));
+                let mut next = mr_dialects::sse::Framer::default();
+                next.push(&pending[split..]);
+                self.framer = next;
+                self.oversized = true;
+            }
+        }
+        output
+    }
+
+    fn finish(&mut self) -> Option<Bytes> {
+        let raw = self.framer.pending();
+        if raw.is_empty() {
+            return None;
+        }
+        let frame = mr_dialects::sse::parse_frame(&String::from_utf8_lossy(raw));
+        (self.oversized || !is_stream_usage_only(&frame)).then(|| Bytes::copy_from_slice(raw))
+    }
+}
+
+fn is_stream_usage_only(frame: &mr_dialects::sse::Frame) -> bool {
+    if !matches!(frame.event.as_deref(), None | Some("message")) {
+        return false;
+    }
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&frame.data) else {
+        return false;
+    };
+    payload
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .is_some_and(Vec::is_empty)
+        && payload
+            .get("usage")
+            .is_some_and(serde_json::Value::is_object)
+        && payload.get("error").is_none()
 }
 
 /// Keep framing and failure state with the body that owns it. The terminal marker lets a
@@ -9847,6 +10025,38 @@ fn flush_stream_chunk(
         for line in responses.finish(ctx) {
             if !line.is_empty() {
                 out.push(Ok(translated_frame(&line)));
+            }
+        }
+    }
+    if !upstream_failed {
+        if let Some(state) = stream.state.anthropic.as_mut() {
+            match mr_dialects::openai::sse_to_anthropic_for(ctx, "[DONE]", Some(state)) {
+                Ok(lines) => out.extend(
+                    lines
+                        .iter()
+                        .filter(|line| !line.is_empty())
+                        .map(|line| Ok(translated_frame(line))),
+                ),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not close the translated Anthropic stream")
+                }
+            }
+        }
+        if let Some(state) = stream.state.openai.as_mut() {
+            match mr_dialects::openai::sse_to_openai_for(
+                ctx,
+                r#"{"type":"message_stop"}"#,
+                Some(state),
+            ) {
+                Ok(lines) => out.extend(
+                    lines
+                        .iter()
+                        .filter(|line| !line.is_empty())
+                        .map(|line| Ok(translated_frame(line))),
+                ),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not close the translated OpenAI stream")
+                }
             }
         }
     }

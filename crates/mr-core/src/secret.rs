@@ -563,6 +563,10 @@ impl Vault {
         }
 
         let _lock = lock_vault(&self.path)?;
+        self.flush_locked()
+    }
+
+    fn flush_locked(&mut self) -> Result<()> {
         self.check_key_generation()?;
         let (mut file, _) = read_vault(&self.path)?;
         self.merge_staged(&mut file);
@@ -590,6 +594,58 @@ impl Vault {
         self.dirty = false;
         self.staged.clear();
         Ok(())
+    }
+
+    /// Atomically replace or remove a value only if the current value passes `matches`.
+    /// A dirty handle cannot safely participate in a conditional write.
+    pub fn compare_and_flush<F>(
+        &mut self,
+        id: &str,
+        value: Option<&str>,
+        matches: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        if self.dirty {
+            return Err(Error::Secret(
+                "conditional write requires a clean vault".into(),
+            ));
+        }
+        if self.is_in_memory() {
+            let current = self.get(id)?;
+            if !current.as_deref().is_some_and(matches) {
+                return Ok(false);
+            }
+            match value {
+                Some(value) => self.put(id, value)?,
+                None => {
+                    self.delete(id);
+                }
+            }
+            self.flush()?;
+            return Ok(true);
+        }
+        let _lock = lock_vault(&self.path)?;
+        self.check_key_generation()?;
+        self.reload_from_disk()?;
+        let current = self.get(id)?;
+        if !current.as_deref().is_some_and(matches) {
+            return Ok(false);
+        }
+        match value {
+            Some(value) => self.put(id, value)?,
+            None => {
+                self.delete(id);
+            }
+        }
+        if let Err(error) = self.flush_locked() {
+            self.dirty = false;
+            self.staged.clear();
+            let _ = self.reload_from_disk();
+            return Err(error);
+        }
+        Ok(true)
     }
 
     fn check_key_generation(&self) -> Result<()> {

@@ -125,7 +125,7 @@ const LOCK_SHARDS: usize = 64;
 /// A part may be as large as the file cap, so the request body is the cap plus this much. It is not
 /// a second size policy: the checks that decide whether a part is acceptable are the declared size
 /// and [`MAX_UPLOAD_BYTES`], applied to the part's data as it streams.
-const MULTIPART_OVERHEAD_BYTES: usize = 64 * 1024;
+pub(crate) const MULTIPART_OVERHEAD_BYTES: usize = 64 * 1024;
 
 // --- Records --------------------------------------------------------------------------------
 

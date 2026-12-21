@@ -149,6 +149,7 @@ impl Harness {
             )),
             kaggle_waker: Arc::new(manarouter_relay::kaggle_wake::KaggleWaker::new()),
             rental_cooldown: config.rental_cooldown.clone(),
+            control_token: Arc::from(""),
         };
 
         let router = router(state);

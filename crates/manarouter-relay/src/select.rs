@@ -1158,11 +1158,11 @@ pub fn cooldown_until(
     // request window forever. So a repeated short stated wait grows like an unstated one - the
     // growth applies only while refusals keep repeating, and only to waits too short to be a real
     // window boundary (a genuine "resets in 13h" statement is never 10 seconds long).
-    let stated =
-        stated.filter(|ms| !(previous_failures > 0 && *ms <= REPEATED_SHORT_STATED_WAIT_MS));
+    let repeated_short_wait =
+        previous_failures > 0 && stated.is_some_and(|ms| ms <= REPEATED_SHORT_STATED_WAIT_MS);
     let growth = match reason {
         CooldownReason::ColdStart => 1,
-        _ if stated.is_some() => 1,
+        _ if stated.is_some() && !repeated_short_wait => 1,
         _ => 1u64 << previous_failures.min(2),
     };
 
@@ -1180,4 +1180,20 @@ pub fn cooldown_until(
         _ => chosen,
     };
     now.saturating_add(chosen.saturating_mul(growth))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_rate_limits_respect_the_stated_wait() {
+        let config = mr_core::config::QuotaConfig {
+            live_signals_win: true,
+            ..Default::default()
+        };
+        let now = now_millis().max(0) as u64;
+        let until = cooldown_until(CooldownReason::RateLimited, 1, Some(10_000), &config);
+        assert!(until >= now + 10_000);
+    }
 }

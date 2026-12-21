@@ -301,6 +301,17 @@ pub trait CredentialStore: Send + Sync {
     fn delete(&self, _key: &str) -> Result<()> {
         Ok(())
     }
+    /// Atomically replace a matching grant. Stores without atomic support must refuse the write.
+    fn replace_if_current(
+        &self,
+        _key: &str,
+        _expected: &TokenSet,
+        _replacement: Option<&TokenSet>,
+    ) -> Result<bool> {
+        Err(crate::Error::Secret(
+            "credential store does not support conditional writes".into(),
+        ))
+    }
     /// Directory for cross-process refresh locks, if the store is shared between processes.
     fn refresh_lock_directory(&self) -> Option<std::path::PathBuf> {
         None
@@ -354,6 +365,18 @@ impl CredentialStore for VaultStore {
         let encoded = serde_json::to_string(tokens)?;
         vault.put_and_flush(key, &encoded)?;
         Ok(())
+    }
+
+    fn replace_if_current(
+        &self,
+        key: &str,
+        expected: &TokenSet,
+        replacement: Option<&TokenSet>,
+    ) -> Result<bool> {
+        let encoded = replacement.map(serde_json::to_string).transpose()?;
+        lock_std(&self.vault).compare_and_flush(key, encoded.as_deref(), |raw| {
+            serde_json::from_str::<TokenSet>(raw).is_ok_and(|current| current == *expected)
+        })
     }
 
     fn delete(&self, key: &str) -> Result<()> {
@@ -695,13 +718,7 @@ impl Refresher {
                     // Delete only the grant that was just refused. A sign-in (or another
                     // process's rotation) may have replaced it while the request was in flight,
                     // and deleting that replacement would destroy a working credential.
-                    let unchanged = matches!(
-                        self.store.load(credential),
-                        Ok(Some(current)) if grant_fingerprint(&current) == grant_fingerprint(&tokens)
-                    );
-                    if unchanged {
-                        let _ = self.store.delete(credential);
-                    }
+                    let _ = self.store.replace_if_current(credential, &tokens, None);
                     lock_std(&self.last_refreshed).remove(credential);
                 }
                 self.remember_failure(credential, &refresh_failure, (self.now)(), &tokens);
@@ -716,7 +733,19 @@ impl Refresher {
         // transient: for a provider with reusable refresh tokens the next attempt recovers,
         // and for a single-use one the next attempt lands on `invalid_grant` and the account
         // moves to `AuthFailed` — both honest, neither a silent lie.
-        if let Err(error) = self.store.save(credential, &refreshed) {
+        if let Err(error) = self
+            .store
+            .replace_if_current(credential, &tokens, Some(&refreshed))
+            .and_then(|updated| {
+                if updated {
+                    Ok(())
+                } else {
+                    Err(crate::Error::Secret(
+                        "credential changed during refresh".into(),
+                    ))
+                }
+            })
+        {
             let refresh_failure = RefreshFailure {
                 class: FailureClass::Transient,
                 platform: self.platform.id(),

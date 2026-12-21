@@ -237,3 +237,23 @@ async fn an_unpersisted_rotation_is_reported_as_failure() {
     assert_eq!(vault.load(SLOT).unwrap().unwrap().access_token, "previous");
     assert_eq!(*endpoint.calls.lock().unwrap(), ["old grant"]);
 }
+
+#[test]
+fn conditional_refresh_writes_preserve_independent_replacement() {
+    let original = grant("old", Some("old grant"), 0);
+    let replacement = grant("login", Some("new grant"), 3600);
+    let rotated = grant("rotated", Some("rotated grant"), 3600);
+    let (directory, stale) = fixture(&original);
+    let independent = VaultStore::new(Vault::open(directory.path()).unwrap());
+    independent.save(SLOT, &replacement).unwrap();
+    assert!(!stale.replace_if_current(SLOT, &original, None).unwrap());
+    assert!(!stale
+        .replace_if_current(SLOT, &original, Some(&rotated))
+        .unwrap());
+    assert_eq!(
+        independent.load(SLOT).unwrap().unwrap().access_token,
+        "login"
+    );
+    assert!(stale.replace_if_current(SLOT, &replacement, None).unwrap());
+    assert!(independent.load(SLOT).unwrap().is_none());
+}

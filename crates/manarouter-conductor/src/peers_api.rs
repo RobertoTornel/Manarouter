@@ -23,8 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use mr_core::config::{Config, PeerEntry, PeerRole};
@@ -1157,12 +1158,29 @@ async fn rpc_heartbeat(
     })))
 }
 
+#[derive(Deserialize, Default)]
+struct BundleQuery {
+    #[serde(default)]
+    metadata: bool,
+}
+
 async fn rpc_bundle(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> ApiResult<Json<SyncBundle>> {
+    Query(query): Query<BundleQuery>,
+) -> ApiResult<Response> {
     verify_peer_bearer(&state, &headers).await?;
-    Ok(Json(build_bundle(&state).await))
+    if query.metadata {
+        let cfg = state.current_config().await;
+        return Ok(Json(json!({
+            "peer_id": cfg.sync.instance_id,
+            "role": cfg.sync.role,
+            "lead_peer_id": cfg.sync.lead_peer_id,
+            "lead_epoch": cfg.sync.lead_epoch,
+        }))
+        .into_response());
+    }
+    Ok(Json(build_bundle(&state).await).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1492,6 +1510,93 @@ async fn push_entities_to_lead(
     resp.json().map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Deserialize)]
+struct PeerMetadata {
+    peer_id: String,
+    role: PeerRole,
+    lead_peer_id: Option<String>,
+    lead_epoch: u64,
+}
+
+// Only a directly contacted, known lead can nominate itself. For concurrent promotions
+// at the same epoch, the election order makes the choice deterministic when peers reconnect.
+fn accept_lead_observation(
+    cfg: &mut Config,
+    contacted: &PeerEntry,
+    observed: &PeerMetadata,
+) -> bool {
+    if !cfg.sync.enabled
+        || cfg.sync.role != PeerRole::Lead
+        || observed.role != PeerRole::Lead
+        || observed.peer_id != contacted.id
+        || observed.lead_peer_id.as_deref() != Some(contacted.id.as_str())
+        || cfg.sync.instance_id.as_deref() == Some(contacted.id.as_str())
+    {
+        return false;
+    }
+    let Some(known) = cfg.sync.members.iter().find(|m| m.id == contacted.id) else {
+        return false;
+    };
+    let Ok(url) = validate_peer_url(&known.url) else {
+        return false;
+    };
+    if validate_peer_url(&contacted.url).ok().as_deref() != Some(url.as_str()) {
+        return false;
+    }
+    let Some(my_id) = cfg.sync.instance_id.as_deref() else {
+        return false;
+    };
+    let wins_tie = (known.priority, known.id.as_str()) < (own_priority(cfg, my_id), my_id);
+    if observed.lead_epoch < cfg.sync.lead_epoch
+        || (observed.lead_epoch == cfg.sync.lead_epoch && !wins_tie)
+    {
+        return false;
+    }
+    cfg.sync.role = PeerRole::Member;
+    cfg.sync.lead_peer_id = Some(known.id.clone());
+    cfg.sync.lead_url = Some(url);
+    cfg.sync.lead_epoch = observed.lead_epoch;
+    true
+}
+
+async fn reconcile_lead(state: &AppState, snapshot: &Config) -> Result<(), String> {
+    let Some(token) = read_cluster_token(state).await else {
+        return Ok(());
+    };
+    let http = crate::quota_api::shared_http().map_err(|e| e.to_string())?;
+    for member in &snapshot.sync.members {
+        if snapshot.sync.instance_id.as_deref() == Some(member.id.as_str()) {
+            continue;
+        }
+        let Ok(url) = validate_peer_url(&member.url) else {
+            continue;
+        };
+        let req = QuotaRequest::get(format!("{url}/api/peers/rpc/bundle?metadata=true"))
+            .bearer(&token)
+            .timeout(Duration::from_secs(4));
+        let Ok(response) = http.request(req).await else {
+            continue;
+        };
+        if !response.is_success() {
+            continue;
+        }
+        let Ok(observed) = serde_json::from_slice::<PeerMetadata>(&response.body) else {
+            continue;
+        };
+        let _mutation = state.mutation_lock.lock().await;
+        let mut current = state.current_config().await;
+        if accept_lead_observation(&mut current, member, &observed) {
+            state
+                .commit_locked(current)
+                .await
+                .map_err(|e| format!("could not commit lead recovery: {e:?}"))?;
+            runtime().write().await.last_lead_ok_at = Some(now_millis());
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn sync_once(state: &AppState) -> Result<Value, String> {
     let (my_id, my_name, my_url) = ensure_identity(state).await?;
     let cfg = state.current_config().await;
@@ -1499,6 +1604,7 @@ async fn sync_once(state: &AppState) -> Result<Value, String> {
         return Ok(json!({ "status": "disabled" }));
     }
     if cfg.sync.role == PeerRole::Lead {
+        reconcile_lead(state, &cfg).await?;
         let mut rt = runtime().write().await;
         rt.last_sync_at = Some(now_millis());
         rt.last_error = None;
@@ -1540,28 +1646,39 @@ async fn sync_once(state: &AppState) -> Result<Value, String> {
         rt.last_error = None;
     }
 
-    // Check if the lead redirected us to a higher epoch lead.
+    // A redirect is only useful for a known peer and must still be newer when committed.
     let remote_epoch = hb.get("lead_epoch").and_then(Value::as_u64).unwrap_or(0);
-    if remote_epoch > cfg.sync.lead_epoch {
-        if let (Some(new_id), Some(new_url)) = (
-            hb.get("lead_peer_id").and_then(Value::as_str),
-            hb.get("lead_url").and_then(Value::as_str),
-        ) {
-            // The cluster token is sent to this URL next, so it must pass the same check as a join.
-            if let Ok(new_url) = validate_peer_url(new_url) {
-                let _mutation = state.mutation_lock.lock().await;
-                let mut next = state.current_config().await;
+    if let (Some(new_id), Some(new_url)) = (
+        hb.get("lead_peer_id").and_then(Value::as_str),
+        hb.get("lead_url").and_then(Value::as_str),
+    ) {
+        if let Ok(new_url) = validate_peer_url(new_url) {
+            let _mutation = state.mutation_lock.lock().await;
+            let mut next = state.current_config().await;
+            if next.sync.enabled
+                && next.sync.role == PeerRole::Member
+                && next.sync.lead_url.as_deref() == Some(lead_url.as_str())
+                && remote_epoch > next.sync.lead_epoch
+                && next.sync.members.iter().any(|m| {
+                    m.id == new_id
+                        && validate_peer_url(&m.url).ok().as_deref() == Some(new_url.as_str())
+                })
+            {
                 next.sync.lead_peer_id = Some(new_id.to_owned());
                 next.sync.lead_url = Some(new_url);
                 next.sync.lead_epoch = remote_epoch;
-                if let Some(members) = hb.get("members").cloned() {
-                    if let Ok(parsed) = serde_json::from_value::<Vec<PeerEntry>>(members) {
-                        next.sync.members = parsed;
-                    }
-                }
-                let _ = state.commit_locked(next).await;
+                state
+                    .commit_locked(next)
+                    .await
+                    .map_err(|e| format!("could not commit lead redirect: {e:?}"))?;
+                // Never merge a bundle from the former lead after accepting a redirect.
+                return Ok(json!({ "status": "redirected" }));
             }
         }
+    }
+
+    if remote_epoch > cfg.sync.lead_epoch {
+        return Err("lead reported a newer epoch without a usable known lead".to_owned());
     }
 
     // 2. Fetch bundle and 3-way merge
@@ -1712,14 +1829,16 @@ pub fn spawn_peer_sync(state: AppState) {
         tokio::time::sleep(Duration::from_secs(5)).await;
         loop {
             let cfg = state.current_config().await;
-            if cfg.sync.enabled && cfg.sync.role == PeerRole::Member {
+            if cfg.sync.enabled {
                 if let Err(err) = sync_once(&state).await {
                     {
                         let mut rt = runtime().write().await;
                         rt.last_error = Some(err.clone());
                     }
                     tracing::debug!(error = %err, "peer sync cycle failed");
-                    maybe_failover(&state).await;
+                    if cfg.sync.role == PeerRole::Member {
+                        maybe_failover(&state).await;
+                    }
                 }
             }
             let wait = Duration::from_secs(cfg.sync.sync_interval_secs.max(5));
@@ -1731,6 +1850,152 @@ pub fn spawn_peer_sync(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recovery_fixture() -> (Config, PeerEntry, PeerMetadata) {
+        let mut cfg = Config::default();
+        cfg.sync.enabled = true;
+        cfg.sync.instance_id = Some("old".into());
+        cfg.sync.role = PeerRole::Lead;
+        cfg.sync.lead_peer_id = Some("old".into());
+        cfg.sync.lead_epoch = 2;
+        let old = PeerEntry {
+            id: "old".into(),
+            url: "http://127.0.0.1:1001".into(),
+            priority: 20,
+            ..Default::default()
+        };
+        let peer = PeerEntry {
+            id: "new".into(),
+            url: "http://127.0.0.1:1002".into(),
+            priority: 10,
+            ..Default::default()
+        };
+        cfg.sync.members = vec![old, peer.clone()];
+        let observed = PeerMetadata {
+            peer_id: "new".into(),
+            role: PeerRole::Lead,
+            lead_peer_id: Some("new".into()),
+            lead_epoch: 3,
+        };
+        (cfg, peer, observed)
+    }
+
+    #[test]
+    fn returning_lead_accepts_only_current_known_direct_lead_observations() {
+        let (mut cfg, peer, mut observed) = recovery_fixture();
+        observed.peer_id = "other".into();
+        assert!(!accept_lead_observation(&mut cfg, &peer, &observed));
+        observed.peer_id = peer.id.clone();
+        observed.role = PeerRole::Member;
+        assert!(!accept_lead_observation(&mut cfg, &peer, &observed));
+        observed.role = PeerRole::Lead;
+        observed.lead_peer_id = Some("other".into());
+        assert!(!accept_lead_observation(&mut cfg, &peer, &observed));
+        observed.lead_peer_id = Some(peer.id.clone());
+        let mut changed = peer.clone();
+        changed.url = "http://127.0.0.1:1003".into();
+        assert!(!accept_lead_observation(&mut cfg, &changed, &observed));
+        cfg.sync.lead_epoch = 4; // Another promotion completed while the request was in flight.
+        assert!(!accept_lead_observation(&mut cfg, &peer, &observed));
+        cfg.sync.lead_epoch = 2;
+        assert!(accept_lead_observation(&mut cfg, &peer, &observed));
+        assert_eq!(cfg.sync.role, PeerRole::Member);
+        assert_eq!(cfg.sync.lead_peer_id.as_deref(), Some("new"));
+        assert_eq!(cfg.sync.lead_url.as_deref(), Some(peer.url.as_str()));
+        assert_eq!(cfg.sync.lead_epoch, 3);
+    }
+
+    #[test]
+    fn concurrent_equal_epoch_leads_use_known_election_order() {
+        let (mut cfg, peer, mut observed) = recovery_fixture();
+        observed.lead_epoch = 2;
+        assert!(accept_lead_observation(&mut cfg, &peer, &observed));
+        let (mut cfg, peer, mut observed) = recovery_fixture();
+        observed.lead_epoch = 2;
+        cfg.sync.members[0].priority = 5;
+        assert!(!accept_lead_observation(&mut cfg, &peer, &observed));
+        cfg.sync.members.retain(|m| m.id != peer.id);
+        observed.lead_epoch = 3;
+        assert!(!accept_lead_observation(&mut cfg, &peer, &observed));
+    }
+
+    #[tokio::test]
+    async fn lead_sync_recovers_through_authenticated_metadata_route() {
+        use crate::auth::PanelAuth;
+        use crate::state::{ServeDirs, StateFiles};
+
+        fn state(dir: &tempfile::TempDir, cfg: Config) -> AppState {
+            let path = dir.path();
+            AppState::new(
+                cfg,
+                StateFiles {
+                    config_path: path.join("config.json"),
+                    snapshot_path: path.join("snapshot"),
+                    database_path: path.join("state.sqlite"),
+                    dirs: ServeDirs::default(),
+                },
+                PanelAuth::resolve("127.0.0.1", None, false).unwrap(),
+                0,
+                0,
+            )
+            .unwrap()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_url = format!("http://{}", listener.local_addr().unwrap());
+        let (mut old_cfg, mut peer, _) = recovery_fixture();
+        peer.url = peer_url.clone();
+        old_cfg.sync.members[1] = peer;
+        old_cfg.sync.advertise_url = Some("http://127.0.0.1:1001".into());
+        old_cfg.sync.label = Some("old".into());
+        let mut new_cfg = old_cfg.clone();
+        new_cfg.sync.instance_id = Some("new".into());
+        new_cfg.sync.lead_peer_id = Some("new".into());
+        new_cfg.sync.lead_url = Some(peer_url.clone());
+        new_cfg.sync.lead_epoch = 3;
+        let old_dir = tempfile::tempdir().unwrap();
+        let new_dir = tempfile::tempdir().unwrap();
+        let old = state(&old_dir, old_cfg);
+        let new = state(&new_dir, new_cfg);
+        write_cluster_token(&old, "synthetic-cluster-token")
+            .await
+            .unwrap();
+        write_cluster_token(&new, "synthetic-cluster-token")
+            .await
+            .unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, crate::api::router(new))
+                .await
+                .unwrap();
+        });
+        let http = crate::quota_api::shared_http().unwrap();
+        let metadata_url = format!("{peer_url}/api/peers/rpc/bundle?metadata=true");
+        let unauthorized = http
+            .request(QuotaRequest::get(metadata_url.clone()))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status, 401);
+        let response = http
+            .request(QuotaRequest::get(metadata_url).bearer("synthetic-cluster-token"))
+            .await
+            .unwrap();
+        assert!(response.is_success());
+        let metadata = response.json().unwrap();
+        assert_eq!(metadata["peer_id"], "new");
+        assert!(metadata.get("entities").is_none());
+        sync_once(&old).await.unwrap();
+        let recovered = old.current_config().await;
+        assert_eq!(recovered.sync.role, PeerRole::Member);
+        assert_eq!(recovered.sync.lead_peer_id.as_deref(), Some("new"));
+        assert_eq!(recovered.sync.lead_url.as_deref(), Some(peer_url.as_str()));
+        assert_eq!(recovered.sync.lead_epoch, 3);
+        let persisted: Config =
+            serde_json::from_slice(&std::fs::read(old_dir.path().join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(persisted.sync.lead_epoch, 3);
+        assert_eq!(persisted.sync.role, PeerRole::Member);
+        server.abort();
+    }
 
     #[test]
     fn secret_conflicts_never_carry_the_secret_to_the_panel() {

@@ -10,6 +10,8 @@
 //! frame. The realtime protocol is stateful at both ends, so a proxy that reassembled messages would
 //! break the stream it is carrying, and one that timed an idle socket out would hang up during the
 //! silence between utterances.
+//! For keys with request caps, each admitted handshake counts as one request. Keys with token
+//! caps are refused because the frame pump cannot reserve and settle usage per turn.
 //!
 //! # Why the upstream socket is opened before the upgrade is answered
 //!
@@ -34,6 +36,7 @@
 //!   warning rather than a silent miss.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -44,6 +47,7 @@ use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use mr_core::dialect::{AuthKind, Capability, Dialect};
+use mr_core::ids::{new_id, Millis};
 use mr_core::snapshot::{AccountPlan, ProviderPlan, Resolution, RoutingSnapshot, StepPlan};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -52,6 +56,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame as UpstreamCloseFrame;
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
+use crate::quota::{Admission, QuotaTicket};
 use crate::select;
 use crate::server::{self, AppState};
 // The URL-version and no-credential rules are shared with the HTTP surfaces rather than copied:
@@ -60,6 +65,7 @@ use crate::server::{self, AppState};
 use crate::server::{
     base_version_segment, is_pure_version_segment, is_version_segment, no_credential_message,
 };
+use crate::state::AuthOutcome;
 use mr_core::dialect::RouteKind;
 
 /// The upstream socket, at whichever transport the base URL selected.
@@ -129,7 +135,7 @@ async fn realtime(
     // check itself is `permits` — the same predicate, glob rules and `*` semantics as everywhere
     // else. Combo scopes refuse a realtime dial outright, since the route is a direct
     // provider/model address rather than a combo.
-    if let crate::state::AuthOutcome::Ok(key) = &auth {
+    if let AuthOutcome::Ok(key) = &auth {
         let route_ok = key.permits(&requested, RouteKind::RealtimeClientSecrets)
             || key.permits(&requested, RouteKind::RealtimeCalls);
         if !key.allow_combos.is_empty() || !route_ok {
@@ -158,7 +164,7 @@ async fn realtime(
     // the handshake. The map is empty in the ordinary case, where the copy is free.
     let table = app.relay.table();
     let health = app.health.snapshot();
-    let now_ms = mr_core::ids::Millis::now().as_millis() as u64;
+    let now_ms = Millis::now().as_millis() as u64;
 
     let (step, provider) = match select_step(&table.snapshot, &requested, &health, now_ms) {
         Selection::Found { step, provider } => (step, provider),
@@ -206,6 +212,14 @@ async fn realtime(
     let provider = provider.clone();
     let (path, is_operator_path) = realtime_path(&provider);
     drop(table);
+
+    // Reserve one request across all upstream handshake attempts. The ticket settles when
+    // this handler returns, even if the handshake fails. The frame pump has no per-turn
+    // reservation or usage settlement, so keys with token caps cannot open this socket.
+    let _ticket = match admit_handshake(&app, &auth) {
+        Ok(ticket) => ticket,
+        Err(response) => return response,
+    };
 
     let subprotocol = headers.get(header::SEC_WEBSOCKET_PROTOCOL).cloned();
 
@@ -378,6 +392,55 @@ async fn realtime(
 
     let provider_id = provider.id.as_str().to_owned();
     upgrade.on_upgrade(move |client| pump(client, socket, provider_id))
+}
+
+fn admit_handshake(
+    app: &AppState,
+    auth: &AuthOutcome,
+) -> Result<Option<Arc<QuotaTicket>>, Response> {
+    let AuthOutcome::Ok(key) = auth else {
+        return Ok(None);
+    };
+    let limits = &key.limits;
+    let windows = [limits.session_5h, limits.weekly_1w, limits.monthly_30d];
+    if windows.iter().flatten().any(|limit| limit.tokens > 0) {
+        return Err(server::error_response(
+            StatusCode::FORBIDDEN,
+            Dialect::OpenAi,
+            "key_quota_unsupported",
+            "Realtime WebSockets cannot enforce token budgets and are unavailable to keys with token caps",
+        ));
+    }
+    if key.limit_requests == 0 && !windows.iter().flatten().any(|limit| limit.requests > 0) {
+        return Ok(None);
+    }
+
+    match app.quota.admit(
+        &key.id,
+        limits,
+        key.limit_requests,
+        &new_id(),
+        0u64,
+        Millis::now(),
+    ) {
+        Admission::Allowed(ticket) => Ok(Some(ticket)),
+        Admission::Unmetered => Ok(None),
+        Admission::Denied(denial) => {
+            let mut response = server::error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                Dialect::OpenAi,
+                "rate_limit_error",
+                &denial.message,
+            );
+            if let Some(ms) = denial.retry_after_ms {
+                let seconds = ms.div_ceil(1000).max(1);
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+            }
+            Err(response)
+        }
+    }
 }
 
 /// What resolving `?model=` found.
@@ -1029,5 +1092,233 @@ fn upstream_frame(message: UpstreamMessage) -> Option<Message> {
             reason: frame.reason.as_str().into(),
         }))),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::path::Path;
+
+    use futures_util::FutureExt;
+    use mr_core::{config::Config, secret::Vault, store::Store};
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Error as WebSocketError};
+
+    fn test_key(id: &str, request_cap: u64, limits: Value) -> Value {
+        json!({
+            "id": id, "label": id, "key_hash": format!("{:x}", Sha256::digest(id)),
+            "limit_requests": request_cap, "limits": limits,
+        })
+    }
+
+    fn test_app(dir: &Path, upstream: SocketAddr) -> AppState {
+        let mut keys = vec![
+            test_key("flat", 1, json!({})),
+            test_key("rolling", 0, json!({"session_5h": {"requests": 1}})),
+            test_key("unmetered", 0, json!({"weekly_1w": {}})),
+            test_key("scoped", 1, json!({})),
+        ];
+        keys[3]["allow_routes"] = json!([RouteKind::ChatCompletions.as_str()]);
+        for window in ["session_5h", "weekly_1w", "monthly_30d"] {
+            keys.push(test_key(window, 0, json!({(window): {"tokens": 100}})));
+        }
+        let config: Config = serde_json::from_value(json!({
+            "providers": [{
+                "id": "local", "base_url": format!("http://{upstream}"), "dialect": "open-ai",
+                "auth": {"type": "bearer"}, "capabilities": ["realtime"],
+                "models": [{"id": "mock-model"}],
+                "accounts": [{"id": "local", "secret_ref": "mock-credential"}],
+            }],
+            "client_keys": keys,
+            "no_key_required": true,
+        }))
+        .unwrap();
+        let snapshot = RoutingSnapshot::compile(&config).unwrap();
+        let relay = crate::state::RelayState::new(
+            &config,
+            snapshot,
+            crate::upstream::Upstream::new(Duration::from_secs(5), 1).unwrap(),
+        );
+        let mut vault = Vault::open(dir).unwrap();
+        vault.put_and_flush("mock-credential", "synthetic").unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let kv_usage = Arc::new(crate::kv_budget::AdmissionPool::new());
+        AppState {
+            relay: Arc::new(relay),
+            quota_store: Arc::clone(&store),
+            no_key_required: config.no_key_required,
+            health: Arc::new(select::Health::new()),
+            account_inflight: Arc::default(),
+            vault: Arc::new(vault),
+            oauth_refreshers: Arc::default(),
+            oauth_store: Arc::clone(&store),
+            quota: Arc::new(crate::quota::QuotaManager::new(store)),
+            sticky_success: Arc::default(),
+            activity: Arc::new(crate::activity::ActivityLog::new()),
+            batch: crate::batch::BatchLane::open(
+                dir.join("batches"),
+                Arc::clone(&kv_usage),
+                Arc::new(server::ServerBatchExecutor::default()),
+                0,
+            ),
+            kv_usage,
+            jobs: Arc::new(crate::jobs::JobLane::open(dir.join("jobs"))),
+            auto_start_rentals: false,
+            waker: Arc::new(crate::modal_wake::ModalWaker::new(dir)),
+            kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
+            rental_cooldown: config.rental_cooldown,
+            control_token: Arc::from("fixture-control-token"),
+        }
+    }
+
+    async fn dial(relay: SocketAddr, key: Option<&str>) -> Result<UpstreamSocket, WebSocketError> {
+        let mut request = format!("ws://{relay}/v1/realtime?model=local/mock-model")
+            .into_client_request()
+            .unwrap();
+        if let Some(key) = key {
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {key}").parse().unwrap(),
+            );
+        }
+        connect_async(request).await.map(|(socket, _)| socket)
+    }
+
+    async fn assert_refused(
+        relay: SocketAddr,
+        upstream: &TcpListener,
+        key: &str,
+        status: StatusCode,
+        message: &str,
+        retry_after: Option<&str>,
+    ) {
+        let Err(WebSocketError::Http(response)) = dial(relay, Some(key)).await else {
+            panic!("expected an HTTP refusal for test key {key}");
+        };
+        assert_eq!(response.status(), status);
+        let body: Value = serde_json::from_slice(response.body().as_deref().unwrap()).unwrap();
+        assert!(body["error"]["message"].as_str().unwrap().contains(message));
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .map(|v| v.to_str().unwrap()),
+            retry_after
+        );
+        assert!(upstream.accept().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn realtime_handshakes_enforce_key_quotas_before_dial() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let app = test_app(dir.path(), upstream.local_addr().unwrap());
+            let store = Arc::clone(&app.quota_store);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let relay = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, server::router(app)).await.unwrap();
+            });
+
+            let first = tokio::spawn(dial(relay, Some("flat")));
+            let (pending, _) = upstream.accept().await.unwrap();
+            assert_refused(
+                relay,
+                &upstream,
+                "flat",
+                StatusCode::TOO_MANY_REQUESTS,
+                "request budget",
+                None,
+            )
+            .await;
+            let first_upstream = accept_async(pending).await.unwrap();
+            let first_client = first.await.unwrap().unwrap();
+            assert_eq!(
+                store.key_window_usage("flat", Millis(0)).unwrap().requests,
+                1
+            );
+            assert_refused(
+                relay,
+                &upstream,
+                "flat",
+                StatusCode::TOO_MANY_REQUESTS,
+                "request budget",
+                None,
+            )
+            .await;
+            drop((first_client, first_upstream));
+
+            // A failed but admitted upstream handshake still consumes one request.
+            let rolling = tokio::spawn(dial(relay, Some("rolling")));
+            let (failed, _) = upstream.accept().await.unwrap();
+            drop(failed);
+            let Err(WebSocketError::Http(response)) = rolling.await.unwrap() else {
+                panic!("expected relay to report the failed upstream handshake");
+            };
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_refused(
+                relay,
+                &upstream,
+                "rolling",
+                StatusCode::TOO_MANY_REQUESTS,
+                "five-hour budget",
+                Some("18000"),
+            )
+            .await;
+
+            for window in ["session_5h", "weekly_1w", "monthly_30d"] {
+                assert_refused(
+                    relay,
+                    &upstream,
+                    window,
+                    StatusCode::FORBIDDEN,
+                    "cannot enforce token budgets",
+                    None,
+                )
+                .await;
+                assert_eq!(
+                    store.key_window_usage(window, Millis(0)).unwrap().requests,
+                    0
+                );
+            }
+            assert_refused(
+                relay,
+                &upstream,
+                "scoped",
+                StatusCode::FORBIDDEN,
+                "not permitted",
+                None,
+            )
+            .await;
+            assert_eq!(
+                store
+                    .key_window_usage("scoped", Millis(0))
+                    .unwrap()
+                    .requests,
+                0
+            );
+
+            for key in [Some("unmetered"), None] {
+                let client = tokio::spawn(dial(relay, key));
+                let (incoming, _) = upstream.accept().await.unwrap();
+                let upstream_socket = accept_async(incoming).await.unwrap();
+                drop((client.await.unwrap().unwrap(), upstream_socket));
+            }
+            assert_eq!(
+                store
+                    .key_window_usage("unmetered", Millis(0))
+                    .unwrap()
+                    .requests,
+                0
+            );
+            server.abort();
+        })
+        .await
+        .expect("Realtime quota test timed out");
     }
 }

@@ -47,11 +47,18 @@ pub fn routes() -> Router<AppState> {
 async fn activity(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let port = state.running_relay_port();
     let url = format!("http://127.0.0.1:{port}/control/activity");
+    let control_token = mr_core::control_auth::load_token().map_err(|e| {
+        ApiError::upstream(
+            StatusCode::BAD_GATEWAY,
+            format!("the relay control token is unavailable: {e}"),
+        )
+    })?;
     let client = sync_client().map_err(ApiError::internal)?;
     let request = Request::builder()
         .method(http::Method::GET)
         .uri(&url)
         .header(http::header::ACCEPT, "application/json")
+        .header(mr_core::control_auth::HEADER, control_token.as_str())
         .body(Full::new(Bytes::new()))
         .map_err(|e| ApiError::internal(format!("could not build the activity request: {e}")))?;
 

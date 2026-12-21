@@ -295,6 +295,7 @@ fn print_plaintext(plaintext: &str) -> Result<(), CliError> {
 }
 
 fn create(ctx: &Ctx, args: CreateArgs) -> Result<(), CliError> {
+    require_json_key_print(ctx, args.print)?;
     let mut cfg = ctx.load()?;
     let (key, plaintext) = build_key(&cfg, &args)?;
     let label = key.label.clone();
@@ -307,18 +308,7 @@ fn create(ctx: &Ctx, args: CreateArgs) -> Result<(), CliError> {
         // only when the operator also asked for it with `--print`. Without that, a key would leak
         // into every CI log that ran `mr key create --json`.
         let mut doc = key_json;
-        if let Some(obj) = doc.as_object_mut() {
-            if args.print {
-                obj.insert("plaintext".into(), serde_json::Value::String(plaintext));
-            } else {
-                obj.insert(
-                    "plaintext_omitted".into(),
-                    serde_json::Value::String(
-                        "add --print to include the key in this document; it is shown once".into(),
-                    ),
-                );
-            }
-        }
+        doc["plaintext"] = serde_json::Value::String(plaintext);
         return ctx.finish(&out, Vec::new(), doc);
     }
     if args.print {
@@ -446,6 +436,7 @@ fn find_key_mut(cfg: &mut Config, id: &str) -> Result<(usize, String), CliError>
 }
 
 fn rotate(ctx: &Ctx, id: &str, print: bool) -> Result<(), CliError> {
+    require_json_key_print(ctx, print)?;
     let mut cfg = ctx.load()?;
     let (position, key_id) = find_key_mut(&mut cfg, id)?;
     let plaintext = generate_client_key();
@@ -458,18 +449,7 @@ fn rotate(ctx: &Ctx, id: &str, print: bool) -> Result<(), CliError> {
 
     if ctx.json {
         let mut doc = key_json;
-        if let Some(obj) = doc.as_object_mut() {
-            if print {
-                obj.insert("plaintext".into(), serde_json::Value::String(plaintext));
-            } else {
-                obj.insert(
-                    "plaintext_omitted".into(),
-                    serde_json::Value::String(
-                        "add --print to include the key in this document; it is shown once".into(),
-                    ),
-                );
-            }
-        }
+        doc["plaintext"] = serde_json::Value::String(plaintext);
         return ctx.finish(&out, Vec::new(), doc);
     }
     if print {
@@ -485,6 +465,15 @@ fn rotate(ctx: &Ctx, id: &str, print: bool) -> Result<(), CliError> {
         )],
         serde_json::json!({"id": key_id, "label": label, "rotated": true}),
     )
+}
+
+fn require_json_key_print(ctx: &Ctx, print: bool) -> Result<(), CliError> {
+    if ctx.json && !print {
+        return Err(CliError::validation(
+            "add --print to create or rotate a key with --json; the plaintext is available only once",
+        ));
+    }
+    Ok(())
 }
 
 fn set_enabled(ctx: &Ctx, id: &str, enabled: bool) -> Result<(), CliError> {

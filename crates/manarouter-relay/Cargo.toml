@@ -61,7 +61,6 @@ socket2 = { workspace = true }
 subtle = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-notify = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

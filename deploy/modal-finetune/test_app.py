@@ -60,6 +60,13 @@ class FineTuningContracts(unittest.TestCase):
                 self.assertEqual(records, [])
                 self.assertIn(expected, problem)
 
+    def test_remote_model_code_requires_operator_opt_in_for_the_exact_repository(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertFalse(self.app._trusted_model_code("fixture/model"))
+        with patch.dict("os.environ", {"MANAROUTER_TRUSTED_MODEL_CODE": "fixture/one, fixture/two"}, clear=True):
+            self.assertTrue(self.app._trusted_model_code("fixture/two"))
+            self.assertFalse(self.app._trusted_model_code("fixture/two-other"))
+
     def test_cancellation_releases_the_single_training_slot(self):
         store = self.app.STORE
         line = {"messages": [{"role": "assistant", "content": "Fixture reply"}]}

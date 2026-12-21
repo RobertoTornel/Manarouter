@@ -159,8 +159,8 @@ class GatewayTests(unittest.TestCase):
                 process.kill()
                 process.wait(timeout=5)
 
-    def call(self, port, path, data=None, method=None, key=None, timeout=5):
-        headers = {"Content-Type": "application/json"}
+    def call(self, port, path, data=None, method=None, key=None, timeout=5, content_type="application/json"):
+        headers = {"Content-Type": content_type}
         if key is not None:
             headers["Authorization"] = "Bearer " + key
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -440,6 +440,35 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.call(self.relay_port, file_path, method="DELETE", key=self.key)[0], 200)
         self.assertEqual(self.call(self.relay_port, file_path + "/content", key=self.key)[0], 404)
         self.assertEqual(self.calls, [])
+
+    def test_multipart_files_can_exceed_the_default_extractor_limit(self):
+        self.launch("relay", self.relay_port, "/healthz")
+        key = self.cli("key", "create", "--label", "Fixture file key", "--print").strip()
+        data = b"x" * (2 * 1024 * 1024 + 1)
+        body = (
+            b'--fixture\r\nContent-Disposition: form-data; name="purpose"\r\n\r\nbatch\r\n'
+            b'--fixture\r\nContent-Disposition: form-data; name="file"; filename="fixture.jsonl"'
+            b'\r\nContent-Type: application/octet-stream\r\n\r\n' + data + b'\r\n--fixture--\r\n'
+        )
+        status, created = self.call(
+            self.relay_port, "/v1/files", body, key=key,
+            content_type="multipart/form-data; boundary=fixture",
+        )
+        self.assertEqual(status, 200, created)
+        self.assertEqual(created["bytes"], len(data))
+
+    def test_json_key_changes_require_explicit_disclosure_before_saving(self):
+        config_before = self.config_path.read_bytes()
+        key_id = self.config["client_keys"][0]["id"]
+        for args in (("create", "--label", "Fixture"), ("rotate", key_id)):
+            with self.subTest(command=args[0]):
+                completed = subprocess.run(
+                    [BIN / "mr", "--json", "key", *args], env=self.env, cwd=ROOT, timeout=30,
+                    text=True, capture_output=True,
+                )
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("--print", completed.stdout + completed.stderr)
+                self.assertEqual(self.config_path.read_bytes(), config_before)
 
 
 if __name__ == "__main__":

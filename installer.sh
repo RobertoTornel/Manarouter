@@ -7,6 +7,8 @@ INSTALL_DIR="${MANAROUTER_INSTALL_DIR:-${HOME:?HOME must be set}/.local/share/ma
 BIN_DIR="${MANAROUTER_BIN_DIR:-${HOME:?HOME must be set}/.local/bin}"
 INSTALL_USER_SERVICES="${MANAROUTER_SYSTEMD_USER:-0}"
 INSTALL_TAILNET="${MANAROUTER_TAILNET:-0}"
+CONFIG_DIR="${MANAROUTER_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/manarouter}"
+STATE_DIR="${MANAROUTER_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/manarouter}"
 
 usage() {
   cat <<'USAGE'
@@ -24,7 +26,7 @@ Usage: installer.sh [--systemd-user] [--tailnet] [--no-start]
   --no-systemd-user       Compatibility spelling for older callers; ignored.
 
 Environment overrides: MANAROUTER_INSTALL_DIR, MANAROUTER_BIN_DIR, MANAROUTER_RELEASE_URL,
-MANAROUTER_SYSTEMD_USER=1, MANAROUTER_TAILNET=1.
+MANAROUTER_CONFIG_DIR, MANAROUTER_STATE_DIR, MANAROUTER_SYSTEMD_USER=1, MANAROUTER_TAILNET=1.
 USAGE
 }
 START_USER_SERVICES=1
@@ -56,6 +58,14 @@ done
 log() { printf 'Manarouter installer: %s\n' "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
 
+if [[ "$INSTALL_USER_SERVICES" == "1" ]]; then
+  # These paths are interpolated into unit directives.
+  for directory in "$CONFIG_DIR" "$STATE_DIR"; do
+    [[ "$directory" =~ ^/[[:alnum:]_./+@-]+$ ]] ||
+      die "systemd config and state directories must be absolute paths without whitespace or unit syntax"
+  done
+fi
+
 mkdir -p "$BIN_DIR"
 BIN_DIR="$(cd "$BIN_DIR" && pwd)"
 binaries=(manarouter-relay manarouter-conductor mr)
@@ -73,7 +83,7 @@ stage="$(mktemp -d "$INSTALL_DIR/releases/.download.XXXXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
 asset="manarouter-linux-$arch.tar.gz"
 for file in "$asset" "$asset.sha256"; do
-  curl -fsSL --retry 3 "$RELEASE_URL/$file" -o "$stage/$file" ||
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 "$RELEASE_URL/$file" -o "$stage/$file" ||
     die "could not download $file from $RELEASE_URL"
 done
 read -r checksum _ < "$stage/$asset.sha256" || true
@@ -115,26 +125,34 @@ if [[ "$INSTALL_TAILNET" == "1" ]]; then
   command -v tailscale >/dev/null 2>&1 || die "tailscale is required with --tailnet. Install and run tailscale up first, then rerun installer.sh."
   if [[ -z "$RELAY_HOST" ]]; then RELAY_HOST="0.0.0.0"; fi
   if [[ -z "$CONTROL_HOST" ]]; then CONTROL_HOST="0.0.0.0"; fi
-  CONFIG_DIR="${MANAROUTER_CONFIG_DIR:-$HOME/.config/manarouter}"
   CONFIG_FILE="$CONFIG_DIR/config.json"
   if [[ "$PRESERVE_CONFIG" == "0" && -f "$CONFIG_FILE" ]]; then
+    mkdir -p "$INSTALL_DIR/config-backups"
+    backup="$(mktemp -d "$INSTALL_DIR/config-backups/tailnet.XXXXXXXX")"
+    cp -- "$CONFIG_FILE" "$backup/config.json"
+    chmod 0600 "$backup/config.json"
     python3 - "$CONFIG_FILE" "$RELAY_HOST" "$CONTROL_HOST" <<'PY'
-import json, os, sys
+import json, os, sys, tempfile
 path, relay_host, control_host = sys.argv[1], sys.argv[2], sys.argv[3]
-cfg = json.load(open(path))
+with open(path) as config:
+    cfg = json.load(config)
 relay = cfg.setdefault('relay', {})
 control = cfg.setdefault('control', {})
 relay['host'] = relay_host
 control['host'] = control_host
-tmp = path + '.tmp'
-# Create the temp file with 0600 from the start: open() would expose the config under the umask.
-fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, 'w') as f:
-    json.dump(cfg, f, indent=2)
-    f.write('\n')
-os.chmod(tmp, 0o600)
-os.replace(tmp, path)
+fd, tmp = tempfile.mkstemp(prefix='.config.', suffix='.tmp', dir=os.path.dirname(path))
+try:
+    with os.fdopen(fd, 'w') as f:
+        json.dump(cfg, f, indent=2)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
 PY
+    log "Saved the previous config in $backup"
     log "Updated bind hosts in $CONFIG_FILE (relay.host=$RELAY_HOST; control.host=$CONTROL_HOST)"
   elif [[ "$PRESERVE_CONFIG" != "0" ]]; then
     log "Preserved existing config bind hosts (--preserve-config)."
@@ -169,8 +187,8 @@ if [[ "$INSTALL_USER_SERVICES" == "1" ]]; then
   [[ "$WORK_DIR" != *" "* ]] || die "systemd WorkingDirectory cannot contain spaces; set MANAROUTER_INSTALL_DIR to a whitespace-free path"
   systemctl --user show-environment >/dev/null 2>&1 || die "systemd user manager is unavailable; run from a logged-in systemd session (or enable lingering with loginctl enable-linger ${USER:-$(id -un)})"
   UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-  mkdir -p "$UNIT_DIR" "$HOME/.config/manarouter" "$HOME/.local/state/manarouter"
-  chmod 0700 "$HOME/.config/manarouter" "$HOME/.local/state/manarouter"
+  mkdir -p "$UNIT_DIR" "$CONFIG_DIR" "$STATE_DIR"
+  chmod 0700 "$CONFIG_DIR" "$STATE_DIR"
   # Both units order against the network and can start independently.
   cat >"$UNIT_DIR/manarouter-conductor.service" <<EOF
 [Unit]
@@ -189,9 +207,9 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
 ProtectHome=read-only
-ReadWritePaths=$HOME/.config/manarouter $HOME/.local/state/manarouter
-Environment=MANAROUTER_CONFIG_DIR=$HOME/.config/manarouter
-Environment=MANAROUTER_STATE_DIR=$HOME/.local/state/manarouter
+ReadWritePaths=$CONFIG_DIR $STATE_DIR
+Environment=MANAROUTER_CONFIG_DIR=$CONFIG_DIR
+Environment=MANAROUTER_STATE_DIR=$STATE_DIR
 Environment=PATH=$BIN_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 [Install]
@@ -217,9 +235,9 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
 ProtectHome=read-only
-ReadWritePaths=$HOME/.config/manarouter $HOME/.local/state/manarouter
-Environment=MANAROUTER_CONFIG_DIR=$HOME/.config/manarouter
-Environment=MANAROUTER_STATE_DIR=$HOME/.local/state/manarouter
+ReadWritePaths=$CONFIG_DIR $STATE_DIR
+Environment=MANAROUTER_CONFIG_DIR=$CONFIG_DIR
+Environment=MANAROUTER_STATE_DIR=$STATE_DIR
 Environment=PATH=$BIN_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 [Install]

@@ -343,3 +343,37 @@ async fn updating_colab_quota_project_preserves_the_saved_grant() {
     assert!(!body.to_string().contains("fixture-grant"));
     assert!(!body.to_string().contains("fixture-refresh"));
 }
+
+#[tokio::test]
+async fn quota_display_update_preserves_the_latest_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(&dir, None);
+    let (status, mut config, _) = send(&app, "GET", "/api/config", Value::Null, None).await;
+    assert_eq!(status, StatusCode::OK);
+    config["quota"]["display"]["chunks"] = json!(17);
+    config["relay"]["port"] = json!(21900);
+    let (status, mut expected, _) = send(&app, "PUT", "/api/config", config, None).await;
+    assert_eq!(status, StatusCode::OK, "{expected}");
+
+    let (status, body, _) = send(
+        &app,
+        "PUT",
+        "/api/config/quota/display",
+        json!({"reset_on_load": true}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"reset_on_load": true}));
+
+    expected["quota"]["display"]["reset_on_load"] = json!(true);
+    let (status, actual, _) = send(&app, "GET", "/api/config", Value::Null, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(actual, expected);
+
+    let stored: Config =
+        serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap();
+    assert!(stored.quota.display.reset_on_load);
+    assert_eq!(stored.quota.display.chunks, 17);
+    assert_eq!(stored.relay.port, 21900);
+}

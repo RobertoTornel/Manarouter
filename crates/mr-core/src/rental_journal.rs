@@ -61,6 +61,12 @@ pub struct RentalSession {
     /// The platform's own identifier for the session, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
+    /// The numeric handle used to stop a Kaggle notebook session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_session_id: Option<i64>,
+    /// The original routing deadline relative to submission, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_secs: Option<u64>,
     /// Epoch seconds when the session was submitted.
     pub created_at: u64,
     /// The lifecycle state, as a string so an unknown future state still round-trips.
@@ -73,7 +79,15 @@ pub struct RentalSession {
 impl RentalSession {
     /// True when this session can answer a request right now.
     pub fn is_serving(&self) -> bool {
-        self.base_url.is_some() && self.state == STATE_RUNNING
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.base_url.is_some()
+            && self.state == STATE_RUNNING
+            && self
+                .deadline_secs
+                .is_none_or(|deadline| now.saturating_sub(self.created_at) < deadline)
     }
 
     /// True when the router believes the session is still costing money.
