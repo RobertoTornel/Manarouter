@@ -16,6 +16,7 @@ Manarouter gives applications one local AI endpoint and gives operators control 
 | [Providers](providers.md) | Catalog, custom endpoints, adapters, model sync, and OAuth |
 | [GPU rentals](gpu-rentals.md) | Sizing, deployment, serving, lifecycle, and Colab and Kaggle notebooks |
 | [GPU jobs](gpu-jobs.md) | Job submission, state, and cleanup |
+| [Peers and updates](peers.md) | P2P config/credential sync, pairing codes, conflicts, failover, and opt-out updates |
 
 ## Guides
 

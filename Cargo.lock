@@ -1743,7 +1743,6 @@ dependencies = [
  "axum",
  "base64",
  "bytes",
- "clap",
  "futures-util",
  "hmac",
  "http",
@@ -1755,8 +1754,6 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "mr-core",
- "mr-dialects",
- "notify",
  "password-hash",
  "rand 0.8.8",
  "rusqlite",
@@ -1938,7 +1935,6 @@ dependencies = [
 name = "mr-cli"
 version = "0.5.7"
 dependencies = [
- "anyhow",
  "argon2",
  "base64",
  "bytes",
@@ -1951,7 +1947,6 @@ dependencies = [
  "hyper-util",
  "libc",
  "mr-core",
- "mr-dialects",
  "password-hash",
  "rand 0.8.8",
  "rusqlite",
@@ -1973,7 +1968,6 @@ version = "0.5.7"
 dependencies = [
  "aes-gcm",
  "arc-swap",
- "argon2",
  "async-trait",
  "base64",
  "bytes",

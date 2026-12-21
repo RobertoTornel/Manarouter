@@ -14,9 +14,7 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/RobertoTornel/Manarouter"
-homepage = "https://github.com/RobertoTornel/Manarouter"
 authors = ["Roberto Tornel Candel"]
-description = "Latency-obsessed AI router: a Rust data plane that only sends and receives, and a control plane that decides everything else."
 
 [workspace.dependencies]
 socket2 = { version = "0.6", features = ["all"] }

@@ -219,6 +219,10 @@ pub struct Config {
     /// Cross-instance sync groundwork; inert unless enabled.
     pub sync: SyncConfig,
 
+    /// Opt-out automatic release update checks and panel Update button.
+    #[serde(default)]
+    pub updates: UpdatesConfig,
+
     /// GPU-rental platform accounts, in operator-chosen order.
     ///
     /// Each entry pairs a platform credential with the plan the operator says it is on. Nothing
@@ -813,6 +817,49 @@ impl Default for LatencyConfig {
 ///
 /// Inert by default. It exists now so that the identifiers, tombstones and oplog a future sync
 /// feature needs are already present in every row and no migration will be required to turn it on.
+/// A peer node participating in P2P config & credential sync.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PeerEntry {
+    /// Stable instance UUID of the peer.
+    pub id: String,
+    /// Human-readable peer label (usually the hostname).
+    pub name: String,
+    /// Base URL of the peer's conductor (e.g. `http://100.88.142.8:20901`).
+    pub url: String,
+    /// Lead-election priority (lower wins; ties break on `id`).
+    pub priority: u32,
+    /// Last successful heartbeat or sync epoch milliseconds.
+    pub last_seen_at: Option<i64>,
+    /// Reported Manarouter binary version on this peer.
+    pub version: Option<String>,
+    /// Last reported config revision on this peer.
+    pub config_rev: u64,
+}
+
+impl Default for PeerEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            url: String::new(),
+            priority: 100,
+            last_seen_at: None,
+            version: None,
+            config_rev: 0,
+        }
+    }
+}
+
+/// Role this instance currently holds in the P2P sync network.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerRole {
+    Lead,
+    #[default]
+    Member,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SyncConfig {
@@ -820,12 +867,30 @@ pub struct SyncConfig {
     pub instance_id: Option<String>,
     /// Whether to write changes to the oplog.
     pub record_oplog: bool,
-    /// Whether to exchange changes with peers. Off, and there is no peer transport yet.
+    /// Whether to exchange changes with peers.
     pub enabled: bool,
-    /// Peers, as `host:port`. Empty, and unused until `enabled`.
+    /// Legacy peer list (`host:port`). Kept for compatibility.
     pub peers: Vec<String>,
-    /// Free-form labels, useful when two machines are both `localhost`.
+    /// Free-form label, useful when two machines are both `localhost`.
     pub label: Option<String>,
+    /// Reachable URL of this instance's conductor for other peers (e.g. Tailscale IP).
+    pub advertise_url: Option<String>,
+    /// Current cluster role (`lead` or `member`).
+    pub role: PeerRole,
+    /// Instance ID of the current lead peer.
+    pub lead_peer_id: Option<String>,
+    /// Conductor URL of the current lead peer.
+    pub lead_url: Option<String>,
+    /// Monotonically increasing election epoch; higher epoch supersedes older leads.
+    pub lead_epoch: u64,
+    /// Monotonically increasing synced configuration revision.
+    pub config_rev: u64,
+    /// How often members sync with the lead, in seconds.
+    pub sync_interval_secs: u64,
+    /// How long the lead may be unreachable before failover elects a new lead, in seconds.
+    pub failover_timeout_secs: u64,
+    /// Known members in the sync network.
+    pub members: Vec<PeerEntry>,
 }
 
 impl Default for SyncConfig {
@@ -836,6 +901,37 @@ impl Default for SyncConfig {
             enabled: false,
             peers: Vec::new(),
             label: None,
+            advertise_url: None,
+            role: PeerRole::Member,
+            lead_peer_id: None,
+            lead_url: None,
+            lead_epoch: 0,
+            config_rev: 0,
+            sync_interval_secs: 30,
+            failover_timeout_secs: 90,
+            members: Vec::new(),
+        }
+    }
+}
+
+/// Opt-out release update checking and one-click panel installation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// When `true`, check GitHub Releases automatically and show the Update button in the panel.
+    pub enabled: bool,
+    /// GitHub repository in `owner/name` format.
+    pub repo: String,
+    /// Background release-check interval, in seconds.
+    pub check_interval_secs: u64,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            repo: "RobertoTornel/Manarouter".to_owned(),
+            check_interval_secs: 3600,
         }
     }
 }
@@ -864,6 +960,7 @@ impl Default for Config {
             allow_remote_without_key: false,
             auto_start_rentals: false,
             sync: SyncConfig::default(),
+            updates: UpdatesConfig::default(),
             rental_accounts: Vec::new(),
             huggingface_tokens: Vec::new(),
             extra: Map::new(),

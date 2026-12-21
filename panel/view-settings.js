@@ -18,6 +18,7 @@ export async function renderSettings(mount, ctx) {
   const quotaProbeCard = h('div', { class: 'card wide' }, h('h2', {}, 'Quota probing'));
   const pricingCard = h('div', { class: 'card' }, h('h2', {}, 'Pricing data'));
   const passwordCard = h('div', { class: 'card' }, h('h2', {}, 'Panel password'));
+  const updatesCard = h('div', { class: 'card' }, h('h2', {}, 'Updates'));
   const rawCard = h('div', { class: 'card wide' }, h('h2', {}, 'Raw configuration'));
   // Eight full-width cards made Settings a long single column with no reading rhythm. A two-up
   // grid keeps the wide forms (ports and raw JSON) full width and pairs the short
@@ -26,7 +27,7 @@ export async function renderSettings(mount, ctx) {
   // column.
   mount.replaceChildren(h('div', { class: 'settings-grid' },
     portsCard, latencyCard, accessCard, diagnosticsCard, quotaDisplayCard, quotaProbeCard,
-    pricingCard, passwordCard, rawCard));
+    pricingCard, passwordCard, updatesCard, rawCard));
 
   const rawConfig = api.getRaw('/api/config/raw');
   const initialConfig = rawConfig.then(parseConfig);
@@ -721,4 +722,53 @@ export async function renderSettings(mount, ctx) {
     );
     await loadRaw();
   }
+
+  async function renderUpdates() {
+    let st = null;
+    try {
+      st = await api.get('/api/updates/status');
+    } catch (err) {
+      updatesCard.replaceChildren(h('h2', {}, 'Updates'), errorBlock(err));
+      return;
+    }
+    const toggleCtl = toggle('Check for updates automatically', {
+      checked: st.enabled !== false,
+      hint: 'Opt out at any time. When enabled, an Update button appears in the top bar only when a newer release is published.',
+      onChange: async (e) => {
+        const next = e.currentTarget.checked;
+        try {
+          await api.put('/api/updates/config', { enabled: next });
+          ctx.toast.success(next ? 'Update checks enabled.' : 'Update checks disabled.');
+          await renderUpdates();
+        } catch (err) {
+          ctx.toast.error('Could not save update preference', err);
+        }
+      },
+    });
+    const checkBtn = h('button', {
+      class: 'btn',
+      type: 'button',
+      onclick: async () => {
+        checkBtn.disabled = true;
+        try {
+          await api.post('/api/updates/check', {});
+          await renderUpdates();
+        } catch (err) {
+          ctx.toast.error('Update check failed', err);
+        } finally {
+          checkBtn.disabled = false;
+        }
+      },
+    }, 'Check now');
+    const summary = st.update_available && st.latest_version
+      ? `Update available: ${st.current_version} → ${st.latest_version}`
+      : `Current version: ${st.current_version}${st.latest_version ? ` (latest: ${st.latest_version})` : ''}`;
+    updatesCard.replaceChildren(
+      h('h2', {}, 'Updates'),
+      toggleCtl.row,
+      h('p', { class: 'hint' }, summary),
+      h('div', { class: 'dialog-actions' }, checkBtn),
+    );
+  }
+  await renderUpdates();
 }
