@@ -29,11 +29,11 @@ use serde_json::Value;
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::oauth::TokenSet;
 use crate::oauth::freecode;
+use crate::oauth::TokenSet;
 use crate::quota::http::QuotaRequest;
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
-use crate::quota::types::{QuotaDetail, UsageQuota, parse_reset_time};
+use crate::quota::types::{parse_reset_time, QuotaDetail, UsageQuota};
 
 /// Path appended to the configured API origin for the shared daily allowance.
 pub const USAGE_PATH: &str = "/api/workspace/usage?view=today";
@@ -478,16 +478,12 @@ mod tests {
                 .expect("DPoP proof header");
             assert_eq!(proof.split('.').count(), 3);
         }
-        assert!(
-            requests
-                .iter()
-                .any(|request| request.url.ends_with(USAGE_PATH))
-        );
-        assert!(
-            requests
-                .iter()
-                .any(|request| request.url.ends_with(FUNDED_MODELS_PATH))
-        );
+        assert!(requests
+            .iter()
+            .any(|request| request.url.ends_with(USAGE_PATH)));
+        assert!(requests
+            .iter()
+            .any(|request| request.url.ends_with(FUNDED_MODELS_PATH)));
     }
 
     #[tokio::test]

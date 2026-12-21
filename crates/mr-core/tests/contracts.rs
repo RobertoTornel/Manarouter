@@ -10,7 +10,7 @@ use mr_core::{
     secret::Vault,
     snapshot::{Resolution, RoutingSnapshot, SnapshotHandle},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 fn config_catalog() -> Value {
     json!({
@@ -192,7 +192,7 @@ fn spend_windows_keep_accounts_and_models_separate_after_reopen() {
 
 #[test]
 fn oauth_refusals_distinguish_relogin_from_retry() {
-    use mr_core::oauth::refresh::{FailureClass, classify_token_endpoint};
+    use mr_core::oauth::refresh::{classify_token_endpoint, FailureClass};
     for (status, code, expected) in [
         (400, Some("invalid_grant"), FailureClass::Permanent),
         (401, None, FailureClass::Permanent),
@@ -210,7 +210,7 @@ fn oauth_refusals_distinguish_relogin_from_retry() {
 
 #[test]
 fn gpu_sizing_aligns_the_pool_and_refuses_an_impossible_deployment() {
-    use mr_core::gpu::sizing::{SizingRequest, size_deployment};
+    use mr_core::gpu::sizing::{size_deployment, SizingRequest};
     let mut request: SizingRequest = serde_json::from_value(json!({
         "gpu_id": "L40S", "vram_bytes": 1024, "gpu_memory_utilization": 1.0,
         "max_model_len": 32, "max_num_seqs": 2, "kv_cache_dtype": "auto",
@@ -232,8 +232,8 @@ fn gpu_sizing_aligns_the_pool_and_refuses_an_impossible_deployment() {
 #[test]
 fn oauth_vault_store_persists_the_rotated_grant_for_another_handle() {
     use mr_core::oauth::{
-        TokenSet,
         refresh::{CredentialStore, VaultStore},
+        TokenSet,
     };
     let dir = tempfile::tempdir().unwrap();
     let writer = VaultStore::new(Vault::open(dir.path()).unwrap());
