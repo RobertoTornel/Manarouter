@@ -1010,15 +1010,7 @@ pub fn anthropic_response_to_pivot(ctx: &TranslateCtx<'_>, v: &Value) -> Result<
         }
     }
 
-    let usage = v.get("usage");
-    let prompt = usage
-        .and_then(|u| u.get("input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let completion = usage
-        .and_then(|u| u.get("output_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let usage = anthropic_usage_to_openai(v.get("usage"));
 
     let mut message = Map::new();
     message.insert("role".into(), json!("assistant"));
@@ -1048,12 +1040,41 @@ pub fn anthropic_response_to_pivot(ctx: &TranslateCtx<'_>, v: &Value) -> Result<
                 v.get("stop_reason").and_then(Value::as_str)
             ),
         }],
-        "usage": {
-            "prompt_tokens": prompt,
-            "completion_tokens": completion,
-            "total_tokens": prompt + completion,
-        }
+        "usage": usage,
     }))
+}
+
+/// Anthropic `usage` as a Chat Completions `usage` object.
+///
+/// Anthropic reports the prompt in three mutually exclusive parts — `input_tokens` (uncached),
+/// `cache_read_input_tokens` and `cache_creation_input_tokens` — while Chat Completions'
+/// `prompt_tokens` is the inclusive total and the cache split lives under
+/// `prompt_tokens_details`. Copying only `input_tokens` across therefore loses every cached
+/// token: the client sees a zero cache hit and prices the turn at the full input rate. Fold all
+/// three into `prompt_tokens` and carry the split, so a client (and this gateway's own usage
+/// tap) records the same numbers the upstream reported.
+fn anthropic_usage_to_openai(usage: Option<&Value>) -> Value {
+    let count = |key: &str| {
+        usage
+            .and_then(|u| u.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let uncached = count("input_tokens");
+    let output = count("output_tokens");
+    let cached = count("cache_read_input_tokens");
+    let cache_write = count("cache_creation_input_tokens");
+    let prompt = uncached.saturating_add(cached).saturating_add(cache_write);
+    let mut details = json!({ "cached_tokens": cached });
+    if cache_write > 0 {
+        details["cache_write_tokens"] = json!(cache_write);
+    }
+    json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": output,
+        "total_tokens": prompt.saturating_add(output),
+        "prompt_tokens_details": details,
+    })
 }
 
 /// Map an Anthropic `stop_reason` onto a Chat Completions `finish_reason`.
@@ -1083,6 +1104,16 @@ pub struct OpenAiStreamState {
     pub tool_indices: std::collections::HashMap<u64, u64>,
     /// The model name to echo.
     pub model: String,
+    /// Anthropic's uncached prompt tokens, reported on `message_start`.
+    pub input_tokens: u64,
+    /// Prompt tokens served from the provider's cache, reported on `message_start`.
+    pub cache_read_tokens: u64,
+    /// Prompt tokens the provider wrote to its cache, reported on `message_start`.
+    pub cache_write_tokens: u64,
+    /// Output tokens reported so far (on `message_delta`).
+    pub output_tokens: u64,
+    /// Whether any Anthropic frame has carried a `usage` object yet.
+    pub usage_seen: bool,
 }
 
 impl OpenAiStreamState {
@@ -1093,6 +1124,57 @@ impl OpenAiStreamState {
             model: model.into(),
             ..Default::default()
         }
+    }
+
+    /// Record the usage fields an Anthropic frame carries, keeping whatever a later frame omits.
+    ///
+    /// `message_start` nests usage under `message`; `message_delta` puts it at the top level and
+    /// is the only frame that reports `output_tokens`. Some gateways repeat the input counts on
+    /// `message_delta`, so each frame overwrites the fields it actually carries.
+    fn record_anthropic_usage(&mut self, usage: &Value) {
+        self.usage_seen = true;
+        let number = |key: &str| usage.get(key).and_then(Value::as_u64);
+        if let Some(v) = number("input_tokens") {
+            self.input_tokens = v;
+        }
+        if let Some(v) = number("cache_read_input_tokens") {
+            self.cache_read_tokens = v;
+        }
+        if let Some(v) = number("cache_creation_input_tokens") {
+            self.cache_write_tokens = v;
+        }
+        if let Some(v) = number("output_tokens") {
+            self.output_tokens = v;
+        }
+    }
+
+    /// Whether any reported count is non-zero.
+    fn has_usage_counts(&self) -> bool {
+        self.input_tokens != 0
+            || self.cache_read_tokens != 0
+            || self.cache_write_tokens != 0
+            || self.output_tokens != 0
+    }
+
+    /// Accumulated usage as a Chat Completions `usage` object, or `None` when nothing was reported.
+    fn openai_usage(&self) -> Option<Value> {
+        if !self.usage_seen {
+            return None;
+        }
+        let prompt = self
+            .input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens);
+        let mut details = json!({ "cached_tokens": self.cache_read_tokens });
+        if self.cache_write_tokens > 0 {
+            details["cache_write_tokens"] = json!(self.cache_write_tokens);
+        }
+        Some(json!({
+            "prompt_tokens": prompt,
+            "completion_tokens": self.output_tokens,
+            "total_tokens": prompt.saturating_add(self.output_tokens),
+            "prompt_tokens_details": details,
+        }))
     }
 }
 
@@ -1170,6 +1252,16 @@ fn sse_to_openai_chunk(
             })
             .to_string(),
         ));
+    }
+
+    // Anthropic reports the prompt (uncached, cache read and cache write) on `message_start` and
+    // the output count on `message_delta`; remember both so the terminal chunk carries the whole
+    // usage. Without this the client only ever sees `completion_tokens` and prices every prompt
+    // token — and every cache hit — at nothing.
+    if kind == "message_start" {
+        if let Some(u) = chunk.get("message").and_then(|m| m.get("usage")) {
+            st.record_anthropic_usage(u);
+        }
     }
 
     match kind {
@@ -1299,12 +1391,11 @@ fn sse_to_openai_chunk(
                 .and_then(|d| d.get("stop_reason"))
                 .and_then(Value::as_str);
 
-            let mut usage = Value::Null;
-
+            let reported_output = chunk
+                .get("usage")
+                .is_some_and(|u| u.get("output_tokens").is_some());
             if let Some(u) = chunk.get("usage") {
-                let o = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-
-                usage = json!({"completion_tokens": o});
+                st.record_anthropic_usage(u);
             }
 
             let mut v = json!({
@@ -1319,8 +1410,14 @@ fn sse_to_openai_chunk(
 
             });
 
-            if usage != Value::Null {
-                v["usage"] = usage;
+            // Emit the accumulated usage on the finish chunk: `message_start` carried the prompt
+            // (and cache) counts and this frame carried the output count, so only the state has
+            // the complete picture. A stream that reported nothing but zeroes still gets no
+            // usage object, so an unreported stream records nothing rather than a row of zeroes.
+            if reported_output || st.has_usage_counts() {
+                if let Some(usage) = st.openai_usage() {
+                    v["usage"] = usage;
+                }
             }
 
             out.push(sse::data_frame(&v.to_string()));
