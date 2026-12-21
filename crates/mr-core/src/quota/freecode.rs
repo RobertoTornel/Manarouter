@@ -105,6 +105,17 @@ impl QuotaFetcher for Freecode {
         let origin = freecode::api_origin()?;
         let mut tokens = TokenSet::new(credential.expose());
         tokens.extra.insert("freecode_dpop_key".to_owned(), key);
+        if let Some(installation) = ctx
+            .account
+            .extra
+            .get(freecode::INSTALLATION_FIELD)
+            .and_then(Value::as_str)
+        {
+            tokens.extra.insert(
+                freecode::INSTALLATION_FIELD.to_owned(),
+                Value::String(installation.to_owned()),
+            );
+        }
 
         let usage_url = format!("{origin}{USAGE_PATH}");
         let usage_request = signed_get(&tokens, &usage_url)?;
