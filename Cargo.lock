@@ -1939,6 +1939,7 @@ name = "mr-cli"
 version = "0.5.6"
 dependencies = [
  "anyhow",
+ "argon2",
  "base64",
  "bytes",
  "clap",
@@ -1951,6 +1952,7 @@ dependencies = [
  "libc",
  "mr-core",
  "mr-dialects",
+ "password-hash",
  "rand 0.8.8",
  "rusqlite",
  "rustls",

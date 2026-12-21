@@ -1,10 +1,25 @@
-//! Freecode workspace usage (`GET /api/workspace/usage?view=today`).
+//! Freecode workspace usage and funded-model allowances.
 //!
-//! The upstream response is `{ "usage": { "today": { "usedRatio": <number>, "resetsAt": <string> } } }`.
-//! Despite the field name, `usedRatio` is the **remaining** ratio in `0..=1`; this fetcher
-//! converts it to `used = 1 - usedRatio` on the normalised `0..=100` base. Missing or malformed
-//! fields are an error, never a fabricated zero: an absent ratio must not render as an exhausted
-//! account.
+//! Two authenticated workspace endpoints are read with DPoP signing:
+//!
+//! * `GET /api/workspace/usage?view=today` carries the shared daily allowance:
+//!   `{ "usage": { "today": { "usedRatio": <number>, "resetsAt": <string> } } }`.
+//! * `GET /api/workspace/funded-models?launches=1` carries optional promotion pools:
+//!   `{ "models": [...], "defaultModel": "free", "promotion": { "model": "gemini-neon",
+//!   "label": "Gemini Helium", "usedRatio": <number>, "available": true,
+//!   "resetsAt": <string> }, "astraPromotion": { ... } }`.
+//!
+//! Despite the field name, `usedRatio` is the **consumed** ratio in `0..=1`, not a remaining
+//! ratio. The bundled desktop UI renders `round(100 * (1 - usedRatio))` percent left, so this
+//! fetcher converts it to `used = usedRatio * 100` on the normalised `0..=100` base. Missing or
+//! malformed required fields are an error, never a fabricated zero: an absent ratio must not
+//! render as an exhausted account.
+//!
+//! The daily allowance is the primary quota. Each optional promotion pool is attached as a
+//! [`QuotaDetail`] row named by its model id, because [`UsageQuota`] carries one primary fraction.
+//! `astraPromotion` is optional and is omitted when absent or malformed; its absence never
+//! fabricates a pool. `models[].freeForNewChatsUntil` is a new-chat promotion rather than a
+//! measured allowance, so it is not turned into a quota number.
 //!
 //! Requests need DPoP signing: the quota context carries the access token as the credential and
 //! the private JWK in `dpop_key`. The key is only used to sign the proof; it is never logged.
@@ -14,18 +29,20 @@ use serde_json::Value;
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::oauth::freecode;
 use crate::oauth::TokenSet;
+use crate::oauth::freecode;
 use crate::quota::http::QuotaRequest;
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
-use crate::quota::types::{parse_reset_time, UsageQuota};
+use crate::quota::types::{QuotaDetail, UsageQuota, parse_reset_time};
 
-/// Path appended to the configured API origin.
+/// Path appended to the configured API origin for the shared daily allowance.
 pub const USAGE_PATH: &str = "/api/workspace/usage?view=today";
+/// Path appended to the configured API origin for funded-model promotion pools.
+pub const FUNDED_MODELS_PATH: &str = "/api/workspace/funded-models?launches=1";
 /// The fetcher id, also stamped onto the `source` field of what it returns.
 pub const SOURCE: &str = Freecode::ID;
 
-/// Freecode workspace daily usage.
+/// Freecode workspace usage.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Freecode;
 
@@ -37,6 +54,28 @@ impl Freecode {
     pub fn new() -> Self {
         Self
     }
+}
+
+/// One parsed promotion allowance from the funded-models response.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoolQuota {
+    /// Model id the pool is spent on (`gemini-neon`, `gpt-astra`, ...).
+    pub model: String,
+    /// Operator-facing label, falling back to the model id when absent.
+    pub label: String,
+    /// Whether upstream says the promotion is currently available.
+    pub available: bool,
+    /// Normalised consumed-percentage quota for this pool.
+    pub quota: UsageQuota,
+}
+
+/// Promotion pools parsed from `GET /api/workspace/funded-models?launches=1`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FundedPools {
+    /// The main promo allowance, currently Gemini Helium (`gemini-neon`).
+    pub promotion: Option<PoolQuota>,
+    /// The optional one-time Astra allowance when present and usable.
+    pub astra_promotion: Option<PoolQuota>,
 }
 
 #[async_trait]
@@ -64,40 +103,56 @@ impl QuotaFetcher for Freecode {
             )
         })?;
         let origin = freecode::api_origin()?;
-        let url = format!("{origin}{USAGE_PATH}");
-
         let mut tokens = TokenSet::new(credential.expose());
         tokens.extra.insert("freecode_dpop_key".to_owned(), key);
-        let headers = freecode::request_headers(&tokens, "GET", &url).map_err(|error| {
-            Error::Config(format!(
-                "could not sign the Freecode quota request: {error}"
-            ))
-        })?;
 
-        let mut request = QuotaRequest::get(url);
-        for (name, value) in headers {
-            let value = value.to_str().map_err(|_| {
-                Error::Config("the Freecode request header was not valid HTTP text".to_owned())
-            })?;
-            request = request.header(name.as_str(), value);
-        }
-
-        let response = ctx.http.request(request).await?;
+        let usage_url = format!("{origin}{USAGE_PATH}");
+        let usage_request = signed_get(&tokens, &usage_url)?;
+        let response = ctx.http.request(usage_request).await?;
         if !response.is_success() {
             return Err(Error::InvalidState(format!(
                 "freecode usage endpoint answered HTTP {}",
                 response.status
             )));
         }
-        let body = response.json()?;
-        parse_usage(&body)
+        let usage_body = response.json()?;
+
+        // The funded-model pools are optional enrichment: a broken or unauthorized promotion
+        // endpoint must not hide the shared daily allowance that already answered.
+        let funded_url = format!("{origin}{FUNDED_MODELS_PATH}");
+        let funded_body = match signed_get(&tokens, &funded_url) {
+            Ok(request) => match ctx.http.request(request).await {
+                Ok(response) if response.is_success() => response.json().ok(),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        parse_quota(&usage_body, funded_body.as_ref())
     }
 }
 
-/// Parse a usage response body into the normalised quota shape.
+/// Build one DPoP-signed `GET`. The proof is produced per URL so its `htu` matches each endpoint.
+fn signed_get(tokens: &TokenSet, url: &str) -> Result<QuotaRequest> {
+    let headers = freecode::request_headers(tokens, "GET", url).map_err(|error| {
+        Error::Config(format!(
+            "could not sign the Freecode quota request: {error}"
+        ))
+    })?;
+    let mut request = QuotaRequest::get(url.to_owned());
+    for (name, value) in headers {
+        let value = value.to_str().map_err(|_| {
+            Error::Config("the Freecode request header was not valid HTTP text".to_owned())
+        })?;
+        request = request.header(name.as_str(), value);
+    }
+    Ok(request)
+}
+
+/// Parse a usage response body into the normalised daily quota.
 ///
-/// Requires a numeric `usage.today.usedRatio` in `0..=1`. A missing or out-of-range ratio is an
-/// error rather than an exhausted or full window.
+/// Requires a numeric `usage.today.usedRatio` in `0..=1`. `usedRatio` is the **consumed** fraction,
+/// so `0.25` means 25% used and 75% remaining. A missing or out-of-range ratio is an error rather
+/// than an exhausted or full window.
 pub fn parse_usage(body: &Value) -> Result<UsageQuota> {
     let today = body
         .get("usage")
@@ -105,20 +160,101 @@ pub fn parse_usage(body: &Value) -> Result<UsageQuota> {
         .ok_or_else(|| {
             Error::NotFound("freecode usage payload carried no `usage.today` object".to_owned())
         })?;
-    let remaining_ratio = today
-        .get("usedRatio")
-        .and_then(Value::as_f64)
-        .filter(|ratio| ratio.is_finite() && *ratio >= 0.0 && *ratio <= 1.0)
-        .ok_or_else(|| {
-            Error::NotFound(
-                "freecode usage payload carried no usable `usage.today.usedRatio`".to_owned(),
-            )
-        })?;
-    let used = (1.0 - remaining_ratio) * 100.0;
+    let used_ratio = usable_ratio(today.get("usedRatio")).ok_or_else(|| {
+        Error::NotFound(
+            "freecode usage payload carried no usable `usage.today.usedRatio`".to_owned(),
+        )
+    })?;
+    let used = used_ratio * 100.0;
     let reset = today.get("resetsAt").cloned().unwrap_or(Value::Null);
     let quota = UsageQuota::from_counts(used, 100.0, parse_reset_time(&reset))
         .with_source(SOURCE)
-        .with_display_name("today");
+        .with_display_name("Daily allowance");
+    Ok(quota)
+}
+
+/// Parse the promotion pools from a funded-models response body.
+///
+/// A promotion object is only included when its `usedRatio` is a finite number in `0..=1`, its
+/// model id is non-empty, and `available` is a boolean if present. Invalid optional pools are
+/// skipped rather than turned into a fabricated zero. `astraPromotion` is optional.
+pub fn parse_funded_models(body: &Value) -> FundedPools {
+    let Some(object) = body.as_object() else {
+        return FundedPools::default();
+    };
+    FundedPools {
+        promotion: object
+            .get("promotion")
+            .and_then(|value| parse_pool(value, "promotion")),
+        astra_promotion: object
+            .get("astraPromotion")
+            .and_then(|value| parse_pool(value, "astraPromotion")),
+    }
+}
+
+fn parse_pool(value: &Value, fallback_label: &str) -> Option<PoolQuota> {
+    let object = value.as_object()?;
+    let model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())?
+        .to_owned();
+    let used_ratio = usable_ratio(object.get("usedRatio"))?;
+    let available = match object.get("available") {
+        Some(value) => value.as_bool()?,
+        None => true,
+    };
+    let label = object
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or(fallback_label)
+        .to_owned();
+    let reset = object.get("resetsAt").cloned().unwrap_or(Value::Null);
+    let quota = UsageQuota::from_counts(used_ratio * 100.0, 100.0, parse_reset_time(&reset))
+        .with_source(SOURCE)
+        .with_display_name(label.clone());
+    Some(PoolQuota {
+        model,
+        label,
+        available,
+        quota,
+    })
+}
+
+fn usable_ratio(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|ratio| ratio.is_finite() && *ratio >= 0.0 && *ratio <= 1.0)
+}
+
+/// Combine the daily usage body with optional funded-model pools.
+///
+/// The daily allowance stays the primary quota because it is the shared base-model allowance. Each
+/// usable promotion pool is preserved as a [`QuotaDetail`] row named by its model id, so separate
+/// pools are not merged into one percentage and absent pools are never invented.
+pub fn parse_quota(usage_body: &Value, funded_models: Option<&Value>) -> Result<UsageQuota> {
+    let mut quota = parse_usage(usage_body)?;
+    let daily_used = quota.used;
+    quota = quota.with_detail(QuotaDetail {
+        name: "daily".to_owned(),
+        used: daily_used,
+    });
+    let pools = funded_models.map(parse_funded_models).unwrap_or_default();
+    if let Some(promotion) = pools.promotion {
+        quota = quota.with_detail(QuotaDetail {
+            name: promotion.model,
+            used: promotion.quota.used,
+        });
+    }
+    if let Some(astra) = pools.astra_promotion {
+        quota = quota.with_detail(QuotaDetail {
+            name: astra.model,
+            used: astra.quota.used,
+        });
+    }
     Ok(quota)
 }
 
@@ -130,15 +266,26 @@ mod tests {
 
     #[derive(Debug)]
     struct FakeHttp {
-        response: QuotaResponse,
+        responses: Mutex<Vec<(String, QuotaResponse)>>,
         requests: Mutex<Vec<QuotaRequest>>,
     }
 
     #[async_trait]
     impl QuotaHttp for FakeHttp {
         async fn request(&self, request: QuotaRequest) -> Result<QuotaResponse> {
-            self.requests.lock().unwrap().push(request);
-            Ok(self.response.clone())
+            self.requests.lock().unwrap().push(request.clone());
+            let mut responses = self.responses.lock().unwrap();
+            if let Some(index) = responses
+                .iter()
+                .position(|(needle, _)| request.url.ends_with(needle))
+            {
+                return Ok(responses.remove(index).1);
+            }
+            Ok(QuotaResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: bytes::Bytes::new(),
+            })
         }
     }
 
@@ -162,16 +309,44 @@ mod tests {
         tokens
     }
 
+    fn captured_usage() -> Value {
+        serde_json::json!({
+            "usage": {
+                "today": {
+                    "usedRatio": 0.0173485,
+                    "resetsAt": "2026-12-21T19:39:01.368Z"
+                }
+            }
+        })
+    }
+
+    fn captured_funded() -> Value {
+        serde_json::json!({
+            "models": [
+                {"id": "free", "label": "DeepSeek 4.1 Flash 12-14"},
+                {"id": "gemini-neon", "label": "Gemini Helium"}
+            ],
+            "defaultModel": "free",
+            "promotion": {
+                "model": "gemini-neon",
+                "label": "Gemini Helium",
+                "usedRatio": 0.3189362,
+                "available": true,
+                "resetsAt": "2026-12-27T14:57:31.706Z"
+            }
+        })
+    }
+
     #[test]
-    fn parse_usage_turns_a_remaining_ratio_into_used_percentage() {
+    fn parse_usage_treats_used_ratio_as_consumed_percentage() {
         let quota = parse_usage(&serde_json::json!({
             "usage": {"today": {"usedRatio": 0.25, "resetsAt": "2030-01-02T03:04:05Z"}}
         }))
         .unwrap();
-        assert_eq!(quota.used, 75.0);
+        assert_eq!(quota.used, 25.0);
         assert_eq!(quota.total, 100.0);
-        assert_eq!(quota.remaining, 25.0);
-        assert_eq!(quota.remaining_percentage, 25.0);
+        assert_eq!(quota.remaining, 75.0);
+        assert_eq!(quota.remaining_percentage, 75.0);
         assert!(quota.reset_at.is_some());
         assert_eq!(quota.source.as_deref(), Some("freecode"));
     }
@@ -183,22 +358,90 @@ mod tests {
             serde_json::json!({"usage": {"today": {}}}),
             serde_json::json!({"usage": {"today": {"usedRatio": 1.5}}}),
             serde_json::json!({"usage": {"today": {"usedRatio": "0.5"}}}),
+            serde_json::json!({"usage": {"today": {"usedRatio": null}}}),
         ] {
             assert!(parse_usage(&body).is_err(), "{body}");
         }
     }
 
-    #[tokio::test]
-    async fn fetch_signs_the_request_with_dpop_and_identity_headers() {
-        let body = serde_json::json!({
-            "usage": {"today": {"usedRatio": 1.0, "resetsAt": "2030-01-02T03:04:05Z"}}
-        });
-        let http = Arc::new(FakeHttp {
-            response: QuotaResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: bytes::Bytes::from(body.to_string()),
+    #[test]
+    fn parse_quota_preserves_separate_daily_and_promotion_pools() {
+        let quota = parse_quota(&captured_usage(), Some(&captured_funded())).unwrap();
+        assert!((quota.used - 1.73485).abs() < 1e-9);
+        assert!((quota.remaining_percentage - 98.26515).abs() < 1e-9);
+        assert_eq!(quota.display_name.as_deref(), Some("Daily allowance"));
+        assert_eq!(quota.details.len(), 2);
+        assert_eq!(quota.details[0].name, "daily");
+        assert!((quota.details[0].used - 1.73485).abs() < 1e-9);
+        assert_eq!(quota.details[1].name, "gemini-neon");
+        assert!((quota.details[1].used - 31.89362).abs() < 1e-9);
+    }
+
+    #[test]
+    fn funded_models_handles_absent_and_malformed_astra_and_promotion() {
+        let pools = parse_funded_models(&captured_funded());
+        assert!(pools.promotion.is_some());
+        assert!(pools.astra_promotion.is_none());
+
+        let with_astra = serde_json::json!({
+            "promotion": {
+                "model": "gemini-neon",
+                "label": "Gemini Helium",
+                "usedRatio": 0.5,
+                "available": true
             },
+            "astraPromotion": {
+                "model": "gpt-astra",
+                "label": "GPT-6.3 Astra",
+                "usedRatio": 0.25,
+                "available": false,
+                "resetsAt": "2030-01-02T03:04:05Z"
+            }
+        });
+        let pools = parse_funded_models(&with_astra);
+        assert_eq!(pools.astra_promotion.as_ref().unwrap().model, "gpt-astra");
+        assert!(!pools.astra_promotion.as_ref().unwrap().available);
+        assert_eq!(pools.astra_promotion.as_ref().unwrap().quota.used, 25.0);
+        let quota = parse_quota(&captured_usage(), Some(&with_astra)).unwrap();
+        assert_eq!(quota.details.len(), 3);
+        assert_eq!(quota.details[2].name, "gpt-astra");
+
+        for malformed in [
+            serde_json::json!({"promotion": {"model": "gemini-neon", "usedRatio": 1.5}}),
+            serde_json::json!({"promotion": {"model": "gemini-neon", "usedRatio": "0.5"}}),
+            serde_json::json!({"promotion": {"model": "gemini-neon", "usedRatio": 0.5, "available": "yes"}}),
+            serde_json::json!({"promotion": {"usedRatio": 0.5, "available": true}}),
+            serde_json::json!({"promotion": null, "astraPromotion": null}),
+        ] {
+            let pools = parse_funded_models(&malformed);
+            assert!(pools.promotion.is_none(), "{malformed}");
+            assert!(pools.astra_promotion.is_none(), "{malformed}");
+            let quota = parse_quota(&captured_usage(), Some(&malformed)).unwrap();
+            assert_eq!(quota.details.len(), 1, "{malformed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_signs_both_endpoints_with_dpop_and_keeps_pools_separate() {
+        let http = Arc::new(FakeHttp {
+            responses: Mutex::new(vec![
+                (
+                    USAGE_PATH.to_owned(),
+                    QuotaResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: bytes::Bytes::from(captured_usage().to_string()),
+                    },
+                ),
+                (
+                    FUNDED_MODELS_PATH.to_owned(),
+                    QuotaResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: bytes::Bytes::from(captured_funded().to_string()),
+                    },
+                ),
+            ]),
             requests: Mutex::new(Vec::new()),
         });
         let mut account = QuotaAccount::new();
@@ -208,27 +451,67 @@ mod tests {
             .with_credential("atomic")
             .with_dpop_key(key_fixture());
         let quota = Freecode::new().fetch(&ctx).await.unwrap();
-        assert_eq!(quota.used, 0.0);
-        assert_eq!(quota.remaining, 100.0);
+        assert!((quota.used - 1.73485).abs() < 1e-9);
+        assert_eq!(quota.details.len(), 2);
+        assert_eq!(quota.details[1].name, "gemini-neon");
 
         let requests = http.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        let request = &requests[0];
-        assert_eq!(request.method.as_str(), "GET");
-        assert!(request.url.ends_with("/api/workspace/usage?view=today"));
-        let auth = request
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            .map(|(_, value)| value.as_str());
-        assert_eq!(auth, Some("DPoP atomic"));
-        let proof = request
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("dpop"))
-            .map(|(_, value)| value.as_str())
-            .expect("DPoP proof header");
-        assert_eq!(proof.split('.').count(), 3);
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert_eq!(request.method.as_str(), "GET");
+            assert!(
+                request.url.ends_with(USAGE_PATH) || request.url.ends_with(FUNDED_MODELS_PATH),
+                "{}",
+                request.url
+            );
+            let auth = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(auth, Some("DPoP atomic"));
+            let proof = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("dpop"))
+                .map(|(_, value)| value.as_str())
+                .expect("DPoP proof header");
+            assert_eq!(proof.split('.').count(), 3);
+        }
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.url.ends_with(USAGE_PATH))
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.url.ends_with(FUNDED_MODELS_PATH))
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_keeps_daily_quota_when_funded_models_fails() {
+        let http = Arc::new(FakeHttp {
+            responses: Mutex::new(vec![(
+                USAGE_PATH.to_owned(),
+                QuotaResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: bytes::Bytes::from(captured_usage().to_string()),
+                },
+            )]),
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut account = QuotaAccount::new();
+        account.oauth = true;
+        let ctx = QuotaFetchContext::new("freecode", Dialect::Freecode, http)
+            .with_account(account)
+            .with_credential("atomic")
+            .with_dpop_key(key_fixture());
+        let quota = Freecode::new().fetch(&ctx).await.unwrap();
+        assert_eq!(quota.details.len(), 1);
+        assert_eq!(quota.details[0].name, "daily");
     }
 
     #[test]

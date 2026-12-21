@@ -3305,6 +3305,22 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         ));
     }
 
+    // Keep enabled accounts in priority failover order (lowest priority number first, unset last,
+    // tie-break by id) so the relay tries them in the operator's chosen order and automatically
+    // switches to the next account when the current one fails or is exhausted.
+    if has_explicit_accounts {
+        let mut paired: Vec<(&RentalAccount, String)> =
+            accounts.into_iter().zip(credential_ids).collect();
+        paired.sort_by_key(|(acct, _)| (acct.priority.unwrap_or(u32::MAX), acct.id.as_str()));
+        accounts = paired.iter().map(|(acct, _)| *acct).collect();
+        credential_ids = paired.into_iter().map(|(_, cred)| cred).collect();
+        if let Some(first) = accounts.first() {
+            if !accounts.iter().any(|acct| acct.id == deployment.account) {
+                deployment.account = first.id.clone();
+            }
+        }
+    }
+
     let extra = deployment
         .to_extra_value()
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -3380,6 +3396,7 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             }
         }
     }
+    let mut newly_added_accounts: Vec<String> = Vec::new();
     if has_explicit_accounts {
         // Keep the identity of an account that already exists so its ledger rows, cached quota
         // state and combo-step selections survive the edit; mint a fresh row only for a rental the
@@ -3401,6 +3418,7 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
                 account_row.secret_ref = Some(credential_id.clone());
                 account_row.max_concurrent = 1;
                 provider.accounts.push(account_row);
+                newly_added_accounts.push(rental.id.clone());
             }
         }
     }
@@ -3434,6 +3452,11 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         "provider_id": provider.id.as_str(),
         "deployment": {
             "account": deployment.account,
+            "accounts": deployment
+                .selected_accounts()
+                .iter()
+                .map(|a| json!({ "id": a.id, "enabled": a.enabled }))
+                .collect::<Vec<_>>(),
             "repo": deployment.repo,
             "gpu": deployment.gpu,
             "gpu_count": deployment.gpu_count,
@@ -3444,6 +3467,8 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             "filename": bundle.filename,
             "command": bundle.command,
         },
+        "newly_added_accounts": newly_added_accounts,
+        "needs_deploy": !newly_added_accounts.is_empty(),
         "restart_pending": state.restart.is_pending(),
         "applies_on": if restart_reason.is_some() { "restart" } else { "immediately" },
     }))
@@ -3854,9 +3879,16 @@ async fn run_modal_cli(
 ) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     let env_owned = env.clone();
     tokio::task::spawn_blocking(move || {
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&command)
+        let mut parts = command.split_whitespace();
+        let Some(program) = parts.next() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "empty modal command",
+            ));
+        };
+        let args: Vec<&str> = parts.collect();
+        let output = std::process::Command::new(program)
+            .args(&args)
             .current_dir(&dir)
             .envs(env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .env_remove("MODAL_PROFILE")

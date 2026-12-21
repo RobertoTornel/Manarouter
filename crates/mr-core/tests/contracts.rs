@@ -10,7 +10,7 @@ use mr_core::{
     secret::Vault,
     snapshot::{Resolution, RoutingSnapshot, SnapshotHandle},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn config_catalog() -> Value {
     json!({
@@ -192,7 +192,7 @@ fn spend_windows_keep_accounts_and_models_separate_after_reopen() {
 
 #[test]
 fn oauth_refusals_distinguish_relogin_from_retry() {
-    use mr_core::oauth::refresh::{classify_token_endpoint, FailureClass};
+    use mr_core::oauth::refresh::{FailureClass, classify_token_endpoint};
     for (status, code, expected) in [
         (400, Some("invalid_grant"), FailureClass::Permanent),
         (401, None, FailureClass::Permanent),
@@ -210,7 +210,7 @@ fn oauth_refusals_distinguish_relogin_from_retry() {
 
 #[test]
 fn gpu_sizing_aligns_the_pool_and_refuses_an_impossible_deployment() {
-    use mr_core::gpu::sizing::{size_deployment, SizingRequest};
+    use mr_core::gpu::sizing::{SizingRequest, size_deployment};
     let mut request: SizingRequest = serde_json::from_value(json!({
         "gpu_id": "L40S", "vram_bytes": 1024, "gpu_memory_utilization": 1.0,
         "max_model_len": 32, "max_num_seqs": 2, "kv_cache_dtype": "auto",
@@ -232,8 +232,8 @@ fn gpu_sizing_aligns_the_pool_and_refuses_an_impossible_deployment() {
 #[test]
 fn oauth_vault_store_persists_the_rotated_grant_for_another_handle() {
     use mr_core::oauth::{
-        refresh::{CredentialStore, VaultStore},
         TokenSet,
+        refresh::{CredentialStore, VaultStore},
     };
     let dir = tempfile::tempdir().unwrap();
     let writer = VaultStore::new(Vault::open(dir.path()).unwrap());
@@ -689,16 +689,76 @@ fn retired_providers_are_not_shipped_and_enabled_ones_are_rejected() {
 
 #[test]
 fn freecode_quota_uses_verified_fields_only() {
-    use mr_core::quota::freecode::parse_usage;
+    use mr_core::quota::freecode::{parse_funded_models, parse_quota, parse_usage};
 
-    let quota = parse_usage(&json!({
+    // `/api/workspace/usage?view=today` and `/api/workspace/funded-models?launches=1` carry
+    // separate pools. `usedRatio` is consumed, not remaining: 0.0173485 means 1.73% used and
+    // ~98.27% left; the Gemini promotion's 0.3189362 means ~31.89% used and ~68.11% left.
+    let usage = json!({
+        "usage": {
+            "today": {"usedRatio": 0.0173485, "resetsAt": "2026-12-21T19:39:01.368Z"},
+            "activity": {"windowDays": 1, "days": [{"day": "2026-12-21", "active": true, "tokens": 22292736}]},
+            "totals": {"messages": 183, "tokens": 22292736},
+            "memberSince": "2026-12-20T19:35:23.578Z"
+        }
+    });
+    let funded = json!({
+        "models": [
+            {"id": "free", "label": "DeepSeek 4.1 Flash 12-14"},
+            {"id": "gemini-neon", "label": "Gemini Helium"}
+        ],
+        "defaultModel": "free",
+        "promotion": {
+            "model": "gemini-neon",
+            "label": "Gemini Helium",
+            "usedRatio": 0.3189362,
+            "available": true,
+            "resetsAt": "2026-12-27T14:57:31.706Z"
+        }
+    });
+
+    let quota = parse_quota(&usage, Some(&funded)).unwrap();
+    assert!((quota.used - 1.73485).abs() < 1e-9);
+    assert!((quota.remaining_percentage - 98.26515).abs() < 1e-9);
+    assert!(quota.reset_at.is_some());
+    assert_eq!(quota.source.as_deref(), Some("freecode"));
+    assert_eq!(quota.display_name.as_deref(), Some("Daily allowance"));
+    assert_eq!(quota.details.len(), 2);
+    assert_eq!(quota.details[0].name, "daily");
+    assert!((quota.details[0].used - 1.73485).abs() < 1e-9);
+    assert_eq!(quota.details[1].name, "gemini-neon");
+    assert!((quota.details[1].used - 31.89362).abs() < 1e-9);
+
+    let daily = parse_usage(&json!({
         "usage": {"today": {"usedRatio": 0.4, "resetsAt": "2030-01-02T03:04:05Z"}}
     }))
     .unwrap();
-    assert_eq!(quota.used, 60.0);
-    assert_eq!(quota.remaining_percentage, 40.0);
-    assert!(quota.reset_at.is_some());
-    assert_eq!(quota.source.as_deref(), Some("freecode"));
+    assert_eq!(daily.used, 40.0);
+    assert_eq!(daily.remaining_percentage, 60.0);
+
+    // `astraPromotion` was absent in the captured response; it is optional and never invented.
+    let pools = parse_funded_models(&funded);
+    assert!(pools.promotion.is_some());
+    assert!(pools.astra_promotion.is_none());
+
+    let with_astra = json!({
+        "promotion": {
+            "model": "gemini-neon",
+            "label": "Gemini Helium",
+            "usedRatio": 0.3189362,
+            "available": true
+        },
+        "astraPromotion": {
+            "model": "gpt-astra",
+            "label": "GPT-6.3 Astra",
+            "usedRatio": 0.25,
+            "available": false
+        }
+    });
+    let quota = parse_quota(&usage, Some(&with_astra)).unwrap();
+    assert_eq!(quota.details.len(), 3);
+    assert_eq!(quota.details[2].name, "gpt-astra");
+    assert_eq!(quota.details[2].used, 25.0);
 
     for missing in [
         json!({}),
@@ -706,8 +766,23 @@ fn freecode_quota_uses_verified_fields_only() {
         json!({"usage": {"today": {}}}),
         json!({"usage": {"today": {"usedRatio": null}}}),
         json!({"usage": {"today": {"usedRatio": 1.2}}}),
+        json!({"usage": {"today": {"usedRatio": "0.5"}}}),
     ] {
         assert!(parse_usage(&missing).is_err(), "{missing}");
+    }
+
+    for malformed in [
+        json!({"promotion": {"model": "gemini-neon", "usedRatio": 1.2}}),
+        json!({"promotion": {"model": "gemini-neon", "usedRatio": "0.5"}}),
+        json!({"promotion": {"model": "gemini-neon", "usedRatio": 0.5, "available": "yes"}}),
+        json!({"promotion": {"usedRatio": 0.5, "available": true}}),
+        json!({"promotion": null, "astraPromotion": null}),
+    ] {
+        let pools = parse_funded_models(&malformed);
+        assert!(pools.promotion.is_none(), "{malformed}");
+        assert!(pools.astra_promotion.is_none(), "{malformed}");
+        let quota = parse_quota(&usage, Some(&malformed)).unwrap();
+        assert_eq!(quota.details.len(), 1, "{malformed}");
     }
 }
 

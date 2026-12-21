@@ -38,6 +38,8 @@ bytes = { workspace = true }
 rustls = { workspace = true }
 webpki-roots = { workspace = true }
 sha2 = { workspace = true }
+argon2 = { workspace = true }
+password-hash = { workspace = true }
 rand = { workspace = true }
 base64 = { workspace = true }
 # `std::os::unix::process::CommandExt::process_group` is std, but signalling the whole group with

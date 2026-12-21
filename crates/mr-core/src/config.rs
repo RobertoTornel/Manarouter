@@ -307,6 +307,11 @@ pub struct ControlListener {
     pub allow_remote_without_password: bool,
     /// Argon2id hash of the panel password, if one is set. Never the password itself.
     pub password_hash: Option<String>,
+    /// Require the panel password for `mr` CLI commands when a panel password is set.
+    ///
+    /// Defaults to `true`. If no panel password is set, CLI access bypasses the check automatically.
+    #[serde(default = "default_true")]
+    pub require_password_for_cli: bool,
     /// Optional TLS termination: when `cert` and `key` PEM paths are present, the panel and its
     /// API serve HTTPS instead of HTTP. The obvious source of a trusted pair on a tailnet is
     /// `tailscale cert`.
@@ -321,6 +326,7 @@ impl Default for ControlListener {
             port: DEFAULT_CONTROL_PORT,
             allow_remote_without_password: false,
             password_hash: None,
+            require_password_for_cli: true,
             tls: None,
         }
     }
