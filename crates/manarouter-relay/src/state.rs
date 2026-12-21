@@ -441,11 +441,7 @@ pub struct RelayState {
     /// The pooled upstream client, shared by every worker so the connection pool is not siloed.
     upstream: Upstream,
     /// Configured client keys, or empty when the instance is open.
-    keys: ArcSwap<Vec<KeyEntry>>,
-    /// Whether `config.json` declares any client keys at all, even when none of them could be
-    /// loaded. Kept separate from the ring length so that a configuration whose hashes are all
-    /// malformed fails closed instead of silently reopening the relay.
-    keys_declared: std::sync::atomic::AtomicBool,
+    keys: ArcSwap<KeyRing>,
     /// The configuration directory, so a reload knows where to look.
     config_dir: std::path::PathBuf,
     /// Proxy-selection counters: the round-robin ticket and the per-proxy in-flight counts.
@@ -502,7 +498,6 @@ impl RelayState {
             table: ArcSwap::from_pointee(RouteTable::new(snapshot)),
             upstream,
             keys: ArcSwap::from_pointee(keys),
-            keys_declared: std::sync::atomic::AtomicBool::new(!config.client_keys.is_empty()),
             config_dir: mr_core::config::config_dir(),
             proxy_selection: ProxySelectionState::new(&config.proxies),
             quota_config: ArcSwap::from_pointee(config.quota.clone()),
@@ -697,12 +692,6 @@ impl RelayState {
     }
 
     fn install_reloaded(&self, config: &Config, snapshot: RoutingSnapshot) {
-        // `keys_declared` goes first so a reader never sees the new (possibly empty) ring beside a
-        // stale "no keys declared" flag, which `authenticate` would answer with `Open`.
-        self.keys_declared.store(
-            !config.client_keys.is_empty(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
         self.keys.store(Arc::new(key_ring(config)));
         self.quota_config
             .store(std::sync::Arc::new(config.quota.clone()));
@@ -730,12 +719,12 @@ impl RelayState {
 
     /// Whether any client keys are configured.
     pub fn keys_are_configured(&self) -> bool {
-        !self.keys.load().is_empty()
+        !self.keys.load().entries.is_empty()
     }
 
     /// The number of configured keys.
     pub fn key_count(&self) -> usize {
-        self.keys.load().len()
+        self.keys.load().entries.len()
     }
 
     /// Hash a presented key for comparison.
@@ -769,13 +758,10 @@ impl RelayState {
     /// the matching key's position from an observer able to measure the relay.
     pub fn authenticate(&self, presented: Option<&str>) -> AuthOutcome {
         let keys = self.keys.load();
-        if keys.is_empty() {
+        if keys.entries.is_empty() {
             // Keys are declared but not one of them could be loaded. Refusing is the safe
             // direction: returning `Open` would publish a relay the operator believes is protected.
-            if self
-                .keys_declared
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if keys.declared {
                 return match presented {
                     Some(_) => AuthOutcome::Rejected,
                     None => AuthOutcome::Missing,
@@ -789,7 +775,7 @@ impl RelayState {
         let hash = Self::hash_presented(key);
         // Key hashes are compared in configured order. Stop at the first match to keep the common
         // path proportional to the matching key's position rather than scanning all configured keys.
-        for entry in keys.iter() {
+        for entry in &keys.entries {
             if entry.matches(&hash) {
                 return AuthOutcome::Ok(entry.clone());
             }
@@ -826,11 +812,19 @@ impl AuthOutcome {
     }
 }
 
-/// Build the client-key ring for a configuration.
-fn key_ring(config: &Config) -> Vec<KeyEntry> {
-    config
-        .client_keys
-        .iter()
-        .filter_map(KeyEntry::from_config)
-        .collect()
+/// Swapped as one value so readers never combine entries and policy from different reloads.
+struct KeyRing {
+    declared: bool,
+    entries: Vec<KeyEntry>,
+}
+
+fn key_ring(config: &Config) -> KeyRing {
+    KeyRing {
+        declared: !config.client_keys.is_empty(),
+        entries: config
+            .client_keys
+            .iter()
+            .filter_map(KeyEntry::from_config)
+            .collect(),
+    }
 }

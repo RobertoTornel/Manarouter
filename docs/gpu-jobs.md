@@ -18,6 +18,8 @@ The serving lane exposes a tunnel while its notebook kernel is running; it is no
 
 ## Part 3 — Costs, credentials, and safe operation
 
+The Modal fine-tuning reference disables Hugging Face model code by default. A deployment operator can opt in trusted repositories through `MANAROUTER_TRUSTED_MODEL_CODE`, a comma-separated list of exact repository IDs. Trusted code runs inside the worker with access to its environment.
+
 Create platform accounts through the conductor/panel flow and keep credentials in the local vault. Job submissions and kernel execution may consume quota or incur charges. Do not submit a real job, sync live provider data, or invoke a generation workload without operator consent. Prefer local validation and mocked backend tests.
 
 For Kaggle serving, the relay's optional cold-wake integration sends an RPC to the conductor to start the cold notebook serve before continuing the request path. It is a relay-to-conductor coordination mechanism, not the mechanism used for Modal inference: Modal endpoints wake directly through their platform serving integration. Finite job submission is a separate lane operation.

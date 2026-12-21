@@ -49,14 +49,16 @@ Members send periodic heartbeats (`POST /api/peers/rpc/heartbeat`) to the lead. 
 1. Each member probes other known peers in `sync.members`.
 2. Reachable peers run a deterministic election ordered by `(priority ascending, peer_id ascending)`.
 3. The winner increments `sync.lead_epoch`, promotes itself to `lead`, and notifies reachable peers via `POST /api/peers/rpc/promote`.
-4. When the old lead comes back online and sees a higher `lead_epoch`, it demotes itself to `member` and syncs from the new lead. Any edits made while partitioned surface as conflicts for operator review.
+4. Leads periodically ask known peers for authenticated role and epoch metadata. When a returning lead directly observes a known lead at a higher epoch, it becomes a member and syncs on its next cycle. Equal-epoch leads use the known `(priority, peer_id)` order when they reconnect. Edits made while partitioned are handled by the normal 3-way merge and may surface as conflicts for operator review.
+
+This is best-effort failover, not consensus: a partition can have multiple leads, and peers with different membership views can disagree. Recovery requires the returning lead to reach and recognize the new lead. The metadata-only response requires the newer conductor on the contacted peer; older peers still support normal bundle sync but do not provide this recovery observation.
 
 ## Authentication model
 
 - **Panel API** (`/api/peers/status`, `/api/peers/config`, `/api/peers/pairing-code`, `/api/peers/join`, `/api/peers/sync`, `/api/peers/promote`, `/api/peers/{id}`, `/api/peers/conflicts*`): protected by the normal conductor session cookie and origin check.
 - **Peer RPC API** (`/api/peers/rpc/*`): exempt from panel cookies.
   - `/api/peers/rpc/join` requires a valid, unexpired, single-use pairing code.
-  - `/api/peers/rpc/heartbeat`, `/api/peers/rpc/bundle`, `/api/peers/rpc/push`, and `/api/peers/rpc/promote` require `Authorization: Bearer <cluster_token>` checked in constant time.
+  - `/api/peers/rpc/heartbeat`, `/api/peers/rpc/bundle` (including `?metadata=true`), `/api/peers/rpc/push`, and `/api/peers/rpc/promote` require `Authorization: Bearer <cluster_token>` checked in constant time.
 - The conductor's peer trust check continues to accept loopback and tailnet callers only.
 
 ## Opt-out updates

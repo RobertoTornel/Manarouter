@@ -149,6 +149,7 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         )
         // --- configuration ---
         .route("/api/config", get(get_config).put(put_config))
+        .route("/api/config/quota/display", put(put_quota_display))
         .route("/api/config/validate", get(config_validate))
         .route("/api/config/problems", get(config_problems))
         .route("/api/config/fix", post(apply_config_fix))
@@ -1377,54 +1378,70 @@ async fn login(
 ) -> ApiResult<Response> {
     let peer_ip = peer.as_ref().map(|p| p.0 .0.ip());
     let secure = request_is_https(&headers, &uri, direct_tls.is_some(), peer_ip);
-    if let Some(ip) = peer_ip {
-        if crate::auth::login_limiter().is_limited(ip) {
-            return Err(ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_attempts",
-                "too many failed login attempts; wait a minute and try again",
-            ));
-        }
-    }
-    let (stored_hash, sessions) = {
+    let (stored, sessions) = {
         let auth = state.auth.read().await;
-        if !auth.password_required() {
+        let Some(stored) = auth.password_hash.clone() else {
             // An open panel (loopback bind, no password): nothing to verify, nothing to issue.
             return Ok(Json(json!({"authenticated": true})).into_response());
-        }
-        (auth.password_hash.clone(), auth.sessions.clone())
+        };
+        (stored, auth.sessions.clone())
     };
     let password = body
         .get("password")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    // Count the attempt before the slow verification, not after it: a burst of concurrent guesses
-    // would otherwise all pass the `is_limited` check above before any failure was recorded. A
-    // successful login clears the count again.
-    if let Some(ip) = peer_ip {
-        crate::auth::login_limiter().record_failure(ip);
-    }
-    let ok = match stored_hash {
-        Some(stored) => {
-            tokio::task::spawn_blocking(move || crate::auth::verify_password(&password, &stored))
-                .await
-                .unwrap_or(false)
+    let verified = verify_panel_password(
+        peer_ip,
+        password,
+        stored,
+        "too many failed login attempts; wait a minute and try again",
+    )
+    .await?;
+    if verified {
+        let auth = state.auth.read().await;
+        if std::sync::Arc::ptr_eq(&auth.sessions, &sessions) {
+            if let Some(ip) = peer_ip {
+                crate::auth::login_limiter().clear(ip);
+            }
+            let token = sessions.issue();
+            let mut response = Json(json!({"authenticated": true})).into_response();
+            append_cookie(&mut response, &session_cookie(&token, secure))?;
+            return Ok(response);
         }
-        None => false,
-    };
-    if ok {
-        if let Some(ip) = peer_ip {
-            crate::auth::login_limiter().clear(ip);
-        }
-        let token = sessions.issue();
-        let mut response = (StatusCode::OK, Json(json!({"authenticated": true}))).into_response();
-        append_cookie(&mut response, &session_cookie(&token, secure))?;
-        Ok(response)
-    } else {
-        tokio::time::sleep(Duration::from_millis(crate::auth::LOGIN_FAILURE_DELAY_MS)).await;
-        Err(ApiError::unauthorized("the password is incorrect"))
     }
+
+    tokio::time::sleep(Duration::from_millis(crate::auth::LOGIN_FAILURE_DELAY_MS)).await;
+    Err(ApiError::unauthorized("the password is incorrect"))
+}
+
+async fn verify_panel_password(
+    peer_ip: Option<std::net::IpAddr>,
+    password: String,
+    stored: String,
+    limited_message: &'static str,
+) -> ApiResult<bool> {
+    let mut attempt = peer_ip
+        .map(|ip| {
+            crate::auth::login_limiter().admit(ip).ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_attempts",
+                    limited_message,
+                )
+            })
+        })
+        .transpose()?;
+    // The blocking task owns the reservation until it finishes, even if the request is cancelled.
+    Ok(tokio::task::spawn_blocking(move || {
+        let verified = crate::auth::verify_password(&password, &stored);
+        if let Some(attempt) = &mut attempt {
+            attempt.verified = verified;
+        }
+        verified
+    })
+    .await
+    .unwrap_or(false))
 }
 
 async fn logout(
@@ -1478,42 +1495,23 @@ async fn change_password(
     };
 
     let peer_ip = peer.as_ref().map(|p| p.0 .0.ip());
-    // The current-password check is a password oracle for anyone holding a session, so it shares
-    // the login limiter (the limiter's own docs say it covers `/api/password`).
-    if let Some(ip) = peer_ip {
-        if crate::auth::login_limiter().is_limited(ip) {
-            return Err(ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_attempts",
-                "too many failed password attempts; wait a minute and try again",
-            ));
-        }
-    }
-
-    let _mutation = state.mutation_lock.lock().await;
-
-    let stored_hash = {
-        let auth = state.auth.read().await;
-        if auth.password_required() {
-            auth.password_hash.clone()
-        } else {
-            None
-        }
-    };
+    let mutation = state.mutation_lock.lock().await;
+    let stored_hash = state.auth.read().await.password_hash.clone();
     if let Some(stored) = stored_hash {
         let current = body
             .get("current")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let ok =
-            tokio::task::spawn_blocking(move || crate::auth::verify_password(&current, &stored))
-                .await
-                .unwrap_or(false);
-        if !ok {
-            if let Some(ip) = peer_ip {
-                crate::auth::login_limiter().record_failure(ip);
-            }
+        let verified = verify_panel_password(
+            peer_ip,
+            current,
+            stored,
+            "too many failed password attempts; wait a minute and try again",
+        )
+        .await?;
+        if !verified {
+            drop(mutation);
             tokio::time::sleep(Duration::from_millis(crate::auth::LOGIN_FAILURE_DELAY_MS)).await;
             return Err(ApiError::bad(
                 "wrong_current_password",
@@ -1699,6 +1697,22 @@ async fn put_config(
     commit_config_body(state, body).await
 }
 
+#[derive(serde::Deserialize)]
+struct QuotaDisplayUpdate {
+    reset_on_load: bool,
+}
+
+async fn put_quota_display(
+    State(state): State<AppState>,
+    TypedJson(update): TypedJson<QuotaDisplayUpdate>,
+) -> ApiResult<Json<Value>> {
+    let _mutation = state.mutation_lock.lock().await;
+    let mut next = state.current_config().await;
+    next.quota.display.reset_on_load = update.reset_on_load;
+    state.commit_locked(next).await?;
+    Ok(Json(json!({"reset_on_load": update.reset_on_load})))
+}
+
 async fn put_config_raw(
     State(state): State<AppState>,
     JsonBody(body): JsonBody,
@@ -1819,14 +1833,6 @@ async fn put_ports(
                         format!("{side}.host must be a non-empty string"),
                     )
                 })?;
-            // The listener resolves this exact string at the next restart, and a control plane
-            // that cannot bind exits instead of serving; refuse a host that cannot resolve now.
-            if tokio::net::lookup_host((host, 0)).await.is_err() {
-                return Err(ApiError::bad(
-                    "invalid_ports",
-                    format!("{side}.host {host:?} is not an address this service can bind"),
-                ));
-            }
             if side == "relay" {
                 next.relay.host = host.to_owned();
             } else {

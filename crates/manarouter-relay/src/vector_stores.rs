@@ -222,6 +222,7 @@ struct Chunk {
 struct StoreState {
     record: StoreRecord,
     chunks: Vec<Chunk>,
+    chunks_need_rewrite: bool,
 }
 
 /// One store, with its own lock.
@@ -608,7 +609,11 @@ async fn create_store_inner(
         id: id.clone(),
         dir,
         deleted: AtomicBool::new(false),
-        state: Mutex::new(StoreState { record, chunks }),
+        state: Mutex::new(StoreState {
+            record,
+            chunks,
+            chunks_need_rewrite: false,
+        }),
     });
     lock(&registry.stores).insert(id, Arc::clone(&store));
     let view = {
@@ -957,58 +962,18 @@ fn detach_file_inner(id: &str, file_id: &str) -> Result<Value, Refusal> {
         .iter()
         .position(|file| file.file_id == file_id)
         .ok_or_else(|| Refusal::not_found("vector store file", file_id))?;
-    let removed_file = state.record.files.remove(index);
-    let removed_bytes = removed_file.usage_bytes;
-    let removed_chunks: Vec<Chunk> = state
-        .chunks
-        .iter()
-        .filter(|chunk| chunk.file_id == file_id)
-        .cloned()
-        .collect();
+    let mut record = state.record.clone();
+    let removed = record.files.remove(index);
+    record.usage_bytes = record.usage_bytes.saturating_sub(removed.usage_bytes);
+    record.last_active_at = now();
+    let record_bytes = serde_json::to_vec(&record)
+        .map_err(|error| Refusal::internal(format!("cannot encode the vector store: {error}")))?;
+    // Commit the logical deletion first. Recovery filters orphan chunks by the committed record.
+    write_atomic(&store.store_path(), &record_bytes)
+        .map_err(|error| Refusal::internal(format!("cannot write the vector store: {error}")))?;
+    state.record = record;
     state.chunks.retain(|chunk| chunk.file_id != file_id);
-    state.record.usage_bytes = state.record.usage_bytes.saturating_sub(removed_bytes);
-    state.record.last_active_at = now();
-
-    let record_bytes = match serde_json::to_vec(&state.record) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            restore_detached(
-                &mut state,
-                index,
-                removed_file,
-                removed_bytes,
-                removed_chunks,
-            );
-            return Err(Refusal::internal(format!(
-                "cannot encode the vector store: {error}"
-            )));
-        }
-    };
-    if let Err(error) = write_chunks_atomic(&store.chunks_path(), &state.chunks) {
-        restore_detached(
-            &mut state,
-            index,
-            removed_file,
-            removed_bytes,
-            removed_chunks,
-        );
-        return Err(Refusal::internal(format!(
-            "cannot write the vector store's chunks: {error}"
-        )));
-    }
-    if let Err(error) = write_atomic(&store.store_path(), &record_bytes) {
-        restore_detached(
-            &mut state,
-            index,
-            removed_file,
-            removed_bytes,
-            removed_chunks,
-        );
-        let _ = write_chunks_atomic(&store.chunks_path(), &state.chunks);
-        return Err(Refusal::internal(format!(
-            "cannot write the vector store: {error}"
-        )));
-    }
+    compact_chunks(&store, &mut state);
     Ok(json!({
         "id": file_id,
         "object": "vector_store.file.deleted",
@@ -1016,16 +981,12 @@ fn detach_file_inner(id: &str, file_id: &str) -> Result<Value, Refusal> {
     }))
 }
 
-fn restore_detached(
-    state: &mut StoreState,
-    index: usize,
-    file: FileRecord,
-    usage_bytes: u64,
-    chunks: Vec<Chunk>,
-) {
-    state.record.files.insert(index, file);
-    state.record.usage_bytes = state.record.usage_bytes.saturating_add(usage_bytes);
-    state.chunks.extend(chunks);
+fn compact_chunks(store: &Store, state: &mut StoreState) {
+    let result = write_chunks_atomic(&store.chunks_path(), &state.chunks);
+    state.chunks_need_rewrite = result.is_err();
+    if let Err(error) = result {
+        tracing::warn!(store = %store.id, %error, "could not compact the vector store's chunks");
+    }
 }
 
 #[derive(Deserialize)]
@@ -1675,6 +1636,13 @@ fn append_prepared(
     prepared: Vec<PreparedFile>,
     batch: Option<BatchRecord>,
 ) -> Result<(), Refusal> {
+    if state.chunks_need_rewrite {
+        // A reattach must never make chunks from an earlier, detached copy visible again.
+        write_chunks_atomic(&store.chunks_path(), &state.chunks).map_err(|error| {
+            Refusal::internal(format!("cannot repair the vector store's chunks: {error}"))
+        })?;
+        state.chunks_need_rewrite = false;
+    }
     let previous_record = state.record.clone();
     let previous_len = state.chunks.len();
     let created_at = now();
@@ -1691,7 +1659,7 @@ fn append_prepared(
     }
     if let Err(error) = append_chunks(&store.chunks_path(), &chunks) {
         // A failed append may have left a partial line behind; rewrite the file from memory.
-        let _ = write_chunks_atomic(&store.chunks_path(), &state.chunks);
+        compact_chunks(store, state);
         return Err(Refusal::internal(format!(
             "cannot write the vector store's chunks: {error}"
         )));
@@ -1719,7 +1687,7 @@ fn append_prepared(
         Err(error) => {
             state.chunks.truncate(previous_len);
             state.record = previous_record;
-            let _ = write_chunks_atomic(&store.chunks_path(), &state.chunks);
+            compact_chunks(store, state);
             return Err(Refusal::internal(format!(
                 "cannot encode the vector store: {error}"
             )));
@@ -1728,7 +1696,7 @@ fn append_prepared(
     if let Err(error) = write_atomic(&store.store_path(), &record_bytes) {
         state.chunks.truncate(previous_len);
         state.record = previous_record;
-        let _ = write_chunks_atomic(&store.chunks_path(), &state.chunks);
+        compact_chunks(store, state);
         return Err(Refusal::internal(format!(
             "cannot write the vector store: {error}"
         )));
@@ -2646,17 +2614,21 @@ fn load_store(id: &str, dir: PathBuf) -> Result<Store, String> {
         .collect();
     let before = chunks.len();
     chunks.retain(|chunk| attached.contains(chunk.file_id.as_str()));
-    if torn || chunks.len() != before {
-        if let Err(error) = write_chunks_atomic(&chunks_path, &chunks) {
-            tracing::warn!(store = %id, %error, "could not repair the vector store's chunks file");
-        }
-    }
-    Ok(Store {
+    let chunks_need_rewrite = torn || chunks.len() != before;
+    let store = Store {
         id: id.to_owned(),
         dir,
         deleted: AtomicBool::new(false),
-        state: Mutex::new(StoreState { record, chunks }),
-    })
+        state: Mutex::new(StoreState {
+            record,
+            chunks,
+            chunks_need_rewrite,
+        }),
+    };
+    if chunks_need_rewrite {
+        compact_chunks(&store, &mut lock(&store.state));
+    }
+    Ok(store)
 }
 
 /// Read the chunks file, and say whether its last line was torn.
@@ -2672,23 +2644,24 @@ fn read_chunks(path: &Path) -> std::io::Result<(Vec<Chunk>, bool)> {
         }
         Err(error) => return Err(error),
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut chunks = Vec::new();
-    let mut torn: Option<std::io::Error> = None;
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        let terminated = line.ends_with(b"\n");
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            match serde_json::from_slice::<Chunk>(&line) {
+                Ok(chunk) => chunks.push(chunk),
+                Err(error) if terminated => return Err(json_io(error)),
+                Err(_) => {}
+            }
         }
-        if let Some(error) = torn.take() {
-            return Err(error);
+        if !terminated {
+            return Ok((chunks, true));
         }
-        match serde_json::from_str::<Chunk>(&line) {
-            Ok(chunk) => chunks.push(chunk),
-            Err(error) => torn = Some(json_io(error)),
-        }
+        line.clear();
     }
-    Ok((chunks, torn.is_some()))
+    Ok((chunks, false))
 }
 
 fn write_new_store(dir: &Path, record: &StoreRecord, chunks: &[Chunk]) -> Result<(), Refusal> {
@@ -2782,6 +2755,34 @@ fn write_chunks_atomic(path: &Path, chunks: &[Chunk]) -> std::io::Result<()> {
 
 fn json_io(error: serde_json::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_discards_only_an_unfinished_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CHUNKS_FILE);
+        let chunk = Chunk {
+            file_id: "file-fixture".into(),
+            chunk_index: 0,
+            text: "committed".into(),
+            vector: vec![1.0],
+        };
+        let mut bytes = serde_json::to_vec(&chunk).unwrap();
+        bytes.extend_from_slice(b"\n{\"text\":\"\xe2\x82");
+        fs::write(&path, &bytes).unwrap();
+        let (chunks, repair) = read_chunks(&path).unwrap();
+        assert!(repair);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].text, "committed");
+
+        bytes.push(b'\n');
+        fs::write(&path, bytes).unwrap();
+        assert!(read_chunks(&path).is_err());
+    }
 }
 
 // --- Test overrides -------------------------------------------------------------------------

@@ -57,7 +57,6 @@ function storeOrder(key, value) {
 
 export async function renderQuota(mount, ctx) {
   let providers = [];
-  let config = null;
   let display = { ...DEFAULT_DISPLAY };
   let quotaError = null;
   let configError = null;
@@ -65,6 +64,7 @@ export async function renderQuota(mount, ctx) {
   let usageError = null;
   let records = new Map();
   let refreshAllBusy = false;
+  let savingRefreshOnLoad = false;
   const busyAccounts = new Set();
   const configFieldAvailable = { value: false };
   const localErrors = new Map();
@@ -88,7 +88,7 @@ export async function renderQuota(mount, ctx) {
   else quotaError = `Could not load accounts: ${providerResult.reason?.message || 'request failed'}`;
 
   if (configResult.status === 'fulfilled') {
-    config = configResult.value?.config ?? configResult.value;
+    const config = configResult.value?.config ?? configResult.value;
     const saved = config?.quota?.display;
     if (saved && Object.hasOwn(saved, 'reset_on_load')) {
       configFieldAvailable.value = true;
@@ -128,7 +128,7 @@ export async function renderQuota(mount, ctx) {
     if (configFieldAvailable.value) {
       const loadToggle = toggle('Refresh on entering Quota', {
         checked: display.reset_on_load,
-        disabled: refreshAllBusy || busyAccounts.size > 0,
+        disabled: savingRefreshOnLoad || refreshAllBusy || busyAccounts.size > 0,
         hint: 'Off by default. When enabled, opening this page contacts each provider account.',
         onChange: (event) => saveRefreshOnLoad(event.currentTarget.checked),
       });
@@ -649,25 +649,22 @@ export async function renderQuota(mount, ctx) {
   }
 
   async function saveRefreshOnLoad(enabled) {
-    if (!config || !configFieldAvailable.value) return;
+    if (savingRefreshOnLoad || !configFieldAvailable.value) return;
+    savingRefreshOnLoad = true;
     const previous = display.reset_on_load;
     display.reset_on_load = Boolean(enabled);
     render();
     try {
-      // PUT /api/config replaces the whole document, so write onto a fresh read. The copy taken when
-      // this page opened is stale after any save made since (providers, keys, another tab).
-      const latest = await api.get('/api/config');
-      const next = JSON.parse(JSON.stringify(latest?.config ?? latest));
-      next.quota ??= {};
-      next.quota.display ??= {};
-      next.quota.display.reset_on_load = display.reset_on_load;
-      const saved = await api.put('/api/config', next);
-      config = saved?.config ?? saved ?? next;
-      display.reset_on_load = config?.quota?.display?.reset_on_load === true;
+      const saved = await api.put('/api/config/quota/display', {
+        reset_on_load: display.reset_on_load,
+      });
+      display.reset_on_load = saved.reset_on_load === true;
       configError = null;
     } catch (err) {
       display.reset_on_load = previous;
       configError = `Could not save refresh-on-load setting: ${err?.message || 'request failed'}`;
+    } finally {
+      savingRefreshOnLoad = false;
     }
     render();
   }

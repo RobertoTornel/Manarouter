@@ -807,8 +807,7 @@ impl AppState {
     pub async fn tx_put(&self, tx: &mut VaultTx, id: &str, value: &str) -> Result<(), String> {
         let mut vault = self.vault.lock().await;
         let previous = vault.get(id).map_err(|e| e.to_string())?;
-        vault.put(id, value).map_err(|e| e.to_string())?;
-        vault.flush().map_err(|e| e.to_string())?;
+        vault.put_and_flush(id, value).map_err(|e| e.to_string())?;
         tx.writes.push((id.to_owned(), previous));
         Ok(())
     }

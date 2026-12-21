@@ -1522,6 +1522,12 @@ def _active_job_id() -> str | None:
     return job_id
 
 
+def _trusted_model_code(repo: str) -> bool:
+    """Only deployment operators can opt a repository into local code execution."""
+    allowed = os.environ.get("MANAROUTER_TRUSTED_MODEL_CODE", "")
+    return repo in {entry.strip() for entry in allowed.split(",") if entry.strip()}
+
+
 def _get_model(model_name: str):
     """Load the base model, or the base plus a PEFT adapter, and cache one entry.
 
@@ -1562,7 +1568,8 @@ def _get_model(model_name: str):
 
         _clear_model_cache()
         token = os.environ.get("HF_TOKEN") or None
-        tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True, token=token)
+        trust_remote_code = _trusted_model_code(base_model)
+        tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=trust_remote_code, token=token)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
 
@@ -1574,7 +1581,7 @@ def _get_model(model_name: str):
             base_model,
             dtype=dtype,
             device_map="auto" if has_cuda else None,
-            trust_remote_code=True,
+            trust_remote_code=trust_remote_code,
             token=token,
         )
         if adapter_dir is not None:
@@ -1782,7 +1789,8 @@ def _train(job_id: str, job: dict[str, Any], records: list[dict[str, Any]]) -> N
     base_model = job["model"]
     token = os.environ.get("HF_TOKEN") or None
 
-    tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True, token=token)
+    trust_remote_code = _trusted_model_code(base_model)
+    tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=trust_remote_code, token=token)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -1804,7 +1812,7 @@ def _train(job_id: str, job: dict[str, Any], records: list[dict[str, Any]]) -> N
         base_model,
         dtype=dtype,
         device_map="auto" if has_cuda else None,
-        trust_remote_code=True,
+        trust_remote_code=trust_remote_code,
         token=token,
     )
     if hasattr(model, "config"):

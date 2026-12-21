@@ -218,6 +218,9 @@ fn build_quota(key: Option<&KeyFields>, credits: Option<&CreditsFields>) -> Usag
         .or_else(|| credits.map(|credits| credits.total_credits - credits.total_usage));
     let has_positive_pool =
         credit_balance.is_some_and(|balance| balance.is_finite() && balance > 0.0);
+    let total_credits = credits
+        .map(|credits| credits.total_credits)
+        .filter(|total| total.is_finite() && *total > 0.0);
 
     if has_key_limit {
         let fields = key.expect("has_key_limit implies a key payload");
@@ -235,18 +238,14 @@ fn build_quota(key: Option<&KeyFields>, credits: Option<&CreditsFields>) -> Usag
         return quota;
     }
 
-    // No key cap. `total` is the account pool when it is positive, else the bare balance;
-    // a non-positive pool is `unlimited`, never a fabricated 100% bar.
-    let mut quota = if !has_positive_pool {
+    // A known account pool stays measurable after its balance runs out.
+    let mut quota = if !has_positive_pool && total_credits.is_none() {
         UsageQuota::unlimited()
             .with_source(SOURCE)
             .with_display_name(format!("OpenRouter Credits ({USD}, no limit)"))
             .with_unit(USD)
     } else {
-        let balance = credit_balance.expect("has_positive_pool implies a balance");
-        let total_credits = credits
-            .map(|credits| credits.total_credits)
-            .filter(|total| total.is_finite() && *total > 0.0);
+        let balance = credit_balance.unwrap_or_default();
         let total = total_credits.unwrap_or(balance);
         let used = (total - balance).max(0.0);
         let reset = key
@@ -265,6 +264,25 @@ fn build_quota(key: Option<&KeyFields>, credits: Option<&CreditsFields>) -> Usag
         }
     }
     quota
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_depleted_account_pool_still_has_a_limit() {
+        let quota = build_quota(
+            None,
+            Some(&CreditsFields {
+                total_credits: 25.0,
+                total_usage: 26.0,
+            }),
+        );
+        assert!(!quota.unlimited);
+        assert_eq!(quota.total, 25.0);
+        assert_eq!(quota.remaining, 0.0);
+    }
 }
 
 /// One authenticated `GET` with `Accept: application/json`.

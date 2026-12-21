@@ -594,13 +594,15 @@ impl ImpersonatingHttp {
             .map(str::to_owned);
         let redirected = response.url().as_str().trim_end_matches('/') != url.trim_end_matches('/');
         const MAX_REPLY: usize = 1024 * 1024;
-        let body = tokio::time::timeout(timeout, response.text())
+        let reply = http_body_util::Limited::new(rquest::Body::from(response), MAX_REPLY);
+        let body = tokio::time::timeout(timeout, reply.collect())
             .await
             .map_err(|_| oauth_error(format!("timed out reading the reply from {host}")))?
-            .map_err(|e| Error::Io(io::Error::other(format!("OAuth reply from {host}: {e}"))))?;
+            .map_err(|e| Error::Io(io::Error::other(format!("OAuth reply from {host}: {e}"))))?
+            .to_bytes();
         Ok(HttpReply {
             status,
-            body: body.chars().take(MAX_REPLY).collect(),
+            body: String::from_utf8_lossy(&body).into_owned(),
             content_type,
             headers,
             redirected,

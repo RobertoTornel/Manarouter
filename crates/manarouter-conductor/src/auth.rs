@@ -20,9 +20,10 @@
 //! secret first. `allow_remote_without_password` exists so that the operator can explicitly, and
 //! visibly, opt out — it is not a quiet fallback.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use argon2::password_hash::{
     rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
@@ -49,41 +50,64 @@ pub const LOGIN_FAILURE_DELAY_MS: u64 = 200;
 const LOGIN_MAX_FAILURES: usize = 10;
 const LOGIN_WINDOW_SECS: u64 = 60;
 
-/// In-memory per-IP sliding-window limiter for failed login attempts.
+/// In-memory per-IP sliding-window limiter shared by panel password checks.
 #[derive(Debug, Default)]
 pub struct LoginRateLimiter {
-    inner: std::sync::Mutex<std::collections::HashMap<IpAddr, Vec<u64>>>,
+    inner: std::sync::Mutex<HashMap<IpAddr, LoginAttempts>>,
+}
+
+#[derive(Debug, Default)]
+struct LoginAttempts {
+    failures: Vec<Instant>,
+    pending: usize,
 }
 
 impl LoginRateLimiter {
-    /// Return `true` when `ip` has exceeded the failed-login limit for the current window.
-    pub fn is_limited(&self, ip: IpAddr) -> bool {
-        let now = unix_now();
-        let cutoff = now.saturating_sub(LOGIN_WINDOW_SECS);
+    /// Reserve space for a verification before starting any password work.
+    pub(crate) fn admit(&self, ip: IpAddr) -> Option<LoginAttempt<'_>> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, hits| {
-            hits.retain(|&ts| ts > cutoff);
-            !hits.is_empty()
+        let now = Instant::now();
+        guard.retain(|_, attempts| {
+            attempts
+                .failures
+                .retain(|&time| now.duration_since(time) < Duration::from_secs(LOGIN_WINDOW_SECS));
+            attempts.pending != 0 || !attempts.failures.is_empty()
         });
-        guard
-            .get(&ip)
-            .is_some_and(|hits| hits.len() >= LOGIN_MAX_FAILURES)
+        let attempts = guard.entry(ip).or_default();
+        if attempts.pending + attempts.failures.len() >= LOGIN_MAX_FAILURES {
+            return None;
+        }
+        attempts.pending += 1;
+        Some(LoginAttempt {
+            limiter: self,
+            ip,
+            verified: false,
+        })
     }
 
-    /// Record a failed login attempt for `ip`.
-    pub fn record_failure(&self, ip: IpAddr) {
-        let now = unix_now();
-        let cutoff = now.saturating_sub(LOGIN_WINDOW_SECS);
+    /// Clear completed failures after a successful login, preserving in-flight reservations.
+    pub(crate) fn clear(&self, ip: IpAddr) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let hits = guard.entry(ip).or_default();
-        hits.retain(|&ts| ts > cutoff);
-        hits.push(now);
+        if let Some(attempts) = guard.get_mut(&ip) {
+            attempts.failures.clear();
+        }
     }
+}
 
-    /// Clear recorded failures for `ip` after a successful login.
-    pub fn clear(&self, ip: IpAddr) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&ip);
+pub(crate) struct LoginAttempt<'a> {
+    limiter: &'a LoginRateLimiter,
+    ip: IpAddr,
+    pub(crate) verified: bool,
+}
+
+impl Drop for LoginAttempt<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.limiter.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let attempts = guard.get_mut(&self.ip).expect("pending login reservation");
+        attempts.pending -= 1;
+        if !self.verified {
+            attempts.failures.push(Instant::now());
+        }
     }
 }
 
@@ -539,5 +563,32 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_admission_counts_pending_attempts_and_completed_failures() {
+        let limiter = LoginRateLimiter::default();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let mut pending: Vec<_> = (0..LOGIN_MAX_FAILURES)
+            .map(|_| limiter.admit(ip).unwrap())
+            .collect();
+        assert!(limiter.admit(ip).is_none());
+
+        // A failed check still occupies a slot. A verified check releases only its own slot.
+        drop(pending.pop());
+        assert!(limiter.admit(ip).is_none());
+        pending.pop().unwrap().verified = true;
+        pending.push(limiter.admit(ip).unwrap());
+        assert!(limiter.admit(ip).is_none());
+
+        // A successful login clears failures while retaining the other in-flight work.
+        limiter.clear(ip);
+        pending.push(limiter.admit(ip).unwrap());
+        assert!(limiter.admit(ip).is_none());
     }
 }

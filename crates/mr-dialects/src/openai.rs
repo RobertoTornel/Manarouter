@@ -597,6 +597,8 @@ pub fn map_finish_reason(reason: Option<&str>) -> Value {
 /// open and how many have been opened, which is what this holds.
 #[derive(Debug, Default, Clone)]
 pub struct AnthropicStreamState {
+    /// A terminal event has already been sent.
+    pub terminated: bool,
     /// Whether `message_start` has been emitted.
     pub started: bool,
     /// The index of the currently open content block, if any.
@@ -605,14 +607,13 @@ pub struct AnthropicStreamState {
     pub open_block_type: Option<String>,
     /// How many blocks have been opened, which is the index of the next one.
     pub next_index: usize,
-    /// Tool-call index to content-block index, so argument fragments land in the right block.
-    ///
-    /// Keyed by the upstream index rather than by tool id, because Chat Completions identifies
-    /// tool calls by array position and Anthropic needs a stable block index across fragments.
-    pub tool_blocks: std::collections::HashMap<u64, usize>,
-    /// The call id each upstream tool index was opened with, to tell a new call that reuses an
-    /// index from more arguments for the old one.
-    pub tool_ids: std::collections::HashMap<u64, String>,
+    /// Buffered tool calls in first-appearance order.
+    pending_tools: Vec<PendingTool>,
+    tool_indices: std::collections::HashMap<u64, usize>,
+    tool_by_id: std::collections::HashMap<String, usize>,
+    pending_tool_bytes: usize,
+    finish_reason: Option<String>,
+    output_tokens: u64,
     /// The model named in `message_start`, echoed on every later event where the client expects it.
     pub model: String,
     /// The message id, generated once so every event agrees.
@@ -621,6 +622,13 @@ pub struct AnthropicStreamState {
     pub input_tokens: u64,
     /// Whether any tool-call delta has been emitted, which gates the no-splice guard.
     pub emitted_tool_calls: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PendingTool {
+    id: String,
+    name: String,
+    arguments: String,
 }
 
 impl AnthropicStreamState {
@@ -716,34 +724,35 @@ fn translate_chunk(
     data: &str,
     state: &mut AnthropicStreamState,
 ) -> Result<Vec<String>> {
+    if state.terminated {
+        return Ok(Vec::new());
+    }
     if data.trim() == "[DONE]" {
+        state.terminated = true;
         let mut out = Vec::new();
-        // A still-open block means no `finish_reason` was ever seen, so the terminal
-        // `message_delta` below is the only one the client will get. When the finish handler
-        // already emitted one, emitting a second with a hard-coded `end_turn` would overwrite a
-        // real `tool_use` or `max_tokens` stop and the client would never run the tool it was
-        // just handed.
-        let unfinished = state.open_block.is_some();
         if let Some(idx) = state.open_block.take() {
             out.push(sse::named_frame(
                 "content_block_stop",
-                &json!({"type": "content_block_stop", "index": idx}).to_string(),
+                &json!({"type":"content_block_stop", "index":idx}).to_string(),
             ));
         }
-        if unfinished {
+        for tool in &state.pending_tools {
+            let idx = state.next_index;
+            state.next_index += 1;
+            out.push(sse::named_frame("content_block_start", &json!({"type":"content_block_start", "index":idx, "content_block":{"type":"tool_use", "id":tool.id, "name":tool.name, "input":{}}}).to_string()));
+            if !tool.arguments.is_empty() {
+                out.push(sse::named_frame("content_block_delta", &json!({"type":"content_block_delta", "index":idx, "delta":{"type":"input_json_delta", "partial_json":tool.arguments}}).to_string()));
+            }
             out.push(sse::named_frame(
-                "message_delta",
-                &json!({
-                    "type": "message_delta",
-                    "delta": {
-                        "stop_reason": if state.emitted_tool_calls { "tool_use" } else { "end_turn" },
-                        "stop_sequence": Value::Null
-                    },
-                    "usage": {"output_tokens": 0}
-                })
-                .to_string(),
+                "content_block_stop",
+                &json!({"type":"content_block_stop", "index":idx}).to_string(),
             ));
         }
+        let reason = match state.finish_reason.as_deref() {
+            Some("stop") | None if state.emitted_tool_calls => json!("tool_use"),
+            reason => map_finish_reason(reason),
+        };
+        out.push(sse::named_frame("message_delta", &json!({"type":"message_delta", "delta":{"stop_reason":reason, "stop_sequence":Value::Null}, "usage":{"output_tokens":state.output_tokens}}).to_string()));
         out.push(sse::named_frame(
             "message_stop",
             &json!({"type": "message_stop"}).to_string(),
@@ -758,6 +767,15 @@ fn translate_chunk(
         // dropping one unusable frame.
         Err(_) => return Ok(Vec::new()),
     };
+
+    if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
+        state.terminated = true;
+        state.pending_tools.clear();
+        return Ok(vec![sse::named_frame(
+            "error",
+            &json!({"type":"error", "error":error}).to_string(),
+        )]);
+    }
 
     let mut out = Vec::new();
     if !state.started {
@@ -880,130 +898,86 @@ fn translate_chunk(
         }
     }
 
+    if let Some(u) = chunk
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+    {
+        state.output_tokens = u;
+    }
     if let Some(calls) = delta
         .and_then(|d| d.get("tool_calls"))
         .and_then(Value::as_array)
     {
         for c in calls {
-            let upstream_index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
-            state.emitted_tool_calls = true;
-
-            // Close whichever block is active before opening a new tool_use block, because
-            // Anthropic requires blocks to be strictly sequential and non-overlapping.
-            // Some providers number every parallel call `index: 0` and tell them apart only by
-            // `id`. A chunk carrying an id different from the one this index was opened with is a
-            // new call, not more arguments for the old one.
-            let call_id = c
+            let index = c.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let id = c
                 .get("id")
                 .and_then(Value::as_str)
-                .filter(|id| !id.is_empty());
-            let reusable = match (state.tool_blocks.get(&upstream_index), call_id) {
-                (Some(i), Some(id)) => state
-                    .tool_ids
-                    .get(&upstream_index)
-                    .is_none_or(|prev| prev == id)
-                    .then_some(*i),
-                (Some(i), None) => Some(*i),
-                (None, _) => None,
-            };
-            let block_index = match reusable {
-                Some(i) => i,
-                None => {
-                    if let Some(idx) = state.open_block.take() {
-                        out.push(sse::named_frame(
-                            "content_block_stop",
-                            &json!({"type": "content_block_stop", "index": idx}).to_string(),
-                        ));
-                    }
-                    let i = state.next_index;
-                    state.next_index += 1;
-                    state.tool_blocks.insert(upstream_index, i);
-                    if let Some(id) = call_id {
-                        state.tool_ids.insert(upstream_index, id.to_owned());
-                    }
-                    state.open_block = Some(i);
-                    state.open_block_type = Some("tool_use".into());
-                    out.push(sse::named_frame(
-                        "content_block_start",
-                        &json!({
-                            "type": "content_block_start",
-                            "index": i,
-                            "content_block": {
-                                "type": "tool_use",
-                                "id": c.get("id").cloned().unwrap_or(json!("")),
-                                "name": c
-                                    .get("function")
-                                    .and_then(|f| f.get("name"))
-                                    .cloned()
-                                    .unwrap_or(json!("")),
-                                "input": {}
-                            }
-                        })
-                        .to_string(),
-                    ));
-                    i
-                }
-            };
-
-            if let Some(args) = c
-                .get("function")
+                .filter(|s| !s.is_empty());
+            let function = c.get("function");
+            let name = function
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let args = function
                 .and_then(|f| f.get("arguments"))
                 .and_then(Value::as_str)
+                .unwrap_or("");
+            // Bound all retained provider-controlled strings, including metadata.
+            let added = id
+                .map_or(0, str::len)
+                .saturating_add(name.len())
+                .saturating_add(args.len());
+            if state.pending_tool_bytes.saturating_add(added) > 1024 * 1024
+                || state.pending_tools.len() >= 4096
+                    && id.is_some_and(|id| !state.tool_by_id.contains_key(id))
             {
-                if !args.is_empty() {
-                    out.push(sse::named_frame(
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": block_index,
-                            "delta": {"type": "input_json_delta", "partial_json": args}
-                        })
-                        .to_string(),
-                    ));
-                }
+                state.terminated = true;
+                state.pending_tools.clear();
+                out.push(sse::named_frame("error", &json!({"type":"error", "error":{"type":"api_error", "message":"Upstream tool calls exceeded the stream buffer limit"}}).to_string()));
+                return Ok(out);
             }
+            state.pending_tool_bytes += added;
+            let existing = match id {
+                Some(id) => state.tool_by_id.get(id).copied().or_else(|| {
+                    state
+                        .tool_indices
+                        .get(&index)
+                        .copied()
+                        .filter(|&i| state.pending_tools[i].id.is_empty())
+                }),
+                None => state.tool_indices.get(&index).copied(),
+            };
+            let i = existing.unwrap_or_else(|| {
+                state.pending_tools.push(PendingTool::default());
+                state.pending_tools.len() - 1
+            });
+            if state.pending_tools.len() > 4096 {
+                state.terminated = true;
+                state.pending_tools.clear();
+                out.push(sse::named_frame("error", &json!({"type":"error", "error":{"type":"api_error", "message":"Upstream tool calls exceeded the stream buffer limit"}}).to_string()));
+                return Ok(out);
+            }
+            state.tool_indices.insert(index, i);
+            if let Some(id) = id {
+                state.tool_by_id.insert(id.to_owned(), i);
+                state.pending_tools[i].id = id.to_owned();
+            }
+            state.pending_tools[i].name.push_str(name);
+            state.pending_tools[i].arguments.push_str(args);
+            state.emitted_tool_calls = true;
         }
     }
-
     if let Some(fr) = chunk
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|c| c.first())
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
-        // Some providers send `""` on every non-final chunk; that is not a finish.
         .filter(|fr| !fr.is_empty())
     {
-        if let Some(idx) = state.open_block.take() {
-            out.push(sse::named_frame(
-                "content_block_stop",
-                &json!({"type": "content_block_stop", "index": idx}).to_string(),
-            ));
-        }
-        state.open_block_type = None;
-        // A provider that finishes a tool-calling turn with `stop` must still end it as
-        // `tool_use`, or the client treats the turn as over and never runs the calls.
-        let stop_reason = if state.emitted_tool_calls && fr == "stop" {
-            json!("tool_use")
-        } else {
-            map_finish_reason(Some(fr))
-        };
-        // Providers that put usage on the finish chunk itself get it reported; one that sends it
-        // on a later chunk cannot be, because `message_delta` has already gone out by then.
-        let output_tokens = chunk
-            .get("usage")
-            .and_then(|u| u.get("completion_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        out.push(sse::named_frame(
-            "message_delta",
-            &json!({
-                "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "stop_sequence": Value::Null},
-                "usage": {"output_tokens": output_tokens}
-            })
-            .to_string(),
-        ));
+        state.finish_reason = Some(fr.to_owned());
     }
 
     Ok(out)
@@ -1166,6 +1140,8 @@ pub fn map_anthropic_stop_reason(reason: Option<&str>) -> Value {
 /// Per-stream state for Anthropic-to-pivot translation.
 #[derive(Debug, Default)]
 pub struct OpenAiStreamState {
+    /// A terminal event has already been sent.
+    pub terminated: bool,
     /// The id to echo on every chunk so a client correlating them sees one response.
     pub id: String,
     /// Whether the opening role chunk has been emitted.
@@ -1289,6 +1265,9 @@ fn sse_to_openai_chunk(
     data: &str,
     st: &mut OpenAiStreamState,
 ) -> Result<Vec<String>> {
+    if st.terminated {
+        return Ok(Vec::new());
+    }
     // Anthropic frames carry an `event:` name that the caller strips when handing us `data`, so the
 
     // event type is re-derived from the payload's own `type` field, which is always present.
@@ -1496,6 +1475,7 @@ fn sse_to_openai_chunk(
         }
 
         "message_stop" => {
+            st.terminated = true;
             out.push(format!("data: {}\n\n", crate::SSE_DONE));
         }
 
@@ -1503,6 +1483,7 @@ fn sse_to_openai_chunk(
         // the client with a stream that just stops, so it rides as an error object ahead of the
         // terminator, the way the other dialects here report a failed stream.
         "error" => {
+            st.terminated = true;
             let error = chunk.get("error");
             let message = error
                 .and_then(|e| e.get("message"))

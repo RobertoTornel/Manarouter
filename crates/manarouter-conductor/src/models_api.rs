@@ -119,6 +119,9 @@ async fn test_model(
         "http://127.0.0.1:{}/control/probe",
         state.running_relay_port()
     );
+    let control_token = mr_core::control_auth::load_token().map_err(|e| {
+        ApiError::bad_gateway(format!("the relay control token is unavailable: {e}"))
+    })?;
     let payload = serde_json::to_vec(&json!({
         "model": format!("{}/{}", request.provider, request.model),
         "prompt": request.prompt,
@@ -128,7 +131,10 @@ async fn test_model(
     // here is what used to turn every timeout into a claim that the relay was down.
     let (status, response_body) = send_json(
         &relay,
-        &[("content-type".to_owned(), "application/json".to_owned())],
+        &[
+            ("content-type".to_owned(), "application/json".to_owned()),
+            (mr_core::control_auth::HEADER.to_owned(), control_token),
+        ],
         &payload,
         MODEL_TEST_TIMEOUT,
     )

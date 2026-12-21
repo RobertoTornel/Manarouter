@@ -220,6 +220,7 @@ impl QuotaManager {
             key_id: key_id.to_owned(),
             request_id: request_id.to_owned(),
             occurred_at: now,
+            token_budgeted: false,
             usage: Arc::new(Mutex::new(None)),
             request_bytes,
             response_bytes: Mutex::new(None),
@@ -334,6 +335,10 @@ impl QuotaManager {
             key_id: key_id.to_owned(),
             request_id: request_id.to_owned(),
             occurred_at: now,
+            token_budgeted: [limits.session_5h, limits.weekly_1w, limits.monthly_30d]
+                .into_iter()
+                .flatten()
+                .any(|limit| limit.tokens > 0),
             usage: Arc::new(Mutex::new(None)),
             request_bytes: prompt.bytes,
             response_bytes: Mutex::new(None),
@@ -416,6 +421,7 @@ pub struct QuotaTicket {
     request_id: String,
     /// When the request was admitted, in milliseconds since the epoch.
     occurred_at: Millis,
+    token_budgeted: bool,
     /// The usage observed on the wire, filled in by the tap as the response arrives.
     ///
     /// This carries the generation window as well as the counts: tokens-per-second needs both, and
@@ -436,6 +442,10 @@ pub struct QuotaTicket {
 }
 
 impl QuotaTicket {
+    pub(crate) fn is_token_budgeted(&self) -> bool {
+        self.token_budgeted
+    }
+
     /// The slot the tap writes the observed usage into.
     pub fn usage_slot(&self) -> Arc<Mutex<Option<GenerationUsage>>> {
         Arc::clone(&self.usage)

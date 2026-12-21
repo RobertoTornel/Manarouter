@@ -28,7 +28,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -142,6 +142,8 @@ pub struct JobRecord {
     pub backend_detail: Option<Value>,
     #[serde(default)]
     pub cancelled: bool,
+    #[serde(default)]
+    cleanup_pending: bool,
 }
 
 impl JobRecord {
@@ -174,19 +176,21 @@ impl JobRecord {
 /// The job lane: a directory of job records plus the driver that advances them.
 pub struct JobLane {
     root: PathBuf,
+    transitions: Mutex<()>,
 }
 
 impl JobLane {
     /// Open a lane rooted at `root` (normally `state_dir()/jobs`).
     pub fn open(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            transitions: Mutex::new(()),
+        }
     }
 
     /// A lane that can never read or write anything, for tests and inert state.
     pub fn inert() -> Self {
-        Self {
-            root: PathBuf::from("/nonexistent-manarouter-jobs"),
-        }
+        Self::open(PathBuf::from("/nonexistent-manarouter-jobs"))
     }
 
     fn job_dir(&self, id: &str) -> PathBuf {
@@ -252,6 +256,7 @@ impl JobLane {
             artifacts: vec![],
             backend_detail: None,
             cancelled: false,
+            cleanup_pending: false,
         };
         self.save(&rec)?;
         let me = Arc::clone(self);
@@ -266,28 +271,74 @@ impl JobLane {
         Ok(self.load(id)?.view())
     }
 
-    /// Cancel a queued or running job. The local state is authoritative; a backend terminate is
-    /// best effort so a stuck remote does not leave the lane lying about the job's state.
-    pub(crate) async fn cancel(&self, id: &str) -> Result<Value, Refusal> {
-        let mut rec = self.load(id)?;
-        match rec.status {
-            JobStatus::Queued | JobStatus::Running => {}
-            _ => {
-                return Err(Refusal::bad_request(
-                    "invalid_request_error",
-                    "only queued or running jobs can be cancelled",
-                ));
+    /// Persist the operator's decision before attempting to terminate the backend.
+    pub(crate) async fn cancel(self: &Arc<Self>, id: &str) -> Result<Value, Refusal> {
+        let rec = {
+            let _transition = self.transitions.lock().unwrap();
+            let mut rec = self.load(id)?;
+            match rec.status {
+                JobStatus::Queued | JobStatus::Running => {
+                    rec.cancelled = true;
+                    rec.status = JobStatus::Cancelled;
+                    rec.finished_at_ms = Some(now_ms());
+                    rec.logs.push("cancelled by operator".to_owned());
+                    rec.cleanup_pending = rec.backend_detail.is_some();
+                    self.save(&rec)?;
+                }
+                JobStatus::Cancelled | JobStatus::Failed if rec.cleanup_pending => {}
+                _ => {
+                    return Err(Refusal::bad_request(
+                        "invalid_request_error",
+                        "only active jobs or jobs with pending cleanup can be cancelled",
+                    ));
+                }
+            }
+            rec
+        };
+        if rec.cleanup_pending {
+            let lane = Arc::clone(self);
+            let cleanup = rec.clone();
+            // The request can disconnect while termination is in flight.
+            let _ = tokio::spawn(async move { lane.cleanup(&cleanup).await }).await;
+        }
+        Ok(rec.view())
+    }
+
+    /// Commit a driver update, preserving a concurrent cancellation. If launch returned after
+    /// cancellation, save its new handle on the cancelled record so cleanup can survive a restart.
+    fn commit_driver(&self, rec: &mut JobRecord, launched: bool) -> Result<bool, Refusal> {
+        let _transition = self.transitions.lock().unwrap();
+        let mut current = self.load(&rec.id)?;
+        if current.cancelled {
+            if launched {
+                current.backend_detail = rec.backend_detail.clone();
+                current.started_at_ms = rec.started_at_ms;
+                current.cleanup_pending = true;
+                self.save(&current)?;
+            }
+            *rec = current;
+            return Ok(false);
+        }
+        self.save(rec)?;
+        Ok(true)
+    }
+
+    async fn cleanup(&self, rec: &JobRecord) {
+        let result = match backend_for(&rec.spec.backend) {
+            Ok(backend) => backend.cancel(rec).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            tracing::warn!(job = %rec.id, %error, "backend cleanup failed");
+            return;
+        }
+        let _transition = self.transitions.lock().unwrap();
+        if let Ok(mut current) = self.load(&rec.id) {
+            current.cleanup_pending = false;
+            if let Err(error) = self.save(&current) {
+                tracing::warn!(job = %rec.id, ?error, "could not record backend cleanup");
             }
         }
-        rec.cancelled = true;
-        if let Ok(backend) = backend_for(&rec.spec.backend) {
-            let _ = backend.cancel(&rec).await;
-        }
-        rec.status = JobStatus::Cancelled;
-        rec.finished_at_ms = Some(now_ms());
-        rec.logs.push("cancelled by operator".to_owned());
-        self.save(&rec)?;
-        Ok(rec.view())
     }
 
     /// List job views, newest first, with `after` paging by id.
@@ -317,13 +368,8 @@ impl JobLane {
             .collect()
     }
 
-    /// Mark every non-terminal job failed at startup: the driver task that advances a job lives
-    /// in the relay process, so after a restart the record on disk describes work nothing is
-    /// doing — a `queued` view that would otherwise sit there pretending, still referencing an
-    /// instance a restarted process no longer knows. Terminating a real rental politely belongs
-    /// to `cancel`, which reached the backend before dying; here the backend keeps billing to the
-    /// job's own `max_seconds` budget, which is why that budget exists.
-    pub fn reap_orphans(&self) -> usize {
+    /// Mark interrupted jobs failed and resume cleanup for recorded backend instances.
+    pub fn reap_orphans(self: &Arc<Self>) -> usize {
         let mut reaped = 0;
         let Ok(entries) = std::fs::read_dir(&self.root) else {
             return 0;
@@ -335,6 +381,11 @@ impl JobLane {
             let Ok(mut rec) = self.load(&id) else {
                 continue;
             };
+            if rec.cleanup_pending {
+                let lane = Arc::clone(self);
+                tokio::spawn(async move { lane.cleanup(&rec).await });
+                continue;
+            }
             if matches!(
                 rec.status,
                 JobStatus::Succeeded | JobStatus::Failed | JobStatus::Cancelled
@@ -348,8 +399,13 @@ impl JobLane {
                     .to_owned(),
             );
             rec.finished_at_ms = Some(now_ms());
+            rec.cleanup_pending = rec.backend_detail.is_some();
             if self.save(&rec).is_ok() {
                 reaped += 1;
+            }
+            if rec.cleanup_pending {
+                let lane = Arc::clone(self);
+                tokio::spawn(async move { lane.cleanup(&rec).await });
             }
         }
         reaped
@@ -477,15 +533,13 @@ fn backend_for(name: &str) -> Result<Box<dyn JobBackend>, String> {
 /// Drive one job on its backend until a terminal state, persisting after each change.
 async fn driver(lane: Arc<JobLane>, id: String) {
     let Ok(mut rec) = lane.load(&id) else { return };
+    if rec.cancelled {
+        return;
+    }
     let backend = match backend_for(&rec.spec.backend) {
-        Ok(b) => b,
-        Err(e) => {
-            rec.status = JobStatus::Failed;
-            rec.error = Some(e);
-            rec.finished_at_ms = Some(now_ms());
-            if let Err(save) = lane.save(&rec) {
-                tracing::warn!(job = %id, ?save, "could not persist the failed job record");
-            }
+        Ok(backend) => backend,
+        Err(error) => {
+            finish_driver(&lane, &mut rec, Some(error)).await;
             return;
         }
     };
@@ -496,46 +550,40 @@ async fn driver(lane: Arc<JobLane>, id: String) {
             rec.started_at_ms = Some(now_ms());
             rec.logs.push("launched on backend".to_owned());
         }
-        Err(e) => {
-            rec.status = JobStatus::Failed;
-            rec.error = Some(e);
-            rec.finished_at_ms = Some(now_ms());
-            if let Err(save) = lane.save(&rec) {
-                tracing::warn!(job = %id, ?save, "could not persist the failed job record");
-            }
+        Err(error) => {
+            finish_driver(&lane, &mut rec, Some(error)).await;
             return;
         }
     }
+    match lane.commit_driver(&mut rec, true) {
+        Ok(true) => {}
+        Ok(false) => {
+            lane.cleanup(&rec).await;
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(job = %id, ?error, "could not persist the launched job");
+            lane.cleanup(&rec).await;
+            return;
+        }
+    }
+
     let job_dir = lane.job_dir(&id);
     let deadline = now_ms() + rec.spec.max_seconds.saturating_mul(1000);
-
     loop {
-        // Look for a cancellation *before* writing: `cancel` persists its record from another task
-        // while this one sleeps or polls, and saving this task's stale copy first would overwrite
-        // the cancellation and let the job carry on.
-        match lane.load(&id) {
-            Ok(current) if current.cancelled => {
-                // A cancel that arrived while the backend was launching could not name the new
-                // instance; this copy of the record can, so terminate it here (best effort, and a
-                // second terminate of an already-gone instance is harmless).
-                let _ = backend.cancel(&rec).await;
-                rec = current;
-                break;
-            }
-            _ => {}
-        }
-        if let Err(save) = lane.save(&rec) {
-            tracing::warn!(job = %id, ?save, "could not persist the job record mid-run");
-        }
         if now_ms() >= deadline {
-            rec.status = JobStatus::Failed;
-            rec.error = Some("the job exceeded its max_seconds budget".to_owned());
-            rec.finished_at_ms = Some(now_ms());
-            // Failing the job must not leave a rental billing: terminate it, best effort.
-            let _ = backend.cancel(&rec).await;
-            break;
+            finish_driver(
+                &lane,
+                &mut rec,
+                Some("the job exceeded its max_seconds budget".to_owned()),
+            )
+            .await;
+            return;
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
+        if !matches!(lane.load(&id), Ok(current) if !current.cancelled) {
+            return;
+        }
         match backend.poll(&rec, &job_dir).await {
             Ok(outcome) => {
                 rec.status = outcome.status;
@@ -544,25 +592,37 @@ async fn driver(lane: Arc<JobLane>, id: String) {
                 rec.backend_detail = Some(outcome.backend_detail);
                 rec.error = outcome.error;
                 if matches!(rec.status, JobStatus::Succeeded | JobStatus::Failed) {
-                    rec.finished_at_ms = Some(now_ms());
-                    break;
+                    finish_driver(&lane, &mut rec, None).await;
+                    return;
                 }
             }
-            Err(e) => {
-                rec.status = JobStatus::Failed;
-                rec.error = Some(e);
-                rec.finished_at_ms = Some(now_ms());
-                let _ = backend.cancel(&rec).await;
-                break;
+            Err(error) => {
+                finish_driver(&lane, &mut rec, Some(error)).await;
+                return;
             }
         }
-    }
-    // A cancellation that landed during the last poll is the final word: do not overwrite it.
-    let cancelled_meanwhile = matches!(lane.load(&id), Ok(current) if current.cancelled);
-    if !rec.cancelled && !cancelled_meanwhile {
-        if let Err(save) = lane.save(&rec) {
-            tracing::warn!(job = %id, ?save, "could not persist the finished job record");
+        match lane.commit_driver(&mut rec, false) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => tracing::warn!(job = %id, ?error, "could not persist the running job"),
         }
+    }
+}
+
+async fn finish_driver(lane: &JobLane, rec: &mut JobRecord, error: Option<String>) {
+    if let Some(error) = error {
+        rec.status = JobStatus::Failed;
+        rec.error = Some(error);
+    }
+    rec.finished_at_ms = Some(now_ms());
+    rec.cleanup_pending = rec.status == JobStatus::Failed && rec.backend_detail.is_some();
+    match lane.commit_driver(rec, false) {
+        Ok(false) => return, // Cancellation owns cleanup for a job with a persisted handle.
+        Ok(true) => {}
+        Err(error) => tracing::warn!(job = %rec.id, ?error, "could not persist the finished job"),
+    }
+    if rec.cleanup_pending {
+        lane.cleanup(rec).await;
     }
 }
 
@@ -894,7 +954,7 @@ impl JobBackend for VastBackend {
         let instance_id = vast_instance_id(job)?;
         let url = vast_instance_url(&instance_id);
         let (status, body) = job_http("DELETE", &url, None, Some(&key)).await?;
-        if !(200..300).contains(&status) {
+        if status != 404 && !(200..300).contains(&status) {
             return Err(format!(
                 "Vast terminate returned HTTP {status}: {}",
                 truncate(&body, 300)
@@ -976,5 +1036,42 @@ pub async fn artifact_download(
             .body(AxumBody::from(Bytes::from(bytes)))
             .unwrap_or_else(|_| Refusal::internal("response construction failed").into_response()),
         Err(refusal) => refusal.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_survives_late_launch_and_poll_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = Arc::new(JobLane::open(dir.path().to_owned()));
+        let mut driver_record: JobRecord = serde_json::from_value(json!({
+            "id": "test-job",
+            "spec": {"backend": "demo", "image": "test"},
+            "status": "queued",
+            "created_at_ms": 1,
+            "logs": [],
+            "artifacts": []
+        }))
+        .unwrap();
+        lane.save(&driver_record).unwrap();
+
+        lane.cancel("test-job").await.unwrap();
+        driver_record.status = JobStatus::Running;
+        driver_record.backend_detail = Some(json!({"provider": "local-simulator"}));
+        let mut stale_poll = driver_record.clone();
+        assert!(!lane.commit_driver(&mut driver_record, true).unwrap());
+
+        stale_poll.status = JobStatus::Succeeded;
+        assert!(!lane.commit_driver(&mut stale_poll, false).unwrap());
+        let reopened = JobLane::open(dir.path().to_owned());
+        let persisted = reopened.load("test-job").unwrap();
+        assert_eq!(persisted.status, JobStatus::Cancelled);
+        assert!(persisted.cancelled && persisted.cleanup_pending);
+        assert_eq!(persisted.backend_detail, driver_record.backend_detail);
+        lane.cleanup(&persisted).await;
+        assert!(!reopened.load("test-job").unwrap().cleanup_pending);
     }
 }

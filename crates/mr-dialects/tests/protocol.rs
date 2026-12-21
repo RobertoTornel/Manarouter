@@ -85,6 +85,32 @@ fn sse_payload(frame: &str) -> Value {
 }
 
 #[test]
+fn anthropic_error_followed_by_stop_terminates_only_once() {
+    let context = TranslateCtx::new(RouteKind::ChatCompletions, Dialect::Anthropic, "fixture");
+    let mut state = mr_dialects::StreamState::default();
+    let error = mr_dialects::translate_sse_data_for(
+        &context,
+        r#"{"type":"error","error":{"message":"failed"}}"#,
+        Some(&mut state),
+    )
+    .unwrap();
+    assert_eq!(
+        error
+            .iter()
+            .filter(|frame| frame.trim() == "data: [DONE]")
+            .count(),
+        1
+    );
+    let stop = mr_dialects::translate_sse_data_for(
+        &context,
+        r#"{"type":"message_stop"}"#,
+        Some(&mut state),
+    )
+    .unwrap();
+    assert!(stop.is_empty());
+}
+
+#[test]
 fn command_code_keeps_interleaved_tool_calls_local_and_deduplicates_replays() {
     use mr_dialects::commandcode::{translate, Translator};
     let context = TranslateCtx::new(
@@ -333,4 +359,112 @@ fn anthropic_to_openai_stream_carries_input_and_cache_usage_on_the_finish_chunk(
             .count(),
         1
     );
+}
+
+#[test]
+fn openai_interleaved_tools_are_serialized_and_trailing_usage_is_preserved() {
+    for reused_index in [false, true] {
+        let context = TranslateCtx::new(RouteKind::Messages, Dialect::OpenAi, "fixture");
+        let mut state = mr_dialects::openai::AnthropicStreamState::new("fixture");
+        let second = if reused_index { 0 } else { 1 };
+        let calls = [
+            json!({"index":0,"id":"a","function":{"name":"first","arguments":"{\"a\":"}}),
+            json!({"index":second,"id":"b","function":{"name":"second","arguments":"{\"b\":"}}),
+            json!({"index":0,"id":"a","function":{"arguments":"1}"}}),
+            json!({"index":second,"id":"b","function":{"arguments":"2}"}}),
+        ];
+        let mut events = Vec::new();
+        for call in calls {
+            let frame = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+            events.extend(
+                mr_dialects::openai::sse_to_anthropic_for(
+                    &context,
+                    &frame.to_string(),
+                    Some(&mut state),
+                )
+                .unwrap(),
+            );
+        }
+        for frame in [
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"completion_tokens":3}}),
+        ] {
+            events.extend(
+                mr_dialects::openai::sse_to_anthropic_for(
+                    &context,
+                    &frame.to_string(),
+                    Some(&mut state),
+                )
+                .unwrap(),
+            );
+        }
+        events.extend(
+            mr_dialects::openai::sse_to_anthropic_for(&context, "[DONE]", Some(&mut state))
+                .unwrap(),
+        );
+        let values: Vec<Value> = events.iter().map(|e| sse_payload(e)).collect();
+        let mut active = None;
+        let mut tools = Vec::new();
+        for event in &values {
+            match event["type"].as_str().unwrap() {
+                "content_block_start" => {
+                    assert!(active.is_none());
+                    active = event["index"].as_u64();
+                    if event["content_block"]["type"] == "tool_use" {
+                        tools.push((
+                            event["content_block"]["id"].as_str().unwrap().to_string(),
+                            String::new(),
+                        ));
+                    }
+                }
+                "content_block_delta" => {
+                    assert_eq!(event["index"].as_u64(), active);
+                    if let Some(s) = event["delta"]["partial_json"].as_str() {
+                        tools.last_mut().unwrap().1.push_str(s);
+                    }
+                }
+                "content_block_stop" => {
+                    assert_eq!(event["index"].as_u64(), active);
+                    active = None;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            tools,
+            vec![
+                ("a".into(), "{\"a\":1}".into()),
+                ("b".into(), "{\"b\":2}".into())
+            ]
+        );
+        let terminal = values
+            .iter()
+            .find(|e| e["type"] == "message_delta")
+            .unwrap();
+        assert_eq!(terminal["usage"]["output_tokens"], 3);
+        assert_eq!(terminal["delta"]["stop_reason"], "tool_use");
+    }
+}
+
+#[test]
+fn openai_tool_buffer_limit_and_upstream_errors_end_without_success() {
+    let context = TranslateCtx::new(RouteKind::Messages, Dialect::OpenAi, "fixture");
+    for frame in [
+        json!({"error":{"message":"upstream failed"}}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":"x".repeat(1024 * 1024)}}]}}]}),
+    ] {
+        let mut state = mr_dialects::openai::AnthropicStreamState::new("fixture");
+        let events = mr_dialects::openai::sse_to_anthropic_for(
+            &context,
+            &frame.to_string(),
+            Some(&mut state),
+        )
+        .unwrap();
+        assert!(events.iter().any(|e| sse_payload(e)["type"] == "error"));
+        assert!(
+            mr_dialects::openai::sse_to_anthropic_for(&context, "[DONE]", Some(&mut state))
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
