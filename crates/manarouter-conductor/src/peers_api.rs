@@ -47,11 +47,15 @@ use crate::state::AppState;
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Maximum wrong pairing-code attempts before the active code is invalidated.
+const MAX_PAIRING_ATTEMPTS: u32 = 5;
+
 /// One active single-use pairing code held in memory on the lead peer (hashed).
 #[derive(Debug, Clone)]
 struct PendingPairingCode {
     hash: String,
     expires_at: i64,
+    attempts: u32,
 }
 
 /// Runtime-only peer sync coordinator state (not persisted in `config.json`).
@@ -161,6 +165,52 @@ fn default_hostname() -> String {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "manarouter-peer".to_owned())
+}
+
+fn validate_peer_url(raw: &str) -> Result<String, ApiError> {
+    let normalized = normalize_url(raw);
+    let parsed: axum::http::Uri = normalized
+        .parse()
+        .map_err(|_| ApiError::bad("invalid_peer_url", "peer URL is not a valid URL"))?;
+    let host = parsed
+        .host()
+        .ok_or_else(|| ApiError::bad("invalid_peer_url", "peer URL has no host"))?;
+    if parsed.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err(ApiError::bad(
+            "invalid_peer_url",
+            "peer URL must not contain credentials",
+        ));
+    }
+    match parsed.scheme_str() {
+        Some("https") => Ok(normalized),
+        Some("http") => {
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            let allowed_plain = if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+                match ip {
+                    std::net::IpAddr::V4(v4) => {
+                        v4.is_loopback()
+                            || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+                    }
+                    std::net::IpAddr::V6(v6) => v6.is_loopback(),
+                }
+            } else {
+                bare.eq_ignore_ascii_case("localhost")
+                    || bare.to_ascii_lowercase().ends_with(".ts.net")
+            };
+            if allowed_plain {
+                Ok(normalized)
+            } else {
+                Err(ApiError::bad(
+                    "insecure_peer_url",
+                    "peer sync URLs outside loopback/Tailscale must use https://",
+                ))
+            }
+        }
+        _ => Err(ApiError::bad(
+            "invalid_peer_url",
+            "peer URL must use http:// or https://",
+        )),
+    }
 }
 
 fn normalize_url(raw: &str) -> String {
@@ -543,7 +593,7 @@ async fn put_config(
         cfg.sync.advertise_url = if trimmed.is_empty() {
             None
         } else {
-            Some(normalize_url(trimmed))
+            Some(validate_peer_url(trimmed)?)
         };
     }
     if let Some(secs) = body.sync_interval_secs {
@@ -644,7 +694,11 @@ async fn create_pairing_code(State(state): State<AppState>) -> ApiResult<Json<Va
     let expires_at = now_millis() + PAIRING_CODE_TTL_SECS * 1000;
     {
         let mut rt = runtime().write().await;
-        rt.pairing_code = Some(PendingPairingCode { hash, expires_at });
+        rt.pairing_code = Some(PendingPairingCode {
+            hash,
+            expires_at,
+            attempts: 0,
+        });
     }
     Ok(Json(json!({
         "code": code,
@@ -667,8 +721,8 @@ async fn join_cluster(
     State(state): State<AppState>,
     Json(body): Json<JoinBody>,
 ) -> ApiResult<Json<Value>> {
-    let lead_url = normalize_url(&body.lead_url);
-    if lead_url.is_empty() || body.code.trim().is_empty() {
+    let lead_url = validate_peer_url(&body.lead_url)?;
+    if body.code.trim().is_empty() {
         return Err(ApiError::bad(
             "invalid_join",
             "lead_url and pairing code are required",
@@ -901,11 +955,18 @@ async fn rpc_join(
     let now = now_millis();
     {
         let mut rt = runtime().write().await;
-        let valid = rt
-            .pairing_code
-            .as_ref()
-            .is_some_and(|p| p.expires_at >= now && constant_time_eq(&p.hash, &supplied_hash));
-        if !valid {
+        let Some(pending) = rt.pairing_code.as_mut() else {
+            return Err(ApiError::unauthorized("invalid or expired pairing code"));
+        };
+        if pending.expires_at < now {
+            rt.pairing_code = None;
+            return Err(ApiError::unauthorized("invalid or expired pairing code"));
+        }
+        if !constant_time_eq(&pending.hash, &supplied_hash) {
+            pending.attempts = pending.attempts.saturating_add(1);
+            if pending.attempts >= MAX_PAIRING_ATTEMPTS {
+                rt.pairing_code = None;
+            }
             return Err(ApiError::unauthorized("invalid or expired pairing code"));
         }
         // Single-use: consume immediately.
@@ -922,6 +983,7 @@ async fn rpc_join(
         ));
     }
     let mut joining = body.peer;
+    joining.url = validate_peer_url(&joining.url)?;
     joining.last_seen_at = Some(now);
     upsert_member(&mut cfg.sync.members, joining);
     upsert_member(

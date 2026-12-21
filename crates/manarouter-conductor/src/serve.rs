@@ -244,8 +244,18 @@ fn revalidatable(response: Response) -> Response {
         axum::http::HeaderValue::from_static("DENY"),
     );
     headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
+        axum::http::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+        ),
     );
     response
 }
@@ -292,7 +302,12 @@ fn panel_file(dir: &FsPath, path: &str) -> Option<(std::path::PathBuf, &'static 
     }
     let candidate = dir.join(relative);
     if candidate.is_file() {
-        return Some((candidate, content_type(relative)));
+        let root = std::fs::canonicalize(dir).ok()?;
+        let resolved = std::fs::canonicalize(&candidate).ok()?;
+        if !resolved.starts_with(&root) {
+            return None;
+        }
+        return Some((resolved, content_type(relative)));
     }
     None
 }

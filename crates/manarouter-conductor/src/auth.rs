@@ -41,8 +41,57 @@ pub const SESSION_TTL: Duration = Duration::from_secs(16 * 60 * 60);
 /// The cookie name. Namespaced so it does not collide with anything else on the loopback host.
 pub const SESSION_COOKIE: &str = "manarouter_session";
 
-/// How long a failed login sleeps before answering, so online guessing is slow.
-const LOGIN_FAILURE_DELAY_MS: u64 = 200;
+/// How long a failed login waits asynchronously before answering, so online guessing is slow
+/// without blocking a Tokio worker thread.
+pub const LOGIN_FAILURE_DELAY_MS: u64 = 200;
+
+/// Maximum failed login attempts allowed per source IP within one window.
+const LOGIN_MAX_FAILURES: usize = 10;
+const LOGIN_WINDOW_SECS: u64 = 60;
+
+/// In-memory per-IP sliding-window limiter for failed login attempts.
+#[derive(Debug, Default)]
+pub struct LoginRateLimiter {
+    inner: std::sync::Mutex<std::collections::HashMap<IpAddr, Vec<u64>>>,
+}
+
+impl LoginRateLimiter {
+    /// Return `true` when `ip` has exceeded the failed-login limit for the current window.
+    pub fn is_limited(&self, ip: IpAddr) -> bool {
+        let now = unix_now();
+        let cutoff = now.saturating_sub(LOGIN_WINDOW_SECS);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, hits| {
+            hits.retain(|&ts| ts > cutoff);
+            !hits.is_empty()
+        });
+        guard
+            .get(&ip)
+            .is_some_and(|hits| hits.len() >= LOGIN_MAX_FAILURES)
+    }
+
+    /// Record a failed login attempt for `ip`.
+    pub fn record_failure(&self, ip: IpAddr) {
+        let now = unix_now();
+        let cutoff = now.saturating_sub(LOGIN_WINDOW_SECS);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let hits = guard.entry(ip).or_default();
+        hits.retain(|&ts| ts > cutoff);
+        hits.push(now);
+    }
+
+    /// Clear recorded failures for `ip` after a successful login.
+    pub fn clear(&self, ip: IpAddr) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&ip);
+    }
+}
+
+/// Process-wide login failure limiter shared by `/api/login` and `/api/password`.
+pub fn login_limiter() -> &'static LoginRateLimiter {
+    static LIMITER: std::sync::OnceLock<LoginRateLimiter> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(LoginRateLimiter::default)
+}
 
 /// Hash a password for storage.
 ///
@@ -270,14 +319,14 @@ impl PanelAuth {
     }
 
     /// Verify a login attempt and issue a session if it succeeds.
+    ///
+    /// Callers in async handlers should run password verification on a blocking thread pool and
+    /// apply `LOGIN_FAILURE_DELAY_MS` with `tokio::time::sleep` after releasing any locks.
     pub fn login(&self, password: &str) -> Option<String> {
         let stored = self.password_hash.as_deref()?;
         if verify_password(password, stored) {
             Some(self.sessions.issue())
         } else {
-            // A failed login costs a small fixed delay on top of the argon2 hash, so online
-            // guessing against a control plane reachable from the tailnet is slow.
-            std::thread::sleep(std::time::Duration::from_millis(LOGIN_FAILURE_DELAY_MS));
             None
         }
     }
