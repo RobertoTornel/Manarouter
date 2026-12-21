@@ -3344,10 +3344,11 @@ export function fitReport(draft, sizing, catalog = null) {
     .map((entry) => ({ id: text(entry.id), vram: cardVram(entry) }))
     .filter((entry) => entry.vram != null)
     .sort((a, b) => a.vram - b.vram);
-  const currentCountVram = currentVram == null ? null : currentVram * gpuCount;
   for (const sibling of siblings) {
     if (sibling.id === gpuId) continue;
-    if (currentCountVram != null && sibling.vram <= currentCountVram) continue;
+    // Both sides are per card, and the count is the same, so only a card with more VRAM per card
+    // can hold more. Comparing it with the whole deployment's VRAM skipped real candidates.
+    if (currentVram != null && sibling.vram <= currentVram) continue;
     const next = sizes({ gpu: sibling.id });
     if (!holds(next)) continue;
     suggestions.push({

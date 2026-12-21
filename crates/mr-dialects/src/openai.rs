@@ -513,14 +513,24 @@ pub fn pivot_response_to_anthropic(
         }
     }
 
-    let stop_reason = map_finish_reason(
+    let mut stop_reason = map_finish_reason(
         choice
             .and_then(|c| c.get("finish_reason"))
             .and_then(Value::as_str),
     );
+    // Several OpenAI-compatible providers finish a tool-calling turn with `stop`. Reporting
+    // `end_turn` next to `tool_use` blocks tells an Anthropic client the turn is over, so the
+    // calls it was just handed are never run.
+    if stop_reason == json!("end_turn")
+        && content
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+    {
+        stop_reason = json!("tool_use");
+    }
 
     let usage = v.get("usage");
-    let input_tokens = usage
+    let prompt_tokens = usage
         .and_then(|u| u.get("prompt_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
@@ -528,6 +538,27 @@ pub fn pivot_response_to_anthropic(
         .and_then(|u| u.get("completion_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // Chat Completions' `prompt_tokens` is the inclusive total, while Anthropic's `input_tokens`
+    // excludes the cached share, which it reports separately. Passing the total through as
+    // `input_tokens` would count every cached token twice for a client that adds the fields.
+    let details = usage.and_then(|u| u.get("prompt_tokens_details"));
+    let cache_read = details
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = details
+        .and_then(|d| d.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached_total = cache_read.saturating_add(cache_write).min(prompt_tokens);
+    let input_tokens = prompt_tokens - cached_total;
+    let mut usage_out = json!({"input_tokens": input_tokens, "output_tokens": output_tokens});
+    if cache_read > 0 {
+        usage_out["cache_read_input_tokens"] = json!(cache_read.min(prompt_tokens));
+    }
+    if cache_write > 0 {
+        usage_out["cache_creation_input_tokens"] = json!(cache_write);
+    }
 
     Ok(json!({
         "id": v.get("id").cloned().unwrap_or_else(|| json!(format!("msg_{}", mr_core::ids::new_id()))),
@@ -537,7 +568,7 @@ pub fn pivot_response_to_anthropic(
         "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": Value::Null,
-        "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+        "usage": usage_out,
     }))
 }
 
@@ -579,6 +610,9 @@ pub struct AnthropicStreamState {
     /// Keyed by the upstream index rather than by tool id, because Chat Completions identifies
     /// tool calls by array position and Anthropic needs a stable block index across fragments.
     pub tool_blocks: std::collections::HashMap<u64, usize>,
+    /// The call id each upstream tool index was opened with, to tell a new call that reuses an
+    /// index from more arguments for the old one.
+    pub tool_ids: std::collections::HashMap<u64, String>,
     /// The model named in `message_start`, echoed on every later event where the client expects it.
     pub model: String,
     /// The message id, generated once so every event agrees.
@@ -701,7 +735,10 @@ fn translate_chunk(
                 "message_delta",
                 &json!({
                     "type": "message_delta",
-                    "delta": {"stop_reason": "end_turn", "stop_sequence": Value::Null},
+                    "delta": {
+                        "stop_reason": if state.emitted_tool_calls { "tool_use" } else { "end_turn" },
+                        "stop_sequence": Value::Null
+                    },
                     "usage": {"output_tokens": 0}
                 })
                 .to_string(),
@@ -853,8 +890,24 @@ fn translate_chunk(
 
             // Close whichever block is active before opening a new tool_use block, because
             // Anthropic requires blocks to be strictly sequential and non-overlapping.
-            let block_index = match state.tool_blocks.get(&upstream_index) {
-                Some(i) => *i,
+            // Some providers number every parallel call `index: 0` and tell them apart only by
+            // `id`. A chunk carrying an id different from the one this index was opened with is a
+            // new call, not more arguments for the old one.
+            let call_id = c
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty());
+            let reusable = match (state.tool_blocks.get(&upstream_index), call_id) {
+                (Some(i), Some(id)) => state
+                    .tool_ids
+                    .get(&upstream_index)
+                    .is_none_or(|prev| prev == id)
+                    .then_some(*i),
+                (Some(i), None) => Some(*i),
+                (None, _) => None,
+            };
+            let block_index = match reusable {
+                Some(i) => i,
                 None => {
                     if let Some(idx) = state.open_block.take() {
                         out.push(sse::named_frame(
@@ -865,6 +918,9 @@ fn translate_chunk(
                     let i = state.next_index;
                     state.next_index += 1;
                     state.tool_blocks.insert(upstream_index, i);
+                    if let Some(id) = call_id {
+                        state.tool_ids.insert(upstream_index, id.to_owned());
+                    }
                     state.open_block = Some(i);
                     state.open_block_type = Some("tool_use".into());
                     out.push(sse::named_frame(
@@ -915,6 +971,8 @@ fn translate_chunk(
         .and_then(|c| c.first())
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
+        // Some providers send `""` on every non-final chunk; that is not a finish.
+        .filter(|fr| !fr.is_empty())
     {
         if let Some(idx) = state.open_block.take() {
             out.push(sse::named_frame(
@@ -923,12 +981,26 @@ fn translate_chunk(
             ));
         }
         state.open_block_type = None;
+        // A provider that finishes a tool-calling turn with `stop` must still end it as
+        // `tool_use`, or the client treats the turn as over and never runs the calls.
+        let stop_reason = if state.emitted_tool_calls && fr == "stop" {
+            json!("tool_use")
+        } else {
+            map_finish_reason(Some(fr))
+        };
+        // Providers that put usage on the finish chunk itself get it reported; one that sends it
+        // on a later chunk cannot be, because `message_delta` has already gone out by then.
+        let output_tokens = chunk
+            .get("usage")
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         out.push(sse::named_frame(
             "message_delta",
             &json!({
                 "type": "message_delta",
-                "delta": {"stop_reason": map_finish_reason(Some(fr)), "stop_sequence": Value::Null},
-                "usage": {"output_tokens": 0}
+                "delta": {"stop_reason": stop_reason, "stop_sequence": Value::Null},
+                "usage": {"output_tokens": output_tokens}
             })
             .to_string(),
         ));
@@ -1424,6 +1496,26 @@ fn sse_to_openai_chunk(
         }
 
         "message_stop" => {
+            out.push(format!("data: {}\n\n", crate::SSE_DONE));
+        }
+
+        // A mid-stream upstream error has no Chat Completions chunk shape. Dropping it would leave
+        // the client with a stream that just stops, so it rides as an error object ahead of the
+        // terminator, the way the other dialects here report a failed stream.
+        "error" => {
+            let error = chunk.get("error");
+            let message = error
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("the upstream stream failed");
+            let kind = error
+                .and_then(|e| e.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("upstream_error");
+            out.push(sse::data_frame(
+                &json!({"error": {"message": message, "type": kind, "code": Value::Null}})
+                    .to_string(),
+            ));
             out.push(format!("data: {}\n\n", crate::SSE_DONE));
         }
 

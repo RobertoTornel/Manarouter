@@ -10,6 +10,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# CI only reads the repository. Without this the job token gets the repository's default
+# permissions, which may include write access.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # Fail fast on warnings: this codebase is small enough that a warning is always fixable, and a

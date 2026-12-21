@@ -657,7 +657,15 @@ pub fn size_deployment(request: &SizingRequest) -> SizingResult {
             .map(|value| value.floor() as i64)
     };
     let kv_budget_bytes = match scaled {
-        Some(scaled) => scaled - request.weights_bytes as i64 - request.overhead_bytes as i64,
+        // Computed in i128: a weights or overhead figure above i64::MAX would wrap under `as i64`
+        // and turn a hopeless budget into a positive one. Overflow saturates to the negative end,
+        // which the rejection below reports.
+        Some(scaled) => {
+            let budget = i128::from(scaled)
+                .saturating_sub(i128::from(request.weights_bytes))
+                .saturating_sub(i128::from(request.overhead_bytes));
+            i64::try_from(budget).unwrap_or(i64::MIN)
+        }
         None => 0,
     };
 
@@ -687,9 +695,14 @@ pub fn size_deployment(request: &SizingRequest) -> SizingResult {
         // Implied overhead is computed against the *measurement's* tokens, which is the only way it
         // can disagree with the shipped constant.
         if let Some(scaled) = scaled {
-            let implied = scaled
-                - request.weights_bytes as i64
-                - (measurement.kv_pool_tokens as i128 * bytes_per_token as i128) as i64;
+            let measured_cache =
+                i128::from(measurement.kv_pool_tokens).saturating_mul(i128::from(bytes_per_token));
+            let implied = i64::try_from(
+                i128::from(scaled)
+                    .saturating_sub(i128::from(request.weights_bytes))
+                    .saturating_sub(measured_cache),
+            )
+            .unwrap_or(i64::MIN);
             implied_overhead_bytes = Some(implied);
             if implied < 0 {
                 rejection = Some(format!(

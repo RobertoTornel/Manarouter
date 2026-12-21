@@ -1173,6 +1173,18 @@ async fn upload_training_file(
     let Some(url) = build_url(target.step, UpstreamPath::Dialect("/v1/files")) else {
         return Err("the provider's base URL is empty".to_owned());
     };
+    // The name came from the client's own upload; a quote or line break would end the quoted
+    // `filename` parameter and let it write further headers into the part.
+    let filename: String = filename
+        .chars()
+        .map(|c| {
+            if matches!(c, '"' | '\\' | '\r' | '\n') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
     let boundary = format!("manarouter-{}", mr_core::ids::new_id());
     let mut payload = Vec::with_capacity(bytes.len() + 512);
     payload.extend_from_slice(
@@ -1255,6 +1267,28 @@ async fn upload_training_file(
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| "the upload's answer carried no file id".to_owned())
+}
+
+/// Whether a request path has a `.` or `..` segment, spelled literally or percent-encoded, or a
+/// backslash (which URL parsers read as a separator for http and https).
+fn has_dot_segment(path: &str) -> bool {
+    path.contains('\\')
+        || path.split('/').any(|segment| {
+            matches!(
+                segment.to_ascii_lowercase().as_str(),
+                "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+            )
+        })
+}
+
+/// The client's query string without the relay's own `provider` selector, or `None` when nothing
+/// else is left to forward.
+fn forwardable_query(query: Option<&str>) -> Option<String> {
+    let kept: Vec<&str> = query?
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some("provider"))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("&"))
 }
 
 /// One parameter from a query string.
@@ -1538,6 +1572,18 @@ async fn forward_with_bytes(
     shape: BodyShaper,
     ticket: Option<Arc<crate::quota::QuotaTicket>>,
 ) -> Response {
+    // The client's own path is appended to the provider's base URL and sent with the account's
+    // credential. A dot segment would let a key that may only manage fine-tuning jobs or read a
+    // video walk out of that family (`/v1/fine_tuning/jobs/../../files/…`) once the URL is
+    // normalized, so it is refused rather than forwarded.
+    if has_dot_segment(uri.path()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            Dialect::OpenAi,
+            "invalid_request_error",
+            "the request path must not contain dot segments",
+        );
+    }
     let app = app.clone();
     let mut ticket = ticket;
     let table = app.relay.table();
@@ -1726,6 +1772,15 @@ async fn forward_with_bytes(
                     ));
                     continue;
                 }
+            };
+            // The client's own query belongs to the upstream too (`limit`/`after` on a job list,
+            // `variant` on a video read); only the relay's `provider` selector is its own.
+            let url = match forwardable_query(uri.query()) {
+                Some(query) => {
+                    let separator = if url.contains('?') { '&' } else { '?' };
+                    format!("{url}{separator}{query}")
+                }
+                None => url,
             };
             let proxy = match resolve_proxy(&app, &table.snapshot, provider, account) {
                 Ok(proxy) => proxy,
@@ -8477,12 +8532,18 @@ fn duration_after(rest: &str) -> Option<u64> {
         if unit.starts_with("mo") {
             break;
         }
-        let per_unit = match unit.as_bytes().first() {
-            Some(b's') => 1_000,
-            Some(b'm') => 60_000,
-            Some(b'h') => 3_600_000,
-            Some(b'd') => 86_400_000,
-            _ => break,
+        // `ms` is milliseconds, not minutes: OpenAI states a sub-second throttle as "try again in
+        // 20ms", and reading it by its first letter parked the account for 20 minutes.
+        let per_unit = if unit.starts_with("ms") || unit.starts_with("milli") {
+            1
+        } else {
+            match unit.as_bytes().first() {
+                Some(b's') => 1_000,
+                Some(b'm') => 60_000,
+                Some(b'h') => 3_600_000,
+                Some(b'd') => 86_400_000,
+                _ => break,
+            }
         };
         rest = &rest[letters..];
         total = total.saturating_add(amount.saturating_mul(per_unit));
@@ -10187,8 +10248,11 @@ async fn serve_tls(
                 Ok(Ok(tls_stream)) => {
                     let io = hyper_util::rt::TokioIo::new(tls_stream);
                     let service = hyper_util::service::TowerToHyperService::new(app);
-                    let service =
-                        hyper::server::conn::http1::Builder::new().serve_connection(io, service);
+                    // `with_upgrades` is what lets the realtime WebSocket take the connection over
+                    // after its `101`; without it the upgrade never completes on a TLS listener.
+                    let service = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .with_upgrades();
                     if let Err(e) = service.await {
                         tracing::debug!(%peer, error = %e, "a TLS connection ended with an error");
                     }
@@ -10519,5 +10583,36 @@ mod rate_limit_hold_tests {
         assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
         assert_eq!(refusal.scope, Some(mr_core::model::CooldownScope::Model));
         assert!(refusal.wait_ms.is_some());
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::{duration_after, forwardable_query, has_dot_segment};
+
+    #[test]
+    fn milliseconds_are_not_minutes() {
+        assert_eq!(duration_after(" 20ms."), Some(20));
+        assert_eq!(duration_after(" 6 milliseconds"), Some(6));
+        assert_eq!(duration_after(" 2m 30s"), Some(150_000));
+        assert_eq!(duration_after(" 5 minutes"), Some(300_000));
+    }
+
+    #[test]
+    fn dot_segments_are_found_in_every_spelling() {
+        assert!(has_dot_segment("/v1/fine_tuning/jobs/../../files"));
+        assert!(has_dot_segment("/v1/videos/%2E%2e/x"));
+        assert!(has_dot_segment("/v1/videos/a\\b"));
+        assert!(!has_dot_segment("/v1/fine_tuning/jobs/ftjob-1.2/cancel"));
+    }
+
+    #[test]
+    fn the_provider_selector_is_not_forwarded() {
+        assert_eq!(forwardable_query(None), None);
+        assert_eq!(forwardable_query(Some("provider=acme")), None);
+        assert_eq!(
+            forwardable_query(Some("limit=5&provider=acme&after=x")).as_deref(),
+            Some("limit=5&after=x")
+        );
     }
 }

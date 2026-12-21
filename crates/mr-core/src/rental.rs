@@ -1615,7 +1615,7 @@ pub fn plan_launch(
             ));
             continue;
         }
-        if current_cards + cards > max_live {
+        if current_cards.saturating_add(cards) > max_live {
             // Flush current wave and start a new one.
             waves.push(RentalWave {
                 deployments: std::mem::take(&mut current_wave),

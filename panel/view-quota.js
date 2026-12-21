@@ -654,7 +654,10 @@ export async function renderQuota(mount, ctx) {
     display.reset_on_load = Boolean(enabled);
     render();
     try {
-      const next = JSON.parse(JSON.stringify(config));
+      // PUT /api/config replaces the whole document, so write onto a fresh read. The copy taken when
+      // this page opened is stale after any save made since (providers, keys, another tab).
+      const latest = await api.get('/api/config');
+      const next = JSON.parse(JSON.stringify(latest?.config ?? latest));
       next.quota ??= {};
       next.quota.display ??= {};
       next.quota.display.reset_on_load = display.reset_on_load;

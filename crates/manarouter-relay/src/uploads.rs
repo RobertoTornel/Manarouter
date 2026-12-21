@@ -503,34 +503,69 @@ pub async fn add_part(
     if !valid_id(&id) {
         return no_such_upload(&id).into_response();
     }
-    let lock = upload_lock(&id);
-    let _guard = lock.lock().await;
-    crate::local_api::json_result(add_part_locked(&id, request).await)
+    crate::local_api::json_result(add_part_inner(&id, request).await)
 }
 
-async fn add_part_locked(id: &str, request: Request) -> Result<Value, Refusal> {
-    let mut record = load_live(id).await?;
+/// Refuse a part for an upload that is no longer pending.
+fn require_pending(record: &UploadRecord, id: &str) -> Result<(), Refusal> {
     match record.status {
-        UploadStatus::Pending => {}
-        UploadStatus::Completed => {
-            return Err(bad_request(format!(
-                "upload \"{id}\" is complete; no more parts may be added"
-            )))
-        }
-        UploadStatus::Cancelled => {
-            return Err(bad_request(format!(
-                "upload \"{id}\" was cancelled; no more parts may be added"
-            )))
-        }
+        UploadStatus::Pending => Ok(()),
+        UploadStatus::Completed => Err(bad_request(format!(
+            "upload \"{id}\" is complete; no more parts may be added"
+        ))),
+        UploadStatus::Cancelled => Err(bad_request(format!(
+            "upload \"{id}\" was cancelled; no more parts may be added"
+        ))),
     }
+}
+
+/// Receive a part's bytes without the upload's lock, then commit it under the lock.
+///
+/// The part streams from a client that may be arbitrarily slow, and the lock is a shard shared by
+/// other uploads (and by this upload's complete and cancel), so it is not held while bytes arrive:
+/// a stalled connection must not freeze every upload that hashes to the same shard. The streamed
+/// file is judged against a snapshot of the record; [`commit_part`] repeats the checks that
+/// concurrent requests could have changed once the lock is held.
+async fn add_part_inner(id: &str, request: Request) -> Result<Value, Refusal> {
+    let snapshot = load_live(id).await?;
+    require_pending(&snapshot, id)?;
     let mut form = Multipart::from_request(request, &())
         .await
         .map_err(|error| bad_request(format!("the part form could not be read: {error}")))?;
-    let (temp, bytes) = stream_part(&mut form, &record).await?;
+    let (temp, bytes) = stream_part(&mut form, &snapshot).await?;
+    let lock = upload_lock(id);
+    let _guard = lock.lock().await;
+    let committed = commit_part(id, &temp, bytes).await;
+    if committed.is_err() {
+        let _ = tokio::fs::remove_file(&temp).await;
+    }
+    committed
+}
+
+async fn commit_part(id: &str, temp: &Path, bytes: u64) -> Result<Value, Refusal> {
+    let mut record = load_live(id).await?;
+    require_pending(&record, id)?;
+    // Another part may have landed while this one streamed; the total is judged again.
+    let arrived = record
+        .parts
+        .iter()
+        .map(|part| part.bytes)
+        .fold(bytes, u64::saturating_add);
+    if arrived > record.bytes {
+        return Err(bad_request(format!(
+            "this upload declared {} bytes, but the parts received so far would total {arrived}",
+            record.bytes
+        )));
+    }
+    if arrived > MAX_UPLOAD_BYTES as u64 {
+        return Err(bad_request(format!(
+            "this part would put the upload over the {MAX_UPLOAD_BYTES}-byte limit for one file"
+        )));
+    }
     let sequence = record.next_sequence;
     let path = part_path(id, sequence);
-    if let Err(error) = tokio::fs::rename(&temp, &path).await {
-        let _ = tokio::fs::remove_file(&temp).await;
+    if let Err(error) = tokio::fs::rename(temp, &path).await {
+        let _ = tokio::fs::remove_file(temp).await;
         return Err(internal(format!("the part could not be stored: {error}")));
     }
     let part = PartRecord {

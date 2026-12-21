@@ -134,7 +134,9 @@ impl RentalJournal {
 
     fn load(&mut self) -> Result<()> {
         self.sessions.clear();
-        let text = match std::fs::read_to_string(&self.path) {
+        // Lossy on purpose: invalid UTF-8 from a torn write must cost one line, not the journal.
+        let text = match std::fs::read(&self.path).map(|b| String::from_utf8_lossy(&b).into_owned())
+        {
             Ok(text) => text,
             // Absent is the normal first run, not an error.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -227,9 +229,20 @@ impl RentalJournal {
             body.push('\n');
         }
         let tmp = self.path.with_extension("jsonl.tmp");
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        let written = (|| -> Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(body.as_bytes())?;
+            // Without the fsync a power loss can publish the rename but not the data, and an
+            // empty journal forgets sessions that are still billing.
+            file.sync_all()?;
+            std::fs::rename(&tmp, &self.path)?;
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
     }
 
     /// Where this journal lives.

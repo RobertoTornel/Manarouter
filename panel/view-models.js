@@ -1400,10 +1400,16 @@ export async function renderModels(mount, ctx) {
     }
   }
 
+  // Last-request-wins: a slow older reload must not overwrite the picker and table of a newer one.
+  let reloadSeq = 0;
   async function reload() {
+    const seq = ++reloadSeq;
     try {
-      providers = await ctx.loadProviders(true);
+      const next = await ctx.loadProviders(true);
+      if (seq !== reloadSeq) return;
+      providers = next;
     } catch (err) {
+      if (seq !== reloadSeq) return;
       providers = [];
       pager.hidden = true;
       note.hidden = true;

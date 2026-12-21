@@ -753,7 +753,12 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
 
     // --- 3. the base model, when the repository's own config could not be read ---
     if facts.is_none() {
-        let hint = metadata.as_ref().and_then(base_model_hint_from_hf_api);
+        // The base model id comes from the repository's own (untrusted) model card and is spliced
+        // into a Hub URL, so it must be a plain `owner/name` before it is used.
+        let hint = metadata
+            .as_ref()
+            .and_then(base_model_hint_from_hf_api)
+            .filter(|hint| repo_problem(&hint.repo_id).is_none());
         match hint {
             Some(hint) => {
                 let base_url = raw_config_url(&hint.repo_id, None);
@@ -1183,6 +1188,24 @@ fn gguf_probe_keeps_geometry_when_the_header_range_ends_mid_metadata() {
     assert_eq!(arch.num_key_value_heads, Some(8));
 }
 
+#[cfg(test)]
+#[test]
+fn output_tail_cuts_on_a_char_boundary_and_hub_urls_encode_the_revision() {
+    // 600 three-byte characters then one ASCII byte: the 1500-byte cut lands inside a character.
+    let text = format!("{}a", "└".repeat(600));
+    let tail = output_tail(&text);
+    assert!(tail.starts_with('…') && tail.ends_with('a'));
+
+    assert_eq!(
+        raw_config_url("owner/name", Some("../../x?y#z")),
+        "https://huggingface.co/owner/name/raw/..%2F..%2Fx%3Fy%23z/config.json"
+    );
+    assert_eq!(
+        metadata_url("owner/name", Some("refs/pr/1")),
+        "https://huggingface.co/api/models/owner/name/revision/refs%2Fpr%2F1"
+    );
+}
+
 /// Why a `config.json` fetch failed. Only the variants the probe reacts to are distinguished; the
 /// rest carry the message that will be shown to the operator.
 enum ConfigFailure {
@@ -1214,14 +1237,19 @@ impl std::fmt::Display for ConfigFailure {
 
 fn metadata_url(repo: &str, revision: Option<&str>) -> String {
     match revision {
-        Some(revision) => format!("{HF_API_ROOT}/{repo}/revision/{revision}"),
+        // The revision is operator text: encode it so `/`, `?`, `#` and `..` stay inside one path
+        // segment of the Hub URL (a branch such as `refs/pr/1` becomes `refs%2Fpr%2F1`).
+        Some(revision) => format!(
+            "{HF_API_ROOT}/{repo}/revision/{}",
+            urlencoding::encode(revision)
+        ),
         None => format!("{HF_API_ROOT}/{repo}"),
     }
 }
 
 /// The URL of a repository's own `config.json`, served as a file rather than as a redirect.
 fn raw_config_url(repo: &str, revision: Option<&str>) -> String {
-    let revision = revision.unwrap_or("main");
+    let revision = urlencoding::encode(revision.unwrap_or("main"));
     format!("{HF_FILE_ROOT}/{repo}/raw/{revision}/config.json")
 }
 
@@ -2523,6 +2551,9 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         {
             let vault = state.vault.lock().await;
             if vault.contains(&api_credential_id) {
+                // The primary credential may already be in this transaction; do not orphan it.
+                drop(vault);
+                state.tx_rollback(tx).await;
                 return Err(ApiError::conflict(format!(
                     "the vault already holds an API credential at `{api_credential_id}` for a \
                      different account; refusing to overwrite it. Use a different account id, or \
@@ -2551,9 +2582,15 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         // normalising an absent `client_secret` into an explicit null, for instance — on an
         // operation that only meant to name it.
         if pasted_grant.is_some() {
-            let serialized = serde_json::to_string(document).map_err(|e| {
-                ApiError::internal(format!("the grant document could not be serialised: {e}"))
-            })?;
+            let serialized = match serde_json::to_string(document) {
+                Ok(serialized) => serialized,
+                Err(e) => {
+                    state.tx_rollback(tx).await;
+                    return Err(ApiError::internal(format!(
+                        "the grant document could not be serialised: {e}"
+                    )));
+                }
+            };
             if let Err(e) = state.tx_put(&mut tx, &lane_id, &serialized).await {
                 state.tx_rollback(tx).await;
                 return Err(ApiError::internal(format!(
@@ -2761,14 +2798,6 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
                 "the credential contains whitespace",
             ));
         }
-        let credential_id = rental_credential_id(&id);
-        if let Err(e) = state.tx_put(&mut tx, &credential_id, combined).await {
-            state.tx_rollback(tx).await;
-            return Err(ApiError::internal(format!(
-                "the credential could not be written to the vault: {e}"
-            )));
-        }
-        account.secret_ref = Some(credential_id);
     }
 
     // Same for the Modal API pair.
@@ -2797,14 +2826,6 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         if let Some(problem) = modal_api_credential_problem(combined) {
             return Err(ApiError::bad("invalid_credential", problem));
         }
-        let api_credential_id = rental_api_credential_id(&id);
-        if let Err(e) = state.tx_put(&mut tx, &api_credential_id, combined).await {
-            state.tx_rollback(tx).await;
-            return Err(ApiError::internal(format!(
-                "the API credential could not be written to the vault: {e}"
-            )));
-        }
-        account.api_secret_ref = Some(api_credential_id);
     }
 
     // A Colab account's credential is the lane grant, so the same shape `create-account`
@@ -2830,11 +2851,39 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     } else {
         None
     };
+    // Every check above has passed; only now are secrets written, so a refused request cannot
+    // leave a rotated credential behind without the record that names it.
+    if let Some(combined) = &proxy_combined {
+        let credential_id = rental_credential_id(&id);
+        if let Err(e) = state.tx_put(&mut tx, &credential_id, combined).await {
+            state.tx_rollback(tx).await;
+            return Err(ApiError::internal(format!(
+                "the credential could not be written to the vault: {e}"
+            )));
+        }
+        account.secret_ref = Some(credential_id);
+    }
+    if let Some(combined) = &api_combined {
+        let api_credential_id = rental_api_credential_id(&id);
+        if let Err(e) = state.tx_put(&mut tx, &api_credential_id, combined).await {
+            state.tx_rollback(tx).await;
+            return Err(ApiError::internal(format!(
+                "the API credential could not be written to the vault: {e}"
+            )));
+        }
+        account.api_secret_ref = Some(api_credential_id);
+    }
     if let Some(document) = &redesigned_grant {
         let lane_id = crate::colab_api::COLAB_CREDENTIAL_ID.to_owned();
-        let serialized = serde_json::to_string(document).map_err(|e| {
-            ApiError::internal(format!("the grant document could not be serialised: {e}"))
-        })?;
+        let serialized = match serde_json::to_string(document) {
+            Ok(serialized) => serialized,
+            Err(e) => {
+                state.tx_rollback(tx).await;
+                return Err(ApiError::internal(format!(
+                    "the grant document could not be serialised: {e}"
+                )));
+            }
+        };
         if let Err(e) = state.tx_put(&mut tx, &lane_id, &serialized).await {
             state.tx_rollback(tx).await;
             return Err(ApiError::internal(format!(
@@ -2942,6 +2991,7 @@ async fn delete_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
 
     let mut next = current.clone();
     next.rental_accounts.retain(|existing| existing.id != id);
+    let remaining = next.rental_accounts.clone();
     if let Err(error) = state.commit_locked(next).await {
         return Err(error.into());
     }
@@ -2949,16 +2999,36 @@ async fn delete_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
 
     // Best-effort vault cleanup after the config commit: orphaned entries are harmless (they are
     // never referenced again) but leaving them would leak old credentials on disk.
+    // A ref another account still names (every Colab account points at the lane's one grant) is
+    // kept: deleting it would silently sign the surviving account out.
     {
+        let still_named = |ref_id: &str| {
+            remaining.iter().any(|other| {
+                [
+                    &other.secret_ref,
+                    &other.api_secret_ref,
+                    &other.hf_secret_ref,
+                ]
+                .into_iter()
+                .any(|candidate| candidate.as_deref() == Some(ref_id))
+            })
+        };
         let mut vault = state.vault.lock().await;
-        if let Some(ref_id) = &account.secret_ref {
-            vault.delete(ref_id);
+        for ref_id in [
+            &account.secret_ref,
+            &account.api_secret_ref,
+            &account.hf_secret_ref,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !still_named(ref_id) {
+                vault.delete(ref_id);
+            }
         }
-        if let Some(api_ref) = &account.api_secret_ref {
-            vault.delete(api_ref);
-        }
-        if let Some(hf_ref) = &account.hf_secret_ref {
-            vault.delete(hf_ref);
+        // `delete` only stages the removal; without a flush a crash would resurrect the credential.
+        if let Err(e) = vault.flush() {
+            tracing::warn!("the vault could not be flushed after deleting account `{id}`: {e}");
         }
     }
 
@@ -3061,7 +3131,7 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             .get("gpu_count")
             .and_then(Value::as_u64)
             .unwrap_or(u64::from(deployment.gpu_count))
-            .max(1) as u32;
+            .clamp(1, u64::from(u32::MAX)) as u32;
         if u64::from(deployment.gpu_count) > u64::from(gpu.max_gpus_per_container) {
             return Err(ApiError::bad(
                 "invalid_body",
@@ -3619,7 +3689,11 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     // records it as `base_url`; a multi-account one carries the template and fills per account.
     if let Some((_, url)) = printed_endpoints.first() {
         if printed_endpoints.len() == 1 {
-            let mut next = config.clone();
+            // The deploys above ran for minutes with no lock held, so `config` is stale by now:
+            // re-read under the mutation lock rather than writing the old snapshot back over
+            // whatever changed meanwhile.
+            let _guard = state.mutation_lock.lock().await;
+            let mut next = state.current_config().await;
             if let Some(row) = next
                 .providers
                 .iter_mut()
@@ -3952,7 +4026,13 @@ async fn rental_account_target(
 fn output_tail(text: &str) -> String {
     let text = text.trim();
     if text.len() > 1500 {
-        let mut out = text[text.len() - 1500..].to_string();
+        // Modal's output carries box-drawing characters and emoji, so the cut must land on a char
+        // boundary or slicing panics.
+        let mut start = text.len() - 1500;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut out = text[start..].to_string();
         out.insert(0, '…');
         out
     } else {
@@ -4338,8 +4418,24 @@ fn parse_deployment_accounts(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .or_else(|| carried_app_name(existing, id));
+                .map(str::to_owned);
+            // The name is later passed to `modal app stop <name>` as one argv entry among
+            // several (the command line is split on whitespace), so a name with spaces or a
+            // leading `-` would smuggle in CLI options.
+            if let Some(name) = &recorded {
+                if name.starts_with('-')
+                    || !name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+                {
+                    return Err(ApiError::bad(
+                        "invalid_body",
+                        "an account's `app_name` may only hold letters, digits, `-`, `_` and `.`, \
+                         and must not start with `-`",
+                    ));
+                }
+            }
+            let recorded = recorded.or_else(|| carried_app_name(existing, id));
             out.push(DeploymentAccountRef {
                 id: id.to_owned(),
                 enabled,
@@ -5695,6 +5791,7 @@ fn deployment_bundle(
     // the setup lines below do that download once, before serve() starts the server.
     let (llama_image, llama_build_steps, llama_setup) = if llama_mode {
         let tag = mr_core::lane::serve::LLAMA_TAG;
+        let model_file = deployment.model_file.as_deref().unwrap_or("model.gguf");
         (
             "python:3.12-slim-bookworm".to_owned(),
             format!(
@@ -5702,9 +5799,14 @@ fn deployment_bundle(
                 tag = tag,
             ),
             format!(
-                "\n\n# The pinned llama.cpp build, downloaded once at image build time. Both\n# tarballs are the release's CUDA 12.8 Ubuntu binaries: the server and its\n# CUDA runtime, exactly what the Kaggle serving lane downloads.\nHF_HOME = \"/root/.cache/huggingface\"\nMODEL_DIR = \"/opt/model\"\nMODEL_PATH = MODEL_DIR + \"/{model_file}\"\nLLAMA_SERVER = \"/opt/llama/build/bin/llama-server\"\nos.makedirs(MODEL_DIR, exist_ok=True)\n\ndef _download_model():\n    import urllib.request\n    url = \"https://huggingface.co/{repo}/resolve/main/{model_file}\"\n    target = MODEL_DIR + \"/{model_file}\"\n    if not os.path.exists(target):\n        os.makedirs(os.path.dirname(target), exist_ok=True)\n        urllib.request.urlretrieve(url, target)\n\n_download_model()",
-                repo = deployment.repo,
-                model_file = deployment.model_file.as_deref().unwrap_or("model.gguf"),
+                "\n\n# The pinned llama.cpp build, downloaded once at image build time. Both\n# tarballs are the release's CUDA 12.8 Ubuntu binaries: the server and its\n# CUDA runtime, exactly what the Kaggle serving lane downloads.\nHF_HOME = \"/root/.cache/huggingface\"\nMODEL_DIR = \"/opt/model\"\nMODEL_PATH = MODEL_DIR + {model_suffix}\nLLAMA_SERVER = \"/opt/llama/build/bin/llama-server\"\n\ndef _download_model():\n    import urllib.request\n    url = {model_url}\n    target = MODEL_DIR + {model_suffix}\n    if not os.path.exists(target):\n        os.makedirs(os.path.dirname(target), exist_ok=True)\n        urllib.request.urlretrieve(url, target)\n\n# Only inside the container: `modal deploy` imports this file on the machine that runs it, and\n# that machine must not download a model into /opt/model.\nif not modal.is_local():\n    os.makedirs(MODEL_DIR, exist_ok=True)\n    _download_model()",
+                // Both are Python string literals in a file `modal deploy` imports on this host, so
+                // they are escaped like every other operator-supplied value.
+                model_suffix = py_str(&format!("/{model_file}")),
+                model_url = py_str(&format!(
+                    "https://huggingface.co/{}/resolve/main/{model_file}",
+                    deployment.repo
+                )),
             ),
         )
     } else {
@@ -5725,7 +5827,8 @@ fn deployment_bundle(
 #     https://<workspace>--<app name>-serve.modal.run
 # `modal deploy` prints the authoritative URL. If they differ, use the printed one: the panel's
 # base URL is an editable override for exactly that case.
-{mode_note}import subprocess
+{mode_note}import os
+import subprocess
 
 import modal
 {secret_decl}
@@ -6043,6 +6146,14 @@ fn apply_engine_fields(
                     "`model_file` must be a non-empty string or null",
                 )
             })?;
+            // The file is spliced into the generated bundle and a Hub URL, so it must be a plain
+            // relative `.gguf` path (no `..`, quotes aside from what the bundle escapes).
+            if !mr_core::notebook::valid_gguf_file(&file) {
+                return Err(ApiError::bad(
+                    "invalid_body",
+                    "`model_file` must be a relative path to a GGUF model file",
+                ));
+            }
             deployment.model_file = Some(file);
         }
         None => {}
@@ -6274,6 +6385,16 @@ async fn create_serve_deployment(state: &AppState, map: &Map<String, Value>) -> 
         .providers
         .iter()
         .position(|p| p.id.as_ref() == provider_id);
+    // Only a provider this action created may be replaced in place: an explicit `provider_id` that
+    // names some other provider (a hosted API, a rental) must not overwrite it.
+    if let Some(position) = existing {
+        if !next.providers[position].extra.contains_key("serve") {
+            return Err(ApiError::conflict(format!(
+                "a provider with id `{provider_id}` already exists and is not a serve deployment; \
+                 choose a different `provider_id`"
+            )));
+        }
+    }
     let mut provider = mr_core::Provider::new(provider_id.clone(), Dialect::OpenAi, &base_url);
     provider.label = Some(format!("{model_id} ({platform} tunnel)"));
     // Bearer with no stored secret: the relay sends no Authorization header at all, which is what

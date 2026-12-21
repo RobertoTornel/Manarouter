@@ -135,6 +135,9 @@ pub fn pivot_request_to_anthropic(
                             .and_then(|f| f.get("arguments"))
                             .and_then(Value::as_str)
                             .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            // Anthropic requires `input` to be an object; a bare `null`, array or
+                            // scalar that happened to parse is a hard 400 just like broken JSON.
+                            .filter(Value::is_object)
                             // A broken arguments string becomes an empty input rather than failing
                             // the whole request: the model can recover from an empty tool input,
                             // but a transport error loses the whole turn.
@@ -176,7 +179,8 @@ pub fn pivot_request_to_anthropic(
             out.insert("tools".into(), Value::Array(converted));
         }
     }
-    if let Some(tc) = obj.get("tool_choice") {
+    // Anthropic rejects a `tool_choice` on a request that declares no tools.
+    if let Some(tc) = obj.get("tool_choice").filter(|_| out.contains_key("tools")) {
         if let Some(mapped) = openai_tool_choice_to_anthropic(tc) {
             out.insert("tool_choice".into(), mapped);
         }
@@ -200,13 +204,16 @@ pub const DEFAULT_MAX_TOKENS: u64 = 8192;
 /// Convert a Chat Completions `content` value into Anthropic content blocks.
 fn user_content_to_blocks(content: Option<&Value>) -> Vec<Value> {
     match content {
+        // An empty text block is a hard 400 upstream, so an empty string gets the same
+        // placeholder an absent content does.
+        Some(Value::String(s)) if s.is_empty() => vec![json!({"type": "text", "text": " "})],
         Some(Value::String(s)) => vec![json!({"type": "text", "text": s})],
         Some(Value::Array(parts)) => {
             let mut blocks = Vec::new();
             for p in parts {
                 match p.get("type").and_then(Value::as_str) {
                     Some("text") => {
-                        if let Some(t) = p.get("text") {
+                        if let Some(t) = p.get("text").filter(|t| t.as_str() != Some("")) {
                             blocks.push(json!({"type": "text", "text": t}));
                         }
                     }

@@ -151,10 +151,32 @@ async fn ensure_identity(state: &AppState) -> Result<(String, String, String), S
         }
     };
     if dirty {
+        // Callers do not hold the mutation lock here. Re-read under it and fill only the two
+        // identity fields, so a concurrent edit is not overwritten by this stale copy.
+        let _mutation = state.mutation_lock.lock().await;
+        let mut fresh = state.current_config().await;
+        if fresh
+            .sync
+            .instance_id
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            fresh.sync.instance_id = Some(id.clone());
+        }
+        if fresh
+            .sync
+            .label
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            fresh.sync.label = Some(name.clone());
+        }
+        let id = fresh.sync.instance_id.clone().unwrap_or(id);
         state
-            .commit_locked(cfg)
+            .commit_locked(fresh)
             .await
             .map_err(|e| format!("could not persist peer identity: {e:?}"))?;
+        return Ok((id, name, url));
     }
     Ok((id, name, url))
 }
@@ -483,6 +505,28 @@ fn record_base(state: &AppState, entity_type: &str, entity_id: &str, digest: &st
         .put_peer_sync_state(entity_type, entity_id, digest, payload);
 }
 
+/// A conflict as the panel sees it. A `secret` entity's payload is the secret itself, so the
+/// panel gets a placeholder (an empty payload still means absent) and the operator picks a side
+/// without the value ever leaving the vault.
+fn conflict_view(conflict: &PeerConflict) -> Value {
+    let mut value = serde_json::to_value(conflict).unwrap_or(Value::Null);
+    if conflict.entity_type == "secret" {
+        if let Some(object) = value.as_object_mut() {
+            for field in ["base_payload", "local_payload", "remote_payload"] {
+                let present =
+                    matches!(object.get(field), Some(Value::String(text)) if !text.is_empty());
+                if present {
+                    object.insert(
+                        field.to_owned(),
+                        Value::String("(secret value hidden)".to_owned()),
+                    );
+                }
+            }
+        }
+    }
+    value
+}
+
 fn build_conflict(
     entity_type: &str,
     entity_id: &str,
@@ -501,6 +545,16 @@ fn build_conflict(
         source_peer,
         created_at: now_millis(),
     }
+}
+
+/// The priority the cluster knows this peer by (set at join), so a heartbeat does not reset it.
+fn own_priority(cfg: &Config, my_id: &str) -> u32 {
+    cfg.sync
+        .members
+        .iter()
+        .find(|m| m.id == my_id)
+        .map(|m| m.priority)
+        .unwrap_or(100)
 }
 
 fn upsert_member(members: &mut Vec<PeerEntry>, entry: PeerEntry) {
@@ -531,7 +585,13 @@ async fn snapshot_baseline(state: &AppState) {
 async fn build_status_json(state: &AppState) -> Value {
     let cfg = state.current_config().await;
     let rt = runtime().read().await;
-    let conflicts = state.store.list_peer_conflicts().unwrap_or_default();
+    let conflicts: Vec<Value> = state
+        .store
+        .list_peer_conflicts()
+        .unwrap_or_default()
+        .iter()
+        .map(conflict_view)
+        .collect();
     let has_token = read_cluster_token(state).await.is_some();
     json!({
         "enabled": cfg.sync.enabled,
@@ -576,6 +636,7 @@ async fn put_config(
 ) -> ApiResult<Json<Value>> {
     let (id, default_name, default_url) =
         ensure_identity(&state).await.map_err(ApiError::internal)?;
+    let _mutation = state.mutation_lock.lock().await;
     let mut cfg = state.current_config().await;
     if let Some(enabled) = body.enabled {
         cfg.sync.enabled = enabled;
@@ -650,6 +711,7 @@ async fn put_config(
 
 async fn create_pairing_code(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let (id, name, url) = ensure_identity(&state).await.map_err(ApiError::internal)?;
+    let _mutation = state.mutation_lock.lock().await;
     let mut cfg = state.current_config().await;
     if cfg.sync.role != PeerRole::Lead {
         return Err(ApiError::bad(
@@ -743,6 +805,8 @@ async fn join_cluster(
         .map(normalize_url)
         .filter(|s| !s.is_empty())
         .unwrap_or(default_url);
+    // The lead validates this URL too, but only after it has consumed the single-use pairing code.
+    let my_url = validate_peer_url(&my_url)?;
     let priority = body.priority.unwrap_or(100);
 
     let http = crate::quota_api::shared_http().map_err(|e| ApiError::internal(e.to_string()))?;
@@ -791,17 +855,20 @@ async fn join_cluster(
     )
     .map_err(|e| ApiError::internal(format!("invalid sync bundle: {e}")))?;
 
-    let mut cfg = state.current_config().await;
-    cfg.sync.enabled = true;
-    cfg.sync.label = Some(my_name);
-    cfg.sync.advertise_url = Some(my_url);
-    cfg.sync.role = PeerRole::Member;
-    cfg.sync.lead_peer_id = Some(bundle.lead_peer_id.clone());
-    cfg.sync.lead_url = Some(lead_url);
-    cfg.sync.lead_epoch = bundle.lead_epoch;
-    cfg.sync.config_rev = bundle.config_rev;
-    cfg.sync.members = bundle.members.clone();
-    state.commit_locked(cfg).await?;
+    {
+        let _mutation = state.mutation_lock.lock().await;
+        let mut cfg = state.current_config().await;
+        cfg.sync.enabled = true;
+        cfg.sync.label = Some(my_name);
+        cfg.sync.advertise_url = Some(my_url);
+        cfg.sync.role = PeerRole::Member;
+        cfg.sync.lead_peer_id = Some(bundle.lead_peer_id.clone());
+        cfg.sync.lead_url = Some(lead_url);
+        cfg.sync.lead_epoch = bundle.lead_epoch;
+        cfg.sync.config_rev = bundle.config_rev;
+        cfg.sync.members = bundle.members.clone();
+        state.commit_locked(cfg).await?;
+    }
 
     // Apply initial bundle using 3-way merge so pre-existing local entries aren't silently clobbered.
     let (_applied, conflicts) = merge_bundle_into_local(&state, &bundle, true)
@@ -845,6 +912,7 @@ async fn remove_peer(
     State(state): State<AppState>,
     Path(peer_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    let _mutation = state.mutation_lock.lock().await;
     let mut cfg = state.current_config().await;
     let before = cfg.sync.members.len();
     cfg.sync.members.retain(|m| m.id != peer_id);
@@ -860,6 +928,7 @@ async fn list_conflicts(State(state): State<AppState>) -> ApiResult<Json<Value>>
         .store
         .list_peer_conflicts()
         .map_err(|e| ApiError::internal(format!("could not list peer conflicts: {e}")))?;
+    let conflicts: Vec<Value> = conflicts.iter().map(conflict_view).collect();
     Ok(Json(json!({ "conflicts": conflicts })))
 }
 
@@ -893,6 +962,7 @@ async fn resolve_conflict(
     } else {
         Some(chosen_payload.as_str())
     };
+    let mutation = state.mutation_lock.lock().await;
     let mut cfg = state.current_config().await;
     let changed = apply_entity_locally(
         &state,
@@ -916,6 +986,8 @@ async fn resolve_conflict(
         &chosen_payload,
     );
     let _ = state.store.delete_peer_conflict(&conflict_id);
+    // The network push below must not run under the mutation lock.
+    drop(mutation);
 
     // If we are a member and chose keep_local, propagate the decision back to the lead.
     if cfg.sync.role == PeerRole::Member && body.choice == "keep_local" {
@@ -980,6 +1052,7 @@ async fn rpc_join(
 
     let (lead_id, lead_name, lead_url) =
         ensure_identity(&state).await.map_err(ApiError::internal)?;
+    let _mutation = state.mutation_lock.lock().await;
     let mut cfg = state.current_config().await;
     if cfg.sync.role != PeerRole::Lead {
         return Err(ApiError::bad(
@@ -1039,14 +1112,17 @@ async fn rpc_heartbeat(
     Json(body): Json<RpcHeartbeatBody>,
 ) -> ApiResult<Json<Value>> {
     verify_peer_bearer(&state, &headers).await?;
+    // The lead later sends the cluster token to this URL, so it gets the same check a join does.
+    let member_url = validate_peer_url(&body.url)?;
     let (my_id, my_name, my_url) = ensure_identity(&state).await.map_err(ApiError::internal)?;
+    let _mutation = state.mutation_lock.lock().await;
     let mut cfg = state.current_config().await;
     upsert_member(
         &mut cfg.sync.members,
         PeerEntry {
             id: body.peer_id,
             name: body.name,
-            url: normalize_url(&body.url),
+            url: member_url,
             priority: body.priority.unwrap_or(100),
             last_seen_at: Some(now_millis()),
             version: body.version,
@@ -1106,6 +1182,7 @@ async fn rpc_push(
             Json(json!({ "error": "invalid peer cluster token" })),
         );
     }
+    let _mutation = state.mutation_lock.lock().await;
     let local_map = collect_local_entities(&state).await;
     let mut cfg = state.current_config().await;
     let mut accepted = Vec::new();
@@ -1202,6 +1279,8 @@ async fn rpc_promote(
     Json(body): Json<RpcPromoteBody>,
 ) -> ApiResult<Json<Value>> {
     verify_peer_bearer(&state, &headers).await?;
+    let new_lead_url = validate_peer_url(&body.new_lead_url)?;
+    let _mutation = state.mutation_lock.lock().await;
     let mut cfg = state.current_config().await;
     if body.lead_epoch > cfg.sync.lead_epoch {
         cfg.sync.role = if cfg.sync.instance_id.as_deref() == Some(body.new_lead_id.as_str()) {
@@ -1210,7 +1289,7 @@ async fn rpc_promote(
             PeerRole::Member
         };
         cfg.sync.lead_peer_id = Some(body.new_lead_id);
-        cfg.sync.lead_url = Some(normalize_url(&body.new_lead_url));
+        cfg.sync.lead_url = Some(new_lead_url);
         cfg.sync.lead_epoch = body.lead_epoch;
         state.commit_locked(cfg.clone()).await?;
         let mut rt = runtime().write().await;
@@ -1245,6 +1324,8 @@ async fn merge_bundle_into_local(
     bundle: &SyncBundle,
     is_initial_join: bool,
 ) -> Result<(usize, usize), String> {
+    // Held from the first read of the configuration to its commit; released before the push.
+    let mutation = state.mutation_lock.lock().await;
     let local_map = collect_local_entities(state).await;
     let base_map = load_base_map(state);
     let remote_map: BTreeMap<(String, String), &SyncEntity> = bundle
@@ -1349,6 +1430,7 @@ async fn merge_bundle_into_local(
             .await
             .map_err(|e| format!("could not commit merged config: {e:?}"))?;
     }
+    drop(mutation);
 
     if !to_push.is_empty() {
         if let (Some(lead_url), Some(token)) =
@@ -1435,7 +1517,7 @@ async fn sync_once(state: &AppState) -> Result<Value, String> {
         "peer_id": my_id,
         "name": my_name,
         "url": my_url,
-        "priority": 100,
+        "priority": own_priority(&cfg, &my_id),
         "version": CURRENT_VERSION,
         "config_rev": cfg.sync.config_rev,
         "lead_epoch": cfg.sync.lead_epoch,
@@ -1465,16 +1547,20 @@ async fn sync_once(state: &AppState) -> Result<Value, String> {
             hb.get("lead_peer_id").and_then(Value::as_str),
             hb.get("lead_url").and_then(Value::as_str),
         ) {
-            let mut next = state.current_config().await;
-            next.sync.lead_peer_id = Some(new_id.to_owned());
-            next.sync.lead_url = Some(normalize_url(new_url));
-            next.sync.lead_epoch = remote_epoch;
-            if let Some(members) = hb.get("members").cloned() {
-                if let Ok(parsed) = serde_json::from_value::<Vec<PeerEntry>>(members) {
-                    next.sync.members = parsed;
+            // The cluster token is sent to this URL next, so it must pass the same check as a join.
+            if let Ok(new_url) = validate_peer_url(new_url) {
+                let _mutation = state.mutation_lock.lock().await;
+                let mut next = state.current_config().await;
+                next.sync.lead_peer_id = Some(new_id.to_owned());
+                next.sync.lead_url = Some(new_url);
+                next.sync.lead_epoch = remote_epoch;
+                if let Some(members) = hb.get("members").cloned() {
+                    if let Ok(parsed) = serde_json::from_value::<Vec<PeerEntry>>(members) {
+                        next.sync.members = parsed;
+                    }
                 }
+                let _ = state.commit_locked(next).await;
             }
-            let _ = state.commit_locked(next).await;
         }
     }
 
@@ -1492,6 +1578,7 @@ async fn sync_once(state: &AppState) -> Result<Value, String> {
 
     let (applied, conflicts) = merge_bundle_into_local(state, &bundle, false).await?;
     {
+        let _mutation = state.mutation_lock.lock().await;
         let mut next = state.current_config().await;
         next.sync.members = bundle.members;
         next.sync.lead_epoch = next.sync.lead_epoch.max(bundle.lead_epoch);
@@ -1512,6 +1599,7 @@ async fn sync_once(state: &AppState) -> Result<Value, String> {
 
 async fn promote_local_to_lead(state: &AppState) -> Result<(), String> {
     let (my_id, my_name, my_url) = ensure_identity(state).await?;
+    let mutation = state.mutation_lock.lock().await;
     let mut cfg = state.current_config().await;
     cfg.sync.role = PeerRole::Lead;
     cfg.sync.lead_peer_id = Some(my_id.clone());
@@ -1535,6 +1623,7 @@ async fn promote_local_to_lead(state: &AppState) -> Result<(), String> {
         .commit_locked(cfg)
         .await
         .map_err(|e| format!("could not commit lead promotion: {e:?}"))?;
+    drop(mutation);
     {
         let mut rt = runtime().write().await;
         rt.last_lead_ok_at = Some(now_millis());
@@ -1590,7 +1679,7 @@ async fn maybe_failover(state: &AppState) {
     let Some(my_id) = cfg.sync.instance_id.clone() else {
         return;
     };
-    let mut candidates: Vec<(u32, String)> = vec![(100, my_id.clone())];
+    let mut candidates: Vec<(u32, String)> = vec![(own_priority(&cfg, &my_id), my_id.clone())];
     if let Some(token) = read_cluster_token(state).await {
         if let Ok(http) = crate::quota_api::shared_http() {
             for m in &cfg.sync.members {
@@ -1637,4 +1726,35 @@ pub fn spawn_peer_sync(state: AppState) {
             tokio::time::sleep(wait).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_conflicts_never_carry_the_secret_to_the_panel() {
+        let conflict = build_conflict(
+            "secret",
+            "provider/p/account/a",
+            Some(r#"{"value":"old-secret"}"#.to_owned()),
+            r#"{"value":"local-secret"}"#.to_owned(),
+            String::new(),
+            None,
+        );
+        let view = conflict_view(&conflict).to_string();
+        assert!(!view.contains("old-secret") && !view.contains("local-secret"));
+        // An empty payload still means "absent on that side".
+        assert_eq!(conflict_view(&conflict)["remote_payload"], "");
+
+        let other = build_conflict(
+            "alias",
+            "a",
+            None,
+            "{\"from\":\"a\"}".into(),
+            "x".into(),
+            None,
+        );
+        assert_eq!(conflict_view(&other)["local_payload"], "{\"from\":\"a\"}");
+    }
 }

@@ -747,7 +747,7 @@ async fn write_grant_document(
         ColabError::CredentialRead(format!("the refreshed grant could not be serialised: {e}"))
     })?;
     let mut handle = vault.lock().await;
-    handle.put(credential_id, &text).map_err(|e| {
+    handle.put_and_flush(credential_id, &text).map_err(|e| {
         ColabError::CredentialRead(format!(
             "the refreshed Colab grant could not be stored: {e}"
         ))
@@ -1212,6 +1212,22 @@ pub fn parse_runtime_specs(payload: &Value) -> Vec<RuntimeSpec> {
 #[cfg(test)]
 mod runtime_spec_tests {
     use super::*;
+
+    #[test]
+    fn caller_supplied_ids_cannot_leave_their_path_segment() {
+        assert_eq!(
+            runtime_path("../../x?y"),
+            format!("{COLAB_API_ROOT}/v1beta/runtimes/..%2F..%2Fx%3Fy")
+        );
+        assert_eq!(
+            runtime_path(".."),
+            format!("{COLAB_API_ROOT}/v1beta/runtimes/%2E%2E")
+        );
+        assert_eq!(
+            operation_path("operations/abc"),
+            format!("{COLAB_API_ROOT}/v1/operations/operations/abc")
+        );
+    }
 
     #[test]
     fn discovery_handles_current_unnamed_specs_and_preserves_eligibility() {
@@ -1907,12 +1923,29 @@ pub fn validate_session_request(
 /// The upstream paths a runtime id is turned into. Kept in one function so the v1beta/v1 split is
 /// visible in one place.
 pub fn runtime_path(id: &str) -> String {
-    format!("{COLAB_API_ROOT}/v1beta/runtimes/{id}")
+    format!("{COLAB_API_ROOT}/v1beta/runtimes/{}", encode_segment(id))
 }
 
 /// The operations path — `v1`, not `v1beta`.
+///
+/// Slashes in `name` are kept (an operation name may carry its `operations/` prefix); every
+/// segment is still encoded.
 pub fn operation_path(name: &str) -> String {
+    let name = name
+        .split('/')
+        .map(encode_segment)
+        .collect::<Vec<_>>()
+        .join("/");
     format!("{COLAB_API_ROOT}/v1/operations/{name}")
+}
+
+/// One caller-supplied path segment, made inert: `/`, `?`, `#` and spaces are percent-encoded, and
+/// a `.`/`..` segment cannot climb out of the resource path the grant's bearer token is sent to.
+fn encode_segment(segment: &str) -> String {
+    if segment.chars().all(|ch| ch == '.') {
+        return segment.replace('.', "%2E");
+    }
+    urlencoding::encode(segment).into_owned()
 }
 // ---------------------------------------------------------------------------
 // The Google HTTP client

@@ -248,6 +248,17 @@ fn relay_base(ctx: &Ctx) -> Result<String, CliError> {
 /// `mr account add --secret` is discouraged; the pipe (`mr jobs list <<< "$KEY"` or
 /// `echo "$KEY" | mr jobs list`) is the documented shape.
 fn client_key() -> Result<String, CliError> {
+    // `wait` calls this on every poll. Stdin is read to EOF, so the second read would find it
+    // empty and fail; the key is kept for the rest of the process instead.
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(key) = KEY.get() {
+        return Ok(key.clone());
+    }
+    let key = read_client_key()?;
+    Ok(KEY.get_or_init(|| key).clone())
+}
+
+fn read_client_key() -> Result<String, CliError> {
     if let Some(key) = std::env::var_os("MR_CLIENT_KEY") {
         let key = key.to_string_lossy().trim().to_owned();
         if !key.is_empty() {

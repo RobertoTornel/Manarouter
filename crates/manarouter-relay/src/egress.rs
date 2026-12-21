@@ -74,14 +74,26 @@ impl EgressStream {
 }
 
 impl hyper_util::client::legacy::connect::Connection for EgressStream {
-    /// The default metadata: no ALPN was negotiated by this layer, and the connection is a
-    /// proxied one.
+    /// The connection metadata: only whether the origin hop negotiated `h2`.
     ///
     /// `Connected::proxy` is not used because it exists to tell hyper that the *authority* on the
     /// wire is a proxy's rather than the origin's, which is not the case here: the tunnel carries
     /// the origin's own `CONNECT` target, and the request hyper writes is the origin's request.
     fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
-        hyper_util::client::legacy::connect::Connected::new()
+        // The origin hop offers `h2`; when the origin picks it, hyper must be told, or it would
+        // speak HTTP/1.1 into a connection that negotiated HTTP/2. The direct client gets this
+        // from `hyper_rustls`; the proxied path has to say it itself.
+        let alpn = match self {
+            Self::OriginTls(tls) => tls.get_ref().1.alpn_protocol(),
+            Self::OriginTlsOverProxyTls(tls) => tls.get_ref().1.alpn_protocol(),
+            Self::Plain(_) | Self::ProxyTls(_) => None,
+        };
+        let connected = hyper_util::client::legacy::connect::Connected::new();
+        if alpn == Some(b"h2".as_slice()) {
+            connected.negotiated_h2()
+        } else {
+            connected
+        }
     }
 }
 
@@ -211,6 +223,8 @@ impl Service<Uri> for ProxyConnector {
                 .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
                     format!("the request URI {uri} has no host to tunnel to").into()
                 })?
+                .trim_start_matches('[')
+                .trim_end_matches(']')
                 .to_owned();
             let secure = uri.scheme_str() == Some("https");
             let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });

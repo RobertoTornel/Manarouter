@@ -280,7 +280,8 @@ def benchmark(spec_method: str = "mtp", spec_tokens: int = 3) -> str:
             "spec_tokens": spec_tokens,
             "accepted_total": accepted,
             "drafted_total": drafted,
-            "acceptance_rate": (round(accepted / drafted, 4) if accepted and drafted else None),
+            # `is not None`: zero accepted tokens is a real 0% acceptance, not a missing sample.
+            "acceptance_rate": (round(accepted / drafted, 4) if accepted is not None and drafted else None),
         })
 
         # 7. A short prompt, to prove the plain path works end to end.

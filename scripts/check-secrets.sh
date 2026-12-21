@@ -79,7 +79,7 @@ ALLOWLIST=(
 # ---------------------------------------------------------------------------------------------
 
 # One token, with no assumption about what precedes it.
-PREFIX_TOKEN='(sk-[A-Za-z0-9_-]{17,}|sk-ant-[A-Za-z0-9_-]{17,}|sk_[A-Za-z0-9_-]{17,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|ghu_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xoxb-[A-Za-z0-9-]{20,}|xoxp-[A-Za-z0-9-]{20,}|AIza[A-Za-z0-9_-]{30,}|ya29\.[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{15,}|hf_[A-Za-z0-9]{30,}|gsk_[A-Za-z0-9]{40,}|pplx-[A-Za-z0-9]{30,})'
+PREFIX_TOKEN='(sk-[A-Za-z0-9_-]{17,}|sk-ant-[A-Za-z0-9_-]{17,}|sk_[A-Za-z0-9_-]{17,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|ghu_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xoxb-[A-Za-z0-9-]{20,}|xoxp-[A-Za-z0-9-]{20,}|AIza[A-Za-z0-9_-]{30,}|ya29\.[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{15,}|hf_[A-Za-z0-9]{30,}|gsk_[A-Za-z0-9]{40,}|pplx-[A-Za-z0-9]{30,}|xai-[A-Za-z0-9]{40,}|GOCSPX-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY[A-Z ]*-----[[:space:]]*$)'
 
 # The same token, but only where a token can begin: at the start of the line, or after a byte
 # that could not be part of an identifier. ERE has no lookbehind, so the boundary byte is part
@@ -118,10 +118,12 @@ if [ "${#FILES[@]}" -eq 0 ]; then
 fi
 
 is_excluded() {
-  local f="$1"
+  # Match whole path components only: a substring match skipped `subtarget/x` and `explan.md`.
+  local f="/$1" ex
   for ex in "${EXCLUDE_PATHS[@]}"; do
+    ex="${ex%/}"
     case "$f" in
-      *"$ex"*) return 0 ;;
+      */"$ex"|*/"$ex"/*) return 0 ;;
     esac
   done
   return 1

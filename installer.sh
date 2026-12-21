@@ -76,7 +76,7 @@ for file in "$asset" "$asset.sha256"; do
   curl -fsSL --retry 3 "$RELEASE_URL/$file" -o "$stage/$file" ||
     die "could not download $file from $RELEASE_URL"
 done
-read -r checksum _ < "$stage/$asset.sha256"
+read -r checksum _ < "$stage/$asset.sha256" || true
 [[ "$checksum" =~ ^[0-9a-fA-F]{64}$ ]] || die "invalid checksum for $asset"
 (cd "$stage" && printf '%s  %s\n' "$checksum" "$asset" | sha256sum --check --status) ||
   die "$asset failed checksum verification"
@@ -110,7 +110,9 @@ case ":$PATH:" in
 esac
 log "Quick help: $BIN_DIR/mr --help"
 
-if [[ "$INSTALL_TAILNET" != "0" ]]; then
+if [[ "$INSTALL_TAILNET" == "1" ]]; then
+  # Checked before the config is rewritten: a missing tailscale must not leave binds on 0.0.0.0.
+  command -v tailscale >/dev/null 2>&1 || die "tailscale is required with --tailnet. Install and run tailscale up first, then rerun installer.sh."
   if [[ -z "$RELAY_HOST" ]]; then RELAY_HOST="0.0.0.0"; fi
   if [[ -z "$CONTROL_HOST" ]]; then CONTROL_HOST="0.0.0.0"; fi
   CONFIG_DIR="${MANAROUTER_CONFIG_DIR:-$HOME/.config/manarouter}"
@@ -125,7 +127,9 @@ control = cfg.setdefault('control', {})
 relay['host'] = relay_host
 control['host'] = control_host
 tmp = path + '.tmp'
-with open(tmp, 'w') as f:
+# Create the temp file with 0600 from the start: open() would expose the config under the umask.
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w') as f:
     json.dump(cfg, f, indent=2)
     f.write('\n')
 os.chmod(tmp, 0o600)
@@ -138,7 +142,6 @@ PY
     log "No config exists yet; the defaults stay loopback. Create a client key, then rerun with --tailnet."
   fi
 
-  command -v tailscale >/dev/null 2>&1 || die "tailscale is required with --tailnet. Install and run tailscale up first, then rerun installer.sh."
   TS_NAME="${TAILSCALE_NAME:-$(hostname -s 2>/dev/null || hostname)}"
   TS_DNS="$(tailscale status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("Self",{}).get("DNSName","").rstrip("."))' 2>/dev/null || true)"
   if [[ -z "$TS_DNS" ]]; then TS_DNS="$TS_NAME"; fi
@@ -146,10 +149,16 @@ PY
 
   # Port forms that exist on current tailscaled: `--http=<port>` publishes an HTTP route on the
   # tailnet DNS name; bare `--bg 443` publishes the relay over HTTPS at the apex.
-  tailscale serve --bg --http=20900 http://127.0.0.1:20900 >/dev/null 2>&1 || true
-  tailscale serve --bg --http=20901 http://127.0.0.1:20901 >/dev/null 2>&1 || true
-  tailscale serve --bg http://127.0.0.1:20900 >/dev/null 2>&1 || true
-  log "Tailscale Serve: https://$TS_FQDN/ -> http://127.0.0.1:20900; http://$TS_FQDN:20900/ -> http://127.0.0.1:20900; http://$TS_FQDN:20901/ -> http://127.0.0.1:20901"
+  # A failed route is reported, not announced as configured.
+  serve_ok=1
+  tailscale serve --bg --http=20900 http://127.0.0.1:20900 >/dev/null 2>&1 || serve_ok=0
+  tailscale serve --bg --http=20901 http://127.0.0.1:20901 >/dev/null 2>&1 || serve_ok=0
+  tailscale serve --bg http://127.0.0.1:20900 >/dev/null 2>&1 || serve_ok=0
+  if [[ "$serve_ok" == 1 ]]; then
+    log "Tailscale Serve: https://$TS_FQDN/ -> http://127.0.0.1:20900; http://$TS_FQDN:20900/ -> http://127.0.0.1:20900; http://$TS_FQDN:20901/ -> http://127.0.0.1:20901"
+  else
+    log "WARNING: one or more Tailscale Serve routes could not be configured; check 'tailscale serve status' and rerun installer.sh."
+  fi
 fi
 
 if [[ "$INSTALL_USER_SERVICES" == "1" ]]; then

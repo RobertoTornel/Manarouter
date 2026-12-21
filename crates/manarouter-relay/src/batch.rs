@@ -1147,12 +1147,15 @@ impl BatchLane {
         // What the batches that settled before the crash already spent, so a resumed batch's cap counts
         // money that was really spent rather than starting again from zero.
         let spent_before: f64 = settled.values().map(item_cost).sum();
+        // A batch cancelled before the crash stays cancelled: `cancelling_at` is written to disk by
+        // `cancel`, and resuming it would dispatch (and bill) items the operator already stopped.
+        let was_cancelled = meta.cancelling_at.is_some();
         let job = Arc::new(Job {
             id,
             dir: dir.to_path_buf(),
             items,
             meta: Mutex::new(meta),
-            cancelled: AtomicBool::new(false),
+            cancelled: AtomicBool::new(was_cancelled),
             cancelled_notify: Notify::new(),
             outstanding: AtomicUsize::new(0),
             spent: Mutex::new(spent_before),
@@ -2170,8 +2173,14 @@ fn summarize(results: &[ItemResult]) -> Option<BatchUsage> {
     for result in results {
         usage.gpu_seconds += result.gpu_seconds;
         usage.cold_starts += u64::from(result.cold_starts);
-        usage.prompt_tokens += result.prompt_tokens.unwrap_or(0);
-        usage.completion_tokens += result.completion_tokens.unwrap_or(0);
+        // Token counts are whatever the provider reported, so they are summed without trusting that
+        // the total fits.
+        usage.prompt_tokens = usage
+            .prompt_tokens
+            .saturating_add(result.prompt_tokens.unwrap_or(0));
+        usage.completion_tokens = usage
+            .completion_tokens
+            .saturating_add(result.completion_tokens.unwrap_or(0));
 
         match result.price_per_second {
             Some(price) => {
@@ -2212,7 +2221,7 @@ fn summarize(results: &[ItemResult]) -> Option<BatchUsage> {
         }
     }
 
-    usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+    usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
     // A partial total presented as a total is worse than no total, so an unpriced item makes the whole
     // cost figure unknown.
     usage.cost_usd = if priced { Some(cost) } else { None };

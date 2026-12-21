@@ -195,7 +195,7 @@ def _as_int(value: Any, name: str) -> int:
         raise ValueError(f"{name} must be an integer, not a boolean")
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # JSON "Infinity" makes int() raise OverflowError
         raise ValueError(f"{name} must be an integer") from None
     if isinstance(value, float) and value != number:
         raise ValueError(f"{name} must be a whole number")

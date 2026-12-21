@@ -115,7 +115,9 @@ impl SpendEvent {
     /// Total tokens this event is known to have cost. Unknown counts cost nothing, by the rule in
     /// the module docs.
     pub fn tokens(&self) -> u64 {
-        self.input_tokens.unwrap_or(0) + self.output_tokens.unwrap_or(0)
+        self.input_tokens
+            .unwrap_or(0)
+            .saturating_add(self.output_tokens.unwrap_or(0))
     }
 }
 
@@ -453,11 +455,17 @@ fn measure_one<'a>(
     let in_window = events.filter(|event| event.at_ms >= start_ms && event.at_ms <= now_ms);
     spend.measured = true;
     for event in in_window.clone() {
-        spend.requests += 1;
-        spend.input_tokens += event.input_tokens.unwrap_or(0);
-        spend.output_tokens += event.output_tokens.unwrap_or(0);
-        spend.cost_cents += event.cost_cents.unwrap_or(0);
-        spend.tokens += event.tokens();
+        spend.requests = spend.requests.saturating_add(1);
+        spend.input_tokens = spend
+            .input_tokens
+            .saturating_add(event.input_tokens.unwrap_or(0));
+        spend.output_tokens = spend
+            .output_tokens
+            .saturating_add(event.output_tokens.unwrap_or(0));
+        spend.cost_cents = spend
+            .cost_cents
+            .saturating_add(event.cost_cents.unwrap_or(0));
+        spend.tokens = spend.tokens.saturating_add(event.tokens());
     }
 
     // Every dimension is a separate allowance. The window opens at the latest recovery instant.
@@ -500,7 +508,7 @@ fn recovery<'a>(
     value_of: fn(&SpendEvent) -> u64,
 ) -> Option<u64> {
     for event in in_window {
-        remaining -= value_of(event);
+        remaining = remaining.saturating_sub(value_of(event));
         if remaining < limit {
             return Some(event.at_ms.saturating_add(span_ms));
         }

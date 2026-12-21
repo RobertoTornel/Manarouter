@@ -86,7 +86,10 @@ fn is_name(name: &str) -> bool {
 /// genuinely use (`-`, `.`, `_`, `~` are already unreserved; the rest is refused). Percent-encoding
 /// is refused too: a value that is already encoded would be encoded again by the HTTP client.
 fn is_url_safe(value: &str) -> bool {
+    // `.` and `..` pass the character test but are dot segments when spliced into a path.
     !value.is_empty()
+        && value != "."
+        && value != ".."
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'))
@@ -171,10 +174,34 @@ pub fn substitute<S: std::borrow::Borrow<str>>(
                 }
             }
         }
-        // Not a placeholder: copy the byte and move on. Multi-byte UTF-8 is copied byte by byte,
-        // which preserves the string because only ASCII bytes are ever interpreted.
-        out.push(bytes[index] as char);
-        index += 1;
+        // Not a placeholder: copy the whole character and move on. Casting a lone UTF-8 byte to
+        // `char` would turn every non-ASCII character into mojibake.
+        let ch = template[index..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        index += ch.len_utf8();
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn non_ascii_template_text_survives_substitution() {
+        let values = BTreeMap::from([("account_id".to_owned(), "abc")]);
+        assert_eq!(
+            substitute("https://exämple.test/{account_id}/é", &values).unwrap(),
+            "https://exämple.test/abc/é"
+        );
+    }
+
+    #[test]
+    fn dot_segments_are_not_usable_values() {
+        for value in [".", ".."] {
+            let values = BTreeMap::from([("account_id".to_owned(), value)]);
+            assert!(substitute("https://h.test/a/{account_id}/b", &values).is_err());
+        }
+    }
 }

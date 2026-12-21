@@ -242,6 +242,7 @@ async fn collect_bounded(resp: &mut UpstreamResponse, max: usize) -> Vec<u8> {
                     _ => break,
                 }
             }
+            out.truncate(max);
             out
         }
     }
@@ -279,12 +280,12 @@ async fn side_call_bounded(
 /// Build the header set a side call carries: bearer, the CLI's Bun UA, and extras.
 fn side_headers(credential: &str, extra: &[(&str, String)]) -> HeaderMap {
     let mut map = HeaderMap::with_capacity(4 + extra.len());
-    map.insert(
-        http::header::AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {credential}"))
-            .map_err(|_| Error::Auth("credential is not a valid header value".to_owned()))
-            .unwrap(),
-    );
+    // A credential that is not a valid header value (a stray newline, say) must not panic the
+    // request task: the header is left off and the provider answers 401, which the callers already
+    // report as a refused credential.
+    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {credential}")) {
+        map.insert(http::header::AUTHORIZATION, value);
+    }
     map.insert(
         http::header::USER_AGENT,
         HeaderValue::from_static(BUN_USER_AGENT),
@@ -351,7 +352,9 @@ fn refusal_text(body: &[u8]) -> String {
     if trimmed.is_empty() {
         "(no body)".to_owned()
     } else {
-        trimmed[..trimmed.len().min(300)].to_owned()
+        // Characters, not bytes: the body is the provider's, and a byte cut can land inside a
+        // multi-byte character, which would panic here.
+        trimmed.chars().take(300).collect()
     }
 }
 
@@ -1018,10 +1021,17 @@ fn parse_rfc3339_ms(text: &str) -> Option<u64> {
     let year: i64 = parts.next()?.parse().ok()?;
     let month: i64 = parts.next()?.parse().ok()?;
     let day: i64 = parts.next()?.parse().ok()?;
+    // The text is the server's: keep the date arithmetic and the millisecond product in range.
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
     let mut hms_parts = hms.split(':');
     let hour: u64 = hms_parts.next()?.parse().ok()?;
     let minute: u64 = hms_parts.next()?.parse().ok()?;
     let second: u64 = hms_parts.next()?.parse().ok()?;
+    if hour > 24 || minute > 59 || second > 60 {
+        return None;
+    }
     let days = days_from_civil(year, month, day);
     let secs = days.max(0) as u64 * 86_400 + hour * 3600 + minute * 60 + second;
     Some(secs * 1000 + millis)

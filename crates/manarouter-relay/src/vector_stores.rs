@@ -1555,6 +1555,12 @@ async fn prepare_attachments(
         }
     }
 
+    // The caps are checked as each file is chunked, not after all of them: a request may name
+    // hundreds of files, and holding every one's text and chunks before refusing would let one
+    // request commit far more memory than the cap allows.
+    let (max_chunks, max_text_bytes) = chunk_caps();
+    let mut total_chunks = existing_chunks;
+    let mut total_bytes = existing_bytes;
     let mut sources: Vec<(String, Option<String>, Vec<String>)> =
         Vec::with_capacity(file_ids.len());
     for file_id in file_ids {
@@ -1565,13 +1571,6 @@ async fn prepare_attachments(
             .map_err(|error| {
                 Refusal::internal(format!("chunking file \"{owned_id}\" failed: {error}"))
             })?;
-        sources.push((file_id.clone(), filename, pieces));
-    }
-
-    let (max_chunks, max_text_bytes) = chunk_caps();
-    let mut total_chunks = existing_chunks;
-    let mut total_bytes = existing_bytes;
-    for (_, _, pieces) in &sources {
         let bytes = pieces.iter().map(|piece| piece.len()).sum::<usize>();
         total_chunks = total_chunks
             .checked_add(pieces.len())
@@ -1582,6 +1581,7 @@ async fn prepare_attachments(
         if total_chunks > max_chunks || total_bytes > max_text_bytes {
             return Err(too_large(max_chunks, max_text_bytes));
         }
+        sources.push((file_id.clone(), filename, pieces));
     }
 
     let mut texts = Vec::new();
@@ -1690,6 +1690,8 @@ fn append_prepared(
         }
     }
     if let Err(error) = append_chunks(&store.chunks_path(), &chunks) {
+        // A failed append may have left a partial line behind; rewrite the file from memory.
+        let _ = write_chunks_atomic(&store.chunks_path(), &state.chunks);
         return Err(Refusal::internal(format!(
             "cannot write the vector store's chunks: {error}"
         )));
@@ -2630,8 +2632,25 @@ fn load_store(id: &str, dir: PathBuf) -> Result<Store, String> {
     if record.id != id {
         return Err(format!("{STORE_FILE} names \"{}\"", record.id));
     }
-    let chunks = read_chunks(&dir.join(CHUNKS_FILE))
-        .map_err(|error| format!("cannot read {CHUNKS_FILE}: {error}"))?;
+    let chunks_path = dir.join(CHUNKS_FILE);
+    let (mut chunks, torn) =
+        read_chunks(&chunks_path).map_err(|error| format!("cannot read {CHUNKS_FILE}: {error}"))?;
+    // An attach appends its chunks before it writes the record, so a crash in between leaves chunks
+    // that no file record names. Search reads every loaded chunk, so they must not be loaded: they
+    // would be returned as results from a file that was never attached, and attaching that file
+    // again would duplicate them.
+    let attached: HashSet<&str> = record
+        .files
+        .iter()
+        .map(|file| file.file_id.as_str())
+        .collect();
+    let before = chunks.len();
+    chunks.retain(|chunk| attached.contains(chunk.file_id.as_str()));
+    if torn || chunks.len() != before {
+        if let Err(error) = write_chunks_atomic(&chunks_path, &chunks) {
+            tracing::warn!(store = %id, %error, "could not repair the vector store's chunks file");
+        }
+    }
     Ok(Store {
         id: id.to_owned(),
         dir,
@@ -2640,23 +2659,36 @@ fn load_store(id: &str, dir: PathBuf) -> Result<Store, String> {
     })
 }
 
-fn read_chunks(path: &Path) -> std::io::Result<Vec<Chunk>> {
+/// Read the chunks file, and say whether its last line was torn.
+///
+/// An append is not atomic, so a crash mid-append can leave a partial final line. That line is the
+/// unfinished attach and is dropped (the caller rewrites the file); a bad line anywhere else is
+/// corruption and fails the load.
+fn read_chunks(path: &Path) -> std::io::Result<(Vec<Chunk>, bool)> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), false))
+        }
         Err(error) => return Err(error),
     };
     let reader = BufReader::new(file);
     let mut chunks = Vec::new();
+    let mut torn: Option<std::io::Error> = None;
     for line in reader.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        let chunk: Chunk = serde_json::from_str(&line).map_err(json_io)?;
-        chunks.push(chunk);
+        if let Some(error) = torn.take() {
+            return Err(error);
+        }
+        match serde_json::from_str::<Chunk>(&line) {
+            Ok(chunk) => chunks.push(chunk),
+            Err(error) => torn = Some(json_io(error)),
+        }
     }
-    Ok(chunks)
+    Ok((chunks, torn.is_some()))
 }
 
 fn write_new_store(dir: &Path, record: &StoreRecord, chunks: &[Chunk]) -> Result<(), Refusal> {
@@ -2667,12 +2699,13 @@ fn write_new_store(dir: &Path, record: &StoreRecord, chunks: &[Chunk]) -> Result
         let record_bytes = serde_json::to_vec(record).map_err(|error| {
             Refusal::internal(format!("cannot encode the vector store: {error}"))
         })?;
-        write_atomic(&dir.join(STORE_FILE), &record_bytes).map_err(|error| {
-            Refusal::internal(format!("cannot write the vector store: {error}"))
-        })?;
+        // Chunks first: `store.json` is what makes the store exist, so a crash between the two
+        // leaves a directory with no record (skipped at load), never a record naming absent chunks.
         write_chunks_atomic(&dir.join(CHUNKS_FILE), chunks).map_err(|error| {
             Refusal::internal(format!("cannot write the vector store's chunks: {error}"))
-        })
+        })?;
+        write_atomic(&dir.join(STORE_FILE), &record_bytes)
+            .map_err(|error| Refusal::internal(format!("cannot write the vector store: {error}")))
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(dir);

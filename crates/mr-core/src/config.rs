@@ -1289,12 +1289,20 @@ fn write_config_atomically(path: &Path, json: &str) -> Result<()> {
     // conductor and every `mr` command, so two saves that overlap can interleave on one file:
     // the second truncates what the first is still writing, and the rename then publishes a
     // document with a hole in it. The snapshot writer already names its temp file with the pid.
-    let temp_name = format!(".{}.{}.tmp", file_name_of(path), std::process::id());
+    // The counter keeps two saves from threads of one process (the conductor serves requests
+    // concurrently) from sharing a temporary file as well.
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp_name = format!(
+        ".{}.{}.{}.tmp",
+        file_name_of(path),
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let tmp = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(parent) => parent.join(temp_name),
         None => PathBuf::from(temp_name),
     };
-    {
+    let written = (|| -> Result<()> {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)
             .map_err(|e| Error::Config(format!("cannot write {}: {e}", tmp.display())))?;
@@ -1302,12 +1310,16 @@ fn write_config_atomically(path: &Path, json: &str) -> Result<()> {
             .map_err(|e| Error::Config(format!("cannot write {}: {e}", tmp.display())))?;
         f.sync_all()
             .map_err(|e| Error::Config(format!("cannot flush {}: {e}", tmp.display())))?;
+        // The config references secret ids but never contains secrets, so 0644 is acceptable; the
+        // directory is not, because it also holds the vault.
+        std::fs::rename(&tmp, path)
+            .map_err(|e| Error::Config(format!("cannot replace {}: {e}", path.display())))
+    })();
+    if written.is_err() {
+        // Do not leave a stray temporary file behind on a full disk or a failed rename.
+        let _ = std::fs::remove_file(&tmp);
     }
-    // The config references secret ids but never contains secrets, so 0644 is acceptable; the
-    // directory is not, because it also holds the vault.
-    std::fs::rename(&tmp, path)
-        .map_err(|e| Error::Config(format!("cannot replace {}: {e}", path.display())))?;
-    Ok(())
+    written
 }
 
 /// The final path component, for building a sibling temporary name.
@@ -2211,6 +2223,15 @@ impl Config {
             // the panel trigger a recompile.
             index.hash(&mut hasher);
             p.id.as_str().hash(&mut hasher);
+            // The compiled provider plan also carries the base URL, dialect, auth, headers,
+            // timeouts, route overrides, account credentials, quota windows, billing and model
+            // reasoning settings, none of which are listed field by field below. Without them a
+            // hand edit to one of those, followed by a relay restart, loaded the old snapshot
+            // because its digest still matched. The authored provider's own JSON covers all of
+            // it; a spurious recompile after an unrelated edit is cheap, a stale route is not.
+            if let Ok(authored) = serde_json::to_string(p) {
+                authored.hash(&mut hasher);
+            }
             p.enabled.hash(&mut hasher);
             p.key_strategy.hash(&mut hasher);
             // The scope decides which keys a refusal is recorded under, so it changes routing as
