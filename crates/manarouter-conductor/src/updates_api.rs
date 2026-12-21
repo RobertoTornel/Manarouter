@@ -463,7 +463,12 @@ async fn install_release(
         .ok_or_else(|| "executable has no parent directory".to_owned())?
         .to_path_buf();
 
-    let backup_dir = std::env::temp_dir().join(format!(
+    // The systemd unit has PrivateTmp enabled, so temporary storage disappears on restart.
+    let backup_root = mr_core::config::state_dir().join("update-backups");
+    tokio::fs::create_dir_all(&backup_root)
+        .await
+        .map_err(|e| format!("could not create the update backup location: {e}"))?;
+    let backup_dir = backup_root.join(format!(
         "manarouter-backup-before-{safe_version}-{}",
         mr_core::now_millis()
     ));

@@ -67,7 +67,7 @@ By default (`updates.enabled: true`), the conductor checks GitHub Releases (`Rob
 
 - The **Update to vX.Y.Z** button appears in the panel header **only when** `updates.enabled` is `true` and a newer release is published.
 - Clicking it shows the current and target versions and release notes, then asks for confirmation.
-- On confirmation, the conductor downloads the matching platform tarball (`manarouter-linux-x86_64.tar.gz` or `manarouter-linux-aarch64.tar.gz`), verifies the published `.sha256` checksum, backs up existing binaries/`panel/`/`docs/` outside the active path, atomically replaces the binaries, syncs `panel/` and `docs/`, and restarts the services.
+- On confirmation, the conductor downloads the matching platform tarball (`manarouter-linux-x86_64.tar.gz` or `manarouter-linux-aarch64.tar.gz`), verifies the published `.sha256` checksum, and backs up the active binaries, panel, and manual under `update-backups/` in the state directory. It then replaces the files and restarts the services. The backup survives the restart.
 - To opt out, open **Settings → Updates** and turn off **Check for updates automatically** (or set `"updates": { "enabled": false }` in `config.json`).
 
 ## API reference
