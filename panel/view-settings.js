@@ -14,20 +14,34 @@ export async function renderSettings(mount, ctx) {
   const latencyCard = h('div', { class: 'card' }, h('h2', {}, 'Relay connection pool'));
   const accessCard = h('div', { class: 'card' }, h('h2', {}, 'Client-key access'));
   const diagnosticsCard = h('div', { class: 'card' }, h('h2', {}, 'Relay diagnostics'));
-  const quotaDisplayCard = h('div', { class: 'card' }, h('h2', {}, 'Quota display'));
+  const quotaDisplayCard = h('div', { class: 'card wide' }, h('h2', {}, 'Quota display'));
   const quotaProbeCard = h('div', { class: 'card wide' }, h('h2', {}, 'Quota probing'));
-  const pricingCard = h('div', { class: 'card' }, h('h2', {}, 'Pricing data'));
+  const pricingCard = h('div', { class: 'card wide' }, h('h2', {}, 'Pricing data'));
   const passwordCard = h('div', { class: 'card' }, h('h2', {}, 'Panel password'));
-  const updatesCard = h('div', { class: 'card' }, h('h2', {}, 'Updates'));
+  const updatesCard = h('div', { class: 'card wide' }, h('h2', {}, 'Updates'));
   const rawCard = h('div', { class: 'card wide' }, h('h2', {}, 'Raw configuration'));
-  // Eight full-width cards made Settings a long single column with no reading rhythm. A two-up
-  // grid keeps the wide forms (ports and raw JSON) full width and pairs the short
-  // ones. Quota probing joins them wide: a candidate list is a row of paths, each with its own
-  // label and reorder buttons, and pairing it with a narrow card would squeeze the paths into a
-  // column.
-  mount.replaceChildren(h('div', { class: 'settings-grid' },
-    portsCard, latencyCard, accessCard, diagnosticsCard, quotaDisplayCard, quotaProbeCard,
-    pricingCard, passwordCard, updatesCard, rawCard));
+
+  const sections = [
+    { id: 'settings-access', label: 'Network & access', cards: [portsCard, accessCard, passwordCard] },
+    { id: 'settings-relay', label: 'Relay', cards: [latencyCard, diagnosticsCard, pricingCard] },
+    { id: 'settings-quota', label: 'Quota', cards: [quotaDisplayCard, quotaProbeCard] },
+    { id: 'settings-system', label: 'System', cards: [updatesCard, rawCard] },
+  ];
+
+  // Use native buttons instead of fragment links so the hash router stays on #/settings.
+  const nav = h('nav', { class: 'settings-nav', 'aria-label': 'Settings sections' },
+    ...sections.map(({ id, label }) => h('button', {
+      class: 'btn',
+      type: 'button',
+      onclick: () => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+    }, label)));
+
+  mount.replaceChildren(
+    nav,
+    ...sections.map(({ id, label, cards }) => h('section', { class: 'settings-section', id },
+      h('h2', { class: 'settings-section-title' }, label),
+      h('div', { class: 'settings-grid' }, ...cards))),
+  );
 
   const rawConfig = api.getRaw('/api/config/raw');
   const initialConfig = rawConfig.then(parseConfig);
@@ -36,12 +50,13 @@ export async function renderSettings(mount, ctx) {
   });
   await Promise.all([
     renderPorts(), renderPassword(), renderLatency(rawConfig, initialConfig), renderPricing(),
+    renderUpdates(),
     configCard(accessCard, 'Client-key access', renderAccess),
     configCard(diagnosticsCard, 'Relay diagnostics', renderDiagnostics),
     configCard(quotaDisplayCard, 'Quota display', renderQuotaDisplay),
     configCard(quotaProbeCard, 'Quota probing', renderQuotaProbe),
   ]);
-  renderRaw(); // sequential on purpose: the textarea is heavy and it can stream in last
+  renderRaw();
 
   // ------------------------------------------------------------------ ports
 
@@ -712,15 +727,28 @@ export async function renderSettings(mount, ctx) {
       saveBtn.disabled = false;
     });
 
-    rawCard.replaceChildren(
-      h('h2', {}, 'Raw configuration'),
+    let loaded = false;
+    const disclosure = h('details', { class: 'settings-advanced' },
+      h('summary', {}, 'Edit raw configuration JSON'),
       h('p', { class: 'hint settings-lede' },
         'The whole config file, exactly as on disk (secrets omitted by the API). Structured views elsewhere in the panel edit the same file.'),
       ta,
       h('div', { class: 'dialog-actions' }, loadBtn, validateBtn, saveBtn),
       result,
     );
-    await loadRaw();
+    disclosure.addEventListener('toggle', () => {
+      if (disclosure.open && !loaded) {
+        loaded = true;
+        void loadRaw();
+      }
+    });
+
+    rawCard.replaceChildren(
+      h('h2', {}, 'Raw configuration'),
+      h('p', { class: 'hint settings-lede' },
+        'Inspect, validate, or directly edit config.json when a structured form does not cover a field.'),
+      disclosure,
+    );
   }
 
   async function renderUpdates() {
@@ -766,9 +794,9 @@ export async function renderSettings(mount, ctx) {
     updatesCard.replaceChildren(
       h('h2', {}, 'Updates'),
       toggleCtl.row,
-      h('p', { class: 'hint' }, summary),
-      h('div', { class: 'dialog-actions' }, checkBtn),
+      h('div', { class: 'settings-updates-row' },
+        h('p', { class: 'hint', style: 'margin:0;' }, summary),
+        checkBtn),
     );
   }
-  await renderUpdates();
 }
