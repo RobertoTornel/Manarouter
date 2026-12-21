@@ -344,3 +344,63 @@ pub fn harvest_endpoint(log: &str) -> Option<ServeEndpoint> {
         .rfind(|rest| rest.starts_with('{'))?;
     serde_json::from_str(line).ok()
 }
+
+/// The kernel slug for a serve job: the GGUF stem, lower-cased, `serve-` prefixed.
+pub fn serve_kernel_slug(model_file: &str) -> String {
+    let stem = model_file
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_file)
+        .trim_end_matches(".gguf");
+    let mut slug: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    let slug = slug.trim_matches('-');
+    let prefixed = format!("serve-{}", if slug.is_empty() { "model" } else { slug });
+    prefixed
+        .chars()
+        .take(63)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_owned()
+}
+
+/// Build the `save_notebook` MCP request payload for a Kaggle serve job.
+///
+/// Always sends Kaggle's SCREAMING_SNAKE machine shape (`NVIDIA_TESLA_T4`) so the scheduler
+/// allocates the GPU, and sets `enable_internet: true` so the kernel can download weights and open
+/// its tunnel.
+pub fn serve_notebook_request(
+    job: &ServeJob,
+    slug: &str,
+    script: &str,
+    deadline_secs: u64,
+) -> Result<serde_json::Value, String> {
+    if !slug.contains('/') || slug.split('/').any(str::is_empty) {
+        return Err(format!("{slug} is not a full Kaggle notebook slug"));
+    }
+    let title = slug
+        .rsplit('/')
+        .next()
+        .unwrap_or(&job.model_file)
+        .to_owned();
+    let gym = super::kaggle::FineTuneJob {
+        model: title,
+        dataset_sources: Vec::new(),
+        script: script.to_owned(),
+        language: "python".to_owned(),
+        enable_internet: true,
+        accelerator: Some("NVIDIA_TESLA_T4".to_owned()),
+    };
+    super::kaggle::save_notebook_request_with_timeout(&gym, slug, deadline_secs)
+}

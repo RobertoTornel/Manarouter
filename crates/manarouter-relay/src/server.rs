@@ -6217,10 +6217,26 @@ async fn attempt_step(
                             )
                             .await
                     } else {
+                        let serve = provider.serve.as_ref();
+                        let kaggle_token =
+                            crate::kaggle_wake::serve_account(serve).and_then(|acct| {
+                                let vault_id = format!("rental:{acct}");
+                                match app.vault.get(&vault_id) {
+                                    Ok(Some(v)) => Some(v),
+                                    Ok(None) => app
+                                        .vault
+                                        .refreshed()
+                                        .ok()
+                                        .and_then(|fresh| fresh.get(&vault_id).ok().flatten()),
+                                    Err(_) => None,
+                                }
+                            });
                         app.kaggle_waker
                             .wake(
                                 step.provider_id.as_str(),
                                 provider.rental_platform.as_deref(),
+                                serve,
+                                kaggle_token.as_deref(),
                             )
                             .await
                     };

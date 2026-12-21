@@ -225,9 +225,7 @@ fn build_state(config: &Config, addr: SocketAddr) -> Result<AppState, StartupErr
         jobs,
         auto_start_rentals: config.auto_start_rentals,
         waker: Arc::new(crate::modal_wake::ModalWaker::new(waker_dir)),
-        kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::on_port(
-            config.control.port,
-        )),
+        kaggle_waker: Arc::new(crate::kaggle_wake::KaggleWaker::new()),
         rental_cooldown: config.rental_cooldown.clone(),
     };
     if config.auto_start_rentals {
