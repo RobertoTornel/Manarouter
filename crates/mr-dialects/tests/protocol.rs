@@ -256,3 +256,66 @@ fn gemini_tool_replay_carries_the_signature_from_the_original_turn() {
         );
     }
 }
+
+#[test]
+fn anthropic_to_openai_response_keeps_input_and_cache_tokens() {
+    let context = TranslateCtx::new(RouteKind::ChatCompletions, Dialect::Anthropic, "upstream");
+    let response = json!({
+        "id": "msg_cache", "type": "message", "role": "assistant", "model": "upstream",
+        "content": [{"type": "text", "text": "Hi"}], "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 12,
+            "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 40,
+            "output_tokens": 7
+        }
+    });
+    let answer = translate_response_body(&context, response.to_string().as_bytes()).unwrap();
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    // Chat Completions' `prompt_tokens` is the inclusive total, with the cache split alongside.
+    assert_eq!(answer["usage"]["prompt_tokens"], 1052);
+    assert_eq!(answer["usage"]["completion_tokens"], 7);
+    assert_eq!(answer["usage"]["total_tokens"], 1059);
+    assert_eq!(answer["usage"]["prompt_tokens_details"]["cached_tokens"], 1000);
+    assert_eq!(answer["usage"]["prompt_tokens_details"]["cache_write_tokens"], 40);
+}
+
+#[test]
+fn anthropic_to_openai_stream_carries_input_and_cache_usage_on_the_finish_chunk() {
+    use mr_dialects::StreamState;
+    let context = TranslateCtx::new(RouteKind::ChatCompletions, Dialect::Anthropic, "upstream");
+    let mut state = StreamState::default();
+    let frames = [
+        json!({"type":"message_start","message":{
+            "id":"msg_cache","type":"message","role":"assistant","model":"upstream",
+            "content":[],
+            "usage":{"input_tokens":12,"cache_read_input_tokens":1000,
+                     "cache_creation_input_tokens":0,"output_tokens":0}
+        }}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+               "usage":{"output_tokens":7}}),
+    ];
+    let mut chunks = Vec::new();
+    for frame in &frames {
+        for wire in mr_dialects::translate_sse_data_for(&context, &frame.to_string(), Some(&mut state)).unwrap() {
+            if let Some(data) = wire.trim().strip_prefix("data:") {
+                if data.trim() != "[DONE]" {
+                    chunks.push(serde_json::from_str::<Value>(data.trim()).unwrap());
+                }
+            }
+        }
+    }
+    let usage = chunks
+        .iter()
+        .find_map(|c| c.get("usage").filter(|u| !u.is_null()))
+        .expect("terminal chunk carries usage");
+    assert_eq!(usage["prompt_tokens"], 1012);
+    assert_eq!(usage["completion_tokens"], 7);
+    assert_eq!(usage["total_tokens"], 1019);
+    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 1000);
+    // Only the finish chunk may carry usage; an earlier chunk must not repeat a partial object.
+    assert_eq!(chunks.iter().filter(|c| c.get("usage").is_some_and(|u| !u.is_null())).count(), 1);
+}
