@@ -953,24 +953,29 @@ async fn rpc_join(
 ) -> ApiResult<Json<Value>> {
     let supplied_hash = payload_digest(&normalize_pairing_code(&body.code));
     let now = now_millis();
-    {
+    let failed = {
         let mut rt = runtime().write().await;
         let Some(pending) = rt.pairing_code.as_mut() else {
             return Err(ApiError::unauthorized("invalid or expired pairing code"));
         };
         if pending.expires_at < now {
             rt.pairing_code = None;
-            return Err(ApiError::unauthorized("invalid or expired pairing code"));
-        }
-        if !constant_time_eq(&pending.hash, &supplied_hash) {
+            true
+        } else if !constant_time_eq(&pending.hash, &supplied_hash) {
             pending.attempts = pending.attempts.saturating_add(1);
             if pending.attempts >= MAX_PAIRING_ATTEMPTS {
                 rt.pairing_code = None;
             }
-            return Err(ApiError::unauthorized("invalid or expired pairing code"));
+            true
+        } else {
+            // Single-use: consume immediately.
+            rt.pairing_code = None;
+            false
         }
-        // Single-use: consume immediately.
-        rt.pairing_code = None;
+    };
+    if failed {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        return Err(ApiError::unauthorized("invalid or expired pairing code"));
     }
 
     let (lead_id, lead_name, lead_url) =

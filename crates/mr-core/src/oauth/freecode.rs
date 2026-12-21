@@ -1057,10 +1057,6 @@ fn identity_headers_with(installation: &str) -> Vec<(&'static str, String)> {
     headers
 }
 
-fn identity_headers() -> Vec<(&'static str, String)> {
-    identity_headers_with(installation_id())
-}
-
 // ---------------------------------------------------------------------------------------------
 // Server-clock alignment
 // ---------------------------------------------------------------------------------------------
@@ -1238,6 +1234,7 @@ pub fn request_headers(
 /// endpoints. Returns `authorization` when a session token is supplied.
 fn open_request_headers(
     key: &DpopKey,
+    installation: &str,
     method: &str,
     url: &str,
     session_token: Option<&str>,
@@ -1259,7 +1256,7 @@ fn open_request_headers(
     let proof_value = proof_with_key(key, method, url, session_token, server_clock())?;
     out.retain(|(existing, _)| existing != "dpop");
     out.push(("dpop".to_owned(), proof_value));
-    for (name, value) in identity_headers() {
+    for (name, value) in identity_headers_with(installation) {
         out.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
         out.push((name.to_owned(), value));
     }
@@ -1514,10 +1511,62 @@ fn parse_session(body: &Value) -> Option<SessionUser> {
     })
 }
 
+/// The opaque server-side state a Freecode login flow carries between the begin, exchange/poll
+/// and session-verify calls: the per-flow DPoP key and the fresh installation id minted when the
+/// flow started. Keeping both in one payload lets every request in the flow present the same
+/// identity from the very first authorize/device call through the token grant, the session read
+/// that validates it, and the resulting credential.
+struct FlowSecret {
+    key: DpopKey,
+    installation: String,
+}
+
+impl FlowSecret {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            key: DpopKey::generate()?,
+            installation: new_installation_id(),
+        })
+    }
+
+    fn encode(&self) -> Result<String> {
+        serde_json::to_string(&json!({
+            "dpop": self.key.to_jwk(),
+            "installation": self.installation,
+        }))
+        .map_err(|_| oauth_error("could not encode Freecode flow secret"))
+    }
+
+    fn decode(raw: &str) -> Result<Self> {
+        let value: Value =
+            serde_json::from_str(raw).map_err(|_| oauth_error("missing Freecode flow key"))?;
+        let key = value
+            .get("dpop")
+            .ok_or_else(|| oauth_error("missing Freecode flow key"))
+            .and_then(DpopKey::from_value)?;
+        let installation = value
+            .get("installation")
+            .and_then(Value::as_str)
+            .filter(|id| valid_installation_id(id))
+            .ok_or_else(|| oauth_error("missing Freecode flow installation id"))?
+            .to_owned();
+        Ok(Self { key, installation })
+    }
+}
+
 fn tokens_from_grant(
     body: &Value,
     key: &DpopKey,
     previous_refresh: Option<&str>,
+) -> Result<TokenSet> {
+    tokens_from_grant_with_installation(body, key, previous_refresh, None)
+}
+
+fn tokens_from_grant_with_installation(
+    body: &Value,
+    key: &DpopKey,
+    previous_refresh: Option<&str>,
+    installation: Option<&str>,
 ) -> Result<TokenSet> {
     let access = trimmed_string(body.get("access_token"));
     let expires_in = positive_int(body.get("expires_in"));
@@ -1541,17 +1590,27 @@ fn tokens_from_grant(
     tokens.expires_at = super::expires_at_from_secs(expires_in.min(i64::MAX as u64) as i64);
     tokens.token_type = "DPoP".into();
     tokens.extra.insert(KEY_FIELD.into(), key.to_jwk());
-    // Mint a dedicated installation id for each new login so separate accounts do not share one.
+    // A login flow mints one dedicated installation id when it starts and presents it on every
+    // request in the flow. Carry that same id into the credential; only callers without a flow
+    // (tests, legacy import paths) fall back to minting one here.
     if previous_refresh.is_none() {
-        tokens.extra.insert(
-            INSTALLATION_FIELD.into(),
-            Value::String(new_installation_id()),
-        );
+        let id = installation
+            .filter(|id| valid_installation_id(id))
+            .map(str::to_owned)
+            .unwrap_or_else(new_installation_id);
+        tokens
+            .extra
+            .insert(INSTALLATION_FIELD.into(), Value::String(id));
     }
     Ok(tokens)
 }
 
-fn parse_device_state(authorization: &DeviceAuthorization) -> Result<(String, String)> {
+struct DeviceState {
+    device: String,
+    secret: FlowSecret,
+}
+
+fn parse_device_state(authorization: &DeviceAuthorization) -> Result<DeviceState> {
     let value: Value = serde_json::from_str(&authorization.device_code)
         .map_err(|_| oauth_error("invalid Freecode device session"))?;
     let device = value
@@ -1559,12 +1618,12 @@ fn parse_device_state(authorization: &DeviceAuthorization) -> Result<(String, St
         .and_then(Value::as_str)
         .ok_or_else(|| oauth_error("missing Freecode device code"))?
         .to_owned();
-    let key = value
-        .get("key")
+    let secret = value
+        .get("secret")
         .and_then(Value::as_str)
-        .ok_or_else(|| oauth_error("missing Freecode device key"))?
-        .to_owned();
-    Ok((device, key))
+        .ok_or_else(|| oauth_error("missing Freecode device key"))
+        .and_then(FlowSecret::decode)?;
+    Ok(DeviceState { device, secret })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1575,14 +1634,25 @@ fn sanitize_poll_body(body: &Value) -> Option<String> {
     clean_code(body.get("error"))
 }
 
-fn poll_device(status: u16, reply: &HttpReply, body: &Value, key: &DpopKey) -> Result<DevicePoll> {
+fn poll_device(
+    status: u16,
+    reply: &HttpReply,
+    body: &Value,
+    secret: &FlowSecret,
+) -> Result<DevicePoll> {
     if (200..300).contains(&status) {
         let access = trimmed_string(body.get("access_token"));
         let refresh = trimmed_string(body.get("refresh_token"));
         if !valid_token_text(&access) || !valid_token_text(&refresh) {
             return Err(oauth_error("invalid_auth_response"));
         }
-        return tokens_from_grant(body, key, None).map(DevicePoll::Success);
+        return tokens_from_grant_with_installation(
+            body,
+            &secret.key,
+            None,
+            Some(&secret.installation),
+        )
+        .map(DevicePoll::Success);
     }
     match sanitize_poll_body(body).as_deref() {
         Some("authorization_pending") => Ok(DevicePoll::Waiting {
@@ -1699,9 +1769,7 @@ impl OAuthPlatform for Freecode {
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
         // Match the client's own check order: callback first, then PKCE/state.
         let url = authorize_url(&origins, state, pkce, &redirect_uri)?;
-        let key = DpopKey::generate()?;
-        let secret = serde_json::to_string(&key.to_jwk())
-            .map_err(|_| oauth_error("could not encode Freecode flow key"))?;
+        let secret = FlowSecret::new()?.encode()?;
         Ok((url, Some(secret)))
     }
 
@@ -1805,10 +1873,12 @@ async fn logout_with_http(http: &dyn OAuthHttp, tokens: &TokenSet) -> bool {
     let Ok(key) = key_from_tokens(tokens) else {
         return false;
     };
+    let installation = installation_id_for(tokens);
     if valid_token_text(&tokens.access_token) {
         let url = format!("{}{SIGN_OUT_PATH}", origins.api);
         let request = open_request_headers(
             &key,
+            installation,
             "POST",
             &url,
             Some(&tokens.access_token),
@@ -1835,6 +1905,7 @@ async fn logout_with_http(http: &dyn OAuthHttp, tokens: &TokenSet) -> bool {
     let url = format!("{}{REVOKE_PATH}", origins.auth);
     let Ok(headers) = open_request_headers(
         &key,
+        installation,
         "POST",
         &url,
         None,
@@ -1862,9 +1933,11 @@ async fn refresh_attempt(
     url: &str,
     refresh_token: &str,
     key: &DpopKey,
+    installation: &str,
 ) -> Result<(HttpReply, Value)> {
     let headers = open_request_headers(
         key,
+        installation,
         "POST",
         url,
         None,
@@ -1893,13 +1966,9 @@ impl Freecode {
         secret: Option<&str>,
     ) -> Result<TokenSet> {
         let origins = origins()?;
-        let key = secret
-            .and_then(|value| {
-                serde_json::from_str::<Value>(value)
-                    .ok()
-                    .and_then(|v| DpopKey::from_value(&v).ok())
-            })
-            .ok_or_else(|| oauth_error("missing Freecode flow key"))?;
+        let secret = secret
+            .ok_or_else(|| oauth_error("missing Freecode flow key"))
+            .and_then(FlowSecret::decode)?;
         let pkce = pkce.ok_or_else(|| oauth_error("invalid_pkce"))?;
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
         // Browser exchange probes server time first (`pe` -> `Se`).
@@ -1911,7 +1980,8 @@ impl Freecode {
         }
         let token_url = format!("{}{TOKEN_PATH}", origins.auth);
         let headers = open_request_headers(
-            &key,
+            &secret.key,
+            &secret.installation,
             "POST",
             &token_url,
             None,
@@ -1933,9 +2003,14 @@ impl Freecode {
         if !(200..300).contains(&reply.status) {
             return Err(signed_in_auth_error(reply.status, &reply, &body, true));
         }
-        let tokens = tokens_from_grant(&body, &key, None)?;
+        let tokens = tokens_from_grant_with_installation(
+            &body,
+            &secret.key,
+            None,
+            Some(&secret.installation),
+        )?;
         // `be` validates the grant by reading the session with the just-issued token.
-        self.verify_session_identity(http, &origins, &tokens, &key, true)
+        self.verify_session_identity(http, &origins, &tokens, &secret.key, true)
             .await?;
         Ok(tokens)
     }
@@ -1945,10 +2020,17 @@ impl Freecode {
         http: &dyn OAuthHttp,
     ) -> Result<(DeviceAuthorization, Option<String>)> {
         let origins = origins()?;
-        let key = DpopKey::generate()?;
+        let secret = FlowSecret::new()?;
         let url = format!("{}{DEVICE_PATH}", origins.auth);
-        let headers =
-            open_request_headers(&key, "POST", &url, None, Some("application/json"), &[])?;
+        let headers = open_request_headers(
+            &secret.key,
+            &secret.installation,
+            "POST",
+            &url,
+            None,
+            Some("application/json"),
+            &[],
+        )?;
         let body = json!({
             "client_id": CLIENT,
             "scope": SCOPE,
@@ -1981,17 +2063,16 @@ impl Freecode {
         }
         // `lt` records server time from the device-code response when it carries the header.
         server_clock().observe_server_time(&reply);
-        let secret = serde_json::to_string(&key.to_jwk())
-            .map_err(|_| oauth_error("could not encode Freecode flow key"))?;
+        let encoded = secret.encode()?;
         let authorization = DeviceAuthorization {
-            device_code: json!({"device": device_code, "key": secret}).to_string(),
+            device_code: json!({"device": device_code, "secret": encoded}).to_string(),
             user_code,
             verification_uri,
             verification_uri_complete,
             expires_in: Duration::from_secs(expires_in.min(3600)),
             interval: Duration::from_secs(interval.clamp(1, 3600)),
         };
-        Ok((authorization, Some(secret)))
+        Ok((authorization, Some(encoded)))
     }
 
     async fn device_poll_inner(
@@ -2001,13 +2082,11 @@ impl Freecode {
         _secret: Option<&str>,
     ) -> Result<DevicePoll> {
         let origins = origins()?;
-        let (device, key_json) = parse_device_state(authorization)?;
-        let key_value: Value = serde_json::from_str(&key_json)
-            .map_err(|_| oauth_error("invalid Freecode device key"))?;
-        let key = DpopKey::from_value(&key_value)?;
+        let state = parse_device_state(authorization)?;
         let url = format!("{}{TOKEN_PATH}", origins.auth);
         let headers = open_request_headers(
-            &key,
+            &state.secret.key,
+            &state.secret.installation,
             "POST",
             &url,
             None,
@@ -2016,17 +2095,17 @@ impl Freecode {
         )?;
         let form = [
             ("grant_type", GRANT_DEVICE),
-            ("device_code", device.as_str()),
+            ("device_code", state.device.as_str()),
             ("client_id", CLIENT),
         ];
         let reply = http
             .post_form_with_timeout(&url, &pairs(&headers), &form, REQUEST_TIMEOUT)
             .await?;
         let body = json_body(&reply.body);
-        let poll = poll_device(reply.status, &reply, &body, &key)?;
+        let poll = poll_device(reply.status, &reply, &body, &state.secret)?;
         match &poll {
             DevicePoll::Success(tokens) => {
-                self.verify_session_identity(http, &origins, tokens, &key, true)
+                self.verify_session_identity(http, &origins, tokens, &state.secret.key, true)
                     .await?;
             }
             DevicePoll::Failed { .. } => {}
@@ -2043,30 +2122,32 @@ impl Freecode {
     ) -> Result<TokenSet> {
         let origins = origins()?;
         let key = key_from_tokens(previous)?;
+        let installation = installation_id_for(previous);
         let url = format!("{}{TOKEN_PATH}", origins.auth);
         let mut network_failed = false;
-        let mut reply_body = match refresh_attempt(http, &url, refresh_token, &key).await {
-            Ok(reply) => reply,
-            Err(_) => {
-                network_failed = true;
-                refresh_attempt(http, &url, refresh_token, &key)
-                    .await
-                    .map_err(|_| {
-                        oauth_failure(
-                            super::refresh::FailureClass::Transient,
-                            "freecode",
-                            "auth_network_unavailable: refresh request failed",
-                        )
-                    })?
-            }
-        };
+        let mut reply_body =
+            match refresh_attempt(http, &url, refresh_token, &key, installation).await {
+                Ok(reply) => reply,
+                Err(_) => {
+                    network_failed = true;
+                    refresh_attempt(http, &url, refresh_token, &key, installation)
+                        .await
+                        .map_err(|_| {
+                            oauth_failure(
+                                super::refresh::FailureClass::Transient,
+                                "freecode",
+                                "auth_network_unavailable: refresh request failed",
+                            )
+                        })?
+                }
+            };
         // Clock-skew retry: the server accepted a server-time header and rejected the DPoP proof.
         if reply_body.0.status == 400
             && reply_body.1.get("error").and_then(Value::as_str) == Some("invalid_dpop_proof")
             && reply_body.1.get("dpop_reason").and_then(Value::as_str) == Some("clock_skew")
             && server_clock().observe_server_time(&reply_body.0)
         {
-            reply_body = refresh_attempt(http, &url, refresh_token, &key).await?;
+            reply_body = refresh_attempt(http, &url, refresh_token, &key, installation).await?;
         }
         // One retry after a network failure when the grant is reported invalid (the server may
         // have processed the rotation before the connection dropped).
@@ -2075,7 +2156,7 @@ impl Freecode {
             && network_failed
         {
             tokio::time::sleep(REFRESH_RETRY_DELAY).await;
-            reply_body = refresh_attempt(http, &url, refresh_token, &key).await?;
+            reply_body = refresh_attempt(http, &url, refresh_token, &key, installation).await?;
         }
         let (reply, body) = reply_body;
         if !(200..300).contains(&reply.status) {
@@ -2125,8 +2206,16 @@ impl Freecode {
         sign_in: bool,
     ) -> Result<SessionUser> {
         let url = format!("{}{SESSION_PATH}", origins.api);
-        let headers =
-            open_request_headers(key, "GET", &url, Some(&tokens.access_token), None, &[])?;
+        let installation = installation_id_for(tokens);
+        let headers = open_request_headers(
+            key,
+            installation,
+            "GET",
+            &url,
+            Some(&tokens.access_token),
+            None,
+            &[],
+        )?;
         let reply = http
             .get_with_timeout(&url, &pairs(&headers), REQUEST_TIMEOUT)
             .await?;
@@ -2423,6 +2512,207 @@ mod tests {
         }
     }
 
+    type RecordedCall = (String, String, HashMap<String, String>);
+
+    struct RecordingHttp {
+        calls: Mutex<Vec<RecordedCall>>,
+    }
+
+    impl RecordingHttp {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, method: &str, url: &str, headers: &[(&str, &str)]) {
+            let captured = headers
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), (*value).to_owned()))
+                .collect();
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), url.to_owned(), captured));
+        }
+
+        fn reply(&self, url: &str) -> HttpReply {
+            let body = if url.ends_with(TIME_PATH) {
+                String::new()
+            } else if url.ends_with(DEVICE_PATH) {
+                json!({
+                    "device_code": "device-1",
+                    "user_code": "ABCD-EFGH",
+                    "verification_uri": "https://auth.freecode.sh/device",
+                    "expires_in": 600,
+                    "interval": 5
+                })
+                .to_string()
+            } else if url.ends_with(TOKEN_PATH) {
+                json!({
+                    "access_token": "tok_example_access",
+                    "refresh_token": "tok_example_refresh",
+                    "expires_in": 3600
+                })
+                .to_string()
+            } else if url.ends_with(SESSION_PATH) {
+                json!({
+                    "user": {"id": "user_1", "name": "Tester", "email": "tester@example.com"},
+                    "session": {"expiresAt": "2030-01-02T03:04:05.000Z"}
+                })
+                .to_string()
+            } else {
+                String::new()
+            };
+            HttpReply {
+                status: 200,
+                body,
+                content_type: None,
+                headers: Vec::new(),
+                redirected: false,
+            }
+        }
+
+        fn installation_for(&self, url_suffix: &str) -> String {
+            let calls = self.calls.lock().unwrap();
+            calls
+                .iter()
+                .find(|(_, url, _)| url.ends_with(url_suffix))
+                .and_then(|(_, _, headers)| headers.get(INSTALLATION_HEADER).cloned())
+                .unwrap_or_else(|| panic!("no request to {url_suffix}"))
+        }
+    }
+
+    #[async_trait]
+    impl OAuthHttp for RecordingHttp {
+        async fn post_form(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            _pairs: &[(&str, &str)],
+        ) -> Result<HttpReply> {
+            self.record("POST", url, headers);
+            Ok(self.reply(url))
+        }
+        async fn post_json(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            _body: String,
+        ) -> Result<HttpReply> {
+            self.record("POST", url, headers);
+            Ok(self.reply(url))
+        }
+        async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply> {
+            self.record("GET", url, headers);
+            Ok(self.reply(url))
+        }
+        async fn head(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpReply> {
+            self.record("HEAD", url, headers);
+            Ok(self.reply(url))
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_login_presents_one_installation_id_across_token_and_session() {
+        let pkce = Pkce::generate();
+        let secret = FlowSecret::new().unwrap();
+        let encoded = secret.encode().unwrap();
+        let http = RecordingHttp::new();
+        let tokens = Freecode
+            .exchange_code_inner(&http, "code-1", Some(&pkce), 1460, Some(&encoded))
+            .await
+            .unwrap();
+        let token_installation = http.installation_for(TOKEN_PATH);
+        let session_installation = http.installation_for(SESSION_PATH);
+        assert_eq!(token_installation, secret.installation);
+        assert_eq!(session_installation, secret.installation);
+        assert_eq!(
+            tokens.extra.get(INSTALLATION_FIELD).and_then(Value::as_str),
+            Some(secret.installation.as_str())
+        );
+
+        // Two separate browser attempts mint different installation ids.
+        let other = FlowSecret::new().unwrap();
+        assert_ne!(other.installation, secret.installation);
+        let url_first = Freecode
+            .authorization_url_with_secret(&"A".repeat(43), Some(&pkce), 1460)
+            .unwrap();
+        let url_second = Freecode
+            .authorization_url_with_secret(&"B".repeat(43), Some(&pkce), 1461)
+            .unwrap();
+        let first_id = FlowSecret::decode(url_first.1.as_deref().unwrap())
+            .unwrap()
+            .installation;
+        let second_id = FlowSecret::decode(url_second.1.as_deref().unwrap())
+            .unwrap()
+            .installation;
+        assert!(valid_installation_id(&first_id));
+        assert!(valid_installation_id(&second_id));
+        assert_ne!(first_id, second_id);
+    }
+
+    #[tokio::test]
+    async fn device_login_presents_one_installation_id_from_start_through_session() {
+        let http = RecordingHttp::new();
+        let (authorization, secret) = Freecode.device_start_inner(&http).await.unwrap();
+        let secret = FlowSecret::decode(secret.as_deref().unwrap()).unwrap();
+        assert_eq!(http.installation_for(DEVICE_PATH), secret.installation);
+        // The poll carries the same secret inside the opaque device authorization.
+        let poll = Freecode
+            .device_poll_inner(&http, &authorization, None)
+            .await
+            .unwrap();
+        let DevicePoll::Success(tokens) = poll else {
+            panic!("expected a completed device login");
+        };
+        assert_eq!(http.installation_for(TOKEN_PATH), secret.installation);
+        assert_eq!(http.installation_for(SESSION_PATH), secret.installation);
+        assert_eq!(
+            tokens.extra.get(INSTALLATION_FIELD).and_then(Value::as_str),
+            Some(secret.installation.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_presents_and_preserves_the_accounts_installation_id() {
+        let start = FlowSecret::new().unwrap();
+        let mut previous = tokens_from_grant_with_installation(
+            &json!({
+                "access_token": "tok_old",
+                "refresh_token": "tok_example_refresh",
+                "expires_in": 3600
+            }),
+            &start.key,
+            None,
+            Some(&start.installation),
+        )
+        .unwrap();
+        let http = RecordingHttp::new();
+        let refreshed = Freecode
+            .refresh_inner(&http, "tok_example_refresh", &previous)
+            .await
+            .unwrap();
+        assert_eq!(http.installation_for(TOKEN_PATH), start.installation);
+        assert_eq!(
+            refreshed
+                .extra
+                .get(INSTALLATION_FIELD)
+                .and_then(Value::as_str),
+            Some(start.installation.as_str())
+        );
+        // A legacy credential with no stored installation id still refreshes, falling back to
+        // the host installation id rather than failing.
+        previous.extra.remove(INSTALLATION_FIELD);
+        let legacy_http = RecordingHttp::new();
+        let refreshed = Freecode
+            .refresh_inner(&legacy_http, "tok_example_refresh", &previous)
+            .await
+            .unwrap();
+        assert_eq!(legacy_http.installation_for(TOKEN_PATH), installation_id());
+        assert!(refreshed.extra.get(INSTALLATION_FIELD).is_none());
+    }
+
     #[test]
     fn headers_include_proof_and_identity() {
         let key = DpopKey::generate().unwrap();
@@ -2462,7 +2752,8 @@ mod tests {
 
     #[test]
     fn poll_distinguishes_waiting_denied_and_rotating_credentials() {
-        let key = DpopKey::generate().unwrap();
+        let secret = FlowSecret::new().unwrap();
+        let key = &secret.key;
         let reply = |status: u16, body: &str| HttpReply {
             status,
             body: body.to_owned(),
@@ -2472,7 +2763,7 @@ mod tests {
         };
         let pending = json_body(r#"{"error":"authorization_pending"}"#);
         assert_eq!(
-            poll_device(400, &reply(400, ""), &pending, &key).unwrap(),
+            poll_device(400, &reply(400, ""), &pending, &secret).unwrap(),
             DevicePoll::Waiting {
                 interval_seconds: 5,
                 slow_down: false
@@ -2480,7 +2771,7 @@ mod tests {
         );
         let slow = json_body(r#"{"error":"slow_down"}"#);
         assert_eq!(
-            poll_device(400, &reply(400, ""), &slow, &key).unwrap(),
+            poll_device(400, &reply(400, ""), &slow, &secret).unwrap(),
             DevicePoll::Waiting {
                 interval_seconds: 10,
                 slow_down: true
@@ -2488,13 +2779,13 @@ mod tests {
         );
         let denied = json_body(r#"{"error":"access_denied"}"#);
         assert_eq!(
-            poll_device(400, &reply(400, ""), &denied, &key).unwrap(),
+            poll_device(400, &reply(400, ""), &denied, &secret).unwrap(),
             DevicePoll::AccessDenied
         );
         let success =
             json_body(r#"{"access_token":"access","refresh_token":"refresh","expires_in":3600}"#);
         let DevicePoll::Success(tokens) =
-            poll_device(200, &reply(200, ""), &success, &key).unwrap()
+            poll_device(200, &reply(200, ""), &success, &secret).unwrap()
         else {
             panic!()
         };
@@ -2505,6 +2796,10 @@ mod tests {
                 .get(KEY_FIELD)
                 .and_then(|v| v.get("d").and_then(Value::as_str)),
             Some(key.d.as_str())
+        );
+        assert_eq!(
+            tokens.extra.get(INSTALLATION_FIELD).and_then(Value::as_str),
+            Some(secret.installation.as_str())
         );
     }
 

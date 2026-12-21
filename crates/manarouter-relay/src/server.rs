@@ -6445,13 +6445,15 @@ async fn attempt_step(
             // Only a refusal is read, and only a refusal small enough to be a refusal: a provider
             // that answers a 429 or a 402 with a stream is not describing a quota window, and
             // buffering it would trade this bug for a memory one. A 400 is read because some
-            // providers deliver a spent credit balance under a generic bad-request code.
+            // providers deliver a spent credit balance under a generic bad-request code; a 409 is
+            // read because Freecode reports a spent per-model promotion allowance under it.
             let refusal_wait = if matches!(
                 response.status,
                 StatusCode::TOO_MANY_REQUESTS
                     | StatusCode::PAYMENT_REQUIRED
                     | StatusCode::FORBIDDEN
                     | StatusCode::BAD_REQUEST
+                    | StatusCode::CONFLICT
             ) {
                 response
                     .body
@@ -8006,6 +8008,22 @@ fn exhausted_by_body(body: &[u8]) -> Option<BodyRefusal> {
     // second spent-account default.
     let google_short_wait = resource_exhausted.then_some(10_000);
 
+    // Freecode scopes a spent weekly Gemini promotion to that model: the response is HTTP 409 with
+    // `code: "model_promo_credit_exhausted"` and "You have used your weekly Gemini allowance.
+    // Choose another model to keep building." The account's daily allowance is untouched, so
+    // parking the credential would take every other model out of rotation while the promotion
+    // refills on its own schedule. Scope the park to the model rather than the account.
+    let message_lower = message.to_ascii_lowercase();
+    if kind_lower == "model_promo_credit_exhausted"
+        || message_lower.contains("weekly gemini allowance")
+        || (message_lower.contains("choose another model") && message_lower.contains("allowance"))
+    {
+        return Some(BodyRefusal {
+            reason: select::CooldownReason::QuotaExhausted,
+            wait_ms: announced.or(Some(SPENT_BALANCE_PARK_MS)),
+            scope: Some(mr_core::model::CooldownScope::Model),
+        });
+    }
     // A plan that does not include the model is a refusal about *that model*, not about the
     // credential: the same account can still serve everything else its plan covers. It is read
     // before the money phrases because "Upgrade for unlimited Pro model use" is a plan statement
@@ -10471,7 +10489,9 @@ fn contains_modality_unsupported_phrase(text: &str) -> bool {
 
 #[cfg(test)]
 mod rate_limit_hold_tests {
-    use super::{rate_limit_hold_ceiling_ms, HOLD_CEILING_WITH_SIBLING_MS};
+    use super::{
+        exhausted_by_body, rate_limit_hold_ceiling_ms, select, HOLD_CEILING_WITH_SIBLING_MS,
+    };
 
     #[test]
     fn hold_ceiling_keeps_the_configured_budget_without_a_sibling() {
@@ -10482,5 +10502,22 @@ mod rate_limit_hold_tests {
             rate_limit_hold_ceiling_ms(120_000, true),
             HOLD_CEILING_WITH_SIBLING_MS
         );
+    }
+
+    #[test]
+    fn a_spent_gemini_promotion_is_scoped_to_its_model() {
+        let body = br#"{
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": "You have used your weekly Gemini allowance. Choose another model to keep building."
+            },
+            "message": "You have used your weekly Gemini allowance. Choose another model to keep building.",
+            "code": "model_promo_credit_exhausted"
+        }"#;
+        let refusal = exhausted_by_body(body).expect("the promo refusal is recognised");
+        assert_eq!(refusal.reason, select::CooldownReason::QuotaExhausted);
+        assert_eq!(refusal.scope, Some(mr_core::model::CooldownScope::Model));
+        assert!(refusal.wait_ms.is_some());
     }
 }

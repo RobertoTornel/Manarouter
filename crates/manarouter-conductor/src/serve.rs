@@ -191,6 +191,19 @@ async fn shutdown_signal(state: AppState) {
 // ---------------------------------------------------------------------------
 
 async fn panel_assets(State(state): State<AppState>, request: Request) -> Response {
+    let is_https = request
+        .extensions()
+        .get::<crate::api::DirectTls>()
+        .is_some()
+        || (request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .is_some_and(|c| c.0.ip().is_loopback())
+            && request
+                .headers()
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("https")));
     // Belt for the guard: `/api/{*rest}` inside `api::guarded_router` normally answers these,
     // but an API path must never fall through to `index.html` — the panel's 401-bounce logic
     // parses that body as JSON and would loop on it.
@@ -218,10 +231,11 @@ async fn panel_assets(State(state): State<AppState>, request: Request) -> Respon
                     bytes,
                 )
                     .into_response(),
+                is_https,
             ),
-            Err(_) => index_or_404(dir, path),
+            Err(_) => index_or_404(dir, path, is_https),
         },
-        None => index_or_404(dir, path),
+        None => index_or_404(dir, path, is_https),
     }
 }
 
@@ -232,7 +246,7 @@ async fn panel_assets(State(state): State<AppState>, request: Request) -> Respon
 /// for a while, and the operator is left looking at a live-looking page that no longer matches the
 /// files. There are no validators to revalidate against, so no-cache costs one real read; the
 /// files are local and the shell is small.
-fn revalidatable(response: Response) -> Response {
+fn revalidatable(response: Response, is_https: bool) -> Response {
     let mut response = response;
     let headers = response.headers_mut();
     headers.insert(
@@ -257,12 +271,18 @@ fn revalidatable(response: Response) -> Response {
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
         ),
     );
+    if is_https {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            axum::http::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     response
 }
 
 /// Serve `index.html` for extensionless paths (so a hand-typed deep link lands on the shell and
 /// the hash router takes over) and a bare 404 for missing files that were clearly files.
-fn index_or_404(dir: &FsPath, path: &str) -> Response {
+fn index_or_404(dir: &FsPath, path: &str, is_https: bool) -> Response {
     if !path.contains('.') {
         if let Ok(bytes) = std::fs::read(dir.join("index.html")) {
             return revalidatable(
@@ -272,6 +292,7 @@ fn index_or_404(dir: &FsPath, path: &str) -> Response {
                     bytes,
                 )
                     .into_response(),
+                is_https,
             );
         }
     }

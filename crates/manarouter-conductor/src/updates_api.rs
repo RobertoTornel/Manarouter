@@ -30,6 +30,7 @@ use crate::state::AppState;
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const ALLOWED_REPO: &str = "RobertoTornel/Manarouter";
+const MAX_RELEASE_BYTES: usize = 128 * 1024 * 1024;
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "github.com",
     "api.github.com",
@@ -387,17 +388,35 @@ async fn install_release(
 
     let tarball_c = tarball.clone();
     let extract_c = extract_dir.clone();
-    let status = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("tar")
-            .args(["-xzf"])
-            .arg(&tarball_c)
-            .arg("-C")
-            .arg(&extract_c)
-            .status()
-    })
-    .await
-    .map_err(|e| format!("extract task failed: {e}"))?
-    .map_err(|e| format!("failed to run tar: {e}"))?;
+    let status =
+        tokio::task::spawn_blocking(move || -> Result<std::process::ExitStatus, String> {
+            let listing = std::process::Command::new("tar")
+                .args(["-tzf"])
+                .arg(&tarball_c)
+                .output()
+                .map_err(|e| format!("failed to inspect tar archive: {e}"))?;
+            if !listing.status.success() {
+                return Err(format!("tar listing exited with {}", listing.status));
+            }
+            let text = String::from_utf8_lossy(&listing.stdout);
+            for entry in text.lines() {
+                if entry.starts_with('/')
+                    || entry.contains('\\')
+                    || entry.split('/').any(|seg| seg == "..")
+                {
+                    return Err(format!("refusing unsafe archive entry `{entry}`"));
+                }
+            }
+            std::process::Command::new("tar")
+                .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
+                .arg(&tarball_c)
+                .arg("-C")
+                .arg(&extract_c)
+                .status()
+                .map_err(|e| format!("failed to run tar: {e}"))
+        })
+        .await
+        .map_err(|e| format!("extract task failed: {e}"))??;
     if !status.success() {
         return Err(format!("tar extraction exited with {status}"));
     }
@@ -544,27 +563,57 @@ fn validate_download_url(raw: &str) -> Result<(), String> {
 }
 
 async fn fetch_following_redirects(
-    http: &Arc<dyn QuotaHttp>,
+    _http: &Arc<dyn QuotaHttp>,
     start_url: &str,
 ) -> Result<bytes::Bytes, String> {
+    use http_body_util::BodyExt as _;
+    let mut http_conn = hyper_util::client::legacy::connect::HttpConnector::new();
+    http_conn.enforce_http(false);
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let https = hyper_rustls::HttpsConnector::from((http_conn, Arc::new(tls)));
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build::<_, http_body_util::Empty<bytes::Bytes>>(https);
+
     let mut url = start_url.to_owned();
     for _ in 0..6 {
         validate_download_url(&url)?;
-        let req = QuotaRequest::get(url.clone())
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(&url)
             .header("User-Agent", format!("Manarouter/{CURRENT_VERSION}"))
-            .timeout(Duration::from_secs(120));
-        let resp = http.request(req).await.map_err(|e| e.to_string())?;
-        if (300..400).contains(&resp.status) {
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .map_err(|e| format!("could not build download request: {e}"))?;
+        let resp = tokio::time::timeout(Duration::from_secs(120), client.request(req))
+            .await
+            .map_err(|_| "release download timed out".to_owned())?
+            .map_err(|e| format!("release download failed: {e}"))?;
+        let status = resp.status();
+        if status.is_redirection() {
             let loc = resp
-                .header("location")
-                .ok_or_else(|| format!("redirect HTTP {} missing Location header", resp.status))?;
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    format!("redirect HTTP {} missing Location header", status.as_u16())
+                })?;
             url = loc.to_owned();
             continue;
         }
-        if !resp.is_success() {
-            return Err(format!("download returned HTTP {}", resp.status));
+        if !status.is_success() {
+            return Err(format!("download returned HTTP {}", status.as_u16()));
         }
-        return Ok(resp.body);
+        let body = http_body_util::Limited::new(resp.into_body(), MAX_RELEASE_BYTES)
+            .collect()
+            .await
+            .map_err(|_| "downloaded release exceeded size limit or failed".to_owned())?;
+        return Ok(body.to_bytes());
     }
     Err("too many redirects while downloading release".to_owned())
 }
@@ -603,5 +652,30 @@ fn trigger_restart(state: &AppState) -> &'static str {
         "systemd"
     } else {
         "graceful"
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_version_and_blocks_traversal() {
+        assert_eq!(sanitize_version_segment("v0.5.10"), "v0.5.10");
+        assert_eq!(sanitize_version_segment("../../etc/passwd"), "__etcpasswd");
+        assert_eq!(sanitize_version_segment(".."), "release");
+        assert_eq!(sanitize_version_segment(""), "release");
+    }
+
+    #[test]
+    fn validates_download_urls_strictly() {
+        assert!(validate_download_url(
+            "https://github.com/RobertoTornel/Manarouter/releases/download/v0.5.10/a.tar.gz"
+        )
+        .is_ok());
+        assert!(validate_download_url("https://objects.githubusercontent.com/foo").is_ok());
+        assert!(validate_download_url("http://github.com/foo").is_err());
+        assert!(validate_download_url("https://evil.example/foo").is_err());
+        assert!(validate_download_url("https://user:pass@github.com/foo").is_err());
     }
 }

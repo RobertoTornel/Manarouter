@@ -45,6 +45,64 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::quota::registry::QuotaAccount;
 
+/// Reject link-local and cloud instance-metadata endpoints (`169.254.0.0/16`, `fe80::/10`,
+/// `fd00:ec2::254`, `metadata.google.internal`, `metadata.goog`).
+pub fn is_metadata_host(host: &str) -> bool {
+    let bare = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if matches!(
+        bare.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "instance-data"
+    ) {
+        return true;
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                // fe80::/10 link-local or AWS IMDSv6 fd00:ec2::254
+                (segs[0] & 0xffc0) == 0xfe80
+                    || v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
+            }
+        };
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_metadata_host;
+
+    #[test]
+    fn metadata_and_link_local_hosts_are_rejected() {
+        for host in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "fe80::1",
+            "fd00:ec2::254",
+            "metadata.google.internal",
+            "metadata.goog",
+            "METADATA.GOOGLE.INTERNAL",
+            "[fe80::1]",
+        ] {
+            assert!(is_metadata_host(host), "{host} must be rejected");
+        }
+        for host in [
+            "api.example.com",
+            "127.0.0.1",
+            "100.88.142.8",
+            "2606:4700:4700::1111",
+            "metadata.example.com",
+        ] {
+            assert!(!is_metadata_host(host), "{host} must be allowed");
+        }
+    }
+}
+
 /// Bound on one quota request unless a fetcher asks for something else. Matches OmniRoute's
 /// `QUOTA_ENDPOINT_TIMEOUT_MS`, so one unreachable upstream cannot hang a whole panel refresh.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -302,6 +360,11 @@ impl QuotaHttp for HyperQuotaHttp {
             ));
         }
         let host = uri.host().unwrap_or("<no host>").to_owned();
+        if is_metadata_host(&host) {
+            return Err(Error::Config(format!(
+                "refusing outbound request to link-local/metadata host `{host}`"
+            )));
+        }
 
         let mut builder = http::Request::builder().method(method).uri(uri);
         for (name, value) in &headers {

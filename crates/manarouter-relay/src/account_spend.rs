@@ -468,6 +468,8 @@ fn reported_model_reset(value: &serde_json::Value, model: &str, now_ms: u64) -> 
         if fraction_reported != Some(true) {
             continue;
         }
+        let window_key = window.get("key").and_then(serde_json::Value::as_str);
+        let window_names_model = window_key.is_some_and(|key| key.eq_ignore_ascii_case(bare));
         let details = window.get("details").and_then(serde_json::Value::as_array);
         // When details name models, the per-model numbers live in the matched detail and the
         // window's own remaining/used describe the shared pool — which a spent sibling would
@@ -475,6 +477,11 @@ fn reported_model_reset(value: &serde_json::Value, model: &str, now_ms: u64) -> 
         let matched = details.and_then(|ds| ds.iter().find(|d| names_model(d)));
         let source = match matched {
             Some(detail) => detail,
+            // An explicitly keyed window for this model is its own authority. This is the pooled
+            // shape: a daily allowance alongside a model-specific promotion pool, each reporting
+            // its own fraction and reset. The promotion's spent state parks only its model; the
+            // daily allowance still answers for everything else.
+            _ if window_names_model => window,
             None if details.is_none_or(|ds| ds.is_empty()) && windows.len() == 1 => window,
             _ => continue,
         };
@@ -668,5 +675,108 @@ impl UsageSink for Arc<AccountSpendTicket> {
                 *slot = Some(usage);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_report_tests {
+    use super::reported_model_reset;
+    use serde_json::json;
+
+    fn freecode_row() -> serde_json::Value {
+        json!({
+            "windows": [
+                {
+                    "family": "1w",
+                    "key": "daily",
+                    "display_name": "Daily allowance",
+                    "used": 3.16,
+                    "total": 100.0,
+                    "remaining": 96.84,
+                    "remaining_percentage": 96.84,
+                    "reset_at": 1_798_990_000_000u64,
+                    "unlimited": false,
+                    "fraction_reported": true
+                },
+                {
+                    "family": "1w",
+                    "key": "gemini-neon",
+                    "display_name": "Gemini Helium",
+                    "used": 100.0,
+                    "total": 100.0,
+                    "remaining": 0.0,
+                    "remaining_percentage": 0.0,
+                    "reset_at": 1_798_383_451_706u64,
+                    "unlimited": false,
+                    "fraction_reported": true
+                }
+            ],
+            "details": [
+                {"name": "daily", "used": 3.16},
+                {"name": "gemini-neon", "used": 100.0}
+            ]
+        })
+    }
+
+    #[test]
+    fn a_spent_promotion_window_parks_only_its_model() {
+        let now = 1_798_000_000_000u64;
+        let row = freecode_row();
+        assert_eq!(
+            reported_model_reset(&row, "gemini-neon", now),
+            Some(1_798_383_451_706)
+        );
+        // The daily allowance still has headroom for every non-German model.
+        assert_eq!(reported_model_reset(&row, "claude-sonnet", now), None);
+        // A spent promotion window whose reset has passed parks nobody.
+        assert_eq!(
+            reported_model_reset(&row, "gemini-neon", 1_798_383_451_707),
+            None
+        );
+    }
+
+    #[test]
+    fn a_single_generic_spent_window_still_parks_every_model() {
+        let now = 1_798_000_000_000u64;
+        let row = json!({
+            "windows": [
+                {
+                    "used": 100.0,
+                    "total": 100.0,
+                    "remaining": 0.0,
+                    "reset_at": 1_798_100_000_000u64,
+                    "fraction_reported": true
+                }
+            ]
+        });
+        // A single-window row that names no model speaks for the whole account, as before.
+        assert_eq!(
+            reported_model_reset(&row, "gemini-neon", now),
+            Some(1_798_100_000_000)
+        );
+    }
+
+    #[test]
+    fn a_named_daily_detail_does_not_stand_in_for_the_promotion_pool() {
+        let now = 1_798_000_000_000u64;
+        let row = json!({
+            "windows": [
+                {
+                    "key": "daily",
+                    "used": 100.0,
+                    "total": 100.0,
+                    "remaining": 0.0,
+                    "reset_at": 1_798_100_000_000u64,
+                    "fraction_reported": true,
+                    "details": [{"name": "daily", "used": 100.0}]
+                }
+            ]
+        });
+        // A per-model detail list that names only `daily` is not authority for `gemini-neon`.
+        assert_eq!(reported_model_reset(&row, "gemini-neon", now), None);
+        assert_eq!(
+            reported_model_reset(&row, "daily", now),
+            Some(1_798_100_000_000)
+        );
     }
 }
