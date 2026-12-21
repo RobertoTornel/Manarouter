@@ -33,7 +33,7 @@ use crate::oauth::freecode;
 use crate::oauth::TokenSet;
 use crate::quota::http::QuotaRequest;
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
-use crate::quota::types::{parse_reset_time, QuotaDetail, UsageQuota};
+use crate::quota::types::{parse_reset_time, QuotaDetail, QuotaWindow, UsageQuota, WindowFamily};
 
 /// Path appended to the configured API origin for the shared daily allowance.
 pub const USAGE_PATH: &str = "/api/workspace/usage?view=today";
@@ -233,29 +233,41 @@ fn usable_ratio(value: Option<&Value>) -> Option<f64> {
 /// Combine the daily usage body with optional funded-model pools.
 ///
 /// The daily allowance stays the primary quota because it is the shared base-model allowance. Each
-/// usable promotion pool is preserved as a [`QuotaDetail`] row named by its model id, so separate
-/// pools are not merged into one percentage and absent pools are never invented.
+/// usable promotion pool is preserved both as a [`QuotaDetail`] row named by its model id and as a
+/// separate [`QuotaWindow`] carrying its own label, reset time, and remaining percentage, so the
+/// panel displays normal and promotion pools distinctly and absent pools are never invented.
 pub fn parse_quota(usage_body: &Value, funded_models: Option<&Value>) -> Result<UsageQuota> {
     let mut quota = parse_usage(usage_body)?;
     let daily_used = quota.used;
+    let mut windows = vec![
+        QuotaWindow::from_quota(WindowFamily::from_seconds(24 * 3600), &quota).with_key("daily"),
+    ];
     quota = quota.with_detail(QuotaDetail {
         name: "daily".to_owned(),
         used: daily_used,
     });
     let pools = funded_models.map(parse_funded_models).unwrap_or_default();
     if let Some(promotion) = pools.promotion {
+        windows.push(
+            QuotaWindow::from_quota(WindowFamily::from_seconds(7 * 24 * 3600), &promotion.quota)
+                .with_key(promotion.model.clone()),
+        );
         quota = quota.with_detail(QuotaDetail {
             name: promotion.model,
             used: promotion.quota.used,
         });
     }
     if let Some(astra) = pools.astra_promotion {
+        windows.push(
+            QuotaWindow::from_quota(WindowFamily::from_seconds(7 * 24 * 3600), &astra.quota)
+                .with_key(astra.model.clone()),
+        );
         quota = quota.with_detail(QuotaDetail {
             name: astra.model,
             used: astra.quota.used,
         });
     }
-    Ok(quota)
+    Ok(quota.with_windows(windows))
 }
 
 #[cfg(test)]
@@ -375,6 +387,20 @@ mod tests {
         assert!((quota.details[0].used - 1.73485).abs() < 1e-9);
         assert_eq!(quota.details[1].name, "gemini-neon");
         assert!((quota.details[1].used - 31.89362).abs() < 1e-9);
+        assert_eq!(quota.windows.len(), 2);
+        assert_eq!(quota.windows[0].key.as_deref(), Some("daily"));
+        assert_eq!(
+            quota.windows[0].display_name.as_deref(),
+            Some("Daily allowance")
+        );
+        assert!((quota.windows[0].used - 1.73485).abs() < 1e-9);
+        assert_eq!(quota.windows[1].key.as_deref(), Some("gemini-neon"));
+        assert_eq!(
+            quota.windows[1].display_name.as_deref(),
+            Some("Gemini Helium")
+        );
+        assert!((quota.windows[1].used - 31.89362).abs() < 1e-9);
+        assert!(quota.windows[1].reset_at.is_some());
     }
 
     #[test]
@@ -405,6 +431,12 @@ mod tests {
         let quota = parse_quota(&captured_usage(), Some(&with_astra)).unwrap();
         assert_eq!(quota.details.len(), 3);
         assert_eq!(quota.details[2].name, "gpt-astra");
+        assert_eq!(quota.windows.len(), 3);
+        assert_eq!(quota.windows[2].key.as_deref(), Some("gpt-astra"));
+        assert_eq!(
+            quota.windows[2].display_name.as_deref(),
+            Some("GPT-6.3 Astra")
+        );
 
         for malformed in [
             serde_json::json!({"promotion": {"model": "gemini-neon", "usedRatio": 1.5}}),
