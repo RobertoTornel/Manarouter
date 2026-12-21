@@ -8,6 +8,48 @@
 
 .settings-grid { align-items: start; }
 
+/* ---------- section grouping & jump nav ---------- */
+
+.settings-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.settings-nav .btn {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.settings-section {
+  margin-bottom: 24px;
+  scroll-margin-top: 64px;
+}
+
+.settings-section:last-child { margin-bottom: 0; }
+
+.settings-section-title {
+  margin: 0 0 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--tx2);
+}
+
+.settings-updates-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 /* ---------- copy ---------- */
 
 .settings-lede {
