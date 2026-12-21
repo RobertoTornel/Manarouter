@@ -68,6 +68,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Read the panel password from stdin when `control.require_password_for_cli` is enabled.
+    /// Alternative to the `MANAROUTER_PASSWORD` environment variable.
+    #[arg(long, global = true)]
+    password_stdin: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -330,6 +335,58 @@ fn version(ctx: &Ctx) -> Result<(), CliError> {
     }
 }
 
+/// Enforce the panel password on CLI commands when `control.require_password_for_cli` is enabled
+/// and a panel password hash is configured. Defaults to off, and always allows access when no
+/// panel password is set.
+fn check_cli_password(ctx: &Ctx, command: &Command, password_stdin: bool) -> Result<(), CliError> {
+    if matches!(command, Command::Version) {
+        return Ok(());
+    }
+    let cfg = match ctx.load() {
+        Ok(cfg) => cfg,
+        // If no config exists yet (or it is unreadable), let the subcommand handle it normally.
+        Err(_) => return Ok(()),
+    };
+    let password = if password_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| CliError::failure(format!("could not read password from stdin: {e}")))?;
+        Some(line.trim_end_matches(&['\r', '\n'][..]).to_owned())
+    } else {
+        std::env::var("MANAROUTER_PASSWORD").ok()
+    };
+    verify_cli_password(&cfg, password.as_deref())
+}
+
+fn verify_cli_password(cfg: &Config, provided: Option<&str>) -> Result<(), CliError> {
+    use argon2::{Argon2, PasswordHash, PasswordVerifier};
+
+    if !cfg.control.require_password_for_cli {
+        return Ok(());
+    }
+    let Some(hash_str) = cfg
+        .control
+        .password_hash
+        .as_deref()
+        .filter(|h| !h.trim().is_empty())
+    else {
+        return Ok(());
+    };
+    let Some(plain) = provided.filter(|p| !p.is_empty()) else {
+        return Err(CliError::failure(
+            "CLI password required: control.require_password_for_cli is enabled. \
+             Pass --password-stdin or set MANAROUTER_PASSWORD to the panel password.",
+        ));
+    };
+    let parsed = PasswordHash::new(hash_str).map_err(|_| {
+        CliError::failure("stored control.password_hash is not a valid Argon2id PHC string")
+    })?;
+    Argon2::default()
+        .verify_password(plain.as_bytes(), &parsed)
+        .map_err(|_| CliError::failure("incorrect panel password"))
+}
+
 fn main() -> ExitCode {
     // `--config-dir` must reach the environment before anything resolves a path, so mr-core's
     // config_dir() sees it. Edition 2021: set_var is a plain, safe function here.
@@ -355,6 +412,10 @@ fn main() -> ExitCode {
         .init();
 
     let ctx = Ctx { json: cli.json };
+    if let Err(e) = check_cli_password(&ctx, &cli.command, cli.password_stdin) {
+        eprintln!("{}", e.render());
+        return ExitCode::from(e.exit.code());
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -371,5 +432,56 @@ fn main() -> ExitCode {
             eprintln!("{}", e.render());
             ExitCode::from(e.exit.code())
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_password_tests {
+    use super::*;
+    use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
+    use argon2::Argon2;
+
+    fn hash(plain: &str) -> String {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(plain.as_bytes(), &salt)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn enabled_by_default_requires_password_when_set() {
+        let mut cfg = Config::default();
+        assert!(cfg.control.require_password_for_cli);
+        cfg.control.password_hash = Some(hash("secret-pass"));
+        assert!(verify_cli_password(&cfg, None).is_err());
+        assert!(verify_cli_password(&cfg, Some("wrong")).is_err());
+        assert!(verify_cli_password(&cfg, Some("secret-pass")).is_ok());
+    }
+
+    #[test]
+    fn explicitly_disabled_allows_access_even_with_password_set() {
+        let mut cfg = Config::default();
+        cfg.control.require_password_for_cli = false;
+        cfg.control.password_hash = Some(hash("secret-pass"));
+        assert!(verify_cli_password(&cfg, None).is_ok());
+    }
+
+    #[test]
+    fn enabled_with_no_password_set_allows_access() {
+        let mut cfg = Config::default();
+        cfg.control.require_password_for_cli = true;
+        cfg.control.password_hash = None;
+        assert!(verify_cli_password(&cfg, None).is_ok());
+    }
+
+    #[test]
+    fn enabled_with_password_checks_matching_hash() {
+        let mut cfg = Config::default();
+        cfg.control.require_password_for_cli = true;
+        cfg.control.password_hash = Some(hash("panel-pass-123"));
+        assert!(verify_cli_password(&cfg, None).is_err());
+        assert!(verify_cli_password(&cfg, Some("wrong")).is_err());
+        assert!(verify_cli_password(&cfg, Some("panel-pass-123")).is_ok());
     }
 }

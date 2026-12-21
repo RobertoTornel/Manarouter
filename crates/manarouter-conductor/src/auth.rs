@@ -33,9 +33,10 @@ use subtle::ConstantTimeEq;
 
 /// A session lifetime.
 ///
-/// Twelve hours: long enough that an operator working a full day is not logged out mid-task, short
-/// enough that a forgotten browser session on a shared machine does not stay valid indefinitely.
-pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// Sixteen hours: long enough that an operator working an extended day is not repeatedly logged
+/// out, short enough that a forgotten browser session on a shared machine does not stay valid
+/// indefinitely.
+pub const SESSION_TTL: Duration = Duration::from_secs(16 * 60 * 60);
 
 /// The cookie name. Namespaced so it does not collide with anything else on the loopback host.
 pub const SESSION_COOKIE: &str = "manarouter_session";

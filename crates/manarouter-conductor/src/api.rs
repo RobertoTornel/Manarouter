@@ -837,12 +837,22 @@ fn clear_cookie(secure: bool) -> String {
 pub(crate) struct DirectTls;
 
 /// Whether this request should be treated as HTTPS for cookie purposes.
-fn request_is_https(headers: &HeaderMap, uri: &Uri, direct_tls: bool) -> bool {
-    let forwarded = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("https"))
-        .unwrap_or(false);
+///
+/// Only trusts `X-Forwarded-Proto: https` when the connecting peer is loopback (a local reverse
+/// proxy). Direct TLS and `https://` request URIs are always trusted.
+fn request_is_https(
+    headers: &HeaderMap,
+    uri: &Uri,
+    direct_tls: bool,
+    peer_ip: Option<std::net::IpAddr>,
+) -> bool {
+    let trusted_proxy = peer_ip.is_some_and(|ip| ip.is_loopback());
+    let forwarded = trusted_proxy
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("https"))
+            .unwrap_or(false);
     direct_tls || forwarded || uri.scheme_str() == Some("https")
 }
 
@@ -1341,9 +1351,15 @@ async fn login(
     headers: HeaderMap,
     uri: Uri,
     direct_tls: Option<axum::Extension<DirectTls>>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Response> {
-    let secure = request_is_https(&headers, &uri, direct_tls.is_some());
+    let secure = request_is_https(
+        &headers,
+        &uri,
+        direct_tls.is_some(),
+        peer.map(|p| p.0 .0.ip()),
+    );
     let auth = state.auth.read().await;
     if !auth.password_required() {
         // An open panel (loopback bind, no password): nothing to verify, nothing to issue.
@@ -1369,8 +1385,14 @@ async fn logout(
     headers: HeaderMap,
     uri: Uri,
     direct_tls: Option<axum::Extension<DirectTls>>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<Response> {
-    let secure = request_is_https(&headers, &uri, direct_tls.is_some());
+    let secure = request_is_https(
+        &headers,
+        &uri,
+        direct_tls.is_some(),
+        peer.map(|p| p.0 .0.ip()),
+    );
     if let Some(token) = session_token(&headers) {
         state.auth.read().await.sessions.revoke(&token);
     }
@@ -1389,6 +1411,7 @@ async fn change_password(
     headers: HeaderMap,
     uri: Uri,
     direct_tls: Option<axum::Extension<DirectTls>>,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Response> {
     let new = match body.get("new") {
@@ -1441,7 +1464,12 @@ async fn change_password(
         state.auth.read().await.login(&new).ok_or_else(|| {
             ApiError::internal("the new password was stored but could not be used")
         })?;
-    let secure = request_is_https(&headers, &uri, direct_tls.is_some());
+    let secure = request_is_https(
+        &headers,
+        &uri,
+        direct_tls.is_some(),
+        peer.map(|p| p.0 .0.ip()),
+    );
     let mut response = Json(json!({"password_set": true})).into_response();
     append_cookie(&mut response, &session_cookie(&token, secure))?;
     Ok(response)

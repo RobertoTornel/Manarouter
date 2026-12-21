@@ -211,6 +211,12 @@ function normaliseDeployment(raw) {
     monthWindow: objectOf(d.month_window),
     baseUrl: asString(d.base_url).trim() || null,
     state: asString(d.state).trim() || null,
+    account: asString(d.account).trim() || null,
+    accounts: listOf(d.accounts).map((entry) => {
+      const a = objectOf(entry) ?? {};
+      return { id: asString(a.id).trim(), enabled: a.enabled !== false };
+    }).filter((a) => a.id),
+    platform: asString(d.platform).trim().toLowerCase() || null,
     comboIds: listOf(d.combo_ids).map(String),
   };
 }
@@ -253,6 +259,12 @@ function deploymentRow(view, ctx, dep) {
   const capCell = h('td', null,
     capBar(dep.monthSpendUsd, dep.monthlyCapUsd, 'Monthly spend against the cap')
     || h('span', { class: 'hint' }, 'no cap'));
+  const enabledIds = deploymentEnabledAccountIds(dep, view);
+  const accountsCell = h('td', null,
+    enabledIds.length
+      ? h('span', { class: 'mono', title: 'Tried in priority order; switches automatically on failure.' },
+        enabledIds.join(' → '))
+      : h('span', { class: 'hint' }, '—'));
   const deployBtn = button('Deploy',
     () => lifecycleAction(view, ctx, dep, 'deploy-deployment', 'Deploy'),
     { className: 'btn btn-primary' });
@@ -260,22 +272,110 @@ function deploymentRow(view, ctx, dep) {
     () => lifecycleAction(view, ctx, dep, 'stop-deployment', 'Stop'));
   const restartBtn = button('Restart',
     () => lifecycleAction(view, ctx, dep, 'restart-deployment', 'Restart'));
+  const accountsBtn = button('Accounts', () => manageDeploymentAccountsDialog(view, ctx, dep));
   const logsBtn = button('Logs', () => logsFlow(view, ctx, dep));
   const editBtn = button('Edit', () => setupModelDialog(view, ctx, dep));
   const deleteBtn = button('Delete', () => deleteDeploymentFlow(view, ctx, dep), { className: 'btn btn-danger' });
-  tr.lifecycleButtons = [deployBtn, stopBtn, restartBtn, editBtn, deleteBtn];
+  tr.lifecycleButtons = [deployBtn, stopBtn, restartBtn, accountsBtn, editBtn, deleteBtn];
   for (const button of tr.lifecycleButtons) button.disabled = view.pendingLifecycle.has(dep.providerId);
   const actionsCell = h('td', null, h('div', { class: 'gpu-actions' },
-    deployBtn, stopBtn, restartBtn, logsBtn, editBtn, deleteBtn));
+    deployBtn, stopBtn, restartBtn, accountsBtn, logsBtn, editBtn, deleteBtn));
   const outcome = h('div', { role: 'status' });
   actionsCell.append(outcome);
   const prior = view.lastOutcome && view.lastOutcome[dep.providerId];
   if (prior) {
     outcome.replaceChildren(outcomeBlock(prior));
   }
-  tr.append(modelCell, endpointCell, stateCell, capCell, actionsCell);
+  tr.append(modelCell, endpointCell, accountsCell, stateCell, capCell, actionsCell);
   tr.outcome = outcome;
   return tr;
+}
+
+function deploymentEnabledAccountIds(dep, view) {
+  const rawIds = dep.accounts.length
+    ? dep.accounts.filter((a) => a.enabled).map((a) => a.id)
+    : (dep.account ? [dep.account] : []);
+  const byOrder = new Map();
+  const known = view.allAccounts ? view.allAccounts() : [];
+  known.forEach((acct, idx) => byOrder.set(acct.id, idx));
+  return [...rawIds].sort((a, b) => (byOrder.get(a) ?? Number.MAX_SAFE_INTEGER) - (byOrder.get(b) ?? Number.MAX_SAFE_INTEGER));
+}
+
+async function manageDeploymentAccountsDialog(view, ctx, dep) {
+  const allAccounts = view.allAccounts ? view.allAccounts() : [];
+  const primaryAccount = allAccounts.find((a) => a.id === dep.account);
+  const platform = dep.platform || primaryAccount?.platform || 'modal';
+  const eligible = allAccounts.filter((a) => a.platform === platform);
+  const enabledSet = new Set(deploymentEnabledAccountIds(dep, view));
+
+  await contentDialog(dialogRoot(), 'Accounts — ' + (dep.repo || dep.label || dep.providerId), (body, close) => {
+    const status = h('div', { role: 'status' });
+    const list = h('div', { class: 'form-fields' });
+    const checkboxes = [];
+    const saveBtn = button('Save accounts', async () => {
+      const selected = eligible
+        .filter((acct, idx) => checkboxes[idx]?.checked)
+        .map((acct) => ({ id: acct.id, enabled: true }));
+      if (!selected.length) {
+        status.replaceChildren(errorBlock(new Error('Keep at least one account enabled on this deployment.')));
+        return;
+      }
+      saveBtn.disabled = true;
+      try {
+        const reply = await applyCall({
+          action: 'update-deployment',
+          provider_id: dep.providerId,
+          accounts: selected,
+        });
+        const added = listOf(reply?.newly_added_accounts);
+        if (reply?.needs_deploy && added.length) {
+          ctx.toast.success(`Updated accounts (${selected.length} enabled). Click Deploy to deploy the model to: ${added.join(', ')}.`);
+        } else {
+          ctx.toast.success(`Updated accounts (${selected.length} enabled).`);
+        }
+        close();
+        await view.refresh();
+      } catch (err) {
+        status.replaceChildren(errorBlock(err));
+        saveBtn.disabled = false;
+      }
+    }, { className: 'btn btn-primary' });
+
+    function syncCheckboxes() {
+      const checked = checkboxes.filter((cb) => cb.checked);
+      for (const cb of checkboxes) {
+        cb.disabled = checked.length <= 1 && cb.checked;
+      }
+      saveBtn.disabled = checked.length === 0;
+    }
+
+    if (!eligible.length) {
+      list.append(hint(`No ${platform} accounts configured yet. Add one in the Accounts section first.`));
+      saveBtn.disabled = true;
+    } else {
+      eligible.forEach((acct, idx) => {
+        const id = `dep-acct-${idx}`;
+        const cb = h('input', { type: 'checkbox', id, checked: enabledSet.has(acct.id) });
+        cb.addEventListener('change', syncCheckboxes);
+        checkboxes.push(cb);
+        const desc = acct.label && acct.label !== acct.id ? `${acct.label} (${acct.id})` : acct.id;
+        const prio = acct.priority != null ? `priority ${acct.priority}` : 'default priority';
+        list.append(h('label', { class: 'checkbox-row', for: id },
+          cb,
+          h('span', null, desc),
+          h('span', { class: 'hint' }, prio)));
+      });
+      syncCheckboxes();
+    }
+
+    body.append(
+      hint('Enabled accounts are tried in priority order. If the active account fails or runs out of capacity, the router automatically switches to the next enabled account.'),
+      list,
+      status,
+      h('div', { class: 'dialog-actions' },
+        button('Cancel', () => close()),
+        saveBtn));
+  });
 }
 
 async function lifecycleAction(view, ctx, dep, action, label) {
@@ -1100,6 +1200,15 @@ async function setupModelDialog(view, ctx, dep = null) {
       body.append(form);
       return;
     }
+    if (dep) {
+      const enabledIds = deploymentEnabledAccountIds(dep, view);
+      form.append(h('div', { class: 'field' },
+        fieldLabel('Accounts (failover order)'),
+        h('div', { class: 'gpu-actions' },
+          h('span', { class: 'mono' }, enabledIds.length ? enabledIds.join(' → ') : '—'),
+          button('Manage accounts', () => manageDeploymentAccountsDialog(view, ctx, dep))),
+        hint('Add or remove accounts for this deployment. The router automatically switches to the next enabled account on failure.')));
+    }
     if (!dep && state.draft.platform === 'modal') {
       const accountPicker = createSearchSelect({
         ariaLabel: 'Modal account', selectOnly: true, value: state.accountId, placeholder: 'Choose a Modal account',
@@ -1302,6 +1411,9 @@ export async function render(mount, ctx, param = null) {
     rentalAccounts(platform) {
       return listOf(rentals?.accounts).map(normaliseAccount).filter(account => account.platform === platform);
     },
+    allAccounts() {
+      return listOf(rentals?.accounts).map(normaliseAccount);
+    },
     rowFor(providerId) { return rows.get(String(providerId)) ?? null; },
     pendingLifecycle: new Set(),
     lastOutcome: Object.create(null),
@@ -1352,7 +1464,7 @@ export async function render(mount, ctx, param = null) {
     mount.replaceChildren(
       section('Deployments',
         depRows.length
-          ? dataTable(['Model', 'Endpoint', 'State', 'Monthly cap', 'Actions'], depRows)
+          ? dataTable(['Model', 'Endpoint', 'Accounts', 'State', 'Monthly cap', 'Actions'], depRows)
           : emptyState('No deployments yet. Add a model to deploy one.'),
         h('div', { class: 'gpu-actions' },
           button('Add model', () => setupModelDialog(view, ctx), { className: 'btn btn-primary' }),
