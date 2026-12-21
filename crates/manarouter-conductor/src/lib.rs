@@ -41,6 +41,8 @@ pub mod gpu_api;
 pub mod lane_kaggle;
 pub mod models_api;
 pub mod oauth_token;
+pub mod peers_api;
 pub mod quota_api;
 pub mod serve;
 pub mod state;
+pub mod updates_api;

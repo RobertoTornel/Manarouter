@@ -89,6 +89,8 @@ pub async fn serve(state: AppState) -> Result<(), String> {
     // half hour. Spawned here, once the listener exists, so a quota-disabled config never probes
     // against an unbound panel. Failure-isolated: a failed sweep is logged, not fatal.
     crate::quota_api::spawn_quota_refresher(state.clone());
+    crate::updates_api::spawn_update_checker(state.clone());
+    crate::peers_api::spawn_peer_sync(state.clone());
 
     let application = app(state.clone());
     match tls {

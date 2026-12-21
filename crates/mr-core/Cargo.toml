@@ -35,7 +35,6 @@ aes-gcm = { workspace = true }
 # database derives its field-encryption key with scrypt, so reading those tokens requires it. The
 # runtime never calls into that module.
 scrypt = { workspace = true }
-argon2 = { workspace = true }
 password-hash = { workspace = true }
 tracing = { workspace = true }
 http = { workspace = true }

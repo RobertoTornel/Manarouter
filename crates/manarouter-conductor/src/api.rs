@@ -78,7 +78,7 @@ use crate::auth::{
     SESSION_COOKIE, SESSION_TTL,
 };
 use crate::state::{AppState, CommitError, VaultTx};
-use crate::{activity_api, gpu_api, lane_kaggle, models_api, quota_api};
+use crate::{activity_api, gpu_api, lane_kaggle, models_api, peers_api, quota_api, updates_api};
 
 /// The path prefix an OpenAI-compatible client is pointed at, and the one it should have used
 /// against the relay instead of the control plane. Recorded as a constant so the routes below, the
@@ -198,6 +198,8 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         .merge(activity_api::routes())
         .merge(gpu_api::routes())
         .merge(lane_kaggle::routes())
+        .merge(peers_api::routes())
+        .merge(updates_api::routes())
         // The Colab lane reads its OAuth grant from the vault, so it needs the resolver wired to
         // the running state's vault. Built with ColabState::new() it has no credential source and
         // reports "needs_oauth" forever, no matter what the operator stores.
@@ -372,6 +374,15 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
 fn exempt_from_auth(method: &Method, path: &str) -> bool {
     (method == Method::GET && (path == "/api/health" || path == "/api/session"))
         || (method == Method::POST && (path == "/api/login" || path == "/api/logout"))
+        || (method == Method::POST
+            && matches!(
+                path,
+                "/api/peers/rpc/join"
+                    | "/api/peers/rpc/heartbeat"
+                    | "/api/peers/rpc/push"
+                    | "/api/peers/rpc/promote"
+            ))
+        || (method == Method::GET && path == "/api/peers/rpc/bundle")
 }
 
 /// The port from a `Host` header (`127.0.0.1:20901` → `20901`), `None` when absent or portless.
@@ -502,7 +513,7 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, code, message)
     }
 
-    fn unauthorized(message: impl Into<String>) -> Self {
+    pub fn unauthorized(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
     }
 

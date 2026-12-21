@@ -223,9 +223,27 @@ async function enterApp() {
   // the hashchange path; boot and explicit retries render directly.
   if (!location.hash) history.replaceState(null, '', '#/overview');
   renderRoute();
-  await Promise.all([refreshHealth(), refreshPorts()]);
+  await Promise.all([refreshHealth(), refreshPorts(), refreshUpdateButton()]);
   poller.start();
   comboLive.start();
+}
+
+let cachedUpdateStatus = null;
+async function refreshUpdateButton() {
+  const btn = document.getElementById('topbar-update');
+  if (!btn) return;
+  try {
+    const st = await api.get('/api/updates/status');
+    cachedUpdateStatus = st;
+    if (st && st.enabled && st.update_available && st.latest_version) {
+      btn.textContent = `Update to ${st.latest_version}`;
+      btn.hidden = false;
+    } else {
+      btn.hidden = true;
+    }
+  } catch {
+    btn.hidden = true;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +260,7 @@ const ROUTES = [
   { id: 'models', re: /^#\/models$/, title: 'Models', load: () => import('./view-models.js').then((view) => view.renderModels) },
   { id: 'quota', re: /^#\/quota$/, title: 'Quota', load: () => import('./view-quota.js').then((view) => view.renderQuota) },
   { id: 'settings', re: /^#\/settings$/, title: 'Settings', load: () => import('./view-settings.js').then((view) => view.renderSettings) },
+  { id: 'peers', re: /^#\/peers$/, title: 'Peers', load: () => import('./view-peers.js').then((view) => view.renderPeers) },
   { id: 'proxies', re: /^#\/proxies$/, title: 'Proxies', load: () => import('./view-proxies.js').then((view) => view.renderProxies) },
   { id: 'docs', re: /^#\/docs(?:\/(.+))?$/, title: 'Documentation', load: () => import('./view-docs.js').then((view) => view.renderDocs) },
   // The setup flow lives on a sub-path of the same route (`#/gpu-rentals/new/<step>`), so the
@@ -470,6 +489,33 @@ onUnauthorized(() => {
 document.getElementById('topbar-health').addEventListener('click', () => {
   location.hash = '#/overview';
 });
+
+const updateBtn = document.getElementById('topbar-update');
+if (updateBtn) {
+  updateBtn.addEventListener('click', async () => {
+    const st = cachedUpdateStatus;
+    if (!st || !st.update_available) return;
+    const notes = st.notes ? `\n\n${st.notes.slice(0, 600)}` : '';
+    const ok = await confirmDialog(dialogRoot, {
+      title: `Install Manarouter ${st.latest_version}?`,
+      message: `Current version: ${st.current_version}\nNew version: ${st.latest_version}${notes}\n\nYour current binaries will be backed up and both services will restart automatically.`,
+      confirmLabel: 'Install update',
+      danger: false,
+    });
+    if (!ok) return;
+    updateBtn.disabled = true;
+    updateBtn.textContent = 'Updating…';
+    try {
+      await api.post('/api/updates/install', {});
+      toast.success(`Updating to ${st.latest_version}. Reconnecting…`);
+      setTimeout(() => location.reload(), 4000);
+    } catch (err) {
+      updateBtn.disabled = false;
+      updateBtn.textContent = `Update to ${st.latest_version}`;
+      toast.error('Update failed', err);
+    }
+  });
+}
 
 const navToggle = document.getElementById('nav-toggle');
 const primaryNav = document.getElementById('primary-nav');

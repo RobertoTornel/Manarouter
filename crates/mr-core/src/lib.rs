@@ -42,6 +42,7 @@ pub mod lane;
 pub mod model;
 pub mod notebook;
 pub mod oauth;
+pub mod peer;
 pub mod placeholders;
 pub mod pricing;
 pub mod published;
@@ -189,5 +190,7 @@ pub const SNAPSHOT_VERSION: u32 = 33;
 /// Antigravity spend pools — can be measured over one pool's slice of the ledger
 /// instead of the account's whole traffic. Version 9 adds the rental account each
 /// `gpu_usage` row was served by, so a per-account spend allowance can be reported against
-/// the GPU ledger; rows written before it keep `NULL` and read as unattributed.
-pub const SCHEMA_VERSION: u32 = 9;
+/// the GPU ledger; rows written before it keep `NULL` and read as unattributed. Version 10 adds
+/// `peer_sync_state` and `peer_conflict` for peer-to-peer config sync and operator conflict
+/// resolution.
+pub const SCHEMA_VERSION: u32 = 10;

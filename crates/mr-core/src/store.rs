@@ -81,6 +81,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_V7,
     MIGRATION_V8,
     MIGRATION_V9,
+    MIGRATION_V10,
 ];
 
 /// Schema v1: four tables, their indexes, and the revision/tombstone columns every row carries
@@ -332,6 +333,29 @@ ALTER TABLE account_spend ADD COLUMN model TEXT;
 /// a zero: sums keep counting it, attribution lists simply leave it out.
 const MIGRATION_V9: &str = r#"
 ALTER TABLE gpu_usage ADD COLUMN account_id TEXT;
+"#;
+
+/// Schema v10 adds peer-to-peer sync base digests and durable operator-resolved conflict records.
+const MIGRATION_V10: &str = r#"
+CREATE TABLE IF NOT EXISTS peer_sync_state (
+    entity_type TEXT NOT NULL,
+    entity_id   TEXT NOT NULL,
+    digest      TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (entity_type, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS peer_conflict (
+    id             TEXT PRIMARY KEY,
+    entity_type    TEXT NOT NULL,
+    entity_id      TEXT NOT NULL,
+    base_payload   TEXT,
+    local_payload  TEXT NOT NULL,
+    remote_payload TEXT NOT NULL,
+    source_peer    TEXT,
+    created_at     INTEGER NOT NULL
+);
 "#;
 
 /// Compile-time guarantee that every migration has a schema version and vice versa.
@@ -925,6 +949,23 @@ pub struct UsageTokenBreakdown {
     pub cache_write_tokens: Option<u64>,
     /// How long the generation window was, in milliseconds.
     pub generation_ms: Option<u64>,
+}
+
+// -------------------------------------------------------------------------------------------------
+// Peer sync conflict queue
+// -------------------------------------------------------------------------------------------------
+
+/// A stored peer-to-peer sync conflict awaiting an operator decision in the panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerConflict {
+    pub id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub base_payload: Option<String>,
+    pub local_payload: String,
+    pub remote_payload: String,
+    pub source_peer: Option<String>,
+    pub created_at: i64,
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -2604,6 +2645,129 @@ impl Store {
             "DELETE FROM provider_quota_state WHERE provider_id = ?1 AND account_id = ?2",
             params![provider_id, account_id],
         )?;
+        Ok(removed > 0)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Peer-to-peer sync base state & conflict queue
+    // ---------------------------------------------------------------------------------------------
+
+    /// Save the last-agreed base snapshot for one synced entity.
+    pub fn put_peer_sync_state(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        digest: &str,
+        payload: &str,
+    ) -> Result<()> {
+        let now = crate::now_millis();
+        let guard = self.guard()?;
+        guard.execute(
+            "INSERT INTO peer_sync_state (entity_type, entity_id, digest, payload, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(entity_type, entity_id) DO UPDATE SET \
+               digest = excluded.digest, payload = excluded.payload, updated_at = excluded.updated_at",
+            params![entity_type, entity_id, digest, payload, now],
+        )?;
+        Ok(())
+    }
+
+    /// Return all last-agreed base snapshots for synced entities.
+    pub fn all_peer_sync_state(&self) -> Result<Vec<(String, String, String, String)>> {
+        let guard = self.guard()?;
+        let mut stmt = guard.prepare(
+            "SELECT entity_type, entity_id, digest, payload FROM peer_sync_state \
+             ORDER BY entity_type, entity_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Record (or replace for the same entity) an unresolved peer sync conflict.
+    pub fn put_peer_conflict(&self, conflict: &PeerConflict) -> Result<()> {
+        let guard = self.guard()?;
+        guard.execute(
+            "DELETE FROM peer_conflict WHERE entity_type = ?1 AND entity_id = ?2",
+            params![conflict.entity_type, conflict.entity_id],
+        )?;
+        guard.execute(
+            "INSERT INTO peer_conflict \
+             (id, entity_type, entity_id, base_payload, local_payload, remote_payload, source_peer, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                conflict.id,
+                conflict.entity_type,
+                conflict.entity_id,
+                conflict.base_payload,
+                conflict.local_payload,
+                conflict.remote_payload,
+                conflict.source_peer,
+                conflict.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List every unresolved peer sync conflict, oldest first.
+    pub fn list_peer_conflicts(&self) -> Result<Vec<PeerConflict>> {
+        let guard = self.guard()?;
+        let mut stmt = guard.prepare(
+            "SELECT id, entity_type, entity_id, base_payload, local_payload, remote_payload, source_peer, created_at \
+             FROM peer_conflict ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PeerConflict {
+                id: row.get(0)?,
+                entity_type: row.get(1)?,
+                entity_id: row.get(2)?,
+                base_payload: row.get(3)?,
+                local_payload: row.get(4)?,
+                remote_payload: row.get(5)?,
+                source_peer: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Fetch one unresolved peer sync conflict by id.
+    pub fn get_peer_conflict(&self, id: &str) -> Result<Option<PeerConflict>> {
+        let guard = self.guard()?;
+        let mut stmt = guard.prepare(
+            "SELECT id, entity_type, entity_id, base_payload, local_payload, remote_payload, source_peer, created_at \
+             FROM peer_conflict WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(PeerConflict {
+                id: row.get(0)?,
+                entity_type: row.get(1)?,
+                entity_id: row.get(2)?,
+                base_payload: row.get(3)?,
+                local_payload: row.get(4)?,
+                remote_payload: row.get(5)?,
+                source_peer: row.get(6)?,
+                created_at: row.get(7)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Delete one resolved peer sync conflict by id.
+    pub fn delete_peer_conflict(&self, id: &str) -> Result<bool> {
+        let guard = self.guard()?;
+        let removed = guard.execute("DELETE FROM peer_conflict WHERE id = ?1", params![id])?;
         Ok(removed > 0)
     }
 
