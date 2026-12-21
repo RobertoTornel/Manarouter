@@ -404,7 +404,26 @@ pub fn spawn_quota_refresher(state: AppState) {
             if state.current_config().await.quota.enabled {
                 match refresh_all_accounts(&state).await {
                     Ok(rows) => {
-                        tracing::info!(accounts = rows.len(), "automatic quota sweep complete");
+                        let mut failed = 0usize;
+                        for row in &rows {
+                            if let Some(err) = row.get("error").and_then(|v| v.as_str()) {
+                                failed += 1;
+                                tracing::warn!(
+                                    provider =
+                                        row.get("provider").and_then(|v| v.as_str()).unwrap_or(""),
+                                    account =
+                                        row.get("account").and_then(|v| v.as_str()).unwrap_or(""),
+                                    label = row.get("label").and_then(|v| v.as_str()).unwrap_or(""),
+                                    error = err,
+                                    "automatic quota refresh failed for account"
+                                );
+                            }
+                        }
+                        tracing::info!(
+                            accounts = rows.len(),
+                            failed,
+                            "automatic quota sweep complete"
+                        );
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -644,6 +663,9 @@ fn quota_windows(
             observed_family(quota),
             quota,
         )];
+    }
+    if !quota.windows.is_empty() {
+        return quota.windows.clone();
     }
     // Nothing is declared, so the only fact left is the one the upstream just reported: *when* the
     // window resets. Classify from that rather than assuming a session window. Command Code reports

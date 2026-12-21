@@ -125,6 +125,13 @@ pub struct UsageQuota {
     /// must treat an empty list as unknown and decline to filter on it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_models: Vec<String>,
+    /// Separate quantified quota windows when an upstream exposes distinct pools (for example
+    /// a daily base allowance alongside a funded-model promotion pool).
+    ///
+    /// Empty means the fetcher reported only the single primary allowance above; consumers fall
+    /// back to wrapping the primary quota in one window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<QuotaWindow>,
 }
 
 impl UsageQuota {
@@ -171,6 +178,7 @@ impl UsageQuota {
             details: Vec::new(),
             unit: None,
             available_models: Vec::new(),
+            windows: Vec::new(),
         }
     }
 
@@ -214,6 +222,7 @@ impl UsageQuota {
             details: Vec::new(),
             unit: None,
             available_models: Vec::new(),
+            windows: Vec::new(),
         }
     }
 
@@ -226,6 +235,12 @@ impl UsageQuota {
     /// Record the operator-facing name of the plan or window.
     pub fn with_display_name(mut self, display_name: impl Into<String>) -> Self {
         self.display_name = Some(display_name.into());
+        self
+    }
+
+    /// Attach distinct quantified quota windows for separate upstream pools.
+    pub fn with_windows(mut self, windows: Vec<QuotaWindow>) -> Self {
+        self.windows = windows;
         self
     }
 
