@@ -435,12 +435,12 @@ fn control_auth_failure(
     None
 }
 
-async fn control_json<T: serde::de::DeserializeOwned>(body: AxumBody) -> Result<T, Response> {
+async fn control_json<T: serde::de::DeserializeOwned>(body: AxumBody) -> Result<T, Box<Response>> {
     let bytes = read_body(body, MAX_CONTROL_BODY_BYTES)
         .await
-        .map_err(BodyError::into_response)?;
+        .map_err(|error| Box::new(error.into_response()))?;
     serde_json::from_slice(&bytes).map_err(|e| {
-        json_response(
+        Box::new(json_response(
             StatusCode::BAD_REQUEST,
             serde_json::json!({
                 "error": {
@@ -448,7 +448,7 @@ async fn control_json<T: serde::de::DeserializeOwned>(body: AxumBody) -> Result<
                     "message": format!("the control request body could not be read: {e}"),
                 }
             }),
-        )
+        ))
     })
 }
 
@@ -482,7 +482,7 @@ async fn control_probe(
     }
     let body: ProbeRequest = match control_json(body).await {
         Ok(body) => body,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let prompt = body
         .prompt
@@ -681,7 +681,7 @@ async fn control_rental_death(
     }
     let death: PlatformDeath = match control_json(body).await {
         Ok(death) => death,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let config = &app.rental_cooldown;
     if !config.enabled {

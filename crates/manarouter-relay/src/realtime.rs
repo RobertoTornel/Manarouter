@@ -218,7 +218,7 @@ async fn realtime(
     // reservation or usage settlement, so keys with token caps cannot open this socket.
     let _ticket = match admit_handshake(&app, &auth) {
         Ok(ticket) => ticket,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     let subprotocol = headers.get(header::SEC_WEBSOCKET_PROTOCOL).cloned();
@@ -397,19 +397,19 @@ async fn realtime(
 fn admit_handshake(
     app: &AppState,
     auth: &AuthOutcome,
-) -> Result<Option<Arc<QuotaTicket>>, Response> {
+) -> Result<Option<Arc<QuotaTicket>>, Box<Response>> {
     let AuthOutcome::Ok(key) = auth else {
         return Ok(None);
     };
     let limits = &key.limits;
     let windows = [limits.session_5h, limits.weekly_1w, limits.monthly_30d];
     if windows.iter().flatten().any(|limit| limit.tokens > 0) {
-        return Err(server::error_response(
+        return Err(Box::new(server::error_response(
             StatusCode::FORBIDDEN,
             Dialect::OpenAi,
             "key_quota_unsupported",
             "Realtime WebSockets cannot enforce token budgets and are unavailable to keys with token caps",
-        ));
+        )));
     }
     if key.limit_requests == 0 && !windows.iter().flatten().any(|limit| limit.requests > 0) {
         return Ok(None);
@@ -438,7 +438,7 @@ fn admit_handshake(
                     .headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
             }
-            Err(response)
+            Err(Box::new(response))
         }
     }
 }
