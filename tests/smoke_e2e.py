@@ -411,6 +411,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_services_recover_independently(self):
         relay = self.launch("relay", self.relay_port, "/healthz")
+        self.assertEqual(self.call(self.panel_port, "/api/activity")[0], 200)
         self.stop(self.panel)
         self.assertEqual(self.chat(key=self.key)[0], 200)
 
@@ -425,6 +426,20 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.call(self.panel_port, "/api/config", self.config, "PUT")[0], 200)
         self.wait(self.relay_port, "/v1/models", process=relay, key=self.key)
         self.assertEqual(self.chat(key=self.key)[0], 200)
+        self.assertEqual(self.call(self.panel_port, "/api/activity")[0], 200)
+
+    def test_conductor_version_does_not_open_state(self):
+        config = self.root / "version-config"
+        state = self.root / "version-state"
+        completed = subprocess.run(
+            [BIN / "manarouter-conductor", "--version"],
+            env=self.env | {"MANAROUTER_CONFIG_DIR": str(config), "MANAROUTER_STATE_DIR": str(state)},
+            cwd=ROOT, timeout=10, text=True, capture_output=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertRegex(completed.stdout, r"^manarouter-conductor \d+\.\d+\.\d+")
+        self.assertFalse(config.exists())
+        self.assertFalse(state.exists())
 
     def test_local_files_survive_relay_restart_and_can_be_deleted(self):
         relay = self.launch("relay", self.relay_port, "/healthz")
