@@ -266,25 +266,6 @@ fn build_quota(key: Option<&KeyFields>, credits: Option<&CreditsFields>) -> Usag
     quota
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_depleted_account_pool_still_has_a_limit() {
-        let quota = build_quota(
-            None,
-            Some(&CreditsFields {
-                total_credits: 25.0,
-                total_usage: 26.0,
-            }),
-        );
-        assert!(!quota.unlimited);
-        assert_eq!(quota.total, 25.0);
-        assert_eq!(quota.remaining, 0.0);
-    }
-}
-
 /// One authenticated `GET` with `Accept: application/json`.
 async fn send(ctx: &QuotaFetchContext, url: &str, token: &str) -> Result<Option<QuotaResponse>> {
     let request = QuotaRequest::get(url)
@@ -309,4 +290,23 @@ fn auth_rejected(provider: &str, response: &QuotaResponse) -> Error {
         "{provider} rejected the account credential (HTTP {})",
         response.status
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_depleted_account_pool_still_has_a_limit() {
+        let quota = build_quota(
+            None,
+            Some(&CreditsFields {
+                total_credits: 25.0,
+                total_usage: 26.0,
+            }),
+        );
+        assert!(!quota.unlimited);
+        assert_eq!(quota.total, 25.0);
+        assert_eq!(quota.remaining, 0.0);
+    }
 }

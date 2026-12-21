@@ -457,8 +457,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_multipart_files_can_exceed_the_default_extractor_limit(self):
-        self.launch("relay", self.relay_port, "/healthz")
         key = self.cli("key", "create", "--label", "Fixture file key", "--print").strip()
+        self.launch("relay", self.relay_port, "/healthz")
         data = b"x" * (2 * 1024 * 1024 + 1)
         body = (
             b'--fixture\r\nContent-Disposition: form-data; name="purpose"\r\n\r\nbatch\r\n'
