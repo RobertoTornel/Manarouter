@@ -50,6 +50,8 @@ const CLIENT: &str = "freecode-cli";
 const SCOPE: &str = "openid profile email offline_access freecode:inference";
 const GRANT_DEVICE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const KEY_FIELD: &str = "freecode_dpop_key";
+/// Per-account `x-freecode-installation` id minted at login and preserved across refreshes.
+pub const INSTALLATION_FIELD: &str = "freecode_installation_id";
 #[cfg(test)]
 const CREDENTIAL_PREFIX: &str = "fcv3:";
 
@@ -527,6 +529,15 @@ fn installation_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| installation_id_at(&installation_path()))
         .as_str()
+}
+
+fn installation_id_for(tokens: &TokenSet) -> &str {
+    tokens
+        .extra
+        .get(INSTALLATION_FIELD)
+        .and_then(Value::as_str)
+        .filter(|id| valid_installation_id(id))
+        .unwrap_or_else(|| installation_id())
 }
 
 #[derive(Default)]
@@ -1035,9 +1046,8 @@ fn host_raw_snapshot() -> RawSnapshot {
 }
 
 /// Identity headers in the client's merge order: base identity, installation, machine identity.
-fn identity_headers() -> Vec<(&'static str, String)> {
+fn identity_headers_with(installation: &str) -> Vec<(&'static str, String)> {
     let mut headers = client_headers();
-    let installation = installation_id();
     if !installation.is_empty() {
         headers.push((INSTALLATION_HEADER, installation.to_owned()));
     }
@@ -1045,6 +1055,10 @@ fn identity_headers() -> Vec<(&'static str, String)> {
         headers.push((MACHINE_IDENTITY_HEADER, machine.to_owned()));
     }
     headers
+}
+
+fn identity_headers() -> Vec<(&'static str, String)> {
+    identity_headers_with(installation_id())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1203,7 +1217,7 @@ fn headers_for(
         .ok_or_else(|| oauth_error("invalid Freecode access token"))?;
     let dpop = header("dpop", &signed).ok_or_else(|| oauth_error("invalid Freecode proof"))?;
     let mut out = vec![authorization, dpop];
-    for (name, value) in identity_headers() {
+    for (name, value) in identity_headers_with(installation_id_for(tokens)) {
         if let Some(pair) = header(name, &value) {
             out.push(pair);
         }
@@ -1527,6 +1541,13 @@ fn tokens_from_grant(
     tokens.expires_at = super::expires_at_from_secs(expires_in.min(i64::MAX as u64) as i64);
     tokens.token_type = "DPoP".into();
     tokens.extra.insert(KEY_FIELD.into(), key.to_jwk());
+    // Mint a dedicated installation id for each new login so separate accounts do not share one.
+    if previous_refresh.is_none() {
+        tokens.extra.insert(
+            INSTALLATION_FIELD.into(),
+            Value::String(new_installation_id()),
+        );
+    }
     Ok(tokens)
 }
 
@@ -2070,13 +2091,29 @@ impl Freecode {
                 error,
             ));
         }
-        tokens_from_grant(&body, &key, Some(refresh_token)).map_err(|_| {
-            oauth_failure(
-                super::refresh::FailureClass::Transient,
-                "freecode",
-                "invalid_auth_response: refresh response validation failed",
-            )
-        })
+        tokens_from_grant(&body, &key, Some(refresh_token))
+            .map(|mut refreshed| {
+                // Preserve the account's installation id across token refreshes.
+                if let Some(existing) = previous
+                    .extra
+                    .get(INSTALLATION_FIELD)
+                    .and_then(Value::as_str)
+                    .filter(|id| valid_installation_id(id))
+                {
+                    refreshed.extra.insert(
+                        INSTALLATION_FIELD.into(),
+                        Value::String(existing.to_owned()),
+                    );
+                }
+                refreshed
+            })
+            .map_err(|_| {
+                oauth_failure(
+                    super::refresh::FailureClass::Transient,
+                    "freecode",
+                    "invalid_auth_response: refresh response validation failed",
+                )
+            })
     }
 
     async fn verify_session_identity(
@@ -2295,6 +2332,49 @@ mod tests {
         assert_eq!(payload["c"]["mac"].as_array().unwrap().len(), 1);
         let weak = machine_identity_header_from_raw(snapshot_fixture("", "", &[])).unwrap();
         assert_eq!(decode_machine_identity(&weak)["q"], "weak");
+    }
+
+    #[test]
+    fn login_mints_distinct_installation_ids_and_headers_use_them() {
+        let key = DpopKey::generate().unwrap();
+        let body = serde_json::json!({
+            "access_token": "tok_example_access",
+            "refresh_token": "tok_example_refresh",
+            "expires_in": 3600
+        });
+        let first = tokens_from_grant(&body, &key, None).unwrap();
+        let second = tokens_from_grant(&body, &key, None).unwrap();
+        let first_id = first
+            .extra
+            .get(INSTALLATION_FIELD)
+            .and_then(Value::as_str)
+            .unwrap();
+        let second_id = second
+            .extra
+            .get(INSTALLATION_FIELD)
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(valid_installation_id(first_id));
+        assert!(valid_installation_id(second_id));
+        assert_ne!(first_id, second_id);
+
+        let headers = headers_for(
+            &first,
+            "POST",
+            "https://api.freecode.sh/api/workspace/inference/v1/messages",
+        )
+        .unwrap();
+        let sent = headers
+            .iter()
+            .find(|(name, _)| name.as_str() == INSTALLATION_HEADER)
+            .and_then(|(_, val)| val.to_str().ok())
+            .unwrap();
+        assert_eq!(sent, first_id);
+
+        // Legacy tokens without a per-account id fall back to the host installation id.
+        let mut legacy = first.clone();
+        legacy.extra.remove(INSTALLATION_FIELD);
+        assert_eq!(installation_id_for(&legacy), installation_id());
     }
 
     #[test]

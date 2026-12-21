@@ -330,8 +330,15 @@ pub fn translate_response_body(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<By
         (Dialect::Anthropic, Dialect::Zcode) => Ok(Bytes::copy_from_slice(body)),
         (Dialect::OpenAi, Dialect::Zcode) => anthropic::to_openai_response(ctx, body),
         // Freecode answers in Anthropic Messages JSON, the same pairing as ZCode above.
-        (Dialect::Anthropic, Dialect::Freecode) => Ok(Bytes::copy_from_slice(body)),
-        (Dialect::OpenAi, Dialect::Freecode) => anthropic::to_openai_response(ctx, body),
+        // Prune `[freecode:neon-summary]` markers from thought blocks on the way out.
+        (Dialect::Anthropic, Dialect::Freecode) => {
+            Ok(prune_freecode_neon_summary_bytes(body)
+                .unwrap_or_else(|| Bytes::copy_from_slice(body)))
+        }
+        (Dialect::OpenAi, Dialect::Freecode) => {
+            let pruned = prune_freecode_neon_summary_bytes(body);
+            anthropic::to_openai_response(ctx, pruned.as_deref().unwrap_or(body))
+        }
         // The reply is Anthropic Messages JSON either way; the identity block is request-side only.
         (Dialect::Anthropic, Dialect::ClaudeCli) => Ok(Bytes::copy_from_slice(body)),
         (Dialect::OpenAi, Dialect::ClaudeCli) => anthropic::to_openai_response(ctx, body),
@@ -537,15 +544,23 @@ pub fn translate_sse_data_for(
                     .get_or_insert_with(|| openai::OpenAiStreamState::new_for(ctx.upstream_model))
             }),
         ),
-        (Dialect::Anthropic, Dialect::Freecode) => Ok(vec![data.to_owned()]),
-        (Dialect::OpenAi, Dialect::Freecode) => anthropic::sse_to_openai_for(
-            ctx,
-            data,
-            state.as_mut().map(|s| {
-                s.openai
-                    .get_or_insert_with(|| openai::OpenAiStreamState::new_for(ctx.upstream_model))
-            }),
-        ),
+        (Dialect::Anthropic, Dialect::Freecode) => {
+            Ok(prune_freecode_neon_summary_sse(data).into_iter().collect())
+        }
+        (Dialect::OpenAi, Dialect::Freecode) => {
+            let Some(cleaned) = prune_freecode_neon_summary_sse(data) else {
+                return Ok(Vec::new());
+            };
+            anthropic::sse_to_openai_for(
+                ctx,
+                &cleaned,
+                state.as_mut().map(|s| {
+                    s.openai.get_or_insert_with(|| {
+                        openai::OpenAiStreamState::new_for(ctx.upstream_model)
+                    })
+                }),
+            )
+        }
         (Dialect::Anthropic, Dialect::ClaudeCli) => Ok(vec![data.to_owned()]),
         (Dialect::OpenAi, Dialect::ClaudeCli) => anthropic::sse_to_openai_for(
             ctx,
@@ -630,3 +645,170 @@ pub fn reset_stream_state() {
 /// unknown events still terminates the message correctly. See `midstream_policy` in
 /// `docs/07-hedged-race.md`.
 pub const RETRY_EVENT: &str = "manarouter.retry";
+
+/// Marker emitted inside Freecode `gemini-neon` (Gemini Helium) thought blocks.
+const FREECODE_NEON_SUMMARY_MARKER: &str = "[freecode:neon-summary]";
+
+/// Strip every `[freecode:neon-summary]` marker (and immediately trailing inline whitespace /
+/// newline) from a thought string. Returns `None` when the marker is absent so the hot path
+/// allocates nothing.
+fn prune_freecode_neon_summary_text(text: &str) -> Option<String> {
+    if !text.contains(FREECODE_NEON_SUMMARY_MARKER) {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(FREECODE_NEON_SUMMARY_MARKER) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + FREECODE_NEON_SUMMARY_MARKER.len()..];
+        let trimmed = after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix('\n'))
+            .unwrap_or_else(|| after.trim_start_matches([' ', '\t']));
+        rest = trimmed;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn prune_thinking_field(obj: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+    let is_thinking = matches!(
+        obj.get("type").and_then(serde_json::Value::as_str),
+        Some("thinking" | "thinking_delta")
+    );
+    if !is_thinking {
+        return false;
+    }
+    let Some(raw) = obj.get("thinking").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let Some(cleaned) = prune_freecode_neon_summary_text(raw) else {
+        return false;
+    };
+    obj.insert("thinking".to_owned(), serde_json::Value::String(cleaned));
+    true
+}
+
+/// Remove `[freecode:neon-summary]` from non-streaming Freecode Anthropic Messages JSON.
+/// Returns `None` when the payload does not contain the marker or is not JSON.
+fn prune_freecode_neon_summary_bytes(body: &[u8]) -> Option<Bytes> {
+    // Fast byte scan avoids parsing JSON for ordinary responses.
+    let raw = std::str::from_utf8(body).ok()?;
+    if !raw.contains(FREECODE_NEON_SUMMARY_MARKER) {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let mut changed = false;
+    if let Some(content) = value
+        .get_mut("content")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for block in content {
+            if let Some(obj) = block.as_object_mut() {
+                changed |= prune_thinking_field(obj);
+            }
+        }
+    }
+    if !changed {
+        return None;
+    }
+    serde_json::to_vec(&value).ok().map(Bytes::from)
+}
+
+/// Remove `[freecode:neon-summary]` from one Freecode Anthropic SSE JSON payload.
+/// Returns `None` when the event was a `thinking_delta` containing only the marker (so callers
+/// skip emitting an empty thought chunk).
+fn prune_freecode_neon_summary_sse(data: &str) -> Option<String> {
+    if !data.contains(FREECODE_NEON_SUMMARY_MARKER) {
+        return Some(data.to_owned());
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Some(data.to_owned());
+    };
+    let mut changed = false;
+    if let Some(delta) = value
+        .get_mut("delta")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        changed |= prune_thinking_field(delta);
+        if changed
+            && delta.get("type").and_then(serde_json::Value::as_str) == Some("thinking_delta")
+            && delta
+                .get("thinking")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(str::is_empty)
+        {
+            return None;
+        }
+    }
+    if let Some(block) = value
+        .get_mut("content_block")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        changed |= prune_thinking_field(block);
+    }
+    if !changed {
+        return Some(data.to_owned());
+    }
+    serde_json::to_string(&value)
+        .ok()
+        .or_else(|| Some(data.to_owned()))
+}
+
+#[cfg(test)]
+mod freecode_tests {
+    use super::*;
+
+    #[test]
+    fn prunes_neon_summary_marker_from_thinking_text() {
+        assert_eq!(prune_freecode_neon_summary_text("plain thought"), None);
+        assert_eq!(
+            prune_freecode_neon_summary_text("[freecode:neon-summary]\nPlanning the edit.")
+                .as_deref(),
+            Some("Planning the edit.")
+        );
+        assert_eq!(
+            prune_freecode_neon_summary_text("Before [freecode:neon-summary] after").as_deref(),
+            Some("Before after")
+        );
+        assert_eq!(
+            prune_freecode_neon_summary_text("[freecode:neon-summary]").as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn prunes_neon_summary_from_non_streaming_anthropic_body() {
+        let body = serde_json::json!({
+            "content": [
+                {"type": "thinking", "thinking": "[freecode:neon-summary]\nLet me check."},
+                {"type": "text", "text": "Literal [freecode:neon-summary] stays in visible text."}
+            ]
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let pruned = prune_freecode_neon_summary_bytes(&raw).unwrap();
+        let out: serde_json::Value = serde_json::from_slice(&pruned).unwrap();
+        assert_eq!(out["content"][0]["thinking"], "Let me check.");
+        assert_eq!(
+            out["content"][1]["text"],
+            "Literal [freecode:neon-summary] stays in visible text."
+        );
+    }
+
+    #[test]
+    fn prunes_neon_summary_from_sse_and_drops_empty_thinking_delta() {
+        let only_marker = r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"[freecode:neon-summary]\n"}}"#;
+        assert_eq!(prune_freecode_neon_summary_sse(only_marker), None);
+
+        let mixed = r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"[freecode:neon-summary] Checking."}}"#;
+        let out: serde_json::Value =
+            serde_json::from_str(&prune_freecode_neon_summary_sse(mixed).unwrap()).unwrap();
+        assert_eq!(out["delta"]["thinking"], "Checking.");
+
+        let text_delta = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"[freecode:neon-summary]"}}"#;
+        assert_eq!(
+            prune_freecode_neon_summary_sse(text_delta).as_deref(),
+            Some(text_delta)
+        );
+    }
+}
