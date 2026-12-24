@@ -67,8 +67,17 @@ subprocess.run(
 }
 
 pub fn valid_gguf_file(file: &str) -> bool {
+    valid_model_file(file, ".gguf")
+}
+
+/// A safe relative path to a `.basalt` pack inside a Hugging Face repository.
+pub fn valid_basalt_file(file: &str) -> bool {
+    valid_model_file(file, ".basalt")
+}
+
+fn valid_model_file(file: &str, suffix: &str) -> bool {
     file.len() <= 512
-        && file.to_ascii_lowercase().ends_with(".gguf")
+        && file.to_ascii_lowercase().ends_with(suffix)
         && file.split('/').all(|part| !matches!(part, "" | "." | ".."))
         && !file
             .chars()

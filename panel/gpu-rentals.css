@@ -66,3 +66,8 @@ body.gpu-dragging { cursor: grabbing; }
 .gpu-signin-status { display: flex; align-items: center; gap: 0.5rem; min-height: 1.4rem; }
 .gpu-signin-note-text { background: var(--amber-dim); border: 1px solid
   var(--amber); padding: 0.45rem 0.6rem; margin: 0.4rem 0 0; }
+
+/* Modal CLI prompt */
+.gpu-cli-banner { display: flex; flex-direction: column; gap: 0.35rem; margin: 0.5rem 0; }
+.gpu-cli-needed { display: flex; flex-direction: column; gap: 0.25rem; margin-top: 0.35rem; }
+.gpu-cli-needed-title { color: var(--tx1); }

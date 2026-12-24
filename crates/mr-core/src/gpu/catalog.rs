@@ -31,7 +31,7 @@
 //!    Collapsing the two into one `false` would make the panel refuse a legal deployment, and
 //!    collapsing them into `true` would let the operator rent a card that cannot boot the model.
 //! 3. [`platform_by_id`] — "what will the platform let me do?" Concurrency ceilings, seats, and the
-//!    CUDA floor that makes B300 unusable with a CUDA-12 image.
+//!    CUDA floor that a bundle's image must satisfy (for example B300's CUDA 13.1 minimum).
 
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
@@ -590,8 +590,8 @@ pub static GPUS: &[GpuSpec] = &[
         min_cuda: Some("13.1"),
         pins_hardware: true,
         pinned_spelling: None,
-        notes: "Blackwell Ultra. Requires **CUDA 13.1+**, so a CUDA-12 image will fail: the bundle \
-                generator must refuse to pair B300 with one. Modal publishes no per-card VRAM \
+        notes: "Blackwell Ultra. Requires **CUDA 13.1+**; the pinned vllm/vllm-openai:v0.35.0 \
+                image is built on CUDA 13.2.1 and supports this card. Modal publishes no per-card VRAM \
                 figure and the research pass found none. The guide does bound it indirectly: eight \
                 B300s reach the 2 304 GB per-container ceiling, which implies 288 GB each, but that \
                 is container arithmetic from a list that also contains 180 GB B200s, not a nameplate \

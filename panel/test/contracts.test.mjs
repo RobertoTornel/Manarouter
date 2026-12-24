@@ -443,3 +443,138 @@ test('provider form saves capabilities, seeds dialect defaults, and refuses empt
   assert.match(providersSource, /\['capabilities', h\('span', \{ class: 'mono' \}, declaredCapabilities\.join\(', '\)\)\]/);
   assert.match(providersSource, /Array\.isArray\(p\.capabilities\) && p\.capabilities\.length\s*\? p\.capabilities\s*: DEFAULT_CAPABILITIES/);
 });
+
+test('GPU setup follows engine pins and engine-specific environments', async () => {
+  const {
+    DEFAULT_VLLM_VERSION, VLLM_IMAGE, BASALT_VERSION, BASALT_CUDA_IMAGE,
+    catalogEngines, engineWantsModelFile, engineWantsBasaltFile, imageEnvironment,
+    serveCommandArgv, serveCommandPreview, deploymentBundle, hfTokenApplyPayload, parseModalCredentials,
+    BASALT_DEFAULT_CONTEXT, BASALT_MAX_RUNNING, basaltMaxRunning, basaltConversionWarning,
+    normalizeEngineDraft, validateEngineFields, engineApplyFields,
+  } = await import('../gpu-setup-model.js');
+  assert.equal(DEFAULT_VLLM_VERSION, '0.35.0');
+  assert.equal(VLLM_IMAGE, 'vllm/vllm-openai:v0.35.0');
+  assert.equal(BASALT_VERSION, 'v0.11.0');
+  assert.equal(BASALT_CUDA_IMAGE, 'nvidia/cuda:13.0.2-runtime-ubuntu24.04');
+  const catalog = {
+    gpus: [{ id: 'B300', compute_capability: '10.3', vram_gb: 288 }],
+    platforms: [{ id: 'modal', gpus: [{ id: 'B300' }] }],
+    engines: [
+      { id: 'vllm', label: 'vLLM', model_file: 'safetensors' },
+      { id: 'llamacpp', label: 'llama.cpp', model_file: 'gguf' },
+      { id: 'basalt', label: 'Basalt', model_file: 'basalt' },
+    ],
+  };
+  assert.equal(catalogEngines(catalog).find((e) => e.id === 'basalt').model_file, 'basalt');
+  assert.equal(engineWantsModelFile(catalog, 'basalt'), true);
+  assert.equal(engineWantsBasaltFile(catalog, 'basalt'), true);
+  assert.equal(engineWantsBasaltFile(catalog, 'llamacpp'), false);
+  const baseDraft = { engine: 'vllm', gpu: 'B300', workspace: 'fixture', repo: 'org/model', accountId: 'a', mode: 'streaming', weightQuant: 'none', kvCacheDtype: 'auto' };
+  assert.deepEqual(imageEnvironment(baseDraft, catalog), [['VLLM_USE_FLASHINFER_SAMPLER', '0']]);
+  assert.deepEqual(imageEnvironment({ ...baseDraft, engine: 'llamacpp' }, catalog), []);
+  assert.deepEqual(imageEnvironment({ ...baseDraft, engine: 'basalt' }, catalog), []);
+  assert.match(serveCommandArgv({ engine: 'basalt', modelPath: 'org/model', modelFile: 'pack.basalt', context: 8192, parallel: 4, kvType: 'int8' }).join(' '),
+    /bin\/basalt serve --model pack\.basalt --alias org\/model --kv int8 --max-context 8192 --max-running 4/);
+  assert.equal(BASALT_DEFAULT_CONTEXT, 131072);
+  assert.equal(BASALT_MAX_RUNNING, 64);
+  const basaltEmpty = { ...baseDraft, engine: 'basalt', modelFile: '' };
+  assert.equal(normalizeEngineDraft(basaltEmpty, catalog).maxModelLen, 131072);
+  assert.deepEqual(validateEngineFields(basaltEmpty, catalog), []);
+  assert.equal(engineApplyFields(basaltEmpty, catalog).model_file, undefined);
+  assert.equal(engineApplyFields(basaltEmpty, catalog, { clearModelFile: true }).model_file, null);
+  assert.equal(engineApplyFields({ ...basaltEmpty, modelFile: 'pack.basalt' }, catalog).model_file, 'pack.basalt');
+  assert.match(basaltConversionWarning(basaltEmpty, catalog), /Are you sure\?/);
+  assert.equal(basaltConversionWarning({ ...basaltEmpty, modelFile: 'pack.basalt' }, catalog), null);
+  assert.equal(basaltMaxRunning({ ...basaltEmpty, gpu: 'B300' }, catalog), null);
+  // An unprobed Basalt draft's default `sessions: 1` must not surface as `--max-running 1`;
+  // the preview matches the bundle, which omits the flag until a concurrency is known.
+  const basaltPreview = { ...basaltEmpty, workspace: 'fixture', accountId: 'a', sessions: 1 };
+  assert.doesNotMatch(serveCommandPreview(basaltPreview, catalog), /--max-running/);
+  assert.match(serveCommandPreview({ ...basaltPreview, maxNumSeqs: 64 }, catalog), /--max-running 64/);
+  assert.match(serveCommandPreview({ ...baseDraft, workspace: 'fixture', accountId: 'a', sessions: 4 }, catalog), /--max-num-seqs 4/);
+  const converted = deploymentBundle({ ...basaltEmpty, maxModelLen: 131072 }, {}, catalog);
+  assert.match(converted.text, /repo = |REPO = "org\/model"/);
+  assert.match(converted.text, /convert\.py/);
+  assert.match(converted.text, /--checkpoint", SOURCE_DIR/);
+  assert.match(converted.text, /--out", MODEL_PATH/);
+  assert.match(converted.text, /HF_TOKEN/);
+  assert.match(converted.text, /manarouter-hf-cache/);
+  assert.match(converted.text, /modal\.Secret\.from_name\("manarouter-hf"\)/);
+  assert.match(converted.text, /startup_timeout=3600/);
+  assert.match(converted.notes.join('\n'), /Deploying pushes the selected HF token/);
+  assert.match(converted.notes.join('\n'), /modal secret create manarouter-hf HF_TOKEN=\.\.\./);
+  assert.doesNotMatch(converted.text, /--api-key/);
+  for (const engine of ['vllm', 'llamacpp', 'basalt']) {
+    const draft = { ...baseDraft, engine, modelFile: engine === 'llamacpp' ? 'm.gguf' : engine === 'basalt' ? 'p.basalt' : '' };
+    const bundle = deploymentBundle(draft, {}, catalog);
+    assert.doesNotMatch(bundle.text, /CUDA-12|needs CUDA 13\.1/);
+    if (engine === 'vllm') {
+      assert.match(bundle.text, /vllm\/vllm-openai:v0\.35\.0/);
+      assert.match(bundle.text, /VLLM_USE_FLASHINFER_SAMPLER/);
+    } else if (engine === 'llamacpp') {
+      assert.match(bundle.text, /nvidia\/cuda:13\.5\.0-runtime-ubuntu24\.04/);
+      assert.match(bundle.text, /llama-b13665-bin-ubuntu-cuda-13\.5-x64\.tar\.gz/);
+      assert.doesNotMatch(bundle.text, /VLLM_USE_FLASHINFER_SAMPLER/);
+    } else {
+      assert.match(bundle.text, /nvidia\/cuda:13\.0\.2-runtime-ubuntu24\.04/);
+      assert.match(bundle.text, /basalt-v0\.11\.0-linux-x64\.tar\.gz/);
+      assert.match(bundle.text, /uv sync/);
+      assert.match(bundle.text, /"--allowed-host", "\*"/);
+      assert.match(bundle.text, /--model", MODEL_PATH/);
+      assert.doesNotMatch(bundle.text, /--api-key/);
+      assert.match(bundle.text, /requires_proxy_auth=True/);
+      assert.doesNotMatch(bundle.text, /VLLM_USE_FLASHINFER_SAMPLER/);
+    }
+  }
+  assert.deepEqual(hfTokenApplyPayload({ hfTokenNew: 'hf_fixture', hfTokenNewLabel: 'hub-main' }), {
+    action: 'create-hf-token', token: { id: 'hub-main', label: 'hub-main', secret: 'hf_fixture' },
+  });
+  assert.equal(hfTokenApplyPayload({ hfTokenNew: '', hfTokenNewLabel: '' }), null);
+  const parsed = parseModalCredentials('modal token set --token-id ak-one --token-secret as-two\nModal-Key: wk-three\nModal-Secret: ws-four');
+  assert.equal(parsed.apiTokenId, 'ak-one');
+  assert.equal(parsed.proxyTokenSecret, 'ws-four');
+  assert.equal(parsed.complete, true);
+});
+
+test('GPU setup wires recorded Hugging Face tokens into the modal dialog and probe', () => {
+  const rentalsSource = readFileSync(join(panelPath, 'view-gpu-rentals.js'), 'utf8');
+  const modelFieldsSource = readFileSync(join(panelPath, 'gpu-model-fields.js'), 'utf8');
+  assert.match(rentalsSource, /mod\.engineApplyFields\(draft, catalog, \{ clearModelFile: Boolean\(dep\) \}\)/);
+  assert.match(rentalsSource, /selectControl\('hfTokenId', tokenChoices, state\.draft\.hfTokenId \|\| ''/);
+  assert.match(rentalsSource, /state\.draft\.hfTokenId = value;/);
+  assert.match(rentalsSource, /if \(d\.platform === 'modal' \|\| dep\) deployment\.hf_token = d\.hfTokenId \|\| null;/);
+  assert.match(rentalsSource, /hfTokenId: dep\.hfToken \?\? '',/);
+  assert.match(rentalsSource, /baseUrl: dep\.baseUrl \?\? '',/);
+  assert.match(rentalsSource, /const baseUrl = asString\(d\.baseUrl\)\.trim\(\);/);
+  assert.match(rentalsSource, /else if \(dep && dep\.baseUrl\) deployment\.base_url = null;/);
+  assert.doesNotMatch(rentalsSource, /hf_token\s*:\s*d\.hfTokenNew/);
+  assert.match(modelFieldsSource, /draft\.hfTokenId \? \{ hf_token_id: draft\.hfTokenId \} : \{\}/);
+  assert.match(modelFieldsSource, /basalt: true, \.\.\.\(modelFile && modelFile\.toLowerCase\(\)\.endsWith\('\.basalt'\) \? \{ model_file: modelFile \} : \{\}\)/);
+  assert.doesNotMatch(modelFieldsSource, /hf_token\s*:\s*draft\.hfToken/);
+});
+
+test('GPU rentals offers to install a missing Modal CLI without leaking secrets', () => {
+  const rentalsSource = readFileSync(join(panelPath, 'view-gpu-rentals.js'), 'utf8');
+  const cssSource = readFileSync(join(panelPath, 'gpu-rentals.css'), 'utf8');
+  assert.match(rentalsSource, /Modal cli needed/);
+  assert.match(rentalsSource, /outcome\.code === 'modal_cli_missing'/);
+  assert.match(rentalsSource, /action: 'install-modal-cli'/);
+  assert.match(rentalsSource, /button\('Accept'/);
+  assert.match(rentalsSource, /rentals\?\.modal_cli/);
+  assert.match(rentalsSource, /aria-busy/);
+  assert.match(cssSource, /\.gpu-cli-needed/);
+  assert.doesNotMatch(rentalsSource, /\.innerHTML\s*=/);
+});
+
+test('account profiles collapse by default and auto-save on close', () => {
+  const accountsSource = readFileSync(join(panelPath, 'view-accounts.js'), 'utf8');
+  assert.match(accountsSource, /h\('details', \{ class: 'disclosure', open: profile\._new \|\| profile\._open \|\| false \}\)/);
+  assert.match(accountsSource, /details\.addEventListener\('toggle', \(\) => \{/);
+  assert.match(accountsSource, /api\.put\('\/api\/account-profiles', \{ previous, profiles: payload \}\)/);
+  assert.doesNotMatch(accountsSource, /Save profiles/);
+  const rentalsSource = readFileSync(join(panelPath, 'view-gpu-rentals.js'), 'utf8');
+  assert.match(rentalsSource, /function addHfTokenFlow/);
+  assert.match(rentalsSource, /action: 'create-hf-token'/);
+  assert.match(rentalsSource, /https:\/\/huggingface\.co\/settings\/tokens/);
+  assert.doesNotMatch(rentalsSource, /\.innerHTML\s*=/);
+});

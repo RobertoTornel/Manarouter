@@ -45,7 +45,7 @@ if not (toolchain / ".ready").exists():
     release = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}"
     with TemporaryDirectory() as temp:
         for prefix in ("llama", "cudart-llama"):
-            asset = f"{prefix}-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+            asset = f"{prefix}-{LLAMA_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
             archive = Path(temp) / asset
             subprocess.run(["curl", "-fLsS", "--retry", "3", "-o", str(archive),
                             f"{release}/{asset}"], check=True)

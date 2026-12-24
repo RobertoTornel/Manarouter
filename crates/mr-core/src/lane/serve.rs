@@ -41,9 +41,10 @@ use serde::{Deserialize, Serialize};
 /// deployment runs between two identical jobs, and make a failing session unreproducible. Moving
 /// the pin is a commit, so the version a run used is always the version in the tree.
 ///
-/// b12969 is where `--kv-unified-per-slot` exists, which is what makes "128k per session" a hard
-/// per-slot cap rather than a pool average.
-pub const LLAMA_TAG: &str = "b12969";
+/// b13665 is the current rolling release; its CUDA 13.5 Ubuntu assets cover Blackwell and
+/// `--kv-unified-per-slot` still makes "128k per session" a hard per-slot cap rather than a pool
+/// average.
+pub const LLAMA_TAG: &str = "b13665";
 /// Where the downloaded toolchain is unpacked inside the kernel.
 pub const SERVE_DIR: &str = "/kaggle/working/serve";
 /// The port llama-server binds on loopback. The tunnel forwards to it.

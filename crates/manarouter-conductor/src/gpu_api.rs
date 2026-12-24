@@ -64,6 +64,8 @@
 //! holds by construction even if a future error path were to interpolate it.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::State;
 use axum::routing::{get, post};
@@ -206,6 +208,210 @@ fn modal_credential_split(value: &str) -> Option<(&str, &str)> {
     Some((token_id, token_secret))
 }
 
+/// The phrase the panel matches to offer the automatic Modal CLI download.
+const MODAL_CLI_MISSING: &str = "Modal cli needed";
+
+/// Guards against two concurrent automatic Modal CLI installs in this process.
+static MODAL_CLI_INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// Where the conductor looks for the `modal` CLI, in order: the service's PATH, the usual
+/// per-user bin directory, and the isolated environment the install endpoint creates inside the
+/// config directory. Resolving to an absolute path keeps lookup and execution in agreement even
+/// when the child runs with a restricted environment.
+fn modal_cli_binary(config_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/bin"));
+    }
+    if let Some(dir) = config_dir {
+        dirs.push(dir.join("modal-cli/bin"));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join("modal"))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn modal_cli_status(config_dir: Option<&Path>) -> Value {
+    match modal_cli_binary(config_dir) {
+        Some(path) => json!({
+            "installed": true,
+            "path": path.display().to_string(),
+            "missing_message": Value::Null,
+        }),
+        None => json!({
+            "installed": false,
+            "path": Value::Null,
+            "missing_message": format!("{MODAL_CLI_MISSING}: the `modal` CLI is not installed on the conductor host. Accept the download to install it into the conductor's config directory."),
+        }),
+    }
+}
+
+/// Find a helper executable (`uv`, `python3`) on PATH or in `~/.local/bin`.
+fn find_helper(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/bin"));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn command_failure(label: &str, output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    format!("{label} exited {}: {}", output.status, output_tail(detail))
+}
+
+/// Install the Modal CLI into an isolated environment under the config directory, using `uv` when
+/// available and falling back to `python3 -m venv` + pip. The value never touches argv; only the
+/// package name and paths do.
+fn install_modal_cli_blocking(config_dir: &Path) -> Result<PathBuf, String> {
+    let install_root = config_dir.join("modal-cli");
+    if let Some(existing) = modal_cli_binary(Some(config_dir)) {
+        if existing.starts_with(&install_root) {
+            return Ok(existing);
+        }
+    }
+    std::fs::create_dir_all(&install_root)
+        .map_err(|e| format!("could not create {}: {e}", install_root.display()))?;
+    let bin = install_root.join("bin").join("modal");
+    let mut logs: Vec<String> = Vec::new();
+    if let Some(uv) = find_helper("uv") {
+        let venv = std::process::Command::new(&uv)
+            .arg("venv")
+            .arg(&install_root)
+            .arg("--clear")
+            .arg("--python")
+            .arg("python3")
+            .output()
+            .map_err(|e| format!("could not run `uv venv`: {e}"))?;
+        if !venv.status.success() {
+            logs.push(command_failure("`uv venv`", &venv));
+        } else {
+            let python = install_root.join("bin").join("python");
+            let install = std::process::Command::new(&uv)
+                .arg("pip")
+                .arg("install")
+                .arg("--python")
+                .arg(&python)
+                .arg("modal")
+                .output()
+                .map_err(|e| format!("could not run `uv pip install modal`: {e}"))?;
+            if !install.status.success() {
+                logs.push(command_failure("`uv pip install modal`", &install));
+            }
+        }
+    } else {
+        let python3 = find_helper("python3")
+            .ok_or_else(|| "neither `uv` nor `python3` was found on PATH".to_owned())?;
+        let venv = std::process::Command::new(&python3)
+            .arg("-m")
+            .arg("venv")
+            .arg(&install_root)
+            .output()
+            .map_err(|e| format!("could not run `python3 -m venv`: {e}"))?;
+        if !venv.status.success() {
+            logs.push(command_failure("`python3 -m venv`", &venv));
+        } else {
+            let python = install_root.join("bin").join("python");
+            let install = std::process::Command::new(&python)
+                .arg("-m")
+                .arg("pip")
+                .arg("install")
+                .arg("--quiet")
+                .arg("modal")
+                .output()
+                .map_err(|e| format!("could not run `pip install modal`: {e}"))?;
+            if !install.status.success() {
+                logs.push(command_failure("`pip install modal`", &install));
+            }
+        }
+    }
+    if !is_executable_file(&bin) {
+        let detail = if logs.is_empty() {
+            format!("the installer finished without creating {}", bin.display())
+        } else {
+            logs.join("\n")
+        };
+        return Err(detail);
+    }
+    let check = std::process::Command::new(&bin)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("the installed `modal` could not be run: {e}"))?;
+    if !check.status.success() {
+        return Err(command_failure("`modal --version`", &check));
+    }
+    Ok(bin)
+}
+
+async fn install_modal_cli(config_dir: PathBuf) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || install_modal_cli_blocking(&config_dir))
+        .await
+        .map_err(|e| format!("the Modal CLI install task failed: {e}"))?
+}
+
+/// POST /api/gpu/apply `install-modal-cli`: download the Modal CLI into the conductor's isolated
+/// environment. No credential is read or sent by this action.
+async fn install_modal_cli_action(state: &AppState) -> ApiResult<Value> {
+    if MODAL_CLI_INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err(ApiError::conflict(
+            "a Modal CLI install is already running",
+        ));
+    }
+    struct InstallGuard;
+    impl Drop for InstallGuard {
+        fn drop(&mut self) {
+            MODAL_CLI_INSTALLING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = InstallGuard;
+    let config_dir = state
+        .config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    match install_modal_cli(config_dir).await {
+        Ok(path) => Ok(json!({
+            "action": "install-modal-cli",
+            "installed": true,
+            "path": path.display().to_string(),
+            "message": "Modal CLI installed.",
+        })),
+        Err(reason) => Err(ApiError::internal(format!(
+            "could not install the Modal CLI: {reason}"
+        ))),
+    }
+}
+
 /// The environment a per-account `modal deploy` (or `modal token info`) run needs so that each
 /// account deploys under **its own** credential and its own workspace.
 ///
@@ -235,14 +441,16 @@ fn modal_api_env(token_id: &str, token_secret: &str) -> BTreeMap<String, String>
 /// parsed — the caller then marks that account's deploy row failed with the honest reason and
 /// continues the others, never silently deploying into somebody else's workspace.
 async fn modal_workspace_from_credential_env(
+    program: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<String, String> {
     // `modal token info` is a subprocess: it must not run on a worker thread that the runtime
     // needs for other requests. A hung CLI (bad token, waiting on a prompt) previously stalled
     // the whole deploy loop for every later account too.
+    let program = program.to_path_buf();
     let env_owned = env.clone();
     let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("modal")
+        std::process::Command::new(program)
             .arg("token")
             .arg("info")
             .envs(env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -574,6 +782,7 @@ pub(crate) struct ProbeInput {
     revision: Option<String>,
     model_file: Option<String>,
     gguf: bool,
+    basalt: bool,
     gpu: Option<String>,
     weight_quant: Option<String>,
     kv_cache_dtype: String,
@@ -586,6 +795,8 @@ impl std::fmt::Debug for ProbeInput {
         f.debug_struct("ProbeInput")
             .field("repo", &self.repo)
             .field("revision", &self.revision)
+            .field("gguf", &self.gguf)
+            .field("basalt", &self.basalt)
             .field("gpu", &self.gpu)
             .field("weight_quant", &self.weight_quant)
             .field("kv_cache_dtype", &self.kv_cache_dtype)
@@ -613,18 +824,31 @@ async fn post_probe(
         return Err(ApiError::bad("invalid_body", problem));
     }
     let model_file = string_field(&map, "model_file");
-    if model_file
-        .as_deref()
-        .is_some_and(|file| !mr_core::notebook::valid_gguf_file(file))
-    {
+    let basalt = map.get("basalt").and_then(Value::as_bool) == Some(true)
+        || model_file
+            .as_deref()
+            .is_some_and(|file| file.to_ascii_lowercase().ends_with(".basalt"));
+    if model_file.as_deref().is_some_and(|file| {
+        if basalt {
+            !mr_core::notebook::valid_basalt_file(file)
+        } else {
+            !mr_core::notebook::valid_gguf_file(file)
+        }
+    }) {
         return Err(ApiError::bad(
             "invalid_body",
-            "Enter a relative path to a GGUF model file",
+            if basalt {
+                "Enter a relative path to a .basalt model file"
+            } else {
+                "Enter a relative path to a GGUF model file"
+            },
         ));
     }
     let input = ProbeInput {
         revision: string_field(&map, "revision"),
-        gguf: map.get("gguf").and_then(Value::as_bool) == Some(true) || model_file.is_some(),
+        gguf: !basalt
+            && (map.get("gguf").and_then(Value::as_bool) == Some(true) || model_file.is_some()),
+        basalt,
         model_file,
         gpu: string_field(&map, "gpu"),
         weight_quant: string_field(&map, "weight_quant"),
@@ -705,10 +929,15 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
 
     // --- 1. repository metadata, anonymously ---
     let mut hub_url = metadata_url(&input.repo, input.revision.as_deref());
-    if input.gguf {
+    if input.gguf || input.basalt {
         hub_url.push_str("?blobs=true");
     }
     let (metadata, metadata_status) = fetch_json(http, &hub_url, None).await;
+    let valid_file: fn(&str) -> bool = if input.basalt {
+        mr_core::notebook::valid_basalt_file
+    } else {
+        mr_core::notebook::valid_gguf_file
+    };
     let gguf_files: Vec<_> = metadata
         .as_ref()
         .and_then(|value| value.get("siblings"))
@@ -717,12 +946,13 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         .flatten()
         .filter_map(|row| {
             let file = row.get("rfilename")?.as_str()?;
-            if !mr_core::notebook::valid_gguf_file(file)
-                || file
-                    .rsplit('/')
-                    .next()?
-                    .to_ascii_lowercase()
-                    .starts_with("mmproj")
+            if !valid_file(file)
+                || (!input.basalt
+                    && file
+                        .rsplit('/')
+                        .next()?
+                        .to_ascii_lowercase()
+                        .starts_with("mmproj"))
             {
                 return None;
             }
@@ -812,7 +1042,9 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
     }
 
     // A selected GGUF header takes precedence over architecture inferred from a base model.
-    if facts.is_none() || input.model_file.is_some() {
+    // Basalt packs are not GGUF and must never be parsed as one; their file list is still
+    // reported so the panel can offer the pack choices.
+    if !input.basalt && (facts.is_none() || input.model_file.is_some()) {
         let file = input.model_file.as_deref().or_else(|| {
             if gguf_files.len() == 1 {
                 return Some(gguf_files[0].0);
@@ -1926,6 +2158,7 @@ pub async fn rentals_body(state: &AppState) -> Value {
         "accounts": account_rows,
         "hf_tokens": hf_token_rows,
         "deployments": deployments,
+        "modal_cli": modal_cli_status(state.config_path.parent()),
         "usage": usage_json,
         "usage_unattributed": unattributed,
         "errors": errors,
@@ -2127,6 +2360,7 @@ async fn post_apply(
         Some("update-account") => update_account(&state, &map).await.map(Json),
         Some("delete-account") => delete_account(&state, &map).await.map(Json),
         Some("create-hf-token") => create_hf_token(&state, &map).await.map(Json),
+        Some("install-modal-cli") => install_modal_cli_action(&state).await.map(Json),
         Some("create-serve-deployment") => create_serve_deployment(&state, &map).await.map(Json),
         Some("create-deployment") => create_deployment(&state, &map).await.map(Json),
         Some("update-deployment") => update_deployment(&state, &map).await.map(Json),
@@ -2159,15 +2393,16 @@ async fn post_apply(
             "invalid_body",
             format!(
                 "`{other}` is not a known action; use `create-account`, `create-hf-token`, \
-                 `create-deployment`, `create-serve-deployment`, `deploy-deployment`, \
-                 `stop-deployment`, `restart-deployment` or `deployment-logs`"
+                 `install-modal-cli`, `create-deployment`, `create-serve-deployment`, \
+                 `deploy-deployment`, `stop-deployment`, `restart-deployment` or \
+                 `deployment-logs`"
             ),
         )),
         None => Err(ApiError::bad(
             "invalid_body",
             "the apply body needs an `action` of `create-account`, `create-hf-token`, \
-             `create-deployment`, `create-serve-deployment`, `deploy-deployment`, \
-             `stop-deployment`, `restart-deployment` or `deployment-logs`",
+             `install-modal-cli`, `create-deployment`, `create-serve-deployment`, \
+             `deploy-deployment`, `stop-deployment`, `restart-deployment` or `deployment-logs`",
         )),
     }
 }
@@ -3581,6 +3816,7 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     let gpu = gpu_by_id(&deployment.gpu).ok_or_else(|| {
         ApiError::bad("invalid_body", "the deployment's GPU is not in the catalog")
     })?;
+    let cli = require_modal_cli(state)?;
 
     // The real endpoint per account, exactly as `modal deploy` printed it. Collected so it can
     // be written back to the provider: a locally derived URL cannot reproduce the hash Modal
@@ -3646,9 +3882,66 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             ))
         })?;
 
+        // Push the deployment's Hugging Face token into this account's Modal workspace before the
+        // deploy, so a gated repository or Basalt conversion resolves the mounted secret. The
+        // value stays in a private file, never in argv or the response.
+        if deployment_mounts_hf_secret(&per_account) {
+            let secret_name = deployment_hf_secret_name(&per_account);
+            if let Err(problem) = validate_secret_name(&secret_name) {
+                results.push(json!({
+                    "account": account_id,
+                    "workspace": workspace,
+                    "ok": false,
+                    "exit": Value::Null,
+                    "duration_ms": 0,
+                    "bundle_id": bundle.id,
+                    "bundle_file": Value::Null,
+                    "output_tail": Value::Null,
+                    "error_tail": problem,
+                }));
+                continue;
+            }
+            let token_value = match deployment_hf_token_value(state, &config, &per_account).await {
+                Ok(value) => value,
+                Err(error) => {
+                    results.push(json!({
+                        "account": account_id,
+                        "workspace": workspace,
+                        "ok": false,
+                        "exit": Value::Null,
+                        "duration_ms": 0,
+                        "bundle_id": bundle.id,
+                        "bundle_file": Value::Null,
+                        "output_tail": Value::Null,
+                        "error_tail": error.to_string(),
+                    }));
+                    continue;
+                }
+            };
+            if let Some((_, token_value)) = token_value {
+                let started = std::time::Instant::now();
+                if let Err(problem) =
+                    provision_modal_hf_secret(&cli, &dir, &env, &secret_name, &token_value).await
+                {
+                    results.push(json!({
+                        "account": account_id,
+                        "workspace": workspace,
+                        "ok": false,
+                        "exit": Value::Null,
+                        "duration_ms": started.elapsed().as_millis(),
+                        "bundle_id": bundle.id,
+                        "bundle_file": Value::Null,
+                        "output_tail": Value::Null,
+                        "error_tail": format!("could not provision the Modal secret `{secret_name}`: {problem}"),
+                    }));
+                    continue;
+                }
+            }
+        }
+
         let started = std::time::Instant::now();
         let (ok, stdout, stderr) =
-            match run_modal_cli(bundle.command.clone(), dir.clone(), &env).await {
+            match run_modal_cli(cli.clone(), bundle.command.clone(), dir.clone(), &env).await {
                 Ok(run) => run,
                 Err(e) => {
                     return Err(ApiError::internal(format!(
@@ -3947,20 +4240,33 @@ async fn rental_target(
 /// the app name cannot break out of it (it is `[a-z0-9-]`). A hung CLI must not pin a runtime
 /// worker thread, so the process runs on the blocking pool.
 async fn run_modal_cli(
+    program: PathBuf,
     command: String,
     dir: std::path::PathBuf,
     env: &BTreeMap<String, String>,
 ) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut parts = command.split_whitespace();
+    if parts.next().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty modal command",
+        ));
+    }
+    let args: Vec<String> = parts.map(str::to_owned).collect();
+    run_modal_args(program, &args, dir, env).await
+}
+
+/// Run the resolved `modal` binary with explicit arguments. Arguments are passed directly, not
+/// through a shell, so a path with spaces stays one argument and no value is interpolated.
+async fn run_modal_args(
+    program: PathBuf,
+    args: &[String],
+    dir: PathBuf,
+    env: &BTreeMap<String, String>,
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     let env_owned = env.clone();
+    let args = args.to_vec();
     tokio::task::spawn_blocking(move || {
-        let mut parts = command.split_whitespace();
-        let Some(program) = parts.next() else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "empty modal command",
-            ));
-        };
-        let args: Vec<&str> = parts.collect();
         let output = std::process::Command::new(program)
             .args(&args)
             .current_dir(&dir)
@@ -3971,6 +4277,177 @@ async fn run_modal_cli(
     })
     .await
     .map_err(|e| std::io::Error::other(format!("the modal task failed: {e}")))?
+}
+
+/// Validate the Modal secret name the deployment mounts. Modal names are short slugs of letters,
+/// digits, dashes and underscores; refusing anything else keeps a typo from becoming a confusing
+/// CLI failure in every focused account.
+fn validate_secret_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "`{name}` is not a valid Modal secret name: use letters, digits, `-` or `_` (at most 64 characters)"
+        ));
+    }
+    Ok(())
+}
+
+/// The default name every generated bundle mounts when the deployment names none.
+const DEFAULT_HF_SECRET_NAME: &str = "manarouter-hf";
+
+/// The Hugging Face token value this deployment will push to Modal, when it names one.
+///
+/// A deployment that names no token has nothing to provision: the operator may have created the
+/// secret directly in their workspace, and the bundle only references it by name. A named token
+/// that is missing from the vault is a refusal rather than a silent deploy without `HF_TOKEN`.
+async fn deployment_hf_token_value(
+    state: &AppState,
+    config: &Config,
+    deployment: &RentalDeployment,
+) -> ApiResult<Option<(String, String)>> {
+    let Some(token_id) = deployment.hf_token.as_deref() else {
+        return Ok(None);
+    };
+    let Some(token) = config
+        .huggingface_tokens
+        .iter()
+        .find(|token| token.id == token_id)
+    else {
+        return Err(ApiError::not_found(format!(
+            "there is no Hugging Face token with id `{token_id}`; create it with the \
+             `create-hf-token` action"
+        )));
+    };
+    let vault_id = token
+        .secret_ref
+        .clone()
+        .unwrap_or_else(|| hf_token_vault_id(&token.id));
+    let vault = state.vault.lock().await;
+    let value = match vault.get(&vault_id) {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            return Err(ApiError::bad(
+                "missing_credential",
+                format!(
+                    "Hugging Face token `{token_id}` has no value at `{vault_id}` in the vault; \
+                     set it with the `create-hf-token` action before deploying"
+                ),
+            ))
+        }
+        Err(e) => {
+            return Err(ApiError::internal(format!(
+                "the Hugging Face token `{token_id}` could not be read from the vault: {e}"
+            )))
+        }
+    };
+    Ok(Some((token_id.to_owned(), value)))
+}
+
+/// Create or overwrite the Modal secret the bundle mounts, passing the value through a private
+/// JSON file (`--from-json`) rather than argv so it cannot appear in a process list or a log.
+///
+/// The temporary file lives in the account's staging directory with mode `0600` and is removed
+/// before returning, including on failure. Any CLI output is scrubbed of the token value before
+/// it can reach an error string.
+async fn provision_modal_hf_secret(
+    cli: &Path,
+    dir: &Path,
+    env: &BTreeMap<String, String>,
+    secret_name: &str,
+    token_value: &str,
+) -> Result<(), String> {
+    validate_secret_name(secret_name)?;
+    let json = serde_json::to_vec(&json!({ "HF_TOKEN": token_value }))
+        .map_err(|e| format!("could not serialise the Modal secret payload: {e}"))?;
+    let unique = format!(
+        ".hf-secret-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let temp_path = dir.join(unique);
+    {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp_path)
+            .map_err(|e| format!("could not create the Modal secret payload file: {e}"))?;
+        file.write_all(&json)
+            .map_err(|e| format!("could not write the Modal secret payload file: {e}"))?;
+    }
+    let args: Vec<String> = vec![
+        "secret".to_owned(),
+        "create".to_owned(),
+        secret_name.to_owned(),
+        "--from-json".to_owned(),
+        temp_path.display().to_string(),
+        "--force".to_owned(),
+    ];
+    let result = run_modal_args(cli.to_path_buf(), &args, dir.to_path_buf(), env).await;
+    // The payload file is a credential copy: remove it before reporting anything, and never let a
+    // cleanup failure mask the real result.
+    let _ = std::fs::remove_file(&temp_path);
+    let (status, stdout, stderr) = result
+        .map_err(|e| format!("could not run `modal secret create`: {}", scrub_text(&e.to_string(), token_value)))?;
+    if status.success() {
+        return Ok(());
+    }
+    let detail = if !stderr.is_empty() {
+        String::from_utf8_lossy(&stderr).into_owned()
+    } else {
+        String::from_utf8_lossy(&stdout).into_owned()
+    };
+    Err(scrub_text(&output_tail(&detail), token_value))
+}
+
+fn scrub_text(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(secret, "[redacted]")
+    }
+}
+
+/// The secret name this deployment's bundle mounts.
+fn deployment_hf_secret_name(deployment: &RentalDeployment) -> String {
+    deployment
+        .hf_secret_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| name.trim().to_owned())
+        .unwrap_or_else(|| DEFAULT_HF_SECRET_NAME.to_owned())
+}
+
+/// Whether the generated bundle references the Hugging Face Modal secret.
+fn deployment_mounts_hf_secret(deployment: &RentalDeployment) -> bool {
+    deployment.hf_secret_name.is_some() || deployment.hf_token.is_some() || basalt_converts(deployment)
+}
+
+/// Resolve the Modal CLI for a CLI run, or return the actionable `modal_cli_missing` error the
+/// panel recognizes to offer the automatic download.
+fn require_modal_cli(state: &AppState) -> ApiResult<PathBuf> {
+    let config_dir = state.config_path.parent();
+    modal_cli_binary(config_dir).ok_or_else(|| {
+        ApiError::bad(
+            "modal_cli_missing",
+            format!(
+                "{MODAL_CLI_MISSING}: the `modal` CLI is not installed on the conductor host. \
+                 Accept the download to install it into the conductor's config directory."
+            ),
+        )
+    })
 }
 
 /// Resolve one account of a deployment for a Modal-CLI run: the account record, the credential
@@ -3986,6 +4463,12 @@ async fn rental_account_target(
     config: &Config,
     account_id: &str,
 ) -> Result<(RentalAccount, BTreeMap<String, String>, String), String> {
+    let cli = modal_cli_binary(state.config_path.parent()).ok_or_else(|| {
+        format!(
+            "{MODAL_CLI_MISSING}: the `modal` CLI is not installed on the conductor host. \
+             Accept the download to install it into the conductor's config directory."
+        )
+    })?;
     let account = rental_accounts(config)
         .iter()
         .find(|a| a.id == account_id)
@@ -4015,7 +4498,7 @@ async fn rental_account_target(
     let env = modal_api_env(token_id, token_secret);
     let workspace = match account.workspace.as_deref() {
         Some(workspace) if !workspace.trim().is_empty() => workspace.trim().to_owned(),
-        _ => modal_workspace_from_credential_env(&env)
+        _ => modal_workspace_from_credential_env(&cli, &env)
             .await
             .map_err(|reason| output_tail(&reason))?,
     };
@@ -4070,6 +4553,7 @@ async fn control_deployment(
     })
     .await?;
 
+    let cli = require_modal_cli(state)?;
     let mut results: Vec<Value> = Vec::with_capacity(account_ids.len());
     for account_id in &account_ids {
         // This account's app, not the deployment's primary one: see [`deployment_app_name`].
@@ -4131,7 +4615,7 @@ async fn control_deployment(
             continue;
         }
         let started = std::time::Instant::now();
-        let (status, stdout, stderr) = match run_modal_cli(command, run_dir.clone(), &env).await {
+        let (status, stdout, stderr) = match run_modal_cli(cli.clone(), command, run_dir.clone(), &env).await {
             Ok(run) => run,
             Err(e) => {
                 return Err(ApiError::internal(format!(
@@ -5182,16 +5666,17 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     // A recorded token id is not a token in the container. The bundle mounts the Modal secret by
     // name and never carries the value, so the secret has to exist before the first deploy; say
     // that now rather than letting the first fetch inside the container discover it.
-    if deployment.hf_token.is_some() {
+    if deployment.hf_token.is_some() || basalt_converts(&deployment) {
         let secret_name = deployment
             .hf_secret_name
             .clone()
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| "manarouter-hf".to_owned());
         warnings.push(format!(
-            "the generated app mounts the Hugging Face secret `{secret_name}`: make sure it \
-                 exists in this Modal workspace before the first deploy, or the container will \
-                 fail to resolve it and a gated repository will not load"
+            "the generated app mounts the Hugging Face secret `{secret_name}`: deploying pushes \
+                 the selected HF token into each account's Modal workspace as this secret; if no \
+                 token is selected, create the secret in that workspace first or the container \
+                 will fail to resolve it"
         ));
     }
 
@@ -5492,49 +5977,53 @@ class BatchHandler(BaseHTTPRequestHandler):
         self._reply(status, content_type, payload)
 "#;
 
-/// Why a GPU cannot be paired with the template's fixed image.
+/// Whether the pinned vLLM image can drive a card whose catalog entry requires a newer CUDA
+/// toolkit.
 ///
-/// The bundle pins `vllm/vllm-openai:v0.24.0`, a CUDA-12 build. A card whose catalog entry
-/// requires a newer toolkit (`min_cuda`, e.g. B300 requires 13.1) cannot be driven by that image,
-/// so generation is refused instead of emitting a bundle that fails at container startup.
-fn b300_image_pairing_problem(gpu: &GpuSpec) -> Option<String> {
+/// The bundle pins `vllm/vllm-openai:v0.35.0`, a CUDA 13.2.1 build, which satisfies every card in
+/// the catalog (`min_cuda` is at most 13.1). Kept as an explicit check so a future catalog row
+/// needing a CUDA newer than the pinned image is refused with a clear message instead of emitting
+/// a bundle that fails at container startup.
+fn vllm_image_pairing_problem(gpu: &GpuSpec) -> Option<String> {
     let min = gpu.min_cuda?;
+    let (major, minor) = min
+        .split_once('.')
+        .map(|(a, b)| (a, b))
+        .unwrap_or((min, "0"));
+    let required = (major.parse::<u32>().ok()?, minor.parse::<u32>().unwrap_or(0));
+    // vLLM v0.35.0 is built on CUDA 13.2.1.
+    if required <= (13, 2) {
+        return None;
+    }
     Some(format!(
-        "GPU {} requires CUDA {min}+, but this bundle pins the CUDA-12 vLLM image \
-         `vllm/vllm-openai:v0.24.0`, which cannot drive the card. Choose a different card until \
-         the bundle generator can emit a CUDA {min}+ image.",
+        "GPU {} requires CUDA {min}+, but this bundle pins the CUDA-13.2.1 vLLM image \
+         `vllm/vllm-openai:v0.35.0`, which cannot drive the card. Choose a different card.",
         gpu.id
     ))
 }
 
-/// Environment this bundle must set on the vLLM image for the card to work at all, as
-/// `(name, value)` pairs in the order they are emitted.
+/// Environment the vLLM image must set for the card to work at all, as `(name, value)` pairs in
+/// the order they are emitted. Other engines get an empty list: these variables are vLLM-only and
+/// applied unconditionally to a llama.cpp or Basalt bundle would be noise at best.
 ///
-/// Separate from the pairing refusal above because the two are different failures: a `min_cuda`
-/// mismatch means the image cannot load a kernel on the card, while these are workarounds for an
-/// image that loads and then crashes. The Blackwell card is the second kind, and it is recorded from
-/// observation rather than inferred from a specification:
-///
-/// * **sm_120 (RTX PRO 6000 Blackwell)** — vLLM 0.24.0's DeepGEMM path dies at startup on this
-///   capability with `Unknown recipe` in `layout.hpp:76`. `VLLM_USE_DEEP_GEMM=0` falls back to
-///   CUTLASS block-scaled GEMM, which works. This is not a CUDA-version mismatch: the pinned image is
-///   a CUDA-12 build and its own torch ships sm_120 kernels, so the pairing refusal correctly does
-///   *not* fire — the card runs, it is one optional GEMM backend that crashes. Also unverified from
-///   the vendor, so if a later image fixes it, this pair can go.
-/// * **Every card** — `VLLM_USE_FLASHINFER_SAMPLER=0`, because vLLM 0.24's sampler JIT-compiles a
+/// * **sm_120 (RTX PRO 6000 Blackwell)** — vLLM's DeepGEMM path died at startup on this capability
+///   with `Unknown recipe` in `layout.hpp:76`; `VLLM_USE_DEEP_GEMM=0` falls back to CUTLASS
+///   block-scaled GEMM.
+/// * **Every card** — `VLLM_USE_FLASHINFER_SAMPLER=0`, because vLLM's sampler JIT-compiled a
 ///   flashinfer kernel with `nvcc` even in text-only mode, and the image has no CUDA toolkit
 ///   (`Could not find nvcc and default cuda_home='/usr/local/cuda' doesn't exist`), killing the
-///   engine while it profiles. This one is not card-specific and is why the panel's generator has
-///   always emitted it; the conductor's template did not, so a bundle from this route failed the
-///   first live boot in a way a bundle from the panel did not.
+///   engine while it profiles.
 ///
-/// The test is on the major number being **12**, not on `>= 12.0`, and that is deliberate: 12 is
-/// consumer/workstation Blackwell (the RTX PRO 6000 and the RTX 50 series), the family whose
-/// DeepGEMM recipe is missing. Datacenter Blackwell is sm_100 (B200) and sm_103 (B300), which
-/// DeepGEMM does support, so neither needs the fallback and setting it there would disable a
-/// backend the card is good at. A `>= 12.0` comparison would have swept in both, and would
-/// also have quietly applied an unobserved workaround to whatever capability comes after.
-fn image_environment(gpu: &GpuSpec) -> Vec<(&'static str, &'static str)> {
+/// The test is on the major number being **12**, not `>= 12.0`: 12 is consumer/workstation
+/// Blackwell (RTX PRO 6000 and RTX 50 series), whose DeepGEMM recipe was missing. Datacenter
+/// Blackwell is sm_100 (B200) and sm_103 (B300), which DeepGEMM supports.
+fn image_environment(
+    engine: &mr_core::gpu::Engine,
+    gpu: &GpuSpec,
+) -> Vec<(&'static str, &'static str)> {
+    if *engine != mr_core::gpu::Engine::Vllm {
+        return Vec::new();
+    }
     let mut env = vec![("VLLM_USE_FLASHINFER_SAMPLER", "0")];
     if let Some(capability) = gpu.compute_capability {
         if capability.major == 12 {
@@ -5544,6 +6033,188 @@ fn image_environment(gpu: &GpuSpec) -> Vec<(&'static str, &'static str)> {
     env
 }
 
+/// Whether this Basalt deployment converts a safetensors checkpoint at container start.
+///
+/// A `model_file` ending in `.basalt` is a published pack and is downloaded directly; an absent
+/// `model_file` (or one naming a safetensors repo) converts the repository's checkpoint instead.
+fn basalt_converts(deployment: &RentalDeployment) -> bool {
+    deployment.engine == mr_core::gpu::Engine::Basalt
+        && !deployment
+            .model_file
+            .as_deref()
+            .is_some_and(|file| file.to_ascii_lowercase().ends_with(".basalt"))
+}
+
+/// The `.basalt` pack name a conversion writes inside the container.
+const BASALT_CONVERTED_FILE: &str = "converted.basalt";
+
+/// Setup code shared by engines whose model is downloaded from a Hugging Face repository at
+/// container start, plus the binary variable for that engine. `model_file` is the file inside the
+/// repository; both the local path and the URL are Python string literals in a file `modal deploy`
+/// imports on the operator's host, so they are escaped.
+fn model_download_setup(
+    deployment: &RentalDeployment,
+    model_file: &str,
+    binary_line: &str,
+    comment: &str,
+) -> String {
+    format!(
+        "{comment}\nHF_HOME = \"/root/.cache/huggingface\"\nMODEL_DIR = \"/opt/model\"\nMODEL_PATH = MODEL_DIR + {model_suffix}\n{binary_line}\n\n\ndef _download_model():\n    import urllib.request\n    token = (os.environ.get(\"HF_TOKEN\") or os.environ.get(\"HUGGING_FACE_HUB_TOKEN\") or \"\").strip()\n    url = {model_url}\n    target = MODEL_PATH\n    if not os.path.exists(target):\n        os.makedirs(os.path.dirname(target), exist_ok=True)\n        headers = {{\"Authorization\": \"Bearer \" + token}} if token else {{}}\n        request = urllib.request.Request(url, headers=headers)\n        partial = target + \".partial\"\n        with urllib.request.urlopen(request, timeout=300) as answer, open(partial, \"wb\") as out:\n            while True:\n                chunk = answer.read(1 << 20)\n                if not chunk:\n                    break\n                out.write(chunk)\n        os.replace(partial, target)\n\n# Only inside the container: `modal deploy` imports this file on the machine that runs it, and\n# that machine must not download a model into /opt/model.\nif not modal.is_local():\n    os.makedirs(MODEL_DIR, exist_ok=True)\n    _download_model()",
+        model_suffix = py_str(&format!("/{model_file}")),
+        model_url = py_str(&format!(
+            "https://huggingface.co/{}/resolve/main/{model_file}",
+            deployment.repo
+        )),
+        binary_line = binary_line,
+        comment = comment,
+    )
+}
+
+/// Setup code for a Basalt deployment whose repository is a safetensors checkpoint rather than a
+/// published `.basalt` pack: the container downloads the complete repository (authenticated with
+/// `HF_TOKEN` from the mounted Modal secret, never logged or written here), fetches the pinned
+/// Basalt source archive's converter, and runs `convert.py --checkpoint ... --out ...` at boot.
+/// Both the converter archive and converted pack live on the mounted cache volume
+/// (`/root/.cache/huggingface`)
+/// so a cold start after the first one reuses them instead of converting again.
+fn basalt_conversion_setup(deployment: &RentalDeployment) -> String {
+    let version = mr_core::gpu::engine::BASALT_VERSION;
+    format!(
+        r#"
+
+# Basalt conversion: the repository is a safetensors checkpoint, not a published .basalt pack.
+# The complete repo is fetched with HF_TOKEN from the mounted Modal secret (the token is read
+# from the environment and never logged), the pinned converter source is unpacked, and the pack
+# is written once to the cache volume so later cold starts reuse it.
+HF_HOME = "/root/.cache/huggingface"
+CACHE_DIR = "/root/.cache/huggingface/manarouter"
+MODEL_DIR = "/opt/model"
+CONVERTER_DIR = "/opt/basalt-converter"
+BASALT_BIN = "/opt/basalt/bin/basalt"
+REPO = {repo}
+REVISION = {revision}
+BASALT_VERSION = {version}
+MODEL_PATH = CACHE_DIR + "/packs/" + REPO.replace("/", "--") + ".basalt"
+
+
+def _hub_token():
+    return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+
+
+def _repo_url(path):
+    return "https://huggingface.co/" + REPO + "/resolve/" + (REVISION or "main") + "/" + path
+
+
+def _download_repo(destination):
+    import json
+    import urllib.parse
+    import urllib.request
+    token = _hub_token()
+    api = ("https://huggingface.co/api/models/" + REPO + "/tree/" + urllib.parse.quote(REVISION or "main", safe="")
+           + "?recursive=true&expand=false")
+    headers = {{"Authorization": "Bearer " + token}} if token else {{}}
+    request = urllib.request.Request(api, headers=headers)
+    with urllib.request.urlopen(request, timeout=120) as answer:
+        rows = json.loads(answer.read().decode("utf-8"))
+    files = [row["path"] for row in rows if row.get("type") == "file"]
+    if not files:
+        raise RuntimeError("the repository listed no files")
+    os.makedirs(destination, exist_ok=True)
+    for path in files:
+        encoded = "/".join(urllib.parse.quote(part) for part in path.split("/"))
+        target = os.path.join(destination, *path.split("/"))
+        if os.path.exists(target):
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        request = urllib.request.Request(
+            "https://huggingface.co/" + REPO + "/resolve/" + urllib.parse.quote(REVISION or "main", safe="") + "/" + encoded,
+            headers=headers,
+        )
+        partial = target + ".partial"
+        with urllib.request.urlopen(request, timeout=300) as answer, open(partial, "wb") as out:
+            while True:
+                chunk = answer.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+        os.replace(partial, target)
+    print("downloaded " + str(len(files)) + " files to " + destination, flush=True)
+
+
+def _install_converter():
+    import tarfile
+    import urllib.request
+    if os.path.isdir(CONVERTER_DIR) and os.path.isfile(os.path.join(CONVERTER_DIR, "tools", "convert", "convert.py")):
+        return
+    archive = os.path.join(CACHE_DIR, "basalt-source.tar.gz")
+    if not os.path.isfile(archive):
+        url = "https://github.com/jesdga95/basalt/archive/refs/tags/" + BASALT_VERSION + ".tar.gz"
+        urllib.request.urlretrieve(url, archive + ".partial")
+        os.replace(archive + ".partial", archive)
+    os.makedirs(CONVERTER_DIR, exist_ok=True)
+    with tarfile.open(archive, "r:gz") as tar:
+        members = []
+        for member in tar.getmembers():
+            parts = member.name.split("/", 1)
+            if len(parts) != 2:
+                continue
+            relative = parts[1]
+            if relative.startswith(("tools/convert/", "data/draft-vocab/")) or relative in (
+                "tools/model_file.py", "tools/tokenizer.py", "tools/gguf_reader.py",
+                "tools/gguf_writer.py", "tools/ggufq.py",
+            ):
+                member.name = relative
+                members.append(member)
+        tar.extractall(CONVERTER_DIR, members=members, filter="data")
+
+
+def _convert_model():
+    import shutil
+    import subprocess
+    source_dir = "/tmp/manarouter-repo-" + REPO.replace("/", "--")
+    _install_converter()
+    _download_repo(source_dir)
+    try:
+        python = os.path.join("/opt/basalt", ".venv", "bin", "python")
+        if not os.path.isfile(python):
+            python = "python3"
+        subprocess.run(
+            [
+                python, os.path.join(CONVERTER_DIR, "tools", "convert", "convert.py"),
+                "--checkpoint", source_dir,
+                "--out", MODEL_PATH,
+                "--name", REPO,
+                "--workers", str(min(16, os.cpu_count() or 4)),
+                "--force",
+            ],
+            check=True,
+        )
+    finally:
+        shutil.rmtree(source_dir, ignore_errors=True)
+
+
+def _prepare_model():
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    terminal = os.path.join(MODEL_PATH + ".converted")
+    if os.path.isfile(MODEL_PATH) and os.path.isfile(terminal):
+        return
+    _convert_model()
+    with open(terminal, "w") as done:
+        done.write("ok")
+    HF_CACHE.commit()
+
+
+# Only inside the container: `modal deploy` imports this file on the machine that runs it.
+if not modal.is_local():
+    _prepare_model()"#,
+        repo = py_str(&deployment.repo),
+        revision = py_str(deployment.revision.as_deref().unwrap_or("")),
+        version = py_str(version),
+    )
+}
+
 /// Render `modal_app.py` for a deployment.
 ///
 /// Nothing in `mr_core` generates this file, so it is generated here. Every interpolation is
@@ -5551,15 +6222,17 @@ fn image_environment(gpu: &GpuSpec) -> Vec<(&'static str, &'static str)> {
 /// so the file cannot be broken out of by a crafted `repo`.
 ///
 /// Fallible: a card whose catalog entry requires a CUDA toolkit newer than the template's pinned
-/// vLLM image is refused (see [`b300_image_pairing_problem`]) rather than generating a bundle that
+/// vLLM image is refused (see [`vllm_image_pairing_problem`]) rather than generating a bundle that
 /// would fail at container startup.
 fn deployment_bundle(
     provider_id: &str,
     deployment: &RentalDeployment,
     gpu: &GpuSpec,
 ) -> Result<Bundle, ApiError> {
-    if let Some(problem) = b300_image_pairing_problem(gpu) {
-        return Err(ApiError::bad("gpu_unsupported", problem));
+    if deployment.engine == mr_core::gpu::Engine::Vllm {
+        if let Some(problem) = vllm_image_pairing_problem(gpu) {
+            return Err(ApiError::bad("gpu_unsupported", problem));
+        }
     }
     // The same derivation the recorded `base_url` uses, so the URL the panel shows is the URL this
     // app is deployed under.
@@ -5599,7 +6272,7 @@ fn deployment_bundle(
             // The platform wiring is part of the generated command: --host/--port are the
             // flags that make the server answer where the bundle's web server proxies, so
             // they are appended to the engine's own argv, not interleaved into the rows.
-            let wiring: Vec<String> = vec![
+            let mut wiring: Vec<String> = vec![
                 "--host".to_owned(),
                 "0.0.0.0".to_owned(),
                 "--port".to_owned(),
@@ -5608,12 +6281,19 @@ fn deployment_bundle(
                     RentalMode::Streaming => "8000".to_owned(),
                 },
             ];
+            if deployment.engine == mr_core::gpu::Engine::Basalt {
+                // Modal's web_server terminates the public edge and requires proxy auth. Basalt
+                // otherwise rejects non-loopback Host headers; '*' disables that check. No API
+                // key is generated or embedded here: Modal's requires_proxy_auth is the edge auth.
+                wiring.extend(["--allowed-host".to_owned(), "*".to_owned()]);
+            }
             let mut extra = deployment.startup_flags.clone();
             extra.extend(wiring);
+            let converted_file = basalt_converts(deployment).then_some(BASALT_CONVERTED_FILE);
             let spec = mr_core::gpu::ServeSpec {
                 engine: &deployment.engine,
                 model_path: &deployment.repo,
-                model_file: deployment.model_file.as_deref(),
+                model_file: converted_file.or(deployment.model_file.as_deref()),
                 context: deployment.max_model_len.unwrap_or(0),
                 parallel: deployment.max_num_seqs.unwrap_or(0),
                 kv_type: Some(deployment.kv_cache_dtype.as_str()),
@@ -5625,20 +6305,27 @@ fn deployment_bundle(
     };
     let llama_mode = deployment.engine == mr_core::gpu::Engine::LlamaCpp
         && deployment.command_override.is_none();
+    let basalt_mode = deployment.engine == mr_core::gpu::Engine::Basalt
+        && deployment.command_override.is_none();
     let mut model_arg_seen = false;
     let serve_command_rows = {
         let mut out = String::new();
         for arg in &engine_args {
-            // A llama.cpp container runs the pinned build's binary and the downloaded
-            // GGUF; the rows name the variables serve() defines for both instead of
-            // literal paths that do not exist until the container is up.
+            // A llama.cpp or Basalt container runs the binary and the downloaded model; the
+            // rows name the variables serve() defines for both instead of literal paths that do
+            // not exist until the container is up.
             if llama_mode && arg == "llama-server" {
                 out.push_str("\n        LLAMA_SERVER,");
                 continue;
             }
-            if llama_mode
+            if basalt_mode && arg == "bin/basalt" {
+                out.push_str("\n        BASALT_BIN,");
+                continue;
+            }
+            if (llama_mode || basalt_mode)
                 && !model_arg_seen
-                && *arg == deployment.model_file.as_deref().unwrap_or(&deployment.repo)
+                && (*arg == deployment.model_file.as_deref().unwrap_or(&deployment.repo)
+                    || (basalt_converts(deployment) && arg == BASALT_CONVERTED_FILE))
             {
                 model_arg_seen = true;
                 out.push_str("\n        MODEL_PATH,");
@@ -5756,7 +6443,11 @@ fn deployment_bundle(
     // defaulted to the name every bundle has always mounted. Mounting a secret that does not
     // exist fails the deploy loudly at `deploy` time, which is the correct failure for a gated
     // repo configured without its secret; silently starting without one is not.
-    let mounts_hf_secret = deployment.hf_secret_name.is_some() || deployment.hf_token.is_some();
+    // A converting Basalt deployment also mounts it: conversion fetches the complete repository
+    // with HF_TOKEN when present, and the panel contract requires the secret for conversion.
+    let converting = basalt_converts(deployment);
+    let mounts_hf_secret =
+        deployment.hf_secret_name.is_some() || deployment.hf_token.is_some() || converting;
     let secret_decl = if mounts_hf_secret {
         format!(
             "\n# The token itself lives in this Modal secret, never in this file.\n\
@@ -5774,44 +6465,64 @@ fn deployment_bundle(
     } else {
         String::new()
     };
+    // A converting Basalt deployment caches the source archive, the repo and the converted pack
+    // on a Modal volume so a cold start after the first reuses them instead of converting again.
+    let volume_decl = if converting {
+        "\nHF_CACHE = modal.Volume.from_name(\"manarouter-hf-cache\", create_if_missing=True)\n"
+    } else {
+        ""
+    };
+    let volume_arg = if converting {
+        "\n    volumes={\"/root/.cache/huggingface\": HF_CACHE},"
+    } else {
+        ""
+    };
+    let startup_timeout = if converting { 3600 } else { 900 };
 
     // Python dict literal for the image's environment, e.g. `{"A": "1", "B": "0"}`. Both the name
     // and the value are string literals that come from this crate's own constants, so there is
     // nothing operator-supplied to escape here.
     let image_env = {
-        let pairs: Vec<String> = image_environment(gpu)
+        let pairs: Vec<String> = image_environment(&deployment.engine, gpu)
             .into_iter()
             .map(|(name, value)| format!("{}: {}", py_str(name), py_str(value)))
             .collect();
         format!("{{{}}}", pairs.join(", "))
     };
 
-    // llama.cpp does not ship a Docker image: the container downloads the pinned
-    // build's binaries and the GGUF at boot, so the image is a plain Python base and
-    // the setup lines below do that download once, before serve() starts the server.
-    let (llama_image, llama_build_steps, llama_setup) = if llama_mode {
+    // vLLM ships a pinned CUDA 13 image. llama.cpp and Basalt publish Linux archives rather
+    // than images: the container downloads the pinned release at boot/build time, so the image
+    // is a CUDA runtime base and the setup lines below do that once before serve() starts.
+    let (image_base, build_steps, engine_setup) = if llama_mode {
         let tag = mr_core::lane::serve::LLAMA_TAG;
         let model_file = deployment.model_file.as_deref().unwrap_or("model.gguf");
         (
-            "python:3.12-slim-bookworm".to_owned(),
+            "nvidia/cuda:13.5.0-runtime-ubuntu24.04".to_owned(),
             format!(
-                "\n    .run_commands(\n        \"apt-get update && apt-get install -y curl tar\"\n        ,\n        \"curl -L -o /tmp/llama.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/{tag}/llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz\"\n        ,\n        \"curl -L -o /tmp/cudart.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/{tag}/cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz\"\n        ,\n        \"mkdir -p /opt/llama && tar -xzf /tmp/llama.tar.gz -C /opt/llama --strip-components=1 && tar -xzf /tmp/cudart.tar.gz -C /opt/llama --strip-components=1\"\n        ,\n        \"rm /tmp/llama.tar.gz /tmp/cudart.tar.gz\"\n    )",
+                "\n    .run_commands(\n        \"apt-get update && apt-get install -y curl tar\"\n        ,\n        \"curl -L -o /tmp/llama.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/{tag}/llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz\"\n        ,\n        \"curl -L -o /tmp/cudart.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/{tag}/cudart-llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz\"\n        ,\n        \"mkdir -p /opt/llama && tar -xzf /tmp/llama.tar.gz -C /opt/llama --strip-components=1 && tar -xzf /tmp/cudart.tar.gz -C /opt/llama --strip-components=1\"\n        ,\n        \"rm /tmp/llama.tar.gz /tmp/cudart.tar.gz\"\n    )",
                 tag = tag,
             ),
+            model_download_setup(deployment, model_file, "LLAMA_SERVER = \"/opt/llama/build/bin/llama-server\"", "\n\n# The pinned llama.cpp build, downloaded once at image build time. Both\n# tarballs are the release's CUDA 13.5 Ubuntu binaries: the server and its\n# CUDA runtime, exactly what the Kaggle serving lane downloads."),
+        )
+    } else if basalt_mode {
+        let version = mr_core::gpu::engine::BASALT_VERSION;
+        let setup = if basalt_converts(deployment) {
+            basalt_conversion_setup(deployment)
+        } else {
+            let model_file = deployment.model_file.as_deref().unwrap_or("model.basalt");
+            model_download_setup(deployment, model_file, "BASALT_BIN = \"/opt/basalt/bin/basalt\"", "\n\n# Basalt distributes a release archive, not a container image. The archive is extracted and\n# its Python environment synced once at image build time; the `.basalt` pack is downloaded\n# from the Hugging Face repository inside the container before serve() starts.\n# Basalt's API key is command-line only; this bundle sets none because Modal's proxy auth\n# guards the public endpoint (requires_proxy_auth=True).")
+        };
+        (
+            mr_core::gpu::engine::BASALT_CUDA_IMAGE.to_owned(),
             format!(
-                "\n\n# The pinned llama.cpp build, downloaded once at image build time. Both\n# tarballs are the release's CUDA 12.8 Ubuntu binaries: the server and its\n# CUDA runtime, exactly what the Kaggle serving lane downloads.\nHF_HOME = \"/root/.cache/huggingface\"\nMODEL_DIR = \"/opt/model\"\nMODEL_PATH = MODEL_DIR + {model_suffix}\nLLAMA_SERVER = \"/opt/llama/build/bin/llama-server\"\n\ndef _download_model():\n    import urllib.request\n    url = {model_url}\n    target = MODEL_DIR + {model_suffix}\n    if not os.path.exists(target):\n        os.makedirs(os.path.dirname(target), exist_ok=True)\n        urllib.request.urlretrieve(url, target)\n\n# Only inside the container: `modal deploy` imports this file on the machine that runs it, and\n# that machine must not download a model into /opt/model.\nif not modal.is_local():\n    os.makedirs(MODEL_DIR, exist_ok=True)\n    _download_model()",
-                // Both are Python string literals in a file `modal deploy` imports on this host, so
-                // they are escaped like every other operator-supplied value.
-                model_suffix = py_str(&format!("/{model_file}")),
-                model_url = py_str(&format!(
-                    "https://huggingface.co/{}/resolve/main/{model_file}",
-                    deployment.repo
-                )),
+                "\n    .run_commands(\n        \"apt-get update && apt-get install -y curl tar\"\n        ,\n        \"python3 -m pip install --no-cache-dir uv\"\n        ,\n        \"curl -L -o /tmp/basalt.tar.gz https://github.com/jesdga95/basalt/releases/download/{version}/basalt-{version}-linux-x64.tar.gz\"\n        ,\n        \"mkdir -p /opt/basalt && tar -xzf /tmp/basalt.tar.gz -C /opt/basalt --strip-components=1\"\n        ,\n        \"cd /opt/basalt && uv sync\"\n        ,\n        \"rm /tmp/basalt.tar.gz\"\n    )",
+                version = version,
             ),
+            setup,
         )
     } else {
         (
-            "vllm/vllm-openai:v0.24.0".to_owned(),
+            mr_core::gpu::engine::VLLM_IMAGE.to_owned(),
             String::new(),
             String::new(),
         )
@@ -5846,14 +6557,14 @@ MAX_NUM_SEQS = {max_seqs}
 # wakes a scaled-to-zero app on demand (`auto_start_rentals`) and holds the request through the
 # boot, so the card is rented when it is used and released when it is not.
 MIN_CONTAINERS = 0
-{llama_setup}
+{volume_decl}
+{engine_setup}
 app = modal.App(APP_NAME)
-
 # `entrypoint([])` clears the image's own `vllm serve` entrypoint so Modal's runner controls the
 # container; without it the runner's args are appended to the image entrypoint and `vllm` aborts
 # with "unrecognized arguments", crash-looping the web-server function on every startup.
 image = (
-    modal.Image.from_registry({llama_image}, add_python="3.12"){llama_build_steps}
+    modal.Image.from_registry({image_base}, add_python="3.12"){build_steps}
     .entrypoint([])
     .env({image_env})
 )
@@ -5866,7 +6577,7 @@ image = (
     timeout=60 * 60,
     min_containers=MIN_CONTAINERS,
     max_containers=1,
-    startup_timeout=900,{secret_arg}
+    startup_timeout={startup_timeout},{secret_arg}{volume_arg}
 )
 @modal.concurrent(max_inputs={max_inputs})
 # The web-server boot budget: how long Modal waits for the port before failing the container.
@@ -5881,7 +6592,7 @@ image = (
 # 900 s covers that with ~2.5x margin and still bounds a broken boot: it is the same ceiling
 # `startup_timeout` above already uses, so a wedged container fails visibly at a bound an
 # operator can reason about rather than holding a request open indefinitely.
-@modal.web_server(port=8000, startup_timeout=900, requires_proxy_auth=True)
+@modal.web_server(port=8000, startup_timeout={startup_timeout}, requires_proxy_auth=True)
 def serve() -> None:
     args = [{serve_command_rows}    ]
 {serve_tail}
@@ -5900,11 +6611,14 @@ def serve() -> None:
         max_inputs = max_inputs,
         serve_command_rows = serve_command_rows,
         serve_tail = serve_tail,
-        llama_image = py_str(&llama_image),
-        llama_build_steps = llama_build_steps,
-        llama_setup = llama_setup,
+        image_base = py_str(&image_base),
+        build_steps = build_steps,
+        engine_setup = engine_setup,
         secret_decl = secret_decl,
         secret_arg = secret_arg,
+        volume_decl = volume_decl,
+        volume_arg = volume_arg,
+        startup_timeout = startup_timeout,
     );
 
     // `PlatformSpec::deployment.has_detach_flag` is false for Modal, so the command is plain
@@ -6147,11 +6861,27 @@ fn apply_engine_fields(
                 )
             })?;
             // The file is spliced into the generated bundle and a Hub URL, so it must be a plain
-            // relative `.gguf` path (no `..`, quotes aside from what the bundle escapes).
-            if !mr_core::notebook::valid_gguf_file(&file) {
+            // relative path (no `..`, quotes aside from what the bundle escapes). The engine picks
+            // the suffix: Basalt takes a `.basalt` pack and converts the repository's safetensors
+            // checkpoint when `model_file` is absent; every other engine takes a GGUF file unless
+            // a `.basalt` pack is named explicitly.
+            let basalt_engine = matches!(deployment.engine, mr_core::gpu::Engine::Basalt);
+            let valid = if basalt_engine {
+                mr_core::notebook::valid_basalt_file(&file)
+            } else if file.to_ascii_lowercase().ends_with(".basalt") {
+                mr_core::notebook::valid_basalt_file(&file)
+            } else {
+                mr_core::notebook::valid_gguf_file(&file)
+            };
+            if !valid {
                 return Err(ApiError::bad(
                     "invalid_body",
-                    "`model_file` must be a relative path to a GGUF model file",
+                    if basalt_engine {
+                        "`model_file` must be a relative path to a .basalt model file, or null to \
+                         convert the repository's safetensors checkpoint"
+                    } else {
+                        "`model_file` must be a relative path to a GGUF model file"
+                    },
                 ));
             }
             deployment.model_file = Some(file);
@@ -6482,4 +7212,230 @@ async fn create_serve_deployment(state: &AppState, map: &Map<String, Value>) -> 
         "applies_on": if restart_reason.is_some() { "restart" } else { "immediately" },
         "note": "the tunnel hostname is minted per session: when the kernel restarts, re-bind with the new base_url or call this action again",
     }))
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    use super::*;
+    use mr_core::gpu::{gpu_by_id, Engine};
+
+    fn deployment(engine: Engine) -> RentalDeployment {
+        let mut d = RentalDeployment::new("fixture-account", "owner/model", "B300");
+        d.model_file = match &engine {
+            Engine::LlamaCpp => Some("model.gguf".to_owned()),
+            Engine::Basalt => Some("pack.basalt".to_owned()),
+            _ => None,
+        };
+        d.engine = engine;
+        d
+    }
+
+    #[test]
+    fn vllm_bundle_pins_the_cuda_thirteen_image_and_supports_b300() {
+        let gpu = gpu_by_id("B300").unwrap();
+        let bundle = deployment_bundle("provider", &deployment(Engine::Vllm), gpu).unwrap();
+        assert!(bundle.text.contains("vllm/vllm-openai:v0.35.0"));
+        assert!(bundle.text.contains("VLLM_USE_FLASHINFER_SAMPLER"));
+        assert!(!bundle.text.contains("VLLM_USE_DEEP_GEMM"));
+        assert!(!bundle.text.contains("vllm==0.24"));
+        assert!(bundle.text.contains("--host"));
+    }
+
+    #[test]
+    fn llama_bundle_uses_cuda_13_5_and_omits_vllm_env() {
+        let gpu = gpu_by_id("RTX-PRO-6000").unwrap();
+        let bundle = deployment_bundle("provider", &deployment(Engine::LlamaCpp), gpu).unwrap();
+        assert!(bundle.text.contains("nvidia/cuda:13.5.0-runtime-ubuntu24.04"));
+        assert!(bundle.text.contains("llama-b13665-bin-ubuntu-cuda-13.5-x64.tar.gz"));
+        assert!(bundle.text.contains("cudart-llama-b13665-bin-ubuntu-cuda-13.5-x64.tar.gz"));
+        assert!(bundle.text.contains("LLAMA_SERVER"));
+        assert!(bundle.text.contains("MODEL_PATH"));
+        assert!(!bundle.text.contains("VLLM_USE_FLASHINFER_SAMPLER"));
+        assert!(!bundle.text.contains("VLLM_USE_DEEP_GEMM"));
+    }
+
+    #[test]
+    fn basalt_safetensors_bundle_converts_the_repository_at_boot() {
+        let gpu = gpu_by_id("RTX-PRO-6000").unwrap();
+        let mut dep = deployment(Engine::Basalt);
+        dep.model_file = None;
+        dep.max_model_len = Some(131_072);
+        dep.max_num_seqs = Some(64);
+        dep.kv_cache_dtype = "int8".to_owned();
+        dep.hf_token = Some("fixture-token".to_owned());
+        let bundle = deployment_bundle("provider", &dep, gpu).unwrap();
+        if let Ok(path) = std::env::var("MANAROUTER_DUMP_BUNDLE") {
+            std::fs::write(path, &bundle.text).unwrap();
+        }
+        assert!(bundle.text.contains("\"convert.py\""));
+        assert!(bundle.text.contains("\"--checkpoint\", source_dir"));
+        assert!(bundle.text.contains("\"--out\", MODEL_PATH"));
+        assert!(bundle.text.contains("\"--max-context\",\n        \"131072\""));
+        assert!(bundle.text.contains("\"--max-running\",\n        \"64\""));
+        assert!(bundle.text.contains("HF_TOKEN"));
+        assert!(bundle.text.contains("manarouter-hf-cache"));
+        assert!(bundle.text.contains("volumes={"));
+        assert!(bundle.text.contains("startup_timeout=3600"));
+        assert!(!bundle.text.contains("--api-key"));
+    }
+
+    #[test]
+    fn basalt_conversion_mounts_the_default_hf_secret_without_a_named_token() {
+        let gpu = gpu_by_id("RTX-PRO-6000").unwrap();
+        let mut dep = deployment(Engine::Basalt);
+        dep.model_file = None;
+        dep.hf_token = None;
+        dep.hf_secret_name = None;
+        let bundle = deployment_bundle("provider", &dep, gpu).unwrap();
+        assert!(bundle.text.contains("HF_SECRET = modal.Secret.from_name(\"manarouter-hf\")"));
+        assert!(bundle.text.contains("secrets=[HF_SECRET],"));
+    }
+
+    #[test]
+    fn basalt_deployment_without_model_file_is_valid() {
+        let mut dep = RentalDeployment::new("fixture-account", "owner/model", "RTX-PRO-6000");
+        dep.engine = Engine::Basalt;
+        dep.model_file = None;
+        assert!(dep.problems().iter().all(|(field, _)| field != "model_file"));
+    }
+
+    #[test]
+    fn updating_basalt_model_file_null_clears_the_pack_and_rejects_gguf() {
+        let mut dep = deployment(Engine::Basalt);
+        dep.model_file = Some("pack.basalt".to_owned());
+        let mut clear = Map::new();
+        clear.insert("engine".to_owned(), json!("basalt"));
+        clear.insert("model_file".to_owned(), Value::Null);
+        apply_engine_fields(&clear, &mut dep).unwrap();
+        assert_eq!(dep.model_file, None);
+        assert!(basalt_converts(&dep));
+
+        let mut gguf = Map::new();
+        gguf.insert("model_file".to_owned(), json!("model.gguf"));
+        assert!(apply_engine_fields(&gguf, &mut dep).is_err());
+
+        let mut empty = Map::new();
+        empty.insert("model_file".to_owned(), json!("   "));
+        assert!(apply_engine_fields(&empty, &mut dep).is_err());
+    }
+
+    #[test]
+    fn modal_cli_status_reports_a_missing_cli_and_finds_an_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = modal_cli_status(Some(dir.path()));
+        assert_eq!(missing["installed"], json!(false));
+        assert!(missing["missing_message"]
+            .as_str()
+            .unwrap()
+            .contains(MODAL_CLI_MISSING));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = dir.path().join("modal-cli/bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let bin = bin_dir.join("modal");
+            std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let found = modal_cli_status(Some(dir.path()));
+            assert_eq!(found["installed"], json!(true));
+            assert_eq!(found["path"], json!(bin.display().to_string()));
+        }
+    }
+
+    #[test]
+    fn modal_secret_names_are_validated_and_defaulted() {
+        assert!(validate_secret_name("manarouter-hf").is_ok());
+        assert!(validate_secret_name("hf_1").is_ok());
+        assert!(validate_secret_name("").is_err());
+        assert!(validate_secret_name("bad name").is_err());
+        assert!(validate_secret_name(&"a".repeat(65)).is_err());
+
+        let mut dep = RentalDeployment::new("fixture-account", "owner/model", "RTX-PRO-6000");
+        dep.engine = Engine::Basalt;
+        dep.model_file = None;
+        assert_eq!(deployment_hf_secret_name(&dep), DEFAULT_HF_SECRET_NAME);
+        assert!(deployment_mounts_hf_secret(&dep));
+        dep.hf_secret_name = Some("fixture-hf".to_owned());
+        assert_eq!(deployment_hf_secret_name(&dep), "fixture-hf");
+    }
+
+    #[test]
+    fn scrub_text_removes_a_secret_value() {
+        assert_eq!(scrub_text("token hf_fixture failed", "hf_fixture"), "token [redacted] failed");
+        assert_eq!(scrub_text("plain", ""), "plain");
+    }
+
+    #[tokio::test]
+    async fn provisioning_passes_the_token_through_a_private_json_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let args_log = dir.path().join("args.txt");
+        let payload_copy = dir.path().join("payload.json");
+        let mode_log = dir.path().join("mode.txt");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {args}\n             cp \"$5\" {payload}\nstat -c '%a' \"$5\" > {mode}\n             exit 0\n",
+            args = args_log.display(),
+            payload = payload_copy.display(),
+            mode = mode_log.display(),
+        );
+        let cli = dir.path().join("fake-modal");
+        std::fs::write(&cli, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let token = "hf_fixture_secret_value";
+        provision_modal_hf_secret(
+            &cli,
+            dir.path(),
+            &BTreeMap::new(),
+            "manarouter-hf",
+            token,
+        )
+        .await
+        .unwrap();
+
+        let args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(args.contains("secret\ncreate\nmanarouter-hf\n--from-json\n"));
+        assert!(args.contains("--force"));
+        assert!(!args.contains(token), "the token must never appear in argv");
+        let payload = std::fs::read_to_string(&payload_copy).unwrap();
+        assert!(payload.contains(token));
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_to_string(&mode_log).unwrap().trim(), "600");
+        // The private payload file is removed before returning.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".hf-secret-"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn basalt_bundle_installs_the_release_and_leaves_edge_auth_to_modal() {
+        let gpu = gpu_by_id("RTX-PRO-6000").unwrap();
+        let mut dep = deployment(Engine::Basalt);
+        dep.max_model_len = Some(8192);
+        dep.max_num_seqs = Some(4);
+        dep.kv_cache_dtype = "int8".to_owned();
+        dep.hf_secret_name = Some("fixture-hf".to_owned());
+        let bundle = deployment_bundle("provider", &dep, gpu).unwrap();
+        assert!(bundle.text.contains("nvidia/cuda:13.0.2-runtime-ubuntu24.04"));
+        assert!(bundle.text.contains(
+            "basalt-v0.11.0-linux-x64.tar.gz"
+        ));
+        assert!(bundle.text.contains("uv sync"));
+        assert!(bundle.text.contains("BASALT_BIN"));
+        assert!(bundle.text.contains("\"--allowed-host\","));
+        assert!(bundle.text.contains("\"*\","));
+        assert!(bundle.text.contains("\"--model\",\n        MODEL_PATH,"));
+        assert!(bundle.text.contains("\"--max-context\",\n        \"8192\","));
+        assert!(bundle.text.contains("\"--max-running\",\n        \"4\","));
+        assert!(!bundle.text.contains("--api-key"));
+        assert!(bundle.text.contains("requires_proxy_auth=True"));
+        assert!(bundle.text.contains("modal.Secret.from_name(\"fixture-hf\")"));
+        assert!(!bundle.text.contains("VLLM_USE_FLASHINFER_SAMPLER"));
+    }
 }

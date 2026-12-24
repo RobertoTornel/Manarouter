@@ -12,7 +12,7 @@ CTX = os.environ.get("MR_CTX", "8192")
 GPUS = os.environ.get("MR_GPUS", "")
 SPEC = os.environ.get("MR_SPEC", "draft-mtp")
 NDRAFT = os.environ.get("MR_NDRAFT", "3")
-LLAMA_TAG = os.environ.get("MR_LLAMA_TAG", "b12948")
+LLAMA_TAG = os.environ.get("MR_LLAMA_TAG", "b13665")
 PORT = int(os.environ.get("MR_PORT", "8000"))
 # How long the session may sit with no request before it shuts itself down. Kaggle bills the
 # session, not the request, so a server nobody is calling is pure waste; 0 disables the rule.
@@ -25,8 +25,8 @@ CTX_TOTAL = int(os.environ.get("MR_CTX_TOTAL", "0"))
 # KV cache type for the slots; empty leaves llama.cpp's f16 default alone.
 KV_TYPE = os.environ.get("MR_KV_TYPE", "")
 ASSETS = [
-    f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz",
-    f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+    f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/llama-{LLAMA_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz",
+    f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz",
 ]
 CLOUDFLARED = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
 

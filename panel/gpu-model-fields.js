@@ -3,7 +3,7 @@ import { errorBlock, field, h } from './dom.js';
 import { formatCompact } from './format.js';
 import { engineKvDtypes, engineQuants, maxConcurrency } from './gpu-setup-model.js';
 
-export function modelFields(draft, { gguf = false, required = false, signal, onChange } = {}) {
+export function modelFields(draft, { gguf = false, basalt = false, required = false, signal, onChange } = {}) {
   const model = h('input', { class: 'input', 'data-field': 'repo', placeholder: 'owner/repo',
     value: draft.repo, required });
   const revision = h('input', { class: 'input', 'data-field': 'revision',
@@ -11,14 +11,18 @@ export function modelFields(draft, { gguf = false, required = false, signal, onC
   const files = h('datalist', { id: 'gpu-gguf-files' });
   const file = h('input', { class: 'input mono', 'data-field': 'modelFile',
     list: files.id, placeholder: 'Choose by weight quant', value: draft.modelFile ?? '' });
-  const fileField = field('GGUF file (optional)', file);
+  const fileLabel = basalt ? 'Basalt pack (.basalt, optional)' : 'GGUF file (optional)';
+  const fileHint = basalt
+    ? 'Leave blank to convert the repository’s safetensors checkpoint to .basalt at deployment; name a .basalt pack to download one directly.'
+    : null;
+  const fileField = field(fileLabel, file, { hint: fileHint });
   const revisionField = field('Revision', revision);
   const results = h('div', { class: 'gpu-probe-readout', role: 'status' });
   const probe = h('button', { type: 'button', class: 'btn', onclick: probeModel }, 'Probe');
   const fields = h('div', null,
     field('Model', model), revisionField,
     fileField, files, probe, results);
-  fileField.hidden = !gguf;
+  fileField.hidden = !(gguf || basalt);
 
   model.addEventListener('input', modelChanged);
   revision.addEventListener('input', modelChanged);
@@ -47,7 +51,10 @@ export function modelFields(draft, { gguf = false, required = false, signal, onC
   showProbe();
   return { fields, model, setGguf(enabled) {
     gguf = enabled;
-    fileField.hidden = !enabled;
+    fileField.hidden = !(gguf || basalt);
+  }, setBasalt(enabled) {
+    basalt = enabled;
+    fileField.hidden = !(gguf || basalt);
   }, setRevisionVisible(visible) {
     revisionField.hidden = !visible;
   } };
@@ -66,7 +73,9 @@ export function modelFields(draft, { gguf = false, required = false, signal, onC
     const params = data?.params?.total;
     const source = data?.arch?.source ?? data?.geometry_source;
     results.replaceChildren(...[
-      data?.gated?.needs_token ? h('p', { class: 'hint' }, 'Hugging Face requires a token for this model.') : null,
+      data?.gated?.needs_token ? h('p', { class: 'hint' },
+        'Hugging Face requires a token for this model. ',
+        h('a', { href: 'https://huggingface.co/settings/tokens', target: '_blank', rel: 'noopener noreferrer' }, 'Create a token')) : null,
       params ? h('p', { class: 'hint' }, 'Parameters: ' + formatCompact(params)) : null,
       source ? h('p', { class: 'hint' }, 'Geometry source: ' + source) : null,
       ...[...(data?.warnings ?? []), ...(data?.errors ?? [])].map(message => h('p', { class: 'hint' }, message)),
@@ -86,7 +95,9 @@ export function modelFields(draft, { gguf = false, required = false, signal, onC
     try {
       const data = await api.post('/api/gpu/probe', {
         repo, revision: revisionField.hidden ? undefined : revision,
-        ...(gguf ? { gguf: true, model_file: modelFile, weight_quant: draft.weightQuant } : {}),
+        ...(draft.hfTokenId ? { hf_token_id: draft.hfTokenId } : {}),
+        ...(gguf ? { gguf: true, model_file: modelFile, weight_quant: draft.weightQuant }
+          : basalt ? { basalt: true, ...(modelFile && modelFile.toLowerCase().endsWith('.basalt') ? { model_file: modelFile } : {}) } : {}),
       }, { signal });
       if (!current()) return;
       draft.probe = { ...data, model_file: modelFile };

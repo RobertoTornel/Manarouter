@@ -2,7 +2,7 @@
 
 #[path = "notebook_llama.rs"]
 mod llama;
-pub use llama::{valid_gguf_file, LlamaNotebook};
+pub use llama::{valid_basalt_file, valid_gguf_file, LlamaNotebook};
 use serde::Deserialize;
 use serde_json::{json, Value};
 

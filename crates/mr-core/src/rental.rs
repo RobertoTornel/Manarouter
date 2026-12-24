@@ -1018,8 +1018,9 @@ pub struct RentalDeployment {
         skip_serializing_if = "crate::gpu::engine::default_engine_is_vllm"
     )]
     pub engine: Engine,
-    /// The model file inside the repository, for engines whose weights are a single file (GGUF).
-    /// `None` is the ordinary case for a safetensors repo, where the repository id is the model.
+    /// The model file inside the repository, for engines whose weights are a single file
+    /// (GGUF or a Basalt `.basalt` pack). `None` is the ordinary case for a safetensors repo,
+    /// where the repository id is the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_file: Option<String>,
     /// Fraction of GPU memory the engine may use (0.1-1.0 for vLLM's
@@ -1248,9 +1249,10 @@ impl RentalDeployment {
                 ),
             ));
         }
-        // Engine-aware validation. llama.cpp serves one GGUF file, so `model_file` is required
-        // engine ignores `model_file` without error: vLLM and the best-effort engines take the
-        // repository id as the model reference, and a Custom engine takes its own command.
+        // Engine-aware validation. llama.cpp serves one GGUF file, so `model_file` is required.
+        // Basalt either downloads a published `.basalt` pack named by `model_file` or converts the
+        // repository's safetensors checkpoint at boot when `model_file` is absent, so it is not
+        // required there.
         if matches!(self.engine, Engine::LlamaCpp)
             && self
                 .model_file
@@ -1259,8 +1261,8 @@ impl RentalDeployment {
         {
             out.push((
                 "model_file".to_string(),
-                "llama.cpp serves one GGUF file: a `model_file` naming the file inside \
-                 the repository is required for this engine"
+                "llama.cpp serves one model file: a `model_file` (a relative path to a `.gguf` file) \
+                 inside the repository is required for this engine"
                     .to_string(),
             ));
         }

@@ -155,7 +155,7 @@ function capBar(spent, cap, label) {
   return box;
 }
 
-function outcomeBlock(outcome) {
+function outcomeBlock(outcome, { onAcceptCli = null } = {}) {
   if (!outcome) return null;
   const box = h('div', { class: 'gpu-outcome' });
   if (outcome.ok) {
@@ -164,7 +164,37 @@ function outcomeBlock(outcome) {
     return box;
   }
   box.append(h('span', { class: 'chip chip-red' }, 'failed'));
-  box.append(h('span', { class: 'hint' }, outcome.detail || 'The conductor refused the request.'));
+  const cliNeeded = outcome.code === 'modal_cli_missing'
+    || /modal cli needed/i.test(asString(outcome.detail));
+  if (!cliNeeded) {
+    box.append(h('span', { class: 'hint' }, outcome.detail || 'The conductor refused the request.'));
+    return box;
+  }
+  const prompt = (message = outcome.detail || '') => {
+    const panel = h('div', { class: 'gpu-cli-needed', role: 'group', 'aria-label': 'Modal CLI needed' },
+      h('strong', { class: 'gpu-cli-needed-title' }, 'Modal cli needed'),
+      h('span', { class: 'hint' }, 'The Modal CLI is required on the conductor host to deploy or control deployments.'),
+      h('span', { class: 'hint' }, message));
+    if (!onAcceptCli) return panel;
+    const accept = button('Accept', async () => {
+      accept.disabled = true;
+      box.replaceChildren(prompt('Installing the Modal CLI…'));
+      box.lastChild.setAttribute('aria-busy', 'true');
+      try {
+        const reply = await applyCall({ action: 'install-modal-cli' });
+        if (!reply?.installed) {
+          throw new Error(asString(reply?.message) || 'The Modal CLI installer did not report success.');
+        }
+        box.replaceChildren(prompt('Modal CLI installed. Retrying…'));
+        await onAcceptCli();
+      } catch (err) {
+        box.replaceChildren(prompt('The Modal CLI install failed.'), errorBlock(err));
+      }
+    }, { className: 'btn btn-primary' });
+    panel.append(h('div', { class: 'gpu-actions' }, accept));
+    return panel;
+  };
+  box.append(prompt());
   return box;
 }
 
@@ -206,6 +236,7 @@ function normaliseDeployment(raw) {
     maxModelLen: asNumber(d.max_model_len),
     maxNumSeqs: asNumber(d.max_num_seqs),
     mode: asString(d.mode).trim() || 'streaming',
+    hfToken: asString(d.hf_token).trim() || null,
     monthlyCapUsd: asNumber(d.monthly_cap_usd),
     monthSpendUsd: asNumber(d.month_spend_usd),
     monthWindow: objectOf(d.month_window),
@@ -284,7 +315,12 @@ function deploymentRow(view, ctx, dep) {
   actionsCell.append(outcome);
   const prior = view.lastOutcome && view.lastOutcome[dep.providerId];
   if (prior) {
-    outcome.replaceChildren(outcomeBlock(prior));
+    outcome.replaceChildren(outcomeBlock(prior, {
+      onAcceptCli: () => {
+        const retry = view.lastAction && view.lastAction[dep.providerId];
+        return retry ? retry() : refreshCliAvailability(view);
+      },
+    }));
   }
   tr.append(modelCell, endpointCell, accountsCell, stateCell, capCell, actionsCell);
   tr.outcome = outcome;
@@ -378,9 +414,18 @@ async function manageDeploymentAccountsDialog(view, ctx, dep) {
   });
 }
 
+async function refreshCliAvailability(view) {
+  try {
+    await view.refresh();
+  } catch {
+    // The retry action itself re-checks the CLI; a refresh failure is not fatal here.
+  }
+}
+
 async function lifecycleAction(view, ctx, dep, action, label) {
   const id = dep.providerId;
   if (view.pendingLifecycle.has(id)) return;
+  if (view.lastAction) view.lastAction[id] = () => lifecycleAction(view, ctx, dep, action, label);
   view.pendingLifecycle.add(id);
   const disable = (disabled) => {
     for (const button of view.rowFor(id)?.lifecycleButtons ?? []) button.disabled = disabled;
@@ -393,10 +438,16 @@ async function lifecycleAction(view, ctx, dep, action, label) {
       view.lastOutcome[id] = { ok: true, detail: state || null };
       ctx.toast.success(`${label} accepted${state ? ` (${state})` : ''}.`);
     } catch (error) {
-      view.lastOutcome[id] = { ok: false, detail: errorMessage(error) };
+      view.lastOutcome[id] = {
+        ok: false,
+        code: asString(error?.code).trim() || null,
+        detail: errorMessage(error),
+      };
       ctx.toast.error(`${label} failed`, error);
     }
-    view.rowFor(id)?.outcome.replaceChildren(outcomeBlock(view.lastOutcome[id]));
+    view.rowFor(id)?.outcome.replaceChildren(outcomeBlock(view.lastOutcome[id], {
+      onAcceptCli: () => lifecycleAction(view, ctx, dep, action, label),
+    }));
     await view.refresh();
   } finally {
     view.pendingLifecycle.delete(id);
@@ -788,6 +839,30 @@ async function addAccountFlow(view, ctx) {
     const tokenSecret = modalSecret('api_token_secret', 'as-…');
     const singleToken = h('input', { class: 'input mono', type: 'password', 'data-field': 'token', placeholder: 'the platform API token' });
     const workspace = h('input', { class: 'input mono', 'data-field': 'workspace', placeholder: 'workspace, e.g. mana' });
+    // A pasted `modal token set ...` command or Modal proxy header block fills the credential
+    // fields below per account; the textarea is cleared after parsing so secrets do not linger
+    // in the dialog DOM, and no parsed value is ever printed back.
+    const credentialPaste = h('textarea', {
+      class: 'input mono', 'data-field': 'modal_credentials_paste', rows: 3,
+      'aria-label': 'Paste Modal credentials', autocomplete: 'off', spellcheck: 'false',
+      placeholder: 'modal token set --token-id ak-… --token-secret as-…  (or Modal-Key / Modal-Secret headers)',
+    });
+    const pasteNote = h('p', { class: 'hint', role: 'status' });
+    credentialPaste.addEventListener('input', () => {
+      const parsed = view.model?.parseModalCredentials?.(credentialPaste.value);
+      if (!parsed?.found) return;
+      for (const [input, value] of [
+        [tokenId, parsed.apiTokenId],
+        [tokenSecret, parsed.apiTokenSecret],
+        [proxyId, parsed.proxyTokenId],
+        [proxySecret, parsed.proxyTokenSecret],
+      ]) {
+        if (value) input.value = value;
+      }
+      if (parsed.profile && !workspace.value.trim()) workspace.placeholder = `workspace for profile ${parsed.profile}`;
+      credentialPaste.value = '';
+      pasteNote.textContent = parsed.note;
+    });
     const platformSel = platformPicker(PLATFORMS, 'modal', (platform) => {
       if (platform !== 'colab') stopSignIn();
       renderPlatform();
@@ -931,6 +1006,8 @@ async function addAccountFlow(view, ctx) {
         );
       } else if (isModal) {
         dynamicBox.append(
+          field('Paste Modal credentials', credentialPaste, { hint: 'Paste a `modal token set` command or Modal-Key/Modal-Secret headers; the credential fields fill per account and the paste is cleared.' }),
+          pasteNote,
           field('Workspace', workspace, { hint: 'The Modal workspace where your apps deploy.' }),
           field('Token ID', tokenId, { hint: 'Modal API token for deployment and lifecycle commands. Fill both token fields or leave both blank.' }),
           field('Token Secret', tokenSecret),
@@ -1037,7 +1114,7 @@ function numberControl(name, current, onChange) {
 
 function buildDeploymentPayload(mod, draft, catalog, dep, accountId) {
   const d = mod.normalizeEngineDraft(draft, catalog);
-  const engineFields = mod.engineApplyFields(draft, catalog);
+  const engineFields = mod.engineApplyFields(draft, catalog, { clearModelFile: Boolean(dep) });
   const deployment = {
     repo: d.repo,
     gpu: d.gpu,
@@ -1047,8 +1124,13 @@ function buildDeploymentPayload(mod, draft, catalog, dep, accountId) {
     mode: d.mode === 'batch' ? 'batch' : 'streaming',
     ...engineFields,
   };
-  if (d.maxModelLen != null) deployment.max_model_len = Math.max(1, Math.trunc(d.maxModelLen));
-  if (d.maxNumSeqs != null) deployment.max_num_seqs = Math.max(1, Math.trunc(d.maxNumSeqs));
+  const basaltMax = mod.basaltMaxRunning ? mod.basaltMaxRunning(d, catalog, d.probe) : null;
+  const chosenMax = d.maxModelLen ?? (d.engine === 'basalt' ? mod.BASALT_DEFAULT_CONTEXT : null);
+  if (chosenMax != null) deployment.max_model_len = Math.max(1, Math.trunc(chosenMax));
+  const seqs = d.maxNumSeqs != null
+    ? (d.engine === 'basalt' ? Math.min(Math.max(1, Math.trunc(d.maxNumSeqs)), mod.BASALT_MAX_RUNNING) : Math.max(1, Math.trunc(d.maxNumSeqs)))
+    : basaltMax;
+  if (seqs != null && seqs > 0) deployment.max_num_seqs = Math.max(1, Math.trunc(seqs));
   if (d.mode === 'batch') {
     const batch = { size: Math.max(1, Math.trunc(d.batchSize ?? 1)) };
     if (d.batchFill === 'timeout') {
@@ -1058,6 +1140,10 @@ function buildDeploymentPayload(mod, draft, catalog, dep, accountId) {
     deployment.batch = batch;
   }
   if (d.revision) deployment.revision = d.revision;
+  if (d.platform === 'modal' || dep) deployment.hf_token = d.hfTokenId || null;
+  const baseUrl = asString(d.baseUrl).trim();
+  if (baseUrl) deployment.base_url = baseUrl;
+  else if (dep && dep.baseUrl) deployment.base_url = null; // clear an override back to the derived URL
   if (dep) {
     return { action: 'update-deployment', provider_id: dep.providerId, deployment };
   }
@@ -1083,7 +1169,10 @@ function prefillFromDeployment(catalog, dep) {
     batchTimeoutSecs: null,
     gpuUtilization: null,
     commandOverride: '',
+    hfTokenId: dep.hfToken ?? '',
+    hfTokenNeeded: Boolean(dep.hfToken),
     monthlyCapUsd: dep.monthlyCapUsd,
+    baseUrl: dep.baseUrl ?? '',
     probe: null,
   };
 }
@@ -1146,6 +1235,21 @@ async function setupModelDialog(view, ctx, dep = null) {
         warnBox.textContent = warn.message;
       } else if (warnBox) {
         warnBox.remove();
+      }
+    }
+    if (mod.basaltConversionWarning) {
+      const message = mod.basaltConversionWarning(state.draft, catalog);
+      let box = card.querySelector('.gpu-basalt-convert-warning');
+      if (message) {
+        if (!box) {
+          box = h('p', { class: 'gpu-signin-note-text gpu-basalt-convert-warning', role: 'status' });
+          const engineField = card.querySelector('[data-field="engine"]')?.closest('.field');
+          if (engineField) engineField.after(box);
+          else card.querySelector('.form-fields')?.prepend(box);
+        }
+        box.textContent = message;
+      } else if (box) {
+        box.remove();
       }
     }
   }
@@ -1251,6 +1355,16 @@ async function setupModelDialog(view, ctx, dep = null) {
     const chosenEngine = engines.find((e) => e.id === state.draft.engine) ?? null;
     const onEngine = (v) => {
       state.draft.engine = v;
+      if (v === 'basalt') {
+        if (state.draft.maxModelLen == null || state.draft.maxModelLen === '') {
+          state.draft.maxModelLen = mod.BASALT_DEFAULT_CONTEXT;
+        }
+        // Basalt's `--max-running` ceiling is 64; start at the ceiling so a fresh draft deploys
+        // with the most concurrency the server admits rather than Basalt's conservative default.
+        if (state.draft.maxNumSeqs == null || state.draft.maxNumSeqs === '') {
+          state.draft.maxNumSeqs = mod.BASALT_MAX_RUNNING;
+        }
+      }
       repaint();
     };
     const engineSelect = selectControl('engine', engineChoices, state.draft.engine, onEngine);
@@ -1261,9 +1375,28 @@ async function setupModelDialog(view, ctx, dep = null) {
     }
     form.append(engineField);
     const model = modelFields(state.draft, {
-      gguf: mod.engineWantsModelFile(catalog, state.draft.engine), onChange: softRepaint,
+      gguf: mod.engineWantsModelFile(catalog, state.draft.engine) && !mod.engineWantsBasaltFile(catalog, state.draft.engine),
+      basalt: mod.engineWantsBasaltFile ? mod.engineWantsBasaltFile(catalog, state.draft.engine) : false,
+      onChange: softRepaint,
     });
     form.append(model.fields, weightQuantField(state.draft, catalog, softRepaint));
+    if (state.draft.platform === 'modal') {
+      const tokens = view.hfTokens();
+      const tokenChoices = [
+        { value: '', label: 'No token (public repository)' },
+        ...tokens.map((t) => ({ value: t.id, label: t.label === t.id ? t.id : `${t.label} (${t.id})` })),
+      ];
+      const tokenSelect = selectControl('hfTokenId', tokenChoices, state.draft.hfTokenId || '', (value) => {
+        state.draft.hfTokenId = value;
+        state.draft.hfTokenNeeded = Boolean(value);
+        softRepaint();
+      });
+      const tokenField = h('div', { class: 'field' },
+        fieldLabel('Hugging Face token'),
+        tokenSelect,
+        hint('Recorded under HF tokens; the vault value is never shown. A gated repository or Basalt conversion needs one.'));
+      form.append(tokenField);
+    }
     // 6. Stream / Batch
     const modeBox = h('div', { class: 'gpu-mode-picker' });
     for (const entry of [['streaming', 'Stream'], ['batch', 'Batch']]) {
@@ -1304,13 +1437,40 @@ async function setupModelDialog(view, ctx, dep = null) {
     }
     const context = contextField(state.draft, catalog, softRepaint);
     refreshContext = context.refresh;
-    form.append(context.body, buildAdvanced(state, mod, catalog, softRepaint));
+    form.append(context.body);
+    if (state.draft.engine === 'basalt') {
+      const maxRunning = h('input', { class: 'input', type: 'number', min: '1',
+        max: String(mod.BASALT_MAX_RUNNING), step: '1', 'data-field': 'maxNumSeqs',
+        placeholder: 'derived from the KV estimate' });
+      if (state.draft.maxNumSeqs != null) maxRunning.value = String(state.draft.maxNumSeqs);
+      maxRunning.addEventListener('input', () => {
+        const raw = maxRunning.value.trim();
+        if (raw === '') {
+          state.draft.maxNumSeqs = null;
+        } else {
+          const clamped = Math.min(mod.BASALT_MAX_RUNNING, Math.max(1, Math.trunc(Number(raw))));
+          state.draft.maxNumSeqs = Number.isFinite(clamped) ? clamped : null;
+          if (state.draft.maxNumSeqs != null && String(state.draft.maxNumSeqs) !== raw) {
+            maxRunning.value = String(state.draft.maxNumSeqs);
+          }
+        }
+        softRepaint();
+      });
+      const runningField = h('div', { class: 'field' },
+        fieldLabel('Max running (concurrency)'),
+        maxRunning,
+        hint(`Basalt \`--max-running\`: the number of requests served at once, capped at ${mod.BASALT_MAX_RUNNING}. Blank lets the panel derive it from the KV estimate.`));
+      form.append(runningField);
+    }
+    form.append(buildAdvanced(state, mod, catalog, softRepaint));
     // 9. Review footer: endpoint, price, monthly cap
     const gpu = gpus.map((g) => objectOf(g)).find((g) => asString(g?.id) === state.draft.gpu) ?? null;
     const derivedUrl = mod.modalBaseUrl ? mod.modalBaseUrl(state.draft) : null;
+    const overrideUrl = asString(state.draft.baseUrl).trim();
+    const endpointValue = h('div', { class: 'mono' }, overrideUrl || derivedUrl || '—');
     const endpointBox = h('div', null,
       h('span', { class: 'hint' }, 'Endpoint'),
-      h('div', { class: 'mono' }, derivedUrl || '—'));
+      endpointValue);
     const priceBox = h('div', null,
       h('span', { class: 'hint' }, 'Price / hour'),
       h('div', { class: 'mono' }, gpu ? (gpuPriceText(gpu) || '—') : '—'));
@@ -1323,7 +1483,18 @@ async function setupModelDialog(view, ctx, dep = null) {
       state.draft.monthlyCapUsd = asNumber(capInput.value);
     });
     const capBox = h('div', null, fieldLabel('Monthly cap (USD)'), capInput);
-    form.append(h('div', { class: 'gpu-review-footer' }, endpointBox, priceBox, capBox));
+    // When the workspace + app name exceeds DNS's 63-character label limit, Modal truncates the
+    // hostname with an unpredictable hash, and the conductor refuses to guess. The override holds
+    // the URL `modal deploy` prints; it wins over the derived one in the provider record.
+    const baseUrlInput = h('input', { class: 'input mono', type: 'url', 'data-field': 'baseUrl',
+      placeholder: 'https://workspace--app-serve.modal.run', value: state.draft.baseUrl ?? '' });
+    baseUrlInput.addEventListener('input', () => {
+      state.draft.baseUrl = baseUrlInput.value.trim();
+      endpointValue.textContent = state.draft.baseUrl || derivedUrl || '—';
+    });
+    const baseUrlField = h('div', { class: 'field' }, fieldLabel('Override endpoint URL (optional)'), baseUrlInput,
+      hint('Leave blank to derive from workspace and app name. If the derived URL is unavailable or `modal deploy` prints a different URL, paste the printed one here.'));
+    form.append(h('div', { class: 'gpu-review-footer' }, endpointBox, priceBox, capBox), baseUrlField);
     // 10. Actions
     const saveButton = button(dep ? 'Save changes' : 'Add model', async () => {
       saveButton.disabled = true;
@@ -1347,6 +1518,7 @@ async function setupModelDialog(view, ctx, dep = null) {
     if (state.error) {
       body.append(errorBlock(state.error));
     }
+    queueMicrotask(() => softRepaint());
   }
 }
 
@@ -1414,9 +1586,13 @@ export async function render(mount, ctx, param = null) {
     allAccounts() {
       return listOf(rentals?.accounts).map(normaliseAccount);
     },
+    hfTokens() {
+      return listOf(rentals?.hf_tokens).map(normaliseHfToken).filter((token) => token.id);
+    },
     rowFor(providerId) { return rows.get(String(providerId)) ?? null; },
     pendingLifecycle: new Set(),
     lastOutcome: Object.create(null),
+    lastAction: Object.create(null),
     async refresh() {
       const request = ++refreshId;
       try {
@@ -1466,6 +1642,7 @@ export async function render(mount, ctx, param = null) {
         depRows.length
           ? dataTable(['Model', 'Endpoint', 'Accounts', 'State', 'Monthly cap', 'Actions'], depRows)
           : emptyState('No deployments yet. Add a model to deploy one.'),
+        modalCliBanner(rentals, view, ctx),
         h('div', { class: 'gpu-actions' },
           button('Add model', () => setupModelDialog(view, ctx), { className: 'btn btn-primary' }),
           button('Kaggle serving runs', () => showKaggleServes(dialogRoot())))),
@@ -1473,11 +1650,87 @@ export async function render(mount, ctx, param = null) {
       section('HF tokens',
         tokens.length
           ? dataTable(['Token', 'Fingerprint', 'Note'], tokens.map((t) => tokenRow(t)))
-          : emptyState('No HF tokens recorded.')));
+          : emptyState('No HF tokens recorded.'),
+        h('div', { class: 'gpu-actions' },
+          button('Add HF token', () => addHfTokenFlow(view, ctx), { className: 'btn btn-primary' }),
+          h('a', { href: 'https://huggingface.co/settings/tokens', target: '_blank', rel: 'noopener noreferrer' },
+            'Create a token on Hugging Face'))));
     const accountsBody = accountsSection.querySelector('tbody');
     if (accountsBody) attachPriorityDrag(view, accountsBody, accounts);
   }
   paint();
+}
+
+function modalCliBanner(rentals, view, ctx) {
+  const cli = objectOf(rentals?.modal_cli);
+  if (!cli || cli.installed !== false) return null;
+  const status = h('div', { role: 'status' });
+  const installBtn = button('Accept', async () => {
+    installBtn.disabled = true;
+    status.replaceChildren(h('span', { class: 'hint' }, 'Installing the Modal CLI…'));
+    try {
+      const reply = await applyCall({ action: 'install-modal-cli' });
+      if (!reply?.installed) throw new Error(asString(reply?.message) || 'The Modal CLI installer did not report success.');
+      ctx.toast.success('Modal CLI installed.');
+      await view.refresh();
+    } catch (err) {
+      installBtn.disabled = false;
+      status.replaceChildren(errorBlock(err));
+    }
+  }, { className: 'btn btn-primary' });
+  return h('div', { class: 'gpu-signin-note-text gpu-cli-banner', role: 'group', 'aria-label': 'Modal CLI needed' },
+    h('strong', null, 'Modal cli needed'),
+    h('span', { class: 'hint' }, 'The Modal CLI is not installed on the conductor host. Deploying, stopping, restarting, or reading logs uses the Modal CLI. Accept to download and install it automatically into the conductor config directory.'),
+    h('div', { class: 'gpu-actions' }, installBtn),
+    status);
+}
+
+async function addHfTokenFlow(view, ctx) {
+  const done = contentDialog(dialogRoot(), 'Add HF token', (body, close) => {
+    const idInput = h('input', { class: 'input mono', 'data-field': 'hf_token_id', placeholder: 'hub-main' });
+    const labelInput = h('input', { class: 'input', 'data-field': 'hf_token_label', placeholder: 'Main account' });
+    const secretInput = h('input', {
+      class: 'input mono', type: 'password', autocomplete: 'new-password',
+      'data-field': 'hf_token_secret', placeholder: 'hf_…',
+    });
+    const noteInput = h('input', { class: 'input', 'data-field': 'hf_token_note', placeholder: 'optional' });
+    const status = h('div', { role: 'status' });
+    const saveButton = button('Save token', async () => {
+      saveButton.disabled = true;
+      try {
+        const id = idInput.value.trim();
+        const secret = secretInput.value.trim();
+        if (!id) throw new Error('Give the token an id, so deployments can select it later.');
+        if (!secret) throw new Error('Paste the Hugging Face token value.');
+        const token = { id, label: labelInput.value.trim() || id, secret };
+        const note = noteInput.value.trim();
+        if (note) token.note = note;
+        await applyCall({ action: 'create-hf-token', token });
+        secretInput.value = '';
+        ctx.toast.success('HF token saved.');
+        close();
+      } catch (err) {
+        status.replaceChildren(errorBlock(err));
+      } finally {
+        saveButton.disabled = false;
+      }
+    }, { className: 'btn btn-primary' });
+    const cancelBtn = button('Cancel', () => close());
+    body.append(
+      h('div', { class: 'stack' },
+        field('Token ID', idInput, { hint: 'A short slug recorded in the vault; later deployments select the token by this id. Reusing an id replaces its stored value.' }),
+        field('Label', labelInput, { hint: 'Optional display name for this list.' }),
+        field('Token', secretInput, { hint: 'Written to the vault and never shown again. Create one at https://huggingface.co/settings/tokens.' }),
+        h('p', { class: 'hint' },
+          h('a', { href: 'https://huggingface.co/settings/tokens', target: '_blank', rel: 'noopener noreferrer' },
+            'Open Hugging Face token settings')),
+        field('Note', noteInput),
+        status,
+        h('div', { class: 'dialog-actions' }, cancelBtn, saveButton)));
+    idInput.focus();
+  });
+  await done;
+  await view.refresh();
 }
 
 function tokenRow(t) {

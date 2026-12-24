@@ -26,8 +26,10 @@ try {
   await page.getByRole('button', { name: 'Add profile' }).click();
   await page.getByLabel('Profile ID').fill('operator');
   await page.getByLabel('Matching identities').fill('Fixture operator');
-  await page.getByRole('button', { name: 'Save profiles' }).click();
+  // Profiles are collapsed by default; collapsing the open editor is the auto-save gesture.
+  await page.locator('details.disclosure[open] > summary').first().click();
   await page.getByText('Account profiles saved.', { exact: true }).waitFor();
+  await page.getByText('operator', { exact: true }).first().waitFor();
 
   const menu = page.getByRole('button', { name: 'Menu' });
   await menu.click();

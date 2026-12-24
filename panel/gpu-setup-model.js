@@ -72,7 +72,7 @@ export const H100_AUTO_UPGRADE = Object.freeze({
   note: 'Modal may serve gpu="H100" on an H200 at no extra cost, which changes the VRAM (and therefore the KV budget) without warning. The bundle pins gpu="H100!" so the sizing stays true to the card it was computed for; drop the "!" to accept the upgrade and re-run the sizing step.',
 });
 
-/** B300 needs CUDA 13.1+; a CUDA-12 image cannot drive the card (§2.1). */
+/** B300 needs CUDA 13.1+; the pinned vLLM image is built on CUDA 13.2.1 (§2.1). */
 export const B300_CUDA_MIN_VERSION = '13.1';
 
 /**
@@ -124,10 +124,10 @@ export const REQUANTIZE_MODEL_FREE_MINUTES_RANGE = Object.freeze([20, 45]);
  * vLLM version the generated image pins.
  *
  * Provenance: `docs/research/issue-4-spec.md` [observed] — the operator's own deployment of
- * this model ran vLLM 0.24.0. It is a *pin*, not a claim about the latest release; a catalog
- * that carries `vllm_version` overrides it.
+ * this image pins vLLM 0.35.0 on a CUDA 13.2.1 base. It is a *pin*, not a claim about the latest
+ * release; a catalog that carries `vllm_version` overrides it.
  */
-export const DEFAULT_VLLM_VERSION = '0.24.0';
+export const DEFAULT_VLLM_VERSION = '0.35.0';
 
 /** Context lengths the sizing step reports concurrency for, before `max_model_len` is applied. */
 export const SIZING_CONTEXT_LADDER = Object.freeze([2048, 8192, 32768]);
@@ -353,13 +353,13 @@ export function modalBaseUrl(draft) {
 /**
  * The environment the vLLM image needs for this card to boot at all, as `[name, value]` pairs.
  *
- * Every card gets `VLLM_USE_FLASHINFER_SAMPLER=0`: vLLM 0.24's sampler JIT-compiles a flashinfer
+ * Every vLLM card gets `VLLM_USE_FLASHINFER_SAMPLER=0`: vLLM's sampler JIT-compiles a flashinfer
  * kernel with `nvcc` even in text-only mode, and this image has no CUDA toolkit (`Could not find
  * nvcc and default cuda_home='/usr/local/cuda' doesn't exist`), which kills the engine while it
  * profiles.
  *
  * Consumer/workstation Blackwell — major compute capability **12**, the RTX PRO 6000 and the RTX 50
- * series — additionally gets `VLLM_USE_DEEP_GEMM=0`: vLLM 0.24's DeepGEMM path dies there with
+ * series — additionally gets `VLLM_USE_DEEP_GEMM=0`: vLLM's DeepGEMM path dies there with
  * `Unknown recipe` in `layout.hpp:76`, and the CUTLASS fallback works. The test is on major 12, not
  * `>= 12`, on purpose — datacenter Blackwell is sm_100 (B200) and sm_103 (B300), whose DeepGEMM
  * recipe does exist, so disabling it there would discard a backend the card is good at.
@@ -371,6 +371,9 @@ export function modalBaseUrl(draft) {
 export function imageEnvironment(draft, catalog) {
   const d = normalizeDraft(draft, catalog);
   const index = catalogIndex(catalog);
+  // These variables are vLLM-only; llama.cpp and Basalt bundles must not carry them.
+  const engine = text(d.engine).trim() || DEFAULT_ENGINE_ID;
+  if (engine !== DEFAULT_ENGINE_ID) return [];
   const pairs = [['VLLM_USE_FLASHINFER_SAMPLER', '0']];
   const capability = gpuComputeCap(index, d.gpu, gpuEntry(index, d.gpu));
   // Major 12 exactly: see the note above on why `>= 12` would be wrong.
@@ -1991,7 +1994,7 @@ export function stepList(draft, catalog = null) {
         textField({
           name: 'hfTokenNew', label: 'Add a HuggingFace token', kind: 'password', visible: tokenNeeded,
           value: fieldValue(d, 'hfTokenNew'), placeholder: 'hf_…',
-          hint: 'Paste one to add it now; it is written to the vault under the id below and never rendered back. Leave empty to use a recorded token.',
+          hint: 'Paste one to add it now; it is written to the vault under the id below and never rendered back. Leave empty to use a recorded token. Create one at https://huggingface.co/settings/tokens.',
         }),
         textField({
           name: 'hfTokenNewLabel', label: 'New token id', visible: tokenNeeded && Boolean(d.hfTokenNew),
@@ -2568,7 +2571,9 @@ export function deploymentBundle(draft, sizing, catalog) {
   // requesting another (§2.1).
   const pinsH100 = gpuId === H100_AUTO_UPGRADE.id;
   const bundleGpuId = pinsH100 ? H100_AUTO_UPGRADE.pinned : gpuId;
-  const cudaPinned = gpuId === 'B300';
+  const engineId = text(d.engine).trim() || DEFAULT_ENGINE_ID;
+  // vLLM 0.35.0 is a CUDA 13.2.1 image, so every catalog card (including B300's 13.1 minimum)
+  // is supported by the pinned image. No warning is needed unless a future card outgrows it.
   const version = vllmVersion(catalog);
   const clamp = clampScaledown(d.shutdownCooldownSecs);
   const sizingObj = asObject(sizing ?? d.sizing);
@@ -2620,56 +2625,95 @@ export function deploymentBundle(draft, sizing, catalog) {
     notes.push(`scaledown_window ${clamp.requested} s was outside Modal's ${SCALEDOWN_WINDOW_LIMITS.min}–${SCALEDOWN_WINDOW_LIMITS.max} s range, so the bundle uses ${clamp.seconds} s.`);
   }
 
-  const args = [
-    '--model', d.repo || '<repo>',
-  ];
-  if (d.revision) args.push('--revision', d.revision);
-  // No `--quantization` flag is emitted, ever, and that is deliberate (§6.4 of
-  // docs/research/requantize-recipes.md, §2.1 here). vLLM auto-detects the quantisation from the
-  // checkpoint's own `quant_method`, and `_verify_quantization` *raises* rather than coercing when
-  // a flag disagrees with the artefact — so a flag can only ever lose a paid container that boots
-  // and then serves nothing. Two ways to disagree: the repo ships a different quant than the one
-  // selected, and a requantised artefact whose recorded label ("awq") is not its `quant_method`
-  // ("compressed-tensors"). The notes below say which case applies; the warning says so too.
-  args.push('--kv-cache-dtype', d.kvCacheDtype || 'auto');
-  // Cleared fields arrive as `''`, which `toNumber` reports as null — and vLLM rejects both flags
-  // at zero (`max_num_seqs: Input should be greater than or equal to 1`), so a value that is not a
-  // positive integer is left out rather than written as `0`. The crash this prevents costs a paid
-  // container that boots, fails to bind port 8000, and serves nothing.
-  const maxModelLen = toInteger(toNumber(d.maxModelLen));
-  if (maxModelLen != null && maxModelLen > 0) args.push('--max-model-len', String(maxModelLen));
+  const isLlama = engineId === 'llamacpp';
+  const isBasalt = engineId === 'basalt';
+  const basaltConverts = isBasalt && !(d.modelFile && d.modelFile.toLowerCase().endsWith('.basalt'));
+  const maxModelLen = isBasalt
+    ? (toInteger(toNumber(d.maxModelLen)) ?? BASALT_DEFAULT_CONTEXT)
+    : toInteger(toNumber(d.maxModelLen));
   const maxNumSeqs = toInteger(toNumber(d.maxNumSeqs));
-  if (maxNumSeqs != null && maxNumSeqs > 0) {
-    args.push('--max-num-seqs', String(maxNumSeqs));
+  // The concurrency figure falls back to the sizing estimate rather than vLLM's 1024 default,
+  // which can exceed a hybrid model's Mamba cache blocks and kill the engine at startup.
+  const estimatedSeqs = toInteger(toNumber(sizingObj.max_num_seqs_effective));
+  const derivedBasalt = engineId === 'basalt'
+    ? (() => {
+      const derived = maxConcurrency(d, catalog, d.probe);
+      return derived.known && derived.value > 0 ? Math.min(derived.value, BASALT_MAX_RUNNING) : null;
+    })()
+    : null;
+  const effectiveSeqs = maxNumSeqs != null && maxNumSeqs > 0
+    ? (engineId === 'basalt' ? Math.min(maxNumSeqs, BASALT_MAX_RUNNING) : maxNumSeqs)
+    : (derivedBasalt ?? (estimatedSeqs != null && estimatedSeqs > 0 ? estimatedSeqs : null));
+
+  let args = [];
+  if (engineId === 'llamacpp') {
+    const modelFile = d.modelFile || 'model.gguf';
+    args = ['-m', modelFile, '-c', String(maxModelLen ?? 0), '-np', String(effectiveSeqs ?? d.sessions ?? 0)];
+    if (d.kvCacheDtype && d.kvCacheDtype !== 'auto') args.push('-ctk', d.kvCacheDtype, '-ctv', d.kvCacheDtype);
+    args.push('-ngl', '999', '--host', '0.0.0.0', '--port', String(servingPort));
+  } else if (engineId === 'basalt') {
+    const modelFile = d.modelFile || 'model.basalt';
+    args = ['bin/basalt', 'serve', '--model', modelFile, '--alias', d.repo || '<repo>'];
+    if (d.kvCacheDtype && d.kvCacheDtype !== 'auto') args.push('--kv', d.kvCacheDtype);
+    if (maxModelLen != null && maxModelLen > 0) args.push('--max-context', String(maxModelLen));
+    if (effectiveSeqs != null && effectiveSeqs > 0) args.push('--max-running', String(effectiveSeqs));
+    args.push('--host', '0.0.0.0', '--port', String(servingPort), '--allowed-host', '*');
   } else {
-    // vLLM's own default is 1024 sequences per step, and on a hybrid model (linear-attention
-    // layers hold one fixed-size recurrent state per sequence) that default can exceed the Mamba
-    // cache blocks the card can hold and kill the engine at startup: "max_num_seqs (1024) exceeds
-    // available Mamba cache blocks (681)". The fit above already says how many sessions this
-    // deployment is being asked to hold, so a blank field means that figure rather than 1024.
-    const estimatedSeqs = toInteger(toNumber(sizingObj.max_num_seqs_effective));
-    if (estimatedSeqs != null && estimatedSeqs > 0) args.push('--max-num-seqs', String(estimatedSeqs));
+    args = ['--model', d.repo || '<repo>'];
+    if (d.revision) args.push('--revision', d.revision);
+    // No `--quantization` flag is emitted, ever, and that is deliberate (§6.4 of
+    // docs/research/requantize-recipes.md, §2.1 here). vLLM auto-detects the quantisation from the
+    // checkpoint's own `quant_method`, and `_verify_quantization` *raises* rather than coercing when
+    // a flag disagrees with the artefact — so a flag can only ever lose a paid container that boots
+    // and then serves nothing.
+    args.push('--kv-cache-dtype', d.kvCacheDtype || 'auto');
+    if (maxModelLen != null && maxModelLen > 0) args.push('--max-model-len', String(maxModelLen));
+    if (effectiveSeqs != null && effectiveSeqs > 0) args.push('--max-num-seqs', String(effectiveSeqs));
+    args.push('--gpu-memory-utilization', String(utilization));
+    if (gpuCount > 1) args.push('--tensor-parallel-size', String(gpuCount));
+    args.push('--host', '0.0.0.0', '--port', String(servingPort));
   }
-  args.push('--gpu-memory-utilization', String(utilization));
-  if (gpuCount > 1) args.push('--tensor-parallel-size', String(gpuCount));
-  args.push('--host', '0.0.0.0', '--port', String(servingPort));
 
   const argLines = [];
-  for (let i = 0; i < args.length; i += 2) {
-    argLines.push(`    ${pyString(args[i])}, ${pyString(args[i + 1])},`);
+  if (engineId === 'llamacpp') {
+    // Paired rows: the model file is swapped for the downloaded path, the binary for its constant.
+    for (let i = 0; i < args.length; i += 2) {
+      const flag = args[i];
+      const value = args[i + 1];
+      if (flag === '-m') {
+        argLines.push(`    ${pyString(flag)}, MODEL_PATH,`);
+      } else if (flag === '--port' && mode === 'batch') {
+        argLines.push(`    ${pyString(flag)}, str(VLLM_PORT),`);
+      } else {
+        argLines.push(`    ${pyString(flag)}, ${pyString(value)},`);
+      }
+    }
+  } else if (engineId === 'basalt') {
+    for (let i = 0; i < args.length; i += 2) {
+      const flag = args[i];
+      const value = args[i + 1];
+      if (i === 0) {
+        argLines.push(`    BASALT_BIN, ${pyString(value)},`);
+      } else if (flag === '--model') {
+        argLines.push(`    ${pyString(flag)}, MODEL_PATH,`);
+      } else if (flag === '--port' && mode === 'batch') {
+        argLines.push(`    ${pyString(flag)}, str(VLLM_PORT),`);
+      } else {
+        argLines.push(`    ${pyString(flag)}, ${pyString(value)},`);
+      }
+    }
+  } else {
+    for (let i = 0; i < args.length; i += 2) {
+      const flag = args[i];
+      const value = args[i + 1];
+      if (flag === '--port' && mode === 'batch') {
+        argLines.push(`    ${pyString(flag)}, str(VLLM_PORT),`);
+      } else {
+        argLines.push(`    ${pyString(flag)}, ${pyString(value)},`);
+      }
+    }
   }
 
-  const decorator = [
-    '@app.function(',
-    `    image=vllm_image,`,
-    `    gpu=${pyString(gpuCount > 1 ? `${bundleGpuId}:${gpuCount}` : bundleGpuId)},`,
-    `    scaledown_window=${clamp.seconds},`,
-    `    startup_timeout=900,`,
-    `    timeout=60 * 60,`,
-    `    volumes={"/root/.cache/huggingface": hf_cache},`,
-    ...(gated ? [`    secrets=[modal.Secret.from_name(${pyString(secretName)})],`] : []),
-    ')',
-  ];
 
   // In batch mode the public port belongs to the assembler and vLLM keeps an internal one, so the
   // file says both: what the batch is, and who owns which port. The assembler is stdlib-only
@@ -2796,13 +2840,14 @@ export function deploymentBundle(draft, sizing, catalog) {
     ]
     : [];
 
+  const argsName = engineId === DEFAULT_ENGINE_ID ? 'VLLM_ARGS' : 'ENGINE_ARGS';
   const serveSurface = mode === 'batch'
     ? [
       '@modal.concurrent(max_inputs=BATCH_SIZE)',
-      '@modal.web_server(port=8000, startup_timeout=1200, requires_proxy_auth=True)',
+      `@modal.web_server(port=8000, startup_timeout=${basaltConverts ? 3600 : 900}, requires_proxy_auth=True)`,
       'def serve():',
-      '    # vLLM owns VLLM_PORT and the assembler owns 8000; Modal proxies 8000 at the app URL.',
-      '    subprocess.Popen(["vllm", "serve", *VLLM_ARGS])',
+      '    # The engine owns VLLM_PORT and the assembler owns 8000; Modal proxies 8000 at the app URL.',
+      `    subprocess.Popen(${argsName})`,
       '    threading.Thread(target=_assemble, daemon=True).start()',
       '    server = ThreadingHTTPServer(("0.0.0.0", 8000), BatchHandler)',
       '    server.daemon_threads = True',
@@ -2811,16 +2856,257 @@ export function deploymentBundle(draft, sizing, catalog) {
     ]
     : [
       '@modal.concurrent(max_inputs=MAX_INPUTS)',
-      '@modal.web_server(port=8000, startup_timeout=1200, requires_proxy_auth=True)',
+      `@modal.web_server(port=8000, startup_timeout=${basaltConverts ? 3600 : 900}, requires_proxy_auth=True)`,
       'def serve():',
-      '    # vLLM owns port 8000; Modal proxies it at the app\'s *.modal.run URL.',
+      '    # The engine owns port 8000; Modal proxies it at the app\'s *.modal.run URL.',
       // Spawn the server and return: a serve() that blocks on the child is not how a
       // @modal.web_server function reports readiness, and the container then never receives
-      // a forwarded request. vLLM outlives this function for as long as Modal keeps the
+      // a forwarded request. The server outlives this function for as long as Modal keeps the
       // container (scaledown_window), and dies with it.
-      '    subprocess.Popen(["vllm", "serve", *VLLM_ARGS])',
+      `    subprocess.Popen(${argsName})`,
       '',
     ];
+
+  // Engine-specific image construction and model download setup.
+  const convertedFile = 'converted.basalt';
+  const modelFile = isBasalt
+    ? (basaltConverts ? convertedFile : (d.modelFile || 'model.basalt'))
+    : (d.modelFile || 'model.gguf');
+  const downloadSetup = (binaryLine, comment) => [
+    comment,
+    'HF_HOME = "/root/.cache/huggingface"',
+    'MODEL_DIR = "/opt/model"',
+    `MODEL_PATH = MODEL_DIR + ${pyString('/' + modelFile)}`,
+    binaryLine,
+    '',
+    '',
+    'def _download_model():',
+    '    import urllib.request',
+    '    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()',
+    `    url = ${pyString(`https://huggingface.co/${d.repo}/resolve/${d.revision || 'main'}/${modelFile}`)}`,
+    '    target = MODEL_PATH',
+    '    if not os.path.exists(target):',
+    '        os.makedirs(os.path.dirname(target), exist_ok=True)',
+    '        headers = {"Authorization": "Bearer " + token} if token else {}',
+    '        request = urllib.request.Request(url, headers=headers)',
+    '        partial = target + ".partial"',
+    '        with urllib.request.urlopen(request, timeout=300) as answer, open(partial, "wb") as out:',
+    '            while True:',
+    '                chunk = answer.read(1 << 20)',
+    '                if not chunk:',
+    '                    break',
+    '                out.write(chunk)',
+    '        os.replace(partial, target)',
+    '',
+    "# Only inside the container: `modal deploy` imports this file on the machine that runs it, and",
+    '# that machine must not download a model into /opt/model.',
+    'if not modal.is_local():',
+    '    os.makedirs(MODEL_DIR, exist_ok=True)',
+    '    _download_model()',
+    '',
+  ];
+  const basaltConversionSetup = (binaryLine) => [
+    '# Basalt conversion: the repository is a safetensors checkpoint, not a published .basalt pack.',
+    '# The complete repo is fetched with HF_TOKEN from the mounted Modal secret (the token is read',
+    '# from the environment and never logged), the pinned converter source is unpacked, and the pack',
+    '# is written once to the cache volume so later cold starts reuse it.',
+    'HF_HOME = "/root/.cache/huggingface"',
+    'CACHE_DIR = "/root/.cache/huggingface/manarouter"',
+    `SOURCE_DIR = "/tmp/manarouter-repo-${slugify(d.repo || 'model')}"`,
+    'CONVERTER_DIR = "/opt/basalt-converter"',
+    binaryLine,
+    `REPO = ${pyString(d.repo || '')}`,
+    `REVISION = ${pyString(d.revision || '')}`,
+    `BASALT_VERSION = ${pyString(BASALT_VERSION)}`,
+    'MODEL_PATH = CACHE_DIR + "/packs/" + REPO.replace("/", "--") + ".basalt"',
+    '',
+    '',
+    'def _hub_token():',
+    '    return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()',
+    '',
+    '',
+    'def _download_repo(destination):',
+    '    import json',
+    '    import urllib.parse',
+    '    import urllib.request',
+    '    token = _hub_token()',
+    '    revision = urllib.parse.quote(REVISION or "main", safe="")',
+    '    api = "https://huggingface.co/api/models/" + REPO + "/tree/" + revision + "?recursive=true&expand=false"',
+    '    headers = {"Authorization": "Bearer " + token} if token else {}',
+    '    request = urllib.request.Request(api, headers=headers)',
+    '    with urllib.request.urlopen(request, timeout=120) as answer:',
+    '        rows = json.loads(answer.read().decode("utf-8"))',
+    '    files = [row["path"] for row in rows if row.get("type") == "file"]',
+    '    if not files:',
+    '        raise RuntimeError("the repository listed no files")',
+    '    os.makedirs(destination, exist_ok=True)',
+    '    for path in files:',
+    '        encoded = "/".join(urllib.parse.quote(part) for part in path.split("/"))',
+    '        target = os.path.join(destination, *path.split("/"))',
+    '        if os.path.exists(target):',
+    '            continue',
+    '        os.makedirs(os.path.dirname(target), exist_ok=True)',
+    '        request = urllib.request.Request(',
+    '            "https://huggingface.co/" + REPO + "/resolve/" + revision + "/" + encoded,',
+    '            headers=headers,',
+    '        )',
+    '        partial = target + ".partial"',
+    '        with urllib.request.urlopen(request, timeout=300) as answer, open(partial, "wb") as out:',
+    '            while True:',
+    '                chunk = answer.read(1 << 20)',
+    '                if not chunk:',
+    '                    break',
+    '                out.write(chunk)',
+    '        os.replace(partial, target)',
+    '    print("downloaded " + str(len(files)) + " files to " + destination, flush=True)',
+    '',
+    '',
+    'def _install_converter():',
+    '    import tarfile',
+    '    import urllib.request',
+    '    if os.path.isdir(CONVERTER_DIR) and os.path.isfile(os.path.join(CONVERTER_DIR, "tools", "convert", "convert.py")):',
+    '        return',
+    '    archive = os.path.join(CACHE_DIR, "basalt-source.tar.gz")',
+    '    if not os.path.isfile(archive):',
+    '        url = "https://github.com/jesdga95/basalt/archive/refs/tags/" + BASALT_VERSION + ".tar.gz"',
+    '        urllib.request.urlretrieve(url, archive + ".partial")',
+    '        os.replace(archive + ".partial", archive)',
+    '    os.makedirs(CONVERTER_DIR, exist_ok=True)',
+    '    with tarfile.open(archive, "r:gz") as tar:',
+    '        members = []',
+    '        for member in tar.getmembers():',
+    '            parts = member.name.split("/", 1)',
+    '            if len(parts) != 2:',
+    '                continue',
+    '            relative = parts[1]',
+    '            if relative.startswith(("tools/convert/", "data/draft-vocab/")) or relative in (',
+    '                "tools/model_file.py", "tools/tokenizer.py", "tools/gguf_reader.py",',
+    '                "tools/gguf_writer.py", "tools/ggufq.py",',
+    '            ):',
+    '                member.name = relative',
+    '                members.append(member)',
+    '        tar.extractall(CONVERTER_DIR, members=members, filter="data")',
+    '',
+    '',
+    'def _convert_model():',
+    '    import shutil',
+    '    _hub_token()',
+    '    _install_converter()',
+    '    _download_repo(SOURCE_DIR)',
+    '    try:',
+    '        python = os.path.join("/opt/basalt", ".venv", "bin", "python")',
+    '        if not os.path.isfile(python):',
+    '            python = "python3"',
+    '        subprocess.run(',
+    '            [',
+    '                python, os.path.join(CONVERTER_DIR, "tools", "convert", "convert.py"),',
+    '                "--checkpoint", SOURCE_DIR,',
+    '                "--out", MODEL_PATH,',
+    '                "--name", REPO,',
+    '                "--workers", str(min(16, os.cpu_count() or 4)),',
+    '                "--force",',
+    '            ],',
+    '            check=True,',
+    '        )',
+    '    finally:',
+    '        shutil.rmtree(SOURCE_DIR, ignore_errors=True)',
+    '',
+    '',
+    'def _prepare_model():',
+    '    os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)',
+    '    os.makedirs(CACHE_DIR, exist_ok=True)',
+    '    terminal = MODEL_PATH + ".converted"',
+    '    if os.path.isfile(MODEL_PATH) and os.path.isfile(terminal):',
+    '        return',
+    '    _convert_model()',
+    '    with open(terminal, "w") as done:',
+    '        done.write("ok")',
+    '    hf_cache.commit()',
+    '',
+    '',
+    "# Only inside the container: `modal deploy` imports this file on the machine that runs it.",
+    'if not modal.is_local():',
+    '    _prepare_model()',
+    '',
+  ];
+  const engineSetup = isLlama
+    ? downloadSetup(
+      `LLAMA_SERVER = "/opt/llama/build/bin/llama-server"`,
+      '# The pinned llama.cpp build, downloaded once at image build time. Both tarballs are the\n# release\'s CUDA 13.5 Ubuntu binaries: the server and its CUDA runtime.',
+    )
+    : isBasalt
+      ? (basaltConverts
+        ? basaltConversionSetup(`BASALT_BIN = "/opt/basalt/bin/basalt"`)
+        : downloadSetup(
+          `BASALT_BIN = "/opt/basalt/bin/basalt"`,
+          '# Basalt distributes a release archive, not a container image. The archive is extracted and\n# its Python environment synced once at image build time; the .basalt pack is downloaded from\n# the Hugging Face repository inside the container. Basalt\'s API key is command-line only; this\n# bundle sets none because Modal\'s proxy auth guards the public endpoint.',
+        ))
+      : [];
+  const imageLines = isLlama
+    ? [
+      'engine_image = (',
+      `    modal.Image.from_registry("nvidia/cuda:13.5.0-runtime-ubuntu24.04", add_python="3.12")`,
+      '    .run_commands(',
+      '        "apt-get update && apt-get install -y curl tar"',
+      ',',
+      `        "curl -L -o /tmp/llama.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/b13665/llama-b13665-bin-ubuntu-cuda-13.5-x64.tar.gz"`,
+      ',',
+      `        "curl -L -o /tmp/cudart.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/b13665/cudart-llama-b13665-bin-ubuntu-cuda-13.5-x64.tar.gz"`,
+      ',',
+      '        "mkdir -p /opt/llama && tar -xzf /tmp/llama.tar.gz -C /opt/llama --strip-components=1 && tar -xzf /tmp/cudart.tar.gz -C /opt/llama --strip-components=1"',
+      ',',
+      '        "rm /tmp/llama.tar.gz /tmp/cudart.tar.gz"',
+      '    )',
+      '    .entrypoint([])',
+      ')',
+    ]
+    : isBasalt
+      ? [
+        'engine_image = (',
+        `    modal.Image.from_registry(${pyString(BASALT_CUDA_IMAGE)}, add_python="3.12")`,
+        '    .run_commands(',
+        '        "apt-get update && apt-get install -y curl tar"',
+        ',',
+        '        "python3 -m pip install --no-cache-dir uv"',
+        ',',
+        `        "curl -L -o /tmp/basalt.tar.gz https://github.com/jesdga95/basalt/releases/download/${BASALT_VERSION}/basalt-${BASALT_VERSION}-linux-x64.tar.gz"`,
+        ',',
+        '        "mkdir -p /opt/basalt && tar -xzf /tmp/basalt.tar.gz -C /opt/basalt --strip-components=1"',
+        ',',
+        '        "cd /opt/basalt && uv sync"',
+        ',',
+        '        "rm /tmp/basalt.tar.gz"',
+        '    )',
+        '    .entrypoint([])',
+        ')',
+      ]
+      : [
+        'vllm_image = (',
+        `    modal.Image.from_registry(${pyString(`vllm/vllm-openai:v${version}`)}, add_python="3.12")`,
+        '    .entrypoint([])',
+        // `HF_HOME` keeps the weights on the mounted volume and `VLLM_USE_V1` selects the engine vLLM
+        // documents; the rest is what the card needs to boot, from `imageEnvironment` so the preview
+        // and the conductor's generated bundle cannot disagree about it.
+        '    .env({' + Object.entries({
+          HF_HOME: '/root/.cache/huggingface',
+          VLLM_USE_V1: '1',
+          ...Object.fromEntries(imageEnvironment(d, catalog)),
+        }).map(([k2, v2]) => `${pyString(k2)}: ${pyString(v2)}`).join(', ') + '})',
+        ')',
+      ];
+  const imageVar = isLlama || isBasalt ? 'engine_image' : 'vllm_image';
+
+  const decorator = [
+    '@app.function(',
+    `    image=${imageVar},`,
+    `    gpu=${pyString(gpuCount > 1 ? `${bundleGpuId}:${gpuCount}` : bundleGpuId)},`,
+    `    scaledown_window=${clamp.seconds},`,
+    `    startup_timeout=${basaltConverts ? 3600 : 900},`,
+    `    timeout=60 * 60,`,
+    `    volumes={"/root/.cache/huggingface": hf_cache},`,
+    ...(gated || basaltConverts ? [`    secrets=[modal.Secret.from_name(${pyString(secretName)})],`] : []),
+    ')',
+  ];
 
   const lines = [
     '"""modal_app.py — generated by Manarouter\'s GPU setup flow.',
@@ -2829,45 +3115,33 @@ export function deploymentBundle(draft, sizing, catalog) {
     `Card:    ${bundleGpuId || '<gpu>'}${gpuCount > 1 ? ` × ${gpuCount}` : ''}${gpu?.price_usd_per_second != null ? ` (catalog $${gpu.price_usd_per_second}/s)` : ''}`,
     `Sizing:  ${asObject(sizing ?? d.sizing).kv_pool_tokens != null ? `Manarouter estimate ${asObject(sizing ?? d.sizing).kv_pool_tokens} KV tokens — an estimate, not vLLM's measurement` : 'not estimated'}`,
     '',
-    ...(cudaPinned
-      ? [`WARNING: B300 needs CUDA ${B300_CUDA_MIN_VERSION}+. This template pins no CUDA base image, so the vLLM wheel above must itself be a CUDA ${B300_CUDA_MIN_VERSION}+ build. Check that before deploying: a CUDA-12 image cannot drive this card.`, '']
-      : []),
     ...(pinsH100
       ? [`Card pinned as "${H100_AUTO_UPGRADE.pinned}": ${H100_AUTO_UPGRADE.note}`, '']
       : []),
     'Run it with:  modal deploy modal_app.py',
     '"""',
     '',
+    'import os',
     'import subprocess',
     '',
     'import modal',
     '',
-    `app = modal.App(${pyString(appName)})`,
-    '',
     'hf_cache = modal.Volume.from_name(' + pyString(volumeName) + ', create_if_missing=True)',
     '',
-    'vllm_image = (',
-    '    modal.Image.debian_slim(python_version="3.12")',
-    `    .pip_install("vllm==${version}")`,
-    // `HF_HOME` keeps the weights on the mounted volume and `VLLM_USE_V1` selects the engine vLLM
-    // 0.24 documents; the rest is what the card needs to boot, from `imageEnvironment` so the
-    // preview and the conductor's generated bundle cannot disagree about it.
-    '    .env({' + Object.entries({
-      HF_HOME: '/root/.cache/huggingface',
-      VLLM_USE_V1: '1',
-      ...Object.fromEntries(imageEnvironment(d, catalog)),
-    }).map(([k2, v2]) => `${pyString(k2)}: ${pyString(v2)}`).join(', ') + '})',
-    ')',
+    ...engineSetup,
+    `app = modal.App(${pyString(appName)})`,
+    '',
+    ...imageLines,
     '',
     ...batchConstants,
     ...(mode === 'batch' ? [] : [
       '# Modal admits one input per container by default, and a second simultaneous request then',
-      '# starts a second GPU container rather than queueing in the one already warm. vLLM queues',
+      '# starts a second GPU container rather than queueing in the one already warm. The engine queues',
       '# inside its own server, so this container admits the traffic instead of paying per caller.',
       'MAX_INPUTS = 32',
       '',
     ]),
-    'VLLM_ARGS = [',
+    `${argsName} = [`,
     ...argLines,
     ']',
     '',
@@ -2878,8 +3152,12 @@ export function deploymentBundle(draft, sizing, catalog) {
 
   notes.push(...[
     'Modal publishes no deployment REST API, so this file is the deployment: run `modal deploy modal_app.py` yourself (or `app.deploy()` from the SDK). Manarouter does not run it for you.',
-    `The KV budget Manarouter derived (${asObject(sizing ?? d.sizing).kv_pool_tokens ?? 'not estimated'} tokens) is an analytic estimate. vLLM's own startup line "GPU KV cache size: N tokens" is authoritative — read it back and override the provider's kv_pool_tokens with it.`,
-    `The image pins vllm==${version} (provenance: the deployment described in the GPU rentals manual). Change the pin deliberately, not silently.`,
+    `The KV budget Manarouter derived (${asObject(sizing ?? d.sizing).kv_pool_tokens ?? 'not estimated'} tokens) is an analytic estimate. The engine's own startup line is authoritative — read it back and override the provider's kv_pool_tokens with it.`,
+    ...(engineId === DEFAULT_ENGINE_ID
+      ? [`The image pins vllm==${version} (provenance: the deployment described in the GPU rentals manual). Change the pin deliberately, not silently.`]
+      : isBasalt
+        ? [`The bundle installs Basalt ${BASALT_VERSION} from its Linux x64 release archive on ${BASALT_CUDA_IMAGE} and syncs its Python environment with uv. Basalt requires a Blackwell card (sm_120/sm_121), CUDA 13 with driver R580+, and glibc 2.38.`]
+        : [`The bundle installs the pinned llama.cpp build b13665 CUDA 13.5 Ubuntu binaries on nvidia/cuda:13.5.0-runtime-ubuntu24.04.`]),
     `\`modal deploy\` takes --strategy [rolling|recreate] (and -e/--env, --name, --tag, --stream-logs); rolling is the default and keeps the old container serving while the new one boots. There is no --detach: the command stays attached to the deploy, so run it in your own terminal.`,
   ]);
 
@@ -2889,32 +3167,29 @@ export function deploymentBundle(draft, sizing, catalog) {
   if (pinsH100) {
     notes.push(`Card pinned: ${H100_AUTO_UPGRADE.note}`);
   }
-  if (cudaPinned) {
-    notes.push(`B300 needs CUDA ${B300_CUDA_MIN_VERSION}+. This template pins no CUDA base image, so only a vLLM wheel built against CUDA ${B300_CUDA_MIN_VERSION}+ can drive the card; a CUDA-12 image fails at startup. Verify the wheel's CUDA build before deploying, and do not read the KV estimate as valid until the container actually boots.`);
-  }
 
-  if (gated) {
-    notes.push(`The bundle references the Modal secret "${secretName}" by name and embeds no token. Create it in your own shell: modal secret create ${secretName} HF_TOKEN=... (the value never touches this panel).`);
+  if (gated || basaltConverts) {
+    notes.push(`The bundle references the Modal secret "${secretName}" by name and embeds no token. Deploying pushes the selected HF token into each account's Modal workspace as this secret; select one under HF tokens, or create it yourself: modal secret create ${secretName} HF_TOKEN=... (the value never touches this panel or the bundle).`);
   } else {
     notes.push('The repository probes as public, so no HuggingFace secret is attached. If the probe was wrong or the repo becomes gated, add a secret rather than pasting a token into the file.');
   }
 
-  if (gpuCount > 1) {
+  if (gpuCount > 1 && engineId === DEFAULT_ENGINE_ID) {
     notes.push(`Multi-card: the bundle asks Modal for gpu="${gpuId}:${gpuCount}" and passes --tensor-parallel-size ${gpuCount}. A container that requests several cards without tensor parallelism uses one of them.`);
   }
-  if (!d.weightQuant || d.weightQuant === 'none') {
+  if (engineId === DEFAULT_ENGINE_ID && (!d.weightQuant || d.weightQuant === 'none')) {
     notes.push('No --quantization flag is emitted: the checkpoint serves at its own dtype. Asking for a quant this repo does not ship is a recorded recipe, not a runtime flag.');
-  } else if (shippedQuants.length > 0 && !shippedQuants.includes(d.weightQuant)) {
+  } else if (engineId === DEFAULT_ENGINE_ID && shippedQuants.length > 0 && !shippedQuants.includes(d.weightQuant)) {
     notes.push(`"${d.weightQuant}" is not what this repo ships (it ships ${shippedQuants.join(', ')}). No --quantization flag is emitted: vLLM would read the checkpoint's own quant_method anyway, and a flag that disagrees with the artefact raises ValueError at startup. Produce the quant with the recorded requantisation recipe first, then point --model at the output directory (or at a repo you push it to) instead of ${d.repo || 'this repo'}.`);
-  } else if (shippedQuants.length > 0) {
+  } else if (engineId === DEFAULT_ENGINE_ID && shippedQuants.length > 0) {
     notes.push(`No --quantization flag is emitted: vLLM detects ${d.weightQuant} from the checkpoint's own quant_method. A --quantization flag that disagrees with the artefact makes vLLM raise ValueError and the container serves nothing, so auto-detection is the only safe rule.`);
-  } else {
+  } else if (engineId === DEFAULT_ENGINE_ID) {
     notes.push(`No --quantization flag is emitted, even though ${d.weightQuant} is selected: the probe has not resolved what this repo ships. vLLM detects the quantisation from the checkpoint's own quant_method; a flag that disagrees raises ValueError at startup and the container serves nothing.`);
   }
-  if (producedQuantMethod && d.weightQuant && producedQuantMethod !== d.weightQuant) {
+  if (engineId === DEFAULT_ENGINE_ID && producedQuantMethod && d.weightQuant && producedQuantMethod !== d.weightQuant) {
     warnings.push(`The catalog records that "${d.weightQuant}" is produced as quant_method "${producedQuantMethod}", not "${d.weightQuant}". llm-compressor writes the label as the recipe's name, not as the artefact's dtype, so a --quantization ${d.weightQuant} flag against a ${producedQuantMethod} checkpoint raises ValueError at startup. This bundle emits no --quantization flag; point --model at the requantised directory and probe it again before trusting the KV estimate.`);
   }
-  if (requantizeNeeded) {
+  if (engineId === DEFAULT_ENGINE_ID && requantizeNeeded) {
     warnings.push(`The checkout at ${d.repo || 'this repo'} does not ship "${d.weightQuant}", so nothing in this bundle can serve the quantisation you selected. The bundle is only the *serving* half: produce the quant with the recorded recipe, then deploy again against the produced directory.`);
   }
   if (d.maxModelLen != null && asObject(d.probe).arch?.max_position_embeddings != null
@@ -2922,7 +3197,7 @@ export function deploymentBundle(draft, sizing, catalog) {
     notes.push(`--max-model-len ${d.maxModelLen} is below the config's max_position_embeddings (${asObject(d.probe).arch.max_position_embeddings}); requests longer than this are rejected, which is the intended way to raise concurrency.`);
   }
   notes.push('Modal bills per second of container life, including the cold boot; the catalog carries the per-second rate, and an hour-based figure is not the same number.');
-  if (d.requantizeTo) {
+  if (engineId === DEFAULT_ENGINE_ID && d.requantizeTo) {
     notes.push(`A future requantisation to "${d.requantizeTo}" is planned in this setup, as a separate multi-hour GPU job. It is not part of this file, which serves what the repository ships.`);
   }
   if (d.baseUrl) {
@@ -3065,6 +3340,73 @@ function accountStepFields(d, catalog) {
  * @param {object} draft
  * @returns {object|null}
  */
+/**
+ * Read Modal credentials out of a pasted CLI command or header block.
+ *
+ * Supports the two shapes an operator actually copies:
+ *
+ *   modal token set --token-id ak-… --token-secret as-… [--profile=…]
+ *   Modal-Key: wk-… / Modal-Secret: ws-…   (or `Modal-Key=…` / JSON-like `"Modal-Key":"…"`)
+ *
+ * The two credential pairs are kept apart deliberately: `ak-`/`as-` is the Modal API pair (CLI,
+ * deploy) and `wk-`/`ws-` is the proxy pair (inference headers). A value in the wrong slot is
+ * ignored rather than shuffled into the other pair. The workspace is never guessed from a Modal
+ * profile name: the caller asks for it, because a profile is local CLI state, not the workspace
+ * slug the endpoint URL needs.
+ *
+ * The returned `note` never contains a secret value. The caller fills password inputs and drops
+ * the pasted text; nothing here logs or echoes it.
+ *
+ * @param {string} input
+ * @returns {{proxyTokenId: string, proxyTokenSecret: string, apiTokenId: string, apiTokenSecret: string,
+ *   profile: string, found: boolean, complete: boolean, note: string}}
+ */
+export function parseModalCredentials(input) {
+  const raw = typeof input === 'string' ? input : '';
+  const result = {
+    proxyTokenId: '', proxyTokenSecret: '', apiTokenId: '', apiTokenSecret: '',
+    profile: '', found: false, complete: false, note: '',
+  };
+  const take = (slot, prefix, value) => {
+    const candidate = String(value ?? '').trim().replace(/^['"]|['"]$/g, '');
+    if (!candidate || !candidate.startsWith(prefix)) return false;
+    if (!/^[A-Za-z0-9_-]+$/.test(candidate)) return false;
+    result[slot] = candidate;
+    return true;
+  };
+  // `key` forms: CLI flags (`--token-id X` / `--token-id=X`), headers (`Modal-Key: X`,
+  // `Modal-Key=X`), and quoted JSON keys. The value is read only up to a delimiter so a pasted
+  // multi-line block separates cleanly.
+  const valuePattern = `["']?([A-Za-z0-9_-]+)["']?`;
+  const grab = (pattern, slot, prefix) => {
+    const match = raw.match(pattern);
+    if (match) take(slot, prefix, match[1]);
+  };
+  grab(new RegExp(`--token-id(?:=|\\s+)${valuePattern}`, 'i'), 'apiTokenId', 'ak-');
+  grab(new RegExp(`--token-secret(?:=|\\s+)${valuePattern}`, 'i'), 'apiTokenSecret', 'as-');
+  grab(new RegExp(`["']?Modal-Key["']?\\s*[:=]\\s*${valuePattern}`, 'i'), 'proxyTokenId', 'wk-');
+  grab(new RegExp(`["']?Modal-Secret["']?\\s*[:=]\\s*${valuePattern}`, 'i'), 'proxyTokenSecret', 'ws-');
+  const profile = raw.match(/--profile(?:=|\s+)["']?([A-Za-z0-9._-]+)["']?/i);
+  if (profile) result.profile = profile[1];
+
+  result.found = Boolean(result.apiTokenId || result.apiTokenSecret || result.proxyTokenId || result.proxyTokenSecret);
+  const apiComplete = Boolean(result.apiTokenId && result.apiTokenSecret);
+  const proxyComplete = Boolean(result.proxyTokenId && result.proxyTokenSecret);
+  result.complete = apiComplete && proxyComplete;
+  if (!result.found) {
+    result.note = 'No Modal credentials found. Paste a `modal token set --token-id ak-… --token-secret as-…` command or the Modal-Key/Modal-Secret headers.';
+  } else if (!apiComplete && !proxyComplete) {
+    result.note = 'Only part of a credential pair was found. Paste both halves, or type the missing half below.';
+  } else if (!apiComplete) {
+    result.note = 'Proxy credentials filled. Paste the Modal API pair (ak-… / as-…) too if deploys should run from here.';
+  } else if (!proxyComplete) {
+    result.note = 'Modal API credentials filled. Paste the Modal proxy pair (wk-… / ws-…) too for inference requests.';
+  } else {
+    result.note = 'Modal API and proxy credentials filled. Enter the workspace below; paste text can be discarded.';
+  }
+  return result;
+}
+
 export function accountApplyPayload(draft) {
   const d = normalizeDraft(draft);
   if (d.accountMode === 'existing') return null;
@@ -3143,6 +3485,7 @@ function wireSizing(draft, sizing) {
  */
 export function applyPayload(draft, sizing) {
   const d = normalizeDraft(draft);
+  const engineDraft = normalizeEngineDraft(d, null);
   const deployment = {
     repo: d.repo,
     gpu: d.gpu,
@@ -3151,7 +3494,18 @@ export function applyPayload(draft, sizing) {
     kv_cache_dtype: d.kvCacheDtype || 'auto',
     shutdown_cooldown_secs: clampScaledown(d.shutdownCooldownSecs).seconds,
     mode: d.mode === 'batch' ? 'batch' : 'streaming',
+    ...engineApplyFields(draft, null),
   };
+  const basaltMax = engineDraft.engine === 'basalt' ? basaltMaxRunning(engineDraft, null, engineDraft.probe) : null;
+  const chosenMax = optionalInt(engineDraft.maxModelLen)
+    ?? (engineDraft.engine === 'basalt' ? BASALT_DEFAULT_CONTEXT : null);
+  if (chosenMax != null) deployment.max_model_len = chosenMax;
+  const seqs = optionalInt(engineDraft.maxNumSeqs) ?? basaltMax;
+  if (seqs != null) {
+    deployment.max_num_seqs = engineDraft.engine === 'basalt'
+      ? Math.min(Math.max(1, seqs), BASALT_MAX_RUNNING)
+      : seqs;
+  }
   if (deployment.mode === 'batch') {
     // The recorded fill policy, not a hidden default: `full` carries no timeout at all, because a
     // number nobody reads is a number that looks like a cap.
@@ -3161,8 +3515,6 @@ export function applyPayload(draft, sizing) {
     }
   }
   if (d.revision) deployment.revision = d.revision;
-  if (optionalInt(d.maxModelLen) != null) deployment.max_model_len = optionalInt(d.maxModelLen);
-  if (optionalInt(d.maxNumSeqs) != null) deployment.max_num_seqs = optionalInt(d.maxNumSeqs);
   if (d.baseUrl) deployment.base_url = d.baseUrl;
   const wire = wireSizing(d, sizing);
   if (wire) deployment.sizing = wire;
@@ -3500,7 +3852,16 @@ export const DEFAULT_ENGINE_ID = 'vllm';
 export const GPU_UTILIZATION_LIMITS = Object.freeze({ min: 0.1, max: 1 });
 
 /** The vLLM image the generated bundle pins (engine.rs VLLM_IMAGE). */
-export const VLLM_IMAGE = 'vllm/vllm-openai:v0.24.0';
+export const VLLM_IMAGE = 'vllm/vllm-openai:v0.35.0';
+
+/** The Basalt release the generated bundle installs (engine.rs BASALT_VERSION). */
+export const BASALT_VERSION = 'v0.11.0';
+/** The CUDA runtime base image Basalt's generated bundle uses (engine.rs BASALT_CUDA_IMAGE). */
+export const BASALT_CUDA_IMAGE = 'nvidia/cuda:13.0.2-runtime-ubuntu24.04';
+/** The context a Basalt deployment defaults to: 128k tokens (Qwen3.8-27B supports up to 262,144). */
+export const BASALT_DEFAULT_CONTEXT = 131072;
+/** Basalt's `--max-running` ceiling (flags.toml `max-running` max 64). */
+export const BASALT_MAX_RUNNING = 64;
 
 const FALLBACK_ENGINE = Object.freeze({
   id: 'vllm',
@@ -3533,7 +3894,7 @@ export function catalogEngines(catalog) {
     out.push({
       id,
       label: text(entry.label).trim() || id,
-      model_file: ['safetensors', 'gguf', 'either'].includes(modelFile) ? modelFile : 'safetensors',
+      model_file: ['safetensors', 'gguf', 'basalt', 'either'].includes(modelFile) ? modelFile : 'safetensors',
       kv_dtype_values: asArray(entry.kv_dtype_values ?? entry.kvDtypeValues)
         .map((v) => text(v).trim()).filter(Boolean),
       quant_ids: asArray(entry.quant_ids ?? entry.quantIds)
@@ -3633,7 +3994,13 @@ export function engineKvDtypes(catalog, engineId) {
  */
 export function engineWantsModelFile(catalog, engineId) {
   const engine = engineById(catalog, engineId);
-  return engine?.model_file === 'gguf';
+  return engine?.model_file === 'gguf' || engine?.model_file === 'basalt';
+}
+
+/** Whether this engine's weights are a Basalt `.basalt` pack (as opposed to a GGUF file). */
+export function engineWantsBasaltFile(catalog, engineId) {
+  const engine = engineById(catalog, engineId);
+  return engine?.model_file === 'basalt';
 }
 
 /**
@@ -3679,6 +4046,13 @@ export function normalizeEngineDraft(draft, catalog = null) {
   const d = { ...ENGINE_DRAFT_DEFAULTS, ...asObject(draft) };
   d.engine = text(d.engine).trim() || DEFAULT_ENGINE_ID;
   d.modelFile = text(d.modelFile).trim();
+  if (d.engine === 'basalt' && (d.maxModelLen == null || d.maxModelLen === '')) {
+    d.maxModelLen = BASALT_DEFAULT_CONTEXT;
+  }
+  if (d.engine === 'basalt' && d.maxNumSeqs != null) {
+    const seqs = Math.trunc(toNumber(d.maxNumSeqs));
+    d.maxNumSeqs = seqs > 0 ? Math.min(seqs, BASALT_MAX_RUNNING) : seqs;
+  }
   // Not clamped: an out-of-range figure is validateEngineFields' answer to name, and
   // clamping here would silently deploy a number the operator did not type.
   d.gpuUtilization = toNumber(d.gpuUtilization);
@@ -3701,8 +4075,18 @@ export function validateEngineFields(draft, catalog = null) {
   if (engines.length && !engines.some((engine) => engine.id === d.engine)) {
     problems.push(problem('engine', `"${d.engine}" is not an engine the catalog lists.`));
   }
-  if (engineWantsModelFile(catalog, d.engine) && !d.modelFile) {
+  if (engineWantsModelFile(catalog, d.engine) && !d.modelFile && !engineWantsBasaltFile(catalog, d.engine)) {
     problems.push(problem('modelFile', 'This engine serves a GGUF file: name the file inside the repository.'));
+  }
+  if (d.modelFile) {
+    const isBasalt = d.engine === 'basalt';
+    const suffix = d.modelFile.toLowerCase().endsWith('.basalt') ? '.basalt'
+      : d.modelFile.toLowerCase().endsWith('.gguf') ? '.gguf' : null;
+    if (isBasalt ? suffix !== '.basalt' : !suffix) {
+      problems.push(problem('modelFile', isBasalt
+        ? 'Name a relative .basalt path, or leave it blank to convert the repository’s safetensors checkpoint.'
+        : 'Name a relative GGUF path inside the repository.'));
+    }
   }
   if (d.gpuUtilization != null && !(d.gpuUtilization >= GPU_UTILIZATION_LIMITS.min && d.gpuUtilization <= GPU_UTILIZATION_LIMITS.max)) {
     problems.push(problem('gpuUtilization', `GPU utilization must be between ${GPU_UTILIZATION_LIMITS.min} and ${GPU_UTILIZATION_LIMITS.max}.`));
@@ -3826,6 +4210,15 @@ export function serveCommandArgv(spec) {
     cmd.push('-ngl', '999');
     return cmd;
   }
+  if (engine === 'basalt') {
+    const model = text(s.modelFile).trim() || modelPath;
+    const cmd = ['bin/basalt', 'serve', '--model', model];
+    if (modelPath && modelPath !== model) cmd.push('--alias', modelPath);
+    if (kvType && kvType !== 'auto') cmd.push('--kv', kvType);
+    if (context > 0) cmd.push('--max-context', String(context));
+    if (parallel > 0) cmd.push('--max-running', String(parallel));
+    return cmd;
+  }
   return [modelPath];
 }
 
@@ -3843,13 +4236,21 @@ export function serveCommandPreview(draft, catalog = null) {
   const d = normalizeEngineDraft(draft, catalog);
   const repo = text(d.repo).trim();
   if (!repo) return null;
-  const parallel = d.mode === 'batch'
-    ? toNumber(d.maxNumSeqs) ?? toNumber(d.batchSize) ?? toNumber(d.sessions) ?? 0
-    : toNumber(d.maxNumSeqs) ?? toNumber(d.sessions) ?? toNumber(d.batchSize) ?? 0;
+  // Basalt concurrency is `max_num_seqs` or the KV-derived slot count; the draft's default
+  // `sessions: 1` is a vLLM/batch fit figure and must not leak into the Basalt preview as a
+  // bogus `--max-running 1` when the bundle would omit the flag altogether.
+  const parallel = toNumber(d.maxNumSeqs)
+    ?? (d.engine === 'basalt'
+      ? basaltMaxRunning(d, catalog)
+      : (d.mode === 'batch'
+        ? toNumber(d.batchSize) ?? toNumber(d.sessions) ?? 0
+        : toNumber(d.sessions) ?? toNumber(d.batchSize) ?? 0));
+  const basaltConverts = d.engine === 'basalt'
+    && !(d.modelFile && d.modelFile.toLowerCase().endsWith('.basalt'));
   const argv = serveCommandArgv({
     engine: d.engine,
     modelPath: repo,
-    modelFile: d.modelFile,
+    modelFile: d.engine === 'basalt' ? (basaltConverts ? 'converted.basalt' : d.modelFile) : d.modelFile,
     context: Math.max(0, Math.trunc(toNumber(d.maxModelLen) ?? 0)),
     parallel: Math.max(0, Math.trunc(parallel)),
     kvType: text(d.kvCacheDtype).trim() || null,
@@ -3869,10 +4270,16 @@ export function serveCommandPreview(draft, catalog = null) {
  * @param {object} draft
  * @param {object|null} [catalog]
  */
-export function engineApplyFields(draft, catalog = null) {
+export function engineApplyFields(draft, catalog = null, { clearModelFile = false } = {}) {
   const d = normalizeEngineDraft(draft, catalog);
   const fields = { engine: d.engine || DEFAULT_ENGINE_ID };
-  if (engineWantsModelFile(catalog, d.engine) || d.modelFile) fields.model_file = d.modelFile;
+  if (d.modelFile || (engineWantsModelFile(catalog, d.engine) && !engineWantsBasaltFile(catalog, d.engine))) {
+    fields.model_file = d.modelFile;
+  } else if (clearModelFile) {
+    // On update, a blank model-file input is an explicit request to clear the stored path;
+    // sending nothing would keep an old `.basalt` pack and silently block conversion.
+    fields.model_file = null;
+  }
   if (d.gpuUtilization != null) fields.gpu_utilization = d.gpuUtilization;
   if (d.commandOverride.trim()) fields.command_override = d.commandOverride.trim();
   if (d.monthlyCapUsd != null) fields.monthly_cap_usd = d.monthlyCapUsd;
@@ -3947,7 +4354,9 @@ export function maxConcurrency(draft, catalog, probe = null) {
       basis: 'set a context length to see how many sessions fit',
     };
   }
-  const value = Math.max(0, Math.floor(pool / context));
+  const raw = Math.max(0, Math.floor(pool / context));
+  const capped = d.engine === 'basalt' && raw > BASALT_MAX_RUNNING;
+  const value = capped ? BASALT_MAX_RUNNING : raw;
   return {
     value,
     known: true,
@@ -3957,8 +4366,25 @@ export function maxConcurrency(draft, catalog, probe = null) {
     kvBytesPerToken: bytesPerToken,
     weightsBytes,
     vramBytes,
-    basis: `(${gib(vramBytes)} GiB × ${utilization} − ${gib(weightsBytes)} GiB weights − ${gib(OVERHEAD_BYTES)} GiB overhead) → ${pool.toLocaleString('en-US')} KV tokens ÷ ${context.toLocaleString('en-US')} per session`,
+    basis: `(${gib(vramBytes)} GiB × ${utilization} − ${gib(weightsBytes)} GiB weights − ${gib(OVERHEAD_BYTES)} GiB overhead) → ${pool.toLocaleString('en-US')} KV tokens ÷ ${context.toLocaleString('en-US')} per session${capped ? ` (capped at Basalt's ${BASALT_MAX_RUNNING} slots)` : ''}`,
   };
+}
+
+/** The derived maximum Basalt `--max-running` for a draft: the KV pool's sessions at the chosen context, capped at 64. */
+export function basaltMaxRunning(draft, catalog, probe = null) {
+  const d = normalizeEngineDraft(draft, catalog);
+  if (d.engine !== 'basalt') return null;
+  const derived = maxConcurrency(d, catalog, probe ?? d.probe);
+  if (!derived.known || derived.value == null) return null;
+  return Math.min(derived.value, BASALT_MAX_RUNNING);
+}
+
+/** The amber "are you sure?" notice shown when Basalt will convert a safetensors repository at boot. */
+export function basaltConversionWarning(draft, catalog = null) {
+  const d = normalizeEngineDraft(draft, catalog);
+  if (d.engine !== 'basalt') return null;
+  if (d.modelFile && d.modelFile.toLowerCase().endsWith('.basalt')) return null;
+  return 'Are you sure? Basalt expects a published .basalt pack. With the file left blank, the container downloads the full repository and converts its safetensors checkpoint to .basalt at boot: the first cold start is much slower, it needs the HF secret, and self-converted packs are slower than official ones.';
 }
 
 /**

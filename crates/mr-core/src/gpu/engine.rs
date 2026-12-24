@@ -38,9 +38,16 @@ pub const LLAMACPP_SERVER_DOCS_URL: &str =
 pub const LLAMA_CPP_PINNED_BUILD: &str = crate::lane::serve::LLAMA_TAG;
 
 /// The vLLM image the generated bundle pins. Mirrored from the conductor's `deployment_bundle`
-/// template (`vllm/vllm-openai:v0.24.0`); the two must agree or a bundle's image and its argv
-/// describe different engines.
-pub const VLLM_IMAGE: &str = "vllm/vllm-openai:v0.24.0";
+/// template (`vllm/vllm-openai:v0.35.0`, a CUDA 13.2.1 image); the two must agree or a bundle's
+/// image and its argv describe different engines.
+pub const VLLM_IMAGE: &str = "vllm/vllm-openai:v0.35.0";
+
+/// The Basalt release the generated bundle installs. Basalt publishes Linux archives rather than
+/// a Docker image; the archive URL and its CUDA/glibc requirements are part of the pin.
+pub const BASALT_VERSION: &str = "v0.11.0";
+/// The CUDA runtime base image Basalt's generated bundle uses. Basalt v0.11.0's Linux archives are
+/// built for CUDA 13.0.2, driver R580+, glibc 2.38 and GLIBCXX_3.4.32 (Ubuntu 24.04).
+pub const BASALT_CUDA_IMAGE: &str = "nvidia/cuda:13.0.2-runtime-ubuntu24.04";
 
 /// What model-file format an engine's weights come in.
 ///
@@ -54,6 +61,8 @@ pub enum ModelFile {
     Safetensors,
     /// GGUF; a specific file inside the repository is the model reference.
     Gguf,
+    /// A Basalt `.basalt` pack, a file inside a Hugging Face repository.
+    Basalt,
     /// Either spelling is accepted; the engine (or its launcher) sorts it out.
     Either,
 }
@@ -64,6 +73,7 @@ impl ModelFile {
         match self {
             Self::Safetensors => "safetensors",
             Self::Gguf => "gguf",
+            Self::Basalt => "basalt",
             Self::Either => "either",
         }
     }
@@ -331,31 +341,34 @@ const LLAMACPP: EngineSpec = EngineSpec {
     sources: &[LLAMACPP_SERVER_DOCS_URL],
 };
 
-/// The Basalt entry. [facts: project README and site; several cells unverified — see notes]
+/// The Basalt entry. Verified against Basalt v0.11.0's docs, config v2 schema and CLI flag table.
 const BASALT: EngineSpec = EngineSpec {
     id: "basalt",
     label: "Basalt",
-    model_file: ModelFile::Either,
+    model_file: ModelFile::Basalt,
     serve: ServeSurface::OpenAiCompat,
-    // "int8" is the only KV spelling the project's own material names; treated as a fixed
-    // pack-level property rather than a flag the operator chooses freely.
-    kv_dtype_values: &["int8"],
+    // The schema's KV vocabulary per model family includes fp16/int8/nvfp4/k8v4/k8v5 etc.; the
+    // common baseline is fp16 (unset default) and int8 (the recommended half-memory choice). The
+    // catalog leaves the engine's full per-model list to the flag table rather than promising a
+    // family-specific value here.
+    kv_dtype_values: &["fp16", "int8", "nvfp4"],
+    // Quantisation is baked into the .basalt pack (NVFP4 and STQ pack variants), not a server flag.
     quant_ids: &["nvfp4", "stq"],
-    // No published container image is known; the project documents a source build (`bin/basalt`).
-    image: None,
-    notes: "LESS-DOCUMENTED; SERVE COMMAND BEST-EFFORT; UNVERIFIED. What the project's own \
-            material states: a config-file-driven server (bin/basalt serve --config \
-            basalt_config.json, or bin/basalt serve MODEL.basalt) with --port, --host, \
-            --api-key-file and --max-running (<= 64); engine options --max-context and an int8 KV \
-            cache; models are a proprietary .basalt pack (NOT GGUF) with NVFP4 and STQ quant \
-            baked into the pack; Blackwell-targeted (sm_120/sm_121), CUDA 13. UNVERIFIED and \
-            deliberately not emitted by serve_command: the exact config-file schema, whether the \
-            model/flag surface can be driven by argv alone, and the packaging (no known image or \
-            release archive) all need a live run to confirm. Do not build a deployment on this \
-            row without that check.",
+    // Basalt distributes Linux archives rather than an image; the bundle builds on NVIDIA's CUDA
+    // runtime base image and extracts basalt-v0.11.0-linux-x64.tar.gz.
+    image: Some(BASALT_CUDA_IMAGE),
+    notes: "Basalt v0.11.0: Linux x64 archive (CUDA 13.0.2, driver R580+, glibc 2.38, Python \
+            3.12-3.14, cuBLAS 13), Blackwell-only (sm_120/sm_121). Models are .basalt packs, not \
+            GGUF; the config schema is version 2 and paths are relative to the config file. The \
+            generated bundle extracts the release, runs uv sync, downloads the pack from the Hugging \
+            Face repository, and starts bin/basalt serve with --host 0.0.0.0, --port, --allowed-host \
+            '*' (Modal's proxy requires auth), --max-context and --max-running. Basalt's api-key is \
+            command-line only; the bundle does not set one because the relay sends Modal proxy \
+            headers at the edge.",
     sources: &[
         "https://github.com/jesdga95/basalt",
-        "https://basalt.jgulfo.com",
+        "https://github.com/jesdga95/basalt/blob/v0.11.0/docs/configuration/index.md",
+        "https://github.com/jesdga95/basalt/blob/v0.11.0/docs/platforms.md",
     ],
 };
 
@@ -617,7 +630,7 @@ pub fn serve_command(spec: &ServeSpec<'_>) -> Vec<String> {
             // LLAMA_TAG. Per-slot context is ctx/parallel by default; no per-slot flag is emitted
             // by default (--kv-unified-per-slot's presence at the pinned build is unsettled).
             // Confirmed against the pinned build's own README
-            // (https://raw.githubusercontent.com/ggml-org/llama.cpp/b12969/tools/server/README.md,
+            // (https://raw.githubusercontent.com/ggml-org/llama.cpp/b13665/tools/server/README.md,
             // lines 71-72): -ctk/-ctv carry the values this file's vocabulary lists, so the flag
             // surface below is the documented one, not a guess.
             let model = spec.model_file.unwrap_or(spec.model_path);
@@ -648,15 +661,38 @@ pub fn serve_command(spec: &ServeSpec<'_>) -> Vec<String> {
             cmd
         }
         Engine::Basalt => {
-            // Best-effort, per the spec's own notes: the project's material describes a
-            // config-file-driven server, and whether the model can be passed by argv alone is
-            // UNVERIFIED. The argv below is the documented serve shape with the model path
-            // substituted; it is a starting point for a live check, not a verified command.
+            // Basalt v0.11.0's `serve` parser takes the pack through the `--model FILE.basalt`
+            // option, with `--alias`, `--max-context` and `--max-running` among the server
+            // options (docs/configuration/index.md also shows a positional spelling through the
+            // launcher; the server parser itself is unambiguous about `--model`). The generated
+            // bundle substitutes the downloaded pack path for the model file.
+            let model = spec.model_file.unwrap_or(spec.model_path);
             let mut cmd = vec![
                 "bin/basalt".to_string(),
                 "serve".to_string(),
-                spec.model_path.to_string(),
+                "--model".to_string(),
+                model.to_string(),
             ];
+            if !spec.model_path.is_empty() && spec.model_path != model {
+                cmd.push("--alias".to_string());
+                cmd.push(spec.model_path.to_string());
+            }
+            if let Some(kv) = spec.kv_type {
+                // "auto" is the vLLM default spelling, not a Basalt value; omit it and let the
+                // model's own default apply.
+                if !matches!(kv, "auto" | "") {
+                    cmd.push("--kv".to_string());
+                    cmd.push(kv.to_string());
+                }
+            }
+            if spec.context > 0 {
+                cmd.push("--max-context".to_string());
+                cmd.push(spec.context.to_string());
+            }
+            if spec.parallel > 0 {
+                cmd.push("--max-running".to_string());
+                cmd.push(spec.parallel.to_string());
+            }
             cmd.extend(spec.extra.iter().cloned());
             cmd
         }
