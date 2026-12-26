@@ -214,16 +214,33 @@ const MODAL_CLI_MISSING: &str = "Modal cli needed";
 /// Guards against two concurrent automatic Modal CLI installs in this process.
 static MODAL_CLI_INSTALLING: AtomicBool = AtomicBool::new(false);
 
-/// Where the conductor looks for the `modal` CLI, in order: the service's PATH, the usual
-/// per-user bin directory, and the isolated environment the install endpoint creates inside the
-/// config directory. Resolving to an absolute path keeps lookup and execution in agreement even
-/// when the child runs with a restricted environment.
+/// Where the conductor looks for the `modal` CLI, in order: an explicit `MANAROUTER_MODAL_BIN`
+/// override, the service's PATH, common per-user Python/tool bin directories, and the isolated
+/// environment the install endpoint creates inside the config directory. Resolving to an absolute
+/// path keeps lookup and execution in agreement even when the child runs with a restricted
+/// environment.
 fn modal_cli_binary(config_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("MANAROUTER_MODAL_BIN") {
+        let candidate = PathBuf::from(explicit);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default();
     if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/bin"));
+        let home = PathBuf::from(home);
+        for rel in [
+            ".local/bin",
+            "bin",
+            ".local/share/uv/tools/modal/bin",
+            ".local/pipx/venvs/modal/bin",
+            ".venv/bin",
+            "venv/bin",
+        ] {
+            dirs.push(home.join(rel));
+        }
     }
     if let Some(dir) = config_dir {
         dirs.push(dir.join("modal-cli/bin"));
@@ -290,6 +307,21 @@ fn command_failure(label: &str, output: &std::process::Output) -> String {
     format!("{label} exited {}: {}", output.status, output_tail(detail))
 }
 
+/// Cache environment variables for `uv` / `pip` inside the writable `modal-cli` install root.
+///
+/// The systemd user unit sets `ProtectHome=read-only` with `ReadWritePaths` limited to the
+/// config and state directories, so `$HOME/.cache/uv` is read-only. Redirecting every cache
+/// directory into `cache_root` keeps `uv venv`, `uv pip install`, and `pip install` inside the
+/// writable config tree.
+fn modal_install_env(cache_root: &Path) -> [(&'static str, PathBuf); 4] {
+    [
+        ("UV_CACHE_DIR", cache_root.join("uv")),
+        ("XDG_CACHE_HOME", cache_root.to_path_buf()),
+        ("PIP_CACHE_DIR", cache_root.join("pip")),
+        ("UV_PYTHON_INSTALL_DIR", cache_root.join("uv-python")),
+    ]
+}
+
 /// Install the Modal CLI into an isolated environment under the config directory, using `uv` when
 /// available and falling back to `python3 -m venv` + pip. The value never touches argv; only the
 /// package name and paths do.
@@ -302,8 +334,21 @@ fn install_modal_cli_blocking(config_dir: &Path) -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(&install_root)
         .map_err(|e| format!("could not create {}: {e}", install_root.display()))?;
+    let cache_root = config_dir.join(".modal-cli-cache");
+    std::fs::create_dir_all(&cache_root)
+        .map_err(|e| format!("could not create {}: {e}", cache_root.display()))?;
+    struct CacheCleanup(PathBuf);
+    impl Drop for CacheCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cache_cleanup = CacheCleanup(cache_root.clone());
+    let install_env = modal_install_env(&cache_root);
+
     let bin = install_root.join("bin").join("modal");
     let mut logs: Vec<String> = Vec::new();
+    let mut installed_with_uv = false;
     if let Some(uv) = find_helper("uv") {
         let venv = std::process::Command::new(&uv)
             .arg("venv")
@@ -311,6 +356,7 @@ fn install_modal_cli_blocking(config_dir: &Path) -> Result<PathBuf, String> {
             .arg("--clear")
             .arg("--python")
             .arg("python3")
+            .envs(install_env.iter().map(|(k, v)| (*k, v.as_os_str())))
             .output()
             .map_err(|e| format!("could not run `uv venv`: {e}"))?;
         if !venv.status.success() {
@@ -323,19 +369,29 @@ fn install_modal_cli_blocking(config_dir: &Path) -> Result<PathBuf, String> {
                 .arg("--python")
                 .arg(&python)
                 .arg("modal")
+                .envs(install_env.iter().map(|(k, v)| (*k, v.as_os_str())))
                 .output()
                 .map_err(|e| format!("could not run `uv pip install modal`: {e}"))?;
             if !install.status.success() {
                 logs.push(command_failure("`uv pip install modal`", &install));
+            } else {
+                installed_with_uv = is_executable_file(&bin);
             }
         }
-    } else {
-        let python3 = find_helper("python3")
-            .ok_or_else(|| "neither `uv` nor `python3` was found on PATH".to_owned())?;
+    }
+    if !installed_with_uv {
+        let Some(python3) = find_helper("python3") else {
+            if logs.is_empty() {
+                return Err("neither `uv` nor `python3` was found on PATH".to_owned());
+            }
+            return Err(logs.join("\n"));
+        };
         let venv = std::process::Command::new(&python3)
             .arg("-m")
             .arg("venv")
+            .arg("--clear")
             .arg(&install_root)
+            .envs(install_env.iter().map(|(k, v)| (*k, v.as_os_str())))
             .output()
             .map_err(|e| format!("could not run `python3 -m venv`: {e}"))?;
         if !venv.status.success() {
@@ -348,6 +404,7 @@ fn install_modal_cli_blocking(config_dir: &Path) -> Result<PathBuf, String> {
                 .arg("install")
                 .arg("--quiet")
                 .arg("modal")
+                .envs(install_env.iter().map(|(k, v)| (*k, v.as_os_str())))
                 .output()
                 .map_err(|e| format!("could not run `pip install modal`: {e}"))?;
             if !install.status.success() {
@@ -365,6 +422,7 @@ fn install_modal_cli_blocking(config_dir: &Path) -> Result<PathBuf, String> {
     }
     let check = std::process::Command::new(&bin)
         .arg("--version")
+        .env("XDG_CACHE_HOME", &cache_root)
         .output()
         .map_err(|e| format!("the installed `modal` could not be run: {e}"))?;
     if !check.status.success() {
@@ -4267,9 +4325,12 @@ async fn run_modal_args(
     let env_owned = env.clone();
     let args = args.to_vec();
     tokio::task::spawn_blocking(move || {
+        let modal_cache = std::env::temp_dir().join("manarouter-modal-cache");
+        let _ = std::fs::create_dir_all(&modal_cache);
         let output = std::process::Command::new(program)
             .args(&args)
             .current_dir(&dir)
+            .env("XDG_CACHE_HOME", &modal_cache)
             .envs(env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .env_remove("MODAL_PROFILE")
             .output()?;
@@ -7341,6 +7402,21 @@ mod bundle_tests {
             assert_eq!(found["installed"], json!(true));
             assert_eq!(found["path"], json!(bin.display().to_string()));
         }
+
+        // Cache directories for `uv`/`pip` stay inside the writable install root rather than
+        // `$HOME/.cache`, which is read-only under `ProtectHome=read-only`.
+        let cache_root = dir.path().join(".modal-cli-cache");
+        let env = modal_install_env(&cache_root);
+        for (key, value) in &env {
+            assert!(
+                value.starts_with(&cache_root),
+                "{key} must stay inside writable cache_root: {}",
+                value.display()
+            );
+        }
+        assert!(env.iter().any(|(k, _)| *k == "UV_CACHE_DIR"));
+        assert!(env.iter().any(|(k, _)| *k == "XDG_CACHE_HOME"));
+        assert!(env.iter().any(|(k, _)| *k == "PIP_CACHE_DIR"));
     }
 
     #[test]
