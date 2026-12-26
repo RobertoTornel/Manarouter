@@ -1,0 +1,289 @@
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, Request, StatusCode};
+use axum::response::Response;
+use axum::routing::post;
+use axum::Router;
+use manarouter_relay::activity::ActivityLog;
+use manarouter_relay::batch::BatchLane;
+use manarouter_relay::jobs::JobLane;
+use manarouter_relay::kaggle_wake::KaggleWaker;
+use manarouter_relay::kv_budget::AdmissionPool;
+use manarouter_relay::modal_wake::ModalWaker;
+use manarouter_relay::quota::QuotaManager;
+use manarouter_relay::select::Health;
+use manarouter_relay::server::{router, AppState};
+use manarouter_relay::state::{AccountInflight, RelayState};
+use manarouter_relay::sticky::StickySuccess;
+use manarouter_relay::upstream::Upstream;
+use mr_core::config::{Config, RentalCooldownConfig};
+use mr_core::dialect::{Capability, Dialect};
+use mr_core::model::{Account, ModelEntry, Provider};
+use mr_core::secret::Vault;
+use mr_core::snapshot::RoutingSnapshot;
+use mr_core::store::Store;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+#[derive(Clone, Default)]
+struct CapturedUpstream {
+    bodies: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn fake_freecode_messages(
+    State(captured): State<CapturedUpstream>,
+    body: axum::body::Bytes,
+) -> Response {
+    let parsed: Value = serde_json::from_slice(&body).expect("upstream receives valid JSON");
+    let wants_stream = parsed
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    captured.bodies.lock().unwrap().push(parsed);
+
+    if wants_stream {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"gemini-neon\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"[freecode:neon-summary]\\n\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"[freecode:neon-summary]\\nChecking the route.\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done.\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(sse))
+            .unwrap()
+    } else {
+        let reply = json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "gemini-neon",
+            "content": [
+                {"type": "thinking", "thinking": "[freecode:neon-summary]\nChecking the route."},
+                {"type": "text", "text": "Done."}
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(reply.to_string()))
+            .unwrap()
+    }
+}
+
+async fn start_fake_upstream() -> (SocketAddr, CapturedUpstream) {
+    let captured = CapturedUpstream::default();
+    let app = Router::new()
+        .route("/api/workspace/inference/v1/messages", post(fake_freecode_messages))
+        .with_state(captured.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, captured)
+}
+
+fn relay_for_freecode(upstream_addr: SocketAddr) -> Router {
+    let mut config = Config::default();
+    let mut provider = Provider::new(
+        "freecode",
+        Dialect::Freecode,
+        format!("http://{upstream_addr}/api/workspace/inference/v1"),
+    );
+    provider.capabilities = vec![
+        Capability::Chat,
+        Capability::Messages,
+        Capability::Reasoning,
+    ];
+    let entry: ModelEntry = serde_json::from_value(json!({"id": "gemini-neon"})).unwrap();
+    provider.models.push(entry);
+    let mut account = Account::new("test");
+    account.secret_ref = Some("freecode-test".to_owned());
+    provider.accounts.push(account);
+    config.providers.push(provider);
+
+    let mut vault = Vault::in_memory();
+    vault.put("freecode-test", "synthetic-test-token").unwrap();
+
+    let snapshot = RoutingSnapshot::compile(&config).unwrap();
+    let upstream = Upstream::new(Duration::from_secs(10), 2).unwrap();
+    let relay = Arc::new(RelayState::new(&config, snapshot, upstream));
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let state = AppState {
+        relay,
+        no_key_required: true,
+        health: Arc::new(Health::new()),
+        account_inflight: Arc::new(AccountInflight::default()),
+        vault: Arc::new(vault),
+        oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+        oauth_store: Arc::clone(&store),
+        quota_store: Arc::clone(&store),
+        quota: Arc::new(QuotaManager::new(Arc::clone(&store))),
+        sticky_success: Arc::new(StickySuccess::default()),
+        activity: Arc::new(ActivityLog::new()),
+        kv_usage: Arc::new(AdmissionPool::new()),
+        batch: BatchLane::inert(),
+        jobs: Arc::new(JobLane::inert()),
+        auto_start_rentals: false,
+        waker: Arc::new(ModalWaker::new(std::env::temp_dir())),
+        kaggle_waker: Arc::new(KaggleWaker::new()),
+        rental_cooldown: RentalCooldownConfig {
+            enabled: false,
+            ..RentalCooldownConfig::default()
+        },
+        control_token: Arc::from("x".repeat(64)),
+    };
+    router(state)
+}
+
+async fn post_json(app: &Router, path: &str, body: Value) -> (StatusCode, Vec<u8>) {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45000))));
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, bytes)
+}
+
+#[tokio::test]
+async fn freecode_reasoning_honors_direct_suffixes_client_effort_and_response_pruning() {
+    let (addr, captured) = start_fake_upstream().await;
+    let app = relay_for_freecode(addr);
+
+    // 1. Direct `-low`, `-medium`, `-high`, `-none` suffixes on OpenAI `/v1/chat/completions`.
+    for (model, expected_thinking, expected_min_max) in [
+        ("freecode/gemini-neon-low", Some(1024u64), 8192u64),
+        ("freecode/gemini-neon-medium", Some(10240), 14336),
+        ("freecode/gemini-neon-high", Some(27904), 32000),
+        ("freecode/gemini-neon-none", None, 8192),
+    ] {
+        let (status, raw) = post_json(
+            &app,
+            "/v1/chat/completions",
+            json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "Hello"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{model}: {}", String::from_utf8_lossy(&raw));
+        let answer: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            answer["choices"][0]["message"]["reasoning_content"],
+            "Checking the route."
+        );
+        assert_eq!(answer["choices"][0]["message"]["content"], "Done.");
+
+        let sent = captured.bodies.lock().unwrap().pop().unwrap();
+        assert_eq!(sent["model"], "gemini-neon");
+        match expected_thinking {
+            Some(budget) => {
+                assert_eq!(sent["thinking"]["type"], "enabled", "{model}");
+                assert_eq!(sent["thinking"]["budget_tokens"], budget, "{model}");
+                assert!(sent["max_tokens"].as_u64().unwrap() >= expected_min_max, "{model}");
+            }
+            None => assert!(sent.get("thinking").is_none(), "{model}: {sent}"),
+        }
+    }
+
+    // 2. Client `reasoning_effort` on OpenAI `/v1/chat/completions` overrides default level
+    //    (including `none` -> `thinking: {type: "disabled"}` without budget splicing).
+    let (status, _) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "freecode/gemini-neon",
+            "reasoning_effort": "low",
+            "messages": [{"role": "user", "content": "Hello"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sent = captured.bodies.lock().unwrap().pop().unwrap();
+    assert_eq!(sent["thinking"], json!({"type": "enabled", "budget_tokens": 1024}));
+
+    let (status, _) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "freecode/gemini-neon",
+            "reasoning_effort": "none",
+            "messages": [{"role": "user", "content": "Hello"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sent = captured.bodies.lock().unwrap().pop().unwrap();
+    assert_eq!(sent["thinking"], json!({"type": "disabled"}));
+
+    // 3. Streaming OpenAI `/v1/chat/completions` -> Freecode preserves cleaned `reasoning_content`.
+    let (status, raw) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "freecode/gemini-neon-high",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Hello"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sse = String::from_utf8(raw).unwrap();
+    assert!(sse.contains("\"reasoning_content\":\"Checking the route.\""), "{sse}");
+    assert!(!sse.contains("[freecode:neon-summary]"), "{sse}");
+    assert!(sse.contains("\"content\":\"Done.\""), "{sse}");
+
+    // 4. Streaming Anthropic `/v1/messages` -> Freecode prunes `[freecode:neon-summary]` while
+    //    preserving Anthropic `event:` framing and direct `-low` suffix.
+    let (status, raw) = post_json(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "freecode/gemini-neon-low",
+            "max_tokens": 8192,
+            "stream": true,
+            "messages": [{"role": "user", "content": "Hello"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sent = captured.bodies.lock().unwrap().pop().unwrap();
+    assert_eq!(sent["thinking"], json!({"type": "enabled", "budget_tokens": 1024}));
+    let sse = String::from_utf8(raw).unwrap();
+    assert!(sse.contains("event: content_block_delta\n"), "{sse}");
+    assert!(sse.contains("\"thinking\":\"Checking the route.\""), "{sse}");
+    assert!(!sse.contains("[freecode:neon-summary]"), "{sse}");
+}

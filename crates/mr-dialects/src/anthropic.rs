@@ -62,14 +62,56 @@ pub fn pivot_request_to_anthropic(
     // Anthropic requires max_tokens and rejects the request outright without it. There is no
     // correct way to guess the client's intent, so a deliberately generous default is used and the
     // value is always sent. Getting this wrong is the most common cause of a hard 400 on this hop.
-    let max_tokens = obj
+    let explicit_max_tokens = obj
         .get("max_tokens")
         .or_else(|| obj.get("max_completion_tokens"))
         .and_then(Value::as_u64)
         // Anthropic requires at least one output token, so a client that sends `max_tokens: 0`
         // would otherwise turn every request into a hard upstream 400: treat it as omitted.
-        .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_MAX_TOKENS);
+        .filter(|n| *n > 0);
+    let mut max_tokens = explicit_max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+
+    if let Some(output_config) = obj.get("output_config").filter(|v| v.is_object()) {
+        out.insert("output_config".into(), output_config.clone());
+    }
+    let mut thinking = obj
+        .get("thinking")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| openai_reasoning_to_anthropic_thinking(obj));
+    if let Some(thinking_val) = thinking.as_mut() {
+        if let Some(budget) = thinking_val
+            .as_object()
+            .filter(|t| t.get("type").and_then(Value::as_str) == Some("enabled"))
+            .and_then(|t| t.get("budget_tokens"))
+            .and_then(Value::as_u64)
+        {
+            match explicit_max_tokens {
+                Some(cap) if cap <= MIN_THINKING_BUDGET => {
+                    // Anthropic requires `budget_tokens >= 1024` and `max_tokens > budget_tokens`,
+                    // so a caller-stated cap at or below 1024 leaves no legal budget to send.
+                    thinking = None;
+                }
+                Some(cap) if budget >= cap => {
+                    let headroom = THINKING_HEADROOM_TOKENS.min(cap / 2);
+                    let fitted = cap
+                        .saturating_sub(headroom)
+                        .max(MIN_THINKING_BUDGET)
+                        .min(cap - 1);
+                    if let Some(t) = thinking_val.as_object_mut() {
+                        t.insert("budget_tokens".into(), json!(fitted));
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    max_tokens = max_tokens.max(budget.saturating_add(THINKING_HEADROOM_TOKENS));
+                }
+            }
+        }
+    }
+    if let Some(thinking_val) = thinking {
+        out.insert("thinking".into(), thinking_val);
+    }
     out.insert("max_tokens".into(), json!(max_tokens));
 
     for key in ["temperature", "top_p"] {
@@ -200,6 +242,54 @@ pub fn pivot_request_to_anthropic(
 /// every current Claude model's output ceiling, so the request never fails for exceeding the limit,
 /// while being small enough that a runaway generation is bounded.
 pub const DEFAULT_MAX_TOKENS: u64 = 8192;
+
+/// Anthropic's minimum legal `thinking.budget_tokens`.
+const MIN_THINKING_BUDGET: u64 = 1024;
+
+/// Answer headroom reserved above `thinking.budget_tokens` when sizing `max_tokens`.
+const THINKING_HEADROOM_TOKENS: u64 = 4096;
+
+/// Map an OpenAI-style `reasoning_effort` or `reasoning` object onto an Anthropic `thinking` block.
+fn openai_reasoning_to_anthropic_thinking(obj: &Map<String, Value>) -> Option<Value> {
+    if let Some(reasoning) = obj.get("reasoning").and_then(Value::as_object) {
+        if reasoning.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return Some(json!({"type": "disabled"}));
+        }
+        if let Some(budget) = reasoning
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+        {
+            return Some(json!({
+                "type": "enabled",
+                "budget_tokens": budget.max(MIN_THINKING_BUDGET),
+            }));
+        }
+        if let Some(effort) = reasoning.get("effort").and_then(Value::as_str) {
+            if let Some(mapped) = effort_to_anthropic_thinking(effort) {
+                return Some(mapped);
+            }
+        }
+        if reasoning.get("enabled").and_then(Value::as_bool) == Some(true) {
+            return Some(json!({"type": "enabled", "budget_tokens": 10240}));
+        }
+    }
+
+    obj.get("reasoning_effort")
+        .and_then(Value::as_str)
+        .and_then(effort_to_anthropic_thinking)
+}
+
+fn effort_to_anthropic_thinking(effort: &str) -> Option<Value> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "disabled" => Some(json!({"type": "disabled"})),
+        "minimal" | "low" => Some(json!({"type": "enabled", "budget_tokens": 1024})),
+        "medium" => Some(json!({"type": "enabled", "budget_tokens": 10240})),
+        "high" => Some(json!({"type": "enabled", "budget_tokens": 24576})),
+        "xhigh" | "ultra" | "max" => Some(json!({"type": "enabled", "budget_tokens": 27904})),
+        _ => None,
+    }
+}
 
 /// Convert a Chat Completions `content` value into Anthropic content blocks.
 fn user_content_to_blocks(content: Option<&Value>) -> Vec<Value> {

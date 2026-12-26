@@ -299,7 +299,12 @@ pub fn steer_adaptive_effort(body: &[u8], model: &str, level: Option<&str>) -> R
         .get("output_config")
         .and_then(|o| o.get("effort"))
         .and_then(Value::as_str)
-        .is_some();
+        .is_some()
+        || object
+            .get("thinking")
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str)
+            == Some("disabled");
     if client_steered_somewhere {
         return serde_json::to_vec(&value).map(Bytes::from).map_err(|e| {
             TranslateError::MalformedRequest {

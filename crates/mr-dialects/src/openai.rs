@@ -160,6 +160,9 @@ pub fn anthropic_request_into_pivot(
     if let Some(stops) = obj.get("stop_sequences") {
         out.insert("stop".into(), stops.clone());
     }
+    if let Some(effort) = anthropic_thinking_to_reasoning_effort(obj) {
+        out.insert("reasoning_effort".into(), json!(effort));
+    }
     carry_routing(obj, ctx.upstream_model, &mut out);
 
     let mut messages: Vec<Value> = Vec::new();
@@ -236,6 +239,48 @@ pub fn anthropic_request_into_pivot(
         value: Value::Object(out),
         stream,
     })
+}
+
+/// Convert an Anthropic `thinking` / `output_config.effort` pair into an OpenAI `reasoning_effort`.
+fn anthropic_thinking_to_reasoning_effort(obj: &Map<String, Value>) -> Option<&'static str> {
+    let thinking = obj.get("thinking").and_then(Value::as_object);
+    let thinking_type = thinking
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str);
+    if thinking_type == Some("disabled") {
+        return Some("none");
+    }
+    if let Some(effort) = obj
+        .get("output_config")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("effort"))
+        .and_then(Value::as_str)
+    {
+        return match effort.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "disabled" => Some("none"),
+            "minimal" => Some("minimal"),
+            "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "xhigh" | "ultra" | "max" => Some("xhigh"),
+            _ => None,
+        };
+    }
+    match thinking_type {
+        Some("adaptive") => Some("high"),
+        Some("enabled") => {
+            let budget = thinking
+                .and_then(|t| t.get("budget_tokens"))
+                .and_then(Value::as_u64);
+            Some(match budget {
+                Some(b) if b <= 2048 => "low",
+                Some(b) if b <= 16384 => "medium",
+                Some(_) => "high",
+                None => "medium",
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Convert an Anthropic tool definition to a Chat Completions function definition.
@@ -457,12 +502,18 @@ pub fn pivot_response_to_anthropic(
     // Reasoning content has to be emitted before the answer, because an Anthropic client renders
     // blocks in order and a thinking block after the text reads as the model contradicting itself.
     if let Some(rc) = message
-        .and_then(|m| m.get("reasoning_content"))
-        .and_then(Value::as_str)
+        .and_then(|m| {
+            m.get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    m.get("reasoning")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+        })
     {
-        if !rc.is_empty() {
-            content.push(json!({"type": "thinking", "thinking": rc}));
-        }
+        content.push(json!({"type": "thinking", "thinking": rc}));
     }
 
     if let Some(text) = message
@@ -797,18 +848,6 @@ fn translate_chunk(
             })
             .to_string(),
         ));
-        out.push(sse::named_frame(
-            "content_block_start",
-            &json!({
-                "type": "content_block_start",
-                "index": 0,
-                "content_block": {"type": "text", "text": ""}
-            })
-            .to_string(),
-        ));
-        state.open_block = Some(0);
-        state.open_block_type = Some("text".into());
-        state.next_index = 1;
     }
 
     if let Some(u) = chunk
@@ -825,42 +864,46 @@ fn translate_chunk(
         .and_then(|c| c.first())
         .and_then(|c| c.get("delta"));
 
-    if let Some(rc) = delta
-        .and_then(|d| d.get("reasoning_content"))
-        .and_then(Value::as_str)
-    {
-        if !rc.is_empty() {
-            if state.open_block_type.as_deref() != Some("thinking") {
-                if let Some(idx) = state.open_block.take() {
-                    out.push(sse::named_frame(
-                        "content_block_stop",
-                        &json!({"type": "content_block_stop", "index": idx}).to_string(),
-                    ));
-                }
-                let i = state.next_index;
-                state.next_index += 1;
-                state.open_block = Some(i);
-                state.open_block_type = Some("thinking".into());
+    if let Some(rc) = delta.and_then(|d| {
+        d.get("reasoning_content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                d.get("reasoning")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+    }) {
+        if state.open_block_type.as_deref() != Some("thinking") {
+            if let Some(idx) = state.open_block.take() {
                 out.push(sse::named_frame(
-                    "content_block_start",
-                    &json!({
-                        "type": "content_block_start",
-                        "index": i,
-                        "content_block": {"type": "thinking", "thinking": ""}
-                    })
-                    .to_string(),
+                    "content_block_stop",
+                    &json!({"type": "content_block_stop", "index": idx}).to_string(),
                 ));
             }
+            let i = state.next_index;
+            state.next_index += 1;
+            state.open_block = Some(i);
+            state.open_block_type = Some("thinking".into());
             out.push(sse::named_frame(
-                "content_block_delta",
+                "content_block_start",
                 &json!({
-                    "type": "content_block_delta",
-                    "index": state.open_block.unwrap_or(0),
-                    "delta": {"type": "thinking_delta", "thinking": rc}
+                    "type": "content_block_start",
+                    "index": i,
+                    "content_block": {"type": "thinking", "thinking": ""}
                 })
                 .to_string(),
             ));
         }
+        out.push(sse::named_frame(
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": state.open_block.unwrap_or(0),
+                "delta": {"type": "thinking_delta", "thinking": rc}
+            })
+            .to_string(),
+        ));
     }
 
     if let Some(text) = delta.and_then(|d| d.get("content")).and_then(Value::as_str) {
@@ -1398,41 +1441,80 @@ fn sse_to_openai_chunk(
         "content_block_start" => {
             let cb = chunk.get("content_block").cloned().unwrap_or(Value::Null);
 
-            if cb.get("type").and_then(Value::as_str) == Some("tool_use") {
-                let block = chunk.get("index").and_then(Value::as_u64).unwrap_or(0);
+            match cb.get("type").and_then(Value::as_str) {
+                Some("tool_use") => {
+                    let block = chunk.get("index").and_then(Value::as_u64).unwrap_or(0);
 
-                let ti = *st.tool_indices.entry(block).or_insert_with(|| {
-                    let i = st.next_tool_index;
+                    let ti = *st.tool_indices.entry(block).or_insert_with(|| {
+                        let i = st.next_tool_index;
 
-                    st.next_tool_index += 1;
+                        st.next_tool_index += 1;
 
-                    i
-                });
+                        i
+                    });
 
-                out.push(sse::data_frame(
-                    &json!({
+                    out.push(sse::data_frame(
+                        &json!({
 
-                        "id": st.id, "object": "chat.completion.chunk",
+                            "id": st.id, "object": "chat.completion.chunk",
 
-                        "created": mr_core::ids::now_millis() / 1000, "model": st.model,
+                            "created": mr_core::ids::now_millis() / 1000, "model": st.model,
 
-                        "choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "choices": [{"index": 0, "delta": {"tool_calls": [{
 
-                            "index": ti,
+                                "index": ti,
 
-                            "id": cb.get("id").cloned().unwrap_or(json!("")),
+                                "id": cb.get("id").cloned().unwrap_or(json!("")),
 
-                            "type": "function",
+                                "type": "function",
 
-                            "function": {"name": cb.get("name").cloned().unwrap_or(json!("")),
+                                "function": {"name": cb.get("name").cloned().unwrap_or(json!("")),
 
-                                         "arguments": ""}
+                                             "arguments": ""}
 
-                        }]}, "finish_reason": Value::Null}]
+                            }]}, "finish_reason": Value::Null}]
 
-                    })
-                    .to_string(),
-                ));
+                        })
+                        .to_string(),
+                    ));
+                }
+                Some("thinking") => {
+                    if let Some(t) = cb
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push(sse::data_frame(
+                            &json!({
+                                "id": st.id, "object": "chat.completion.chunk",
+                                "created": mr_core::ids::now_millis() / 1000, "model": st.model,
+                                "choices": [{"index": 0,
+                                             "delta": {"reasoning_content": t},
+                                             "finish_reason": Value::Null}]
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+                Some("text") => {
+                    if let Some(t) = cb
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push(sse::data_frame(
+                            &json!({
+                                "id": st.id, "object": "chat.completion.chunk",
+                                "created": mr_core::ids::now_millis() / 1000, "model": st.model,
+                                "choices": [{"index": 0,
+                                             "delta": {"content": t},
+                                             "finish_reason": Value::Null}]
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
 

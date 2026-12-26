@@ -544,9 +544,10 @@ pub fn translate_sse_data_for(
                     .get_or_insert_with(|| openai::OpenAiStreamState::new_for(ctx.upstream_model))
             }),
         ),
-        (Dialect::Anthropic, Dialect::Freecode) => {
-            Ok(prune_freecode_neon_summary_sse(data).into_iter().collect())
-        }
+        (Dialect::Anthropic, Dialect::Freecode) => Ok(prune_freecode_neon_summary_sse(data)
+            .map(|cleaned| anthropic_sse_frame(&cleaned))
+            .into_iter()
+            .collect()),
         (Dialect::OpenAi, Dialect::Freecode) => {
             let Some(cleaned) = prune_freecode_neon_summary_sse(data) else {
                 return Ok(Vec::new());
@@ -713,6 +714,17 @@ fn prune_freecode_neon_summary_bytes(body: &[u8]) -> Option<Bytes> {
         return None;
     }
     serde_json::to_vec(&value).ok().map(Bytes::from)
+}
+
+/// Frame one Anthropic SSE JSON payload with its `event:` header (`type` field) so callers
+/// forwarding a translated/filtered Anthropic stream keep valid Anthropic SSE framing.
+fn anthropic_sse_frame(data: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
+        if let Some(kind) = value.get("type").and_then(serde_json::Value::as_str) {
+            return sse::named_frame(kind, data);
+        }
+    }
+    sse::data_frame(data)
 }
 
 /// Remove `[freecode:neon-summary]` from one Freecode Anthropic SSE JSON payload.

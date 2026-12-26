@@ -2217,10 +2217,17 @@ fn outgoing_is_json(headers: &HeaderMap, translated: bool, body: &[u8]) -> bool 
             .is_some_and(|suffix| suffix.eq_ignore_ascii_case("+json"))
 }
 
+/// Fallback ceiling when an OpenAI client omitted `max_tokens` on a translated Anthropic-family
+/// request and the model entry declares no `max_output_tokens`: 32k fits every current thinking
+/// model (Claude Opus 4 is 32k, Sonnet 4+ is 64k, Gemini is 65k) while leaving room for high
+/// reasoning budgets instead of crushing them under `anthropic::DEFAULT_MAX_TOKENS` (8192).
+const DEFAULT_TRANSLATED_THINKING_CEILING: u32 = 32_000;
+
 fn apply_reasoning_level(
     outgoing: &[u8],
     step: &StepPlan,
     translated: bool,
+    client_stated_cap: Option<u32>,
     level_override: Option<mr_core::dialect::ReasoningLevel>,
     route: RouteKind,
 ) -> Result<Option<Vec<u8>>, String> {
@@ -2263,7 +2270,19 @@ fn apply_reasoning_level(
         "the request body is not JSON, so a reasoning level cannot be applied".to_string()
     })?;
     // Read before the body is borrowed mutably: the cap decides how much of it thinking may take.
-    let output_cap = stated_output_cap(&body);
+    let anthropic_family = matches!(
+        step.dialect,
+        Dialect::Anthropic | Dialect::Zcode | Dialect::ClaudeCli | Dialect::Freecode
+    );
+    let synthesized_max_tokens = translated && anthropic_family && client_stated_cap.is_none();
+    let output_cap = if synthesized_max_tokens {
+        Some(
+            step.max_output_tokens
+                .unwrap_or(DEFAULT_TRANSLATED_THINKING_CEILING),
+        )
+    } else {
+        stated_output_cap(&body)
+    };
     let Some(object) = body.as_object_mut() else {
         return Ok(None);
     };
@@ -2302,6 +2321,34 @@ fn apply_reasoning_level(
         }
         if merge_reasoning(object, &fragment) {
             changed = true;
+            // When `max_tokens` was synthesized by OpenAI->Anthropic translation (8192 default),
+            // raise it above the merged thinking budget so Anthropic never rejects `max_tokens <= budget_tokens`.
+            if synthesized_max_tokens {
+                if let Some(budget) = object
+                    .get("thinking")
+                    .and_then(serde_json::Value::as_object)
+                    .filter(|t| {
+                        t.get("type").and_then(serde_json::Value::as_str) == Some("enabled")
+                    })
+                    .and_then(|t| t.get("budget_tokens"))
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    let ceiling = u64::from(
+                        step.max_output_tokens
+                            .unwrap_or(DEFAULT_TRANSLATED_THINKING_CEILING),
+                    );
+                    let needed = budget
+                        .saturating_add(u64::from(mr_core::snapshot::THINKING_HEADROOM_TOKENS))
+                        .min(ceiling);
+                    let current = object
+                        .get("max_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    if needed > current {
+                        object.insert("max_tokens".into(), serde_json::json!(needed));
+                    }
+                }
+            }
         }
     }
 
@@ -2363,8 +2410,11 @@ fn apply_system_message(
             );
             changed = true;
         }
-        // Anthropic keeps it beside `messages` rather than inside them.
-        mr_core::dialect::Dialect::Anthropic => {
+        // Anthropic and its Messages-wire siblings keep it beside `messages` rather than inside them.
+        mr_core::dialect::Dialect::Anthropic
+        | mr_core::dialect::Dialect::Zcode
+        | mr_core::dialect::Dialect::ClaudeCli
+        | mr_core::dialect::Dialect::Freecode => {
             let existing = object.get("system").cloned();
             let merged = match existing {
                 None => serde_json::json!(message),
@@ -2485,13 +2535,16 @@ fn merge_reasoning(
     };
     let mut changed = false;
     for (key, value) in fragment {
-        // A \`thinking: {type: "adaptive"}\` block already on the body is the client's own
-        // statement of how reasoning is steered. The API that shape is built for refuses a budget
-        // beside \`adaptive\`, so splicing the step's \`enabled\` fragment into it would both corrupt
-        // the client's intent and hand the request a 400. Left untouched on every dialect.
+        // A `thinking: {type: "adaptive"}` or `thinking: {type: "disabled"}` block already on the
+        // body is the client's own statement of how reasoning is steered. Splicing the step's
+        // `enabled` budget into either would corrupt the client's intent and hand the request a
+        // 400. Left untouched on every dialect.
         if key == "thinking" {
             if let Some(serde_json::Value::Object(existing)) = object.get(key) {
-                if existing.get("type").and_then(serde_json::Value::as_str) == Some("adaptive") {
+                if matches!(
+                    existing.get("type").and_then(serde_json::Value::as_str),
+                    Some("adaptive" | "disabled")
+                ) {
                     continue;
                 }
             }
@@ -3232,7 +3285,7 @@ async fn dispatch_routed(
     // offer it falls back to that model's highest — the same substitution rule as a direct name.
     let mut combo = None;
     let mut direct = None;
-    let mut level_override: Option<mr_core::dialect::ReasoningLevel> = None;
+    let level_override: Option<mr_core::dialect::ReasoningLevel>;
     match resolution {
         Resolution::Combo { plan, level } => {
             combo = Some(plan);
@@ -3253,6 +3306,7 @@ async fn dispatch_routed(
                     "the requested reasoning level is not one this model offers; using its highest"
                 );
             }
+            level_override = mr_core::dialect::ReasoningLevel::from_u8(level);
             direct = Some(step);
         }
         Resolution::NotFound { reason } => {
@@ -5581,7 +5635,21 @@ async fn attempt_step(
     // which is exactly why the rewrite is a merge rather than a re-encode, and why it retargets
     // the `model` field in the same pass.
     if inspect_json {
-        match apply_reasoning_level(&outgoing, step, translated_body, level_override, route) {
+        let client_stated_cap = if translated_body {
+            serde_json::from_slice::<serde_json::Value>(bytes)
+                .ok()
+                .and_then(|v| stated_output_cap(&v))
+        } else {
+            None
+        };
+        match apply_reasoning_level(
+            &outgoing,
+            step,
+            translated_body,
+            client_stated_cap,
+            level_override,
+            route,
+        ) {
             Ok(Some(body)) => outgoing = body.into(),
             Ok(None) => {}
             Err(message) => {
@@ -6484,7 +6552,10 @@ async fn attempt_step(
             // so the response half is always a translation — including for an OpenAI client, whose
             // request needed none. Reporting `false` here would hand a non-streaming client raw
             // `data:` frames instead of the one document it asked for.
-            let response_translated = translated_body || step.dialect == Dialect::Cursor;
+            // Freecode responses also run through the response translator so `[freecode:neon-summary]`
+            // markers are pruned from thought blocks for Anthropic clients as well as OpenAI clients.
+            let response_translated =
+                translated_body || matches!(step.dialect, Dialect::Cursor | Dialect::Freecode);
             let client_response = match build_client_response(
                 ctx,
                 response_translated,
@@ -10300,6 +10371,36 @@ fn clamp_generation_caps(body: Bytes, ceiling: Option<u32>) -> Bytes {
             changed = true;
         }
     }
+    if let Some(budget) = value
+        .get("thinking")
+        .and_then(serde_json::Value::as_object)
+        .filter(|t| t.get("type").and_then(serde_json::Value::as_str) == Some("enabled"))
+        .and_then(|t| t.get("budget_tokens"))
+        .and_then(serde_json::Value::as_u64)
+    {
+        let effective_cap = value
+            .get("max_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(u64::from(ceiling));
+        if budget >= effective_cap {
+            let headroom =
+                u64::from(mr_core::snapshot::THINKING_HEADROOM_TOKENS).min(effective_cap / 2);
+            let fitted = effective_cap.saturating_sub(headroom);
+            if fitted >= u64::from(mr_core::snapshot::MIN_THINKING_BUDGET)
+                && fitted < effective_cap
+            {
+                if let Some(thinking) = value
+                    .get_mut("thinking")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    thinking.insert("budget_tokens".into(), serde_json::json!(fitted));
+                }
+            } else if let Some(object) = value.as_object_mut() {
+                object.remove("thinking");
+            }
+            changed = true;
+        }
+    }
     if !changed {
         return body;
     }
@@ -10824,5 +10925,106 @@ mod audit_tests {
             forwardable_query(Some("limit=5&provider=acme&after=x")).as_deref(),
             Some("limit=5&after=x")
         );
+    }
+
+    #[test]
+    fn merge_reasoning_preserves_explicit_disabled_thinking() {
+        let mut body = serde_json::json!({
+            "model": "gemini-neon",
+            "max_tokens": 8192,
+            "thinking": {"type": "disabled"}
+        });
+        let fragment = serde_json::json!({
+            "thinking": {"type": "enabled", "budget_tokens": 10240}
+        });
+        assert!(!super::merge_reasoning(
+            body.as_object_mut().unwrap(),
+            &fragment
+        ));
+        assert_eq!(body["thinking"], serde_json::json!({"type": "disabled"}));
+    }
+
+    #[test]
+    fn direct_model_level_and_translated_default_max_tokens_apply_distinct_budgets() {
+        use mr_core::config::Config;
+        use mr_core::dialect::{Capability, Dialect, ReasoningLevel, RouteKind};
+        use mr_core::model::{ModelEntry, Provider};
+        use mr_core::snapshot::{Resolution, RoutingSnapshot};
+
+        let mut config = Config::default();
+        let mut provider = Provider::new(
+            "freecode",
+            Dialect::Freecode,
+            "https://api.freecode.sh/api/workspace/inference/v1",
+        );
+        provider.capabilities = vec![
+            Capability::Chat,
+            Capability::Messages,
+            Capability::Reasoning,
+        ];
+        let entry: ModelEntry =
+            serde_json::from_value(serde_json::json!({"id": "gemini-neon"})).unwrap();
+        provider.models.push(entry);
+        config.providers.push(provider);
+        let snapshot = RoutingSnapshot::compile(&config).unwrap();
+
+        let translated_base =
+            br#"{"model":"gemini-neon","max_tokens":8192,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}"#;
+
+        for (requested, expected_budget, expected_min_max_tokens) in [
+            ("freecode/gemini-neon-low", Some(1024u64), 8192u64),
+            ("freecode/gemini-neon-medium", Some(10240), 14336),
+            ("freecode/gemini-neon-high", Some(27904), 32000),
+            ("freecode/gemini-neon-none", None, 8192),
+        ] {
+            let Resolution::Direct { step, level, .. } = snapshot.resolve(requested) else {
+                panic!("expected direct resolution for {requested}");
+            };
+            let level_override = ReasoningLevel::from_u8(level);
+            let rewritten = super::apply_reasoning_level(
+                translated_base,
+                step,
+                true,
+                None,
+                level_override,
+                RouteKind::ChatCompletions,
+            )
+            .unwrap();
+            match expected_budget {
+                Some(budget) => {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&rewritten.expect("expected reasoning fragment"))
+                            .unwrap();
+                    assert_eq!(body["thinking"]["type"], "enabled", "{requested}");
+                    assert_eq!(body["thinking"]["budget_tokens"], budget, "{requested}");
+                    assert!(
+                        body["max_tokens"].as_u64().unwrap() >= expected_min_max_tokens,
+                        "{requested}: {:?}",
+                        body["max_tokens"]
+                    );
+                    assert!(
+                        body["max_tokens"].as_u64().unwrap() > budget,
+                        "{requested}: max_tokens must exceed budget_tokens"
+                    );
+                }
+                None => {
+                    assert!(rewritten.is_none(), "{requested} should not inject thinking");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clamp_generation_caps_refits_thinking_budget_under_clamped_max_tokens() {
+        let raw = bytes::Bytes::from_static(
+            br#"{"model":"claude","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":24576}}"#,
+        );
+        let clamped = super::clamp_generation_caps(raw, Some(16384));
+        let body: serde_json::Value = serde_json::from_slice(&clamped).unwrap();
+        assert_eq!(body["max_tokens"], 16384);
+        assert_eq!(body["thinking"]["type"], "enabled");
+        let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
+        assert_eq!(budget, 12288);
+        assert!(budget < 16384);
     }
 }

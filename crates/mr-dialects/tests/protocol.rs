@@ -468,3 +468,211 @@ fn openai_tool_buffer_limit_and_upstream_errors_end_without_success() {
         );
     }
 }
+
+#[test]
+fn openai_to_anthropic_and_freecode_request_translates_reasoning_fields() {
+    for upstream in [Dialect::Anthropic, Dialect::Freecode] {
+        let context = TranslateCtx::new(RouteKind::ChatCompletions, upstream, "gemini-neon");
+
+        // Effort strings map to Anthropic `thinking` and size `max_tokens` above `budget_tokens`.
+        for (effort, expected_budget) in [
+            ("low", 1024u64),
+            ("medium", 10240),
+            ("high", 24576),
+            ("xhigh", 27904),
+            ("max", 27904),
+        ] {
+            let req = json!({
+                "model": "freecode/gemini-neon",
+                "reasoning_effort": effort,
+                "messages": [{"role": "user", "content": "Think"}]
+            });
+            let sent = translate_request(&context, req.to_string().as_bytes())
+                .unwrap()
+                .unwrap();
+            let wire: Value = serde_json::from_slice(&sent.body).unwrap();
+            assert_eq!(wire["thinking"]["type"], "enabled", "{effort}");
+            assert_eq!(wire["thinking"]["budget_tokens"], expected_budget, "{effort}");
+            assert!(
+                wire["max_tokens"].as_u64().unwrap() > expected_budget,
+                "max_tokens must exceed budget_tokens for {effort}"
+            );
+        }
+
+        // `none` / disabled emits `thinking: {type: "disabled"}` so the relay does not inject a default budget.
+        let disabled = json!({
+            "model": "freecode/gemini-neon",
+            "reasoning_effort": "none",
+            "messages": [{"role": "user", "content": "No thinking"}]
+        });
+        let sent = translate_request(&context, disabled.to_string().as_bytes())
+            .unwrap()
+            .unwrap();
+        let wire: Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(wire["thinking"], json!({"type": "disabled"}));
+
+        // Explicit `max_tokens` clamps the translated budget safely below the caller's cap.
+        let capped = json!({
+            "model": "freecode/gemini-neon",
+            "max_tokens": 4096,
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "Short"}]
+        });
+        let sent = translate_request(&context, capped.to_string().as_bytes())
+            .unwrap()
+            .unwrap();
+        let wire: Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(wire["max_tokens"], 4096);
+        assert_eq!(wire["thinking"]["type"], "enabled");
+        let budget = wire["thinking"]["budget_tokens"].as_u64().unwrap();
+        assert!((1024..4096).contains(&budget), "budget={budget}");
+
+        // A cap at or below 1024 leaves no legal Anthropic budget and omits `thinking`.
+        let tiny = json!({
+            "model": "freecode/gemini-neon",
+            "max_tokens": 1024,
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "Tiny"}]
+        });
+        let sent = translate_request(&context, tiny.to_string().as_bytes())
+            .unwrap()
+            .unwrap();
+        let wire: Value = serde_json::from_slice(&sent.body).unwrap();
+        assert!(wire.get("thinking").is_none());
+
+        // Nested `reasoning` object (`max_tokens`, `enabled: false`) and pass-through `thinking`/`output_config`.
+        let nested = json!({
+            "model": "freecode/gemini-neon",
+            "reasoning": {"max_tokens": 6000},
+            "messages": [{"role": "user", "content": "Budget"}]
+        });
+        let sent = translate_request(&context, nested.to_string().as_bytes())
+            .unwrap()
+            .unwrap();
+        let wire: Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(wire["thinking"], json!({"type": "enabled", "budget_tokens": 6000}));
+        assert!(wire["max_tokens"].as_u64().unwrap() > 6000);
+
+        let passthrough = json!({
+            "model": "freecode/gemini-neon",
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "Adaptive"}]
+        });
+        let sent = translate_request(&context, passthrough.to_string().as_bytes())
+            .unwrap()
+            .unwrap();
+        let wire: Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(wire["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(wire["output_config"], json!({"effort": "high"}));
+    }
+}
+
+#[test]
+fn anthropic_to_openai_request_translates_thinking_and_output_config() {
+    let context = TranslateCtx::new(RouteKind::Messages, Dialect::OpenAi, "gpt-5");
+    for (extra, expected) in [
+        (json!({"thinking": {"type": "disabled"}}), "none"),
+        (json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}), "low"),
+        (json!({"thinking": {"type": "enabled", "budget_tokens": 10240}}), "medium"),
+        (json!({"thinking": {"type": "enabled", "budget_tokens": 32000}}), "high"),
+        (json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}), "low"),
+        (json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}}), "xhigh"),
+        (json!({"thinking": {"type": "adaptive"}}), "high"),
+    ] {
+        let mut req = json!({
+            "model": "openai/gpt-5",
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": "Hi"}]
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let sent = translate_request(&context, req.to_string().as_bytes())
+            .unwrap()
+            .unwrap();
+        let wire: Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(wire["reasoning_effort"], expected, "{extra}");
+    }
+}
+
+#[test]
+fn freecode_and_openai_streams_preserve_reasoning_cleanly() {
+    use mr_dialects::StreamState;
+
+    // OpenAI client <- Freecode SSE: initial thinking on content_block_start + thinking_delta with neon marker.
+    let openai_ctx = TranslateCtx::new(RouteKind::ChatCompletions, Dialect::Freecode, "gemini-neon");
+    let mut state = StreamState::default();
+    let frames = [
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"[freecode:neon-summary]\nStart "}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"[freecode:neon-summary]\n"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 2"}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Answer"}}),
+    ];
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    for frame in &frames {
+        for wire in
+            mr_dialects::translate_sse_data_for(&openai_ctx, &frame.to_string(), Some(&mut state))
+                .unwrap()
+        {
+            let payload = sse_payload(&wire);
+            let delta = &payload["choices"][0]["delta"];
+            if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+                reasoning.push_str(r);
+            }
+            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                content.push_str(c);
+            }
+        }
+    }
+    assert_eq!(reasoning, "Start step 2");
+    assert_eq!(content, "Answer");
+
+    // Anthropic client <- Freecode SSE keeps named Anthropic `event:` framing while pruning neon marker.
+    let anthropic_ctx = TranslateCtx::new(RouteKind::Messages, Dialect::Freecode, "gemini-neon");
+    let only_marker = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"[freecode:neon-summary]\n"}}"#;
+    assert!(
+        mr_dialects::translate_sse_data_for(&anthropic_ctx, only_marker, None)
+            .unwrap()
+            .is_empty()
+    );
+    let mixed = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"[freecode:neon-summary]\nThought"}}"#;
+    let out = mr_dialects::translate_sse_data_for(&anthropic_ctx, mixed, None).unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(out[0].starts_with("event: content_block_delta\ndata: "));
+    assert_eq!(sse_payload(&out[0])["delta"]["thinking"], "Thought");
+
+    // Anthropic client <- OpenAI SSE opens `thinking` at block 0 without a preceding empty text block,
+    // and reads `reasoning` as a fallback for `reasoning_content`.
+    let oa_to_anth = TranslateCtx::new(RouteKind::Messages, Dialect::OpenAi, "fixture");
+    let mut astate = mr_dialects::openai::AnthropicStreamState::new("fixture");
+    let mut events = Vec::new();
+    for frame in [
+        json!({"choices":[{"delta":{"reasoning":"pondering"}}]}),
+        json!({"choices":[{"delta":{"content":"done"}}]}),
+    ] {
+        events.extend(
+            mr_dialects::openai::sse_to_anthropic_for(&oa_to_anth, &frame.to_string(), Some(&mut astate))
+                .unwrap(),
+        );
+    }
+    events.extend(
+        mr_dialects::openai::sse_to_anthropic_for(&oa_to_anth, "[DONE]", Some(&mut astate)).unwrap(),
+    );
+    let block_starts: Vec<(u64, String)> = events
+        .iter()
+        .map(|e| sse_payload(e))
+        .filter(|v| v["type"] == "content_block_start")
+        .map(|v| {
+            (
+                v["index"].as_u64().unwrap(),
+                v["content_block"]["type"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        block_starts,
+        vec![(0, "thinking".to_owned()), (1, "text".to_owned())]
+    );
+}
