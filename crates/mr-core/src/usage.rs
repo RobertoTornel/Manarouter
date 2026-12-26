@@ -174,49 +174,91 @@ impl TokenUsage {
     /// actually present is what makes the reading survive that, and there is no ambiguity to lose:
     /// no provider means two different things by `prompt_tokens` and `input_tokens`.
     pub fn from_usage_object(usage: &Value) -> Self {
+        let raw_input = count_at(
+            usage,
+            &[
+                &["prompt_tokens"],
+                &["input_tokens"],
+                &["promptTokenCount"],
+                &["inputTokens"],
+            ],
+        );
+        let output_tokens = count_at(
+            usage,
+            &[
+                &["completion_tokens"],
+                &["output_tokens"],
+                &["candidatesTokenCount"],
+                &["outputTokens"],
+            ],
+        );
+        let cache_read_tokens = count_at(
+            usage,
+            &[
+                &["prompt_tokens_details", "cached_tokens"],
+                &["prompt_tokens_details", "cache_read_tokens"],
+                &["prompt_tokens_details", "cached_prompt_tokens"],
+                &["input_tokens_details", "cached_tokens"],
+                &["input_tokens_details", "cache_read_tokens"],
+                &["cache_read_input_tokens"],
+                // DeepSeek / vLLM / SGLang / SEA-LION / LiteLLM spelling.
+                &["prompt_cache_hit_tokens"],
+                &["prompt_cache_read_tokens"],
+                &["cachedContentTokenCount"],
+                &["cacheReadInputTokens"],
+                &["cache_read_tokens"],
+                &["cached_tokens"],
+                // Command Code / the Vercel AI SDK put the split one level down, under a
+                // camelCase `inputTokenDetails`. Without these two paths a cached turn records
+                // a cache miss, which overstates its cost.
+                &["inputTokenDetails", "cacheReadTokens"],
+            ],
+        );
+        let cache_write_tokens = count_at(
+            usage,
+            &[
+                &["cache_creation_input_tokens"],
+                &["cacheCreationInputTokens"],
+                &["prompt_tokens_details", "cache_write_tokens"],
+                &["prompt_tokens_details", "cache_creation_tokens"],
+                &["input_tokens_details", "cache_write_tokens"],
+                &["input_tokens_details", "cache_creation_tokens"],
+                &["cache_write_tokens"],
+                &["cache_creation_tokens"],
+                &["inputTokenDetails", "cacheWriteTokens"],
+            ],
+        );
+        // Anthropic Messages (and Freecode) report `input_tokens` as the *uncached* slice alone,
+        // with `cache_read_input_tokens` and `cache_creation_input_tokens` reported alongside it,
+        // whereas `TokenUsage::input_tokens` is the inclusive prompt total. OpenAI Responses also
+        // spells the field `input_tokens`, but nests its cached share under `input_tokens_details`
+        // and already includes it in `input_tokens`. Fold the Anthropic split into the inclusive
+        // total only when the Anthropic cache fields are present without an inclusive wrapper.
+        let anthropic_split = usage.get("prompt_tokens").is_none()
+            && usage.get("input_tokens_details").is_none()
+            && (usage.get("cache_read_input_tokens").is_some()
+                || usage.get("cache_creation_input_tokens").is_some()
+                || usage.get("cacheReadInputTokens").is_some()
+                || usage.get("cacheCreationInputTokens").is_some());
+        let input_tokens = if anthropic_split {
+            match (raw_input, cache_read_tokens, cache_write_tokens) {
+                (Some(uncached), r, w) => Some(
+                    uncached
+                        .saturating_add(r.unwrap_or(0))
+                        .saturating_add(w.unwrap_or(0)),
+                ),
+                (None, Some(r), w) => Some(r.saturating_add(w.unwrap_or(0))),
+                (None, None, Some(w)) => Some(w),
+                (None, None, None) => None,
+            }
+        } else {
+            raw_input
+        };
         Self {
-            input_tokens: count_at(
-                usage,
-                &[
-                    &["prompt_tokens"],
-                    &["input_tokens"],
-                    &["promptTokenCount"],
-                    &["inputTokens"],
-                ],
-            ),
-            output_tokens: count_at(
-                usage,
-                &[
-                    &["completion_tokens"],
-                    &["output_tokens"],
-                    &["candidatesTokenCount"],
-                    &["outputTokens"],
-                ],
-            ),
-            cache_read_tokens: count_at(
-                usage,
-                &[
-                    &["prompt_tokens_details", "cached_tokens"],
-                    &["input_tokens_details", "cached_tokens"],
-                    &["cache_read_input_tokens"],
-                    &["cachedContentTokenCount"],
-                    &["cacheReadInputTokens"],
-                    &["cached_tokens"],
-                    // Command Code / the Vercel AI SDK put the split one level down, under a
-                    // camelCase `inputTokenDetails`. Without these two paths a cached turn records
-                    // a cache miss, which overstates its cost.
-                    &["inputTokenDetails", "cacheReadTokens"],
-                ],
-            ),
-            cache_write_tokens: count_at(
-                usage,
-                &[
-                    &["cache_creation_input_tokens"],
-                    &["cacheCreationInputTokens"],
-                    &["prompt_tokens_details", "cache_creation_tokens"],
-                    &["inputTokenDetails", "cacheWriteTokens"],
-                ],
-            ),
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
         }
     }
 
@@ -266,18 +308,24 @@ impl TokenUsage {
         Self::default()
     }
 
-    /// Merge a later report over an earlier one, keeping whatever the later one omitted.
-    ///
-    /// A stream reports usage across frames — OpenAI sends one final frame, Anthropic splits input
-    /// across `message_start` and output across `message_delta`, and a gateway may send both. Later
-    /// frames win field by field, which is what makes "the most complete report so far" fall out of
-    /// the fold instead of needing a choice about which frame to trust.
+    /// Merge a later report over an earlier one, keeping whatever the later one omitted and never
+    /// letting a trailing zero overwrite a non-zero count reported earlier in the same stream
+    /// (Anthropic proxies frequently emit `cache_read_input_tokens: 0` on `message_delta` after
+    /// reporting the real cache hit on `message_start`).
     pub fn merged_with(self, later: Self) -> Self {
+        fn merge_count(earlier: Option<u64>, later: Option<u64>) -> Option<u64> {
+            match (earlier, later) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        }
         Self {
-            input_tokens: later.input_tokens.or(self.input_tokens),
-            output_tokens: later.output_tokens.or(self.output_tokens),
-            cache_read_tokens: later.cache_read_tokens.or(self.cache_read_tokens),
-            cache_write_tokens: later.cache_write_tokens.or(self.cache_write_tokens),
+            input_tokens: merge_count(self.input_tokens, later.input_tokens),
+            output_tokens: merge_count(self.output_tokens, later.output_tokens),
+            cache_read_tokens: merge_count(self.cache_read_tokens, later.cache_read_tokens),
+            cache_write_tokens: merge_count(self.cache_write_tokens, later.cache_write_tokens),
         }
     }
 }

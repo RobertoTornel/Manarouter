@@ -578,3 +578,75 @@ test('account profiles collapse by default and auto-save on close', () => {
   assert.match(rentalsSource, /https:\/\/huggingface\.co\/settings\/tokens/);
   assert.doesNotMatch(rentalsSource, /\.innerHTML\s*=/);
 });
+
+test('At a glance averages remaining quota per service and plan across accounts', async () => {
+  const { summarizeGlance } = await import(new URL('../view-quota.js', import.meta.url));
+  const provider = {
+    id: 'codex',
+    label: 'OpenAI Codex',
+    model_plans: [
+      { id: 'plus', label: 'Plus' },
+      { id: 'pro', label: 'Pro' },
+    ],
+  };
+  const rowA = { provider, account: { id: 'a1', model_plan: 'plus' }, key: 'codex\u0000a1' };
+  const rowB = { provider, account: { id: 'a2', model_plan: 'plus' }, key: 'codex\u0000a2' };
+  const rowC = { provider, account: { id: 'a3' }, key: 'codex\u0000a3' };
+  const records = new Map([
+    [rowA.key, {
+      windows: [
+        { key: '5h', family: 'session', fraction_reported: true, remaining_percentage: 80, total: 100, reset_at: '2026-12-27T02:00:00Z' },
+        { key: '1w', family: 'weekly', fraction_reported: true, remaining_percentage: 60, total: 100, reset_at: '2026-12-30T00:00:00Z' },
+      ],
+    }],
+    [rowB.key, {
+      windows: [
+        { key: '5h', family: 'session', fraction_reported: true, remaining_percentage: 40, total: 100, reset_at: '2026-12-27T01:00:00Z' },
+        { key: '1w', family: 'weekly', fraction_reported: true, remaining_percentage: 80, total: 100, reset_at: '2026-12-31T00:00:00Z' },
+      ],
+    }],
+    [rowC.key, {
+      plan: 'pro',
+      windows: [
+        { key: '5h', family: 'session', fraction_reported: true, remaining_percentage: 90, total: 100, reset_at: '2026-12-27T03:00:00Z' },
+      ],
+    }],
+  ]);
+
+  const result = summarizeGlance([{ provider, rows: [rowA, rowB, rowC] }], records);
+  assert.equal(result.length, 1);
+  assert.equal(result[0].plans.length, 2);
+
+  const plus = result[0].plans.find((p) => p.planKey === 'plus');
+  assert.equal(plus.planLabel, 'Plus');
+  assert.equal(plus.accountCount, 2);
+  assert.equal(plus.firstRow, rowA);
+  const plus5h = plus.windows.find((w) => w.id === '5h');
+  // remaining: (80 + 40) / 2 = 60
+  assert.equal(plus5h.avgRemaining, 60);
+  assert.equal(plus5h.minRemaining, 40);
+  assert.equal(plus5h.maxRemaining, 80);
+  assert.equal(plus5h.soonestResetAt, '2026-12-27T01:00:00Z');
+  const plus1w = plus.windows.find((w) => w.id === '1w');
+  // remaining: (60 + 80) / 2 = 70
+  assert.equal(plus1w.avgRemaining, 70);
+
+  const pro = result[0].plans.find((p) => p.planKey === 'pro');
+  assert.equal(pro.planLabel, 'pro');
+  assert.equal(pro.accountCount, 1);
+  assert.equal(pro.windows[0].avgRemaining, 90);
+});
+
+test('keys rate limits and 1-click plan pickers preserve panel contracts', () => {
+  const keysSource = readFileSync(join(panelPath, 'view-keys.js'), 'utf8');
+  assert.match(keysSource, /Enforce rate limits per IP/);
+  assert.match(keysSource, /data-field.*limits\.\$\{key\}/);
+  assert.match(keysSource, /per_ip:\s*perIp\.input\.checked/);
+
+  assert.match(providersSource, /class:\s*'input plan-select'/);
+  assert.match(providersSource, /planSel\.addEventListener\('change'/);
+
+  const quotaSource = readFileSync(join(panelPath, 'view-quota.js'), 'utf8');
+  assert.match(quotaSource, /class:\s*'input quota-plan-select'/);
+  assert.match(quotaSource, /export function summarizeGlance/);
+});

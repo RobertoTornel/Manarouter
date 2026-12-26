@@ -832,3 +832,102 @@ fn oauth_fingerprint_headers_are_valid_http_and_present_in_the_catalog() {
         }
     }
 }
+
+#[test]
+fn cache_usage_extraction_and_monotonic_stream_merge() {
+    use mr_core::usage::TokenUsage;
+
+    // Sea-Lion / DeepSeek OpenAI-compat spelling: prompt_cache_hit_tokens.
+    let sea_lion = json!({
+        "prompt_tokens": 1200,
+        "completion_tokens": 80,
+        "prompt_cache_hit_tokens": 900,
+        "prompt_tokens_details": { "cache_write_tokens": 120 }
+    });
+    let parsed = TokenUsage::from_usage_object(&sea_lion);
+    assert_eq!(parsed.input_tokens, Some(1200));
+    assert_eq!(parsed.output_tokens, Some(80));
+    assert_eq!(parsed.cache_read_tokens, Some(900));
+    assert_eq!(parsed.cache_write_tokens, Some(120));
+
+    // Anthropic / Freecode exclusive input_tokens folds cache read + write into inclusive input_tokens.
+    let anthropic_start = json!({
+        "input_tokens": 50,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 1400,
+        "cache_creation_input_tokens": 200
+    });
+    let start_usage = TokenUsage::from_usage_object(&anthropic_start);
+    assert_eq!(start_usage.input_tokens, Some(1650));
+    assert_eq!(start_usage.cache_read_tokens, Some(1400));
+    assert_eq!(start_usage.cache_write_tokens, Some(200));
+
+    // Trailing message_delta reporting 0 cache tokens must NOT clobber message_start counts.
+    let anthropic_delta = json!({
+        "input_tokens": 0,
+        "output_tokens": 95,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0
+    });
+    let merged = start_usage.merged_with(TokenUsage::from_usage_object(&anthropic_delta));
+    assert_eq!(merged.input_tokens, Some(1650));
+    assert_eq!(merged.output_tokens, Some(95));
+    assert_eq!(merged.cache_read_tokens, Some(1400));
+    assert_eq!(merged.cache_write_tokens, Some(200));
+}
+
+#[test]
+fn key_limits_rate_fields_roundtrip_and_affect_routing_digest() {
+    use mr_core::config::Config;
+    use mr_core::model::{ClientKey, KeyLimits};
+
+    let empty = KeyLimits::default();
+    assert!(empty.is_empty());
+    assert!(!empty.has_rate_limits());
+
+    let limits = KeyLimits {
+        rps: 2,
+        rpm: 20,
+        rpd: 500,
+        rpw: 2000,
+        per_ip: true,
+        ..KeyLimits::default()
+    };
+    assert!(!limits.is_empty());
+    assert!(limits.has_rate_limits());
+
+    let wire = serde_json::to_value(limits).unwrap();
+    assert_eq!(wire["rps"], 2);
+    assert_eq!(wire["rpm"], 20);
+    assert_eq!(wire["rpd"], 500);
+    assert_eq!(wire["rpw"], 2000);
+    assert_eq!(wire["per_ip"], true);
+    let back: KeyLimits = serde_json::from_value(wire).unwrap();
+    assert_eq!(back, limits);
+
+    let mut cfg_a = Config::default();
+    let key = ClientKey {
+        id: mr_core::ids::ClientKeyId::from_raw("key-community"),
+        label: "community".into(),
+        owner: None,
+        key_hash: "a".repeat(64),
+        prefix: Some("mr-test".into()),
+        enabled: true,
+        allow_models: vec![],
+        allow_routes: vec![],
+        allow_combos: vec!["deepseek-free".into()],
+        limit_requests: 0,
+        limits,
+        note: None,
+    };
+    cfg_a.client_keys.push(key);
+    let digest_a = cfg_a.routing_digest();
+
+    let mut cfg_b = cfg_a.clone();
+    cfg_b.client_keys[0].limits.rpm = 30;
+    assert_ne!(digest_a, cfg_b.routing_digest());
+
+    let mut cfg_c = cfg_a.clone();
+    cfg_c.client_keys[0].limits.per_ip = false;
+    assert_ne!(digest_a, cfg_c.routing_digest());
+}

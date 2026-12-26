@@ -388,12 +388,24 @@ pub fn translate_response_body(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<By
 ///
 /// Returns the re-encoded body when anything changed, else `None`.
 pub fn normalize_openai_content(body: &[u8]) -> Option<Bytes> {
-    // A changed response requires both the choices array and a nested content array.
-    memchr::memchr_iter(b'[', body).nth(1)?;
+    // Fast byte scan avoids parsing JSON for ordinary responses and SSE token chunks:
+    // we only need to parse when there is a nested content array (`[` appears twice) or an
+    // alternative cache-hit spelling (`prompt_cache_hit_tokens`, `cache_read_...`, `cached_tokens`)
+    // that should be surfaced under `usage.prompt_tokens_details.cached_tokens`.
+    let has_nested_array = memchr::memchr_iter(b'[', body).nth(1).is_some();
+    let has_alt_cache = std::str::from_utf8(body).ok().is_some_and(|text| {
+        text.contains("prompt_cache_hit_tokens")
+            || text.contains("cache_read_input_tokens")
+            || text.contains("cache_read_tokens")
+            || text.contains("cached_prompt_tokens")
+            || text.contains("\"cached_tokens\"")
+    });
+    if !has_nested_array && !has_alt_cache {
+        return None;
+    }
     let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let mut changed = false;
-    {
-        let choices = value.get_mut("choices")?.as_array_mut()?;
+    if let Some(choices) = value.get_mut("choices").and_then(|v| v.as_array_mut()) {
         for choice in choices {
             for target in ["message", "delta"] {
                 let Some(entry) = choice.get_mut(target).and_then(|v| v.as_object_mut()) else {
@@ -432,6 +444,46 @@ pub fn normalize_openai_content(body: &[u8]) -> Option<Bytes> {
                 if !reasoning.is_empty() && !entry.contains_key("reasoning_content") {
                     entry.insert("reasoning_content".into(), Value::String(reasoning));
                     changed = true;
+                }
+            }
+        }
+    }
+    if has_alt_cache {
+        if let Some(usage) = value.get_mut("usage").and_then(Value::as_object_mut) {
+            let existing_cached = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64);
+            if existing_cached.is_none() {
+                let alt_cached = [
+                    usage.get("prompt_cache_hit_tokens"),
+                    usage.get("cache_read_input_tokens"),
+                    usage.get("cache_read_tokens"),
+                    usage.get("cached_tokens"),
+                    usage
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cache_read_tokens")),
+                    usage
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_prompt_tokens")),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(|v| {
+                    v.as_u64().or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && *f >= 0.0)
+                            .map(|f| f.round() as u64)
+                    })
+                });
+                if let Some(cached) = alt_cached {
+                    let details = usage
+                        .entry("prompt_tokens_details")
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(map) = details.as_object_mut() {
+                        map.insert("cached_tokens".into(), Value::from(cached));
+                        changed = true;
+                    }
                 }
             }
         }

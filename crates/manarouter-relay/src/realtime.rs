@@ -101,10 +101,13 @@ pub fn routes() -> Router<AppState> {
 /// `GET /v1/realtime?model=<provider/model>`.
 async fn realtime(
     State(app): State<AppState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     uri: Uri,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let client_ip =
+        server::resolve_client_ip(peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), &headers);
     // The client key is checked exactly as the HTTP surfaces check it, by the same function: a
     // WebSocket has no body to read, and the auth check reads only headers and the relay's key
     // table, so it is the whole of the authentication step. The *outcome* is kept rather than
@@ -216,7 +219,7 @@ async fn realtime(
     // Reserve one request across all upstream handshake attempts. The ticket settles when
     // this handler returns, even if the handshake fails. The frame pump has no per-turn
     // reservation or usage settlement, so keys with token caps cannot open this socket.
-    let _ticket = match admit_handshake(&app, &auth) {
+    let _ticket = match admit_handshake(&app, &auth, client_ip) {
         Ok(ticket) => ticket,
         Err(response) => return *response,
     };
@@ -397,6 +400,7 @@ async fn realtime(
 fn admit_handshake(
     app: &AppState,
     auth: &AuthOutcome,
+    client_ip: Option<std::net::IpAddr>,
 ) -> Result<Option<Arc<QuotaTicket>>, Box<Response>> {
     let AuthOutcome::Ok(key) = auth else {
         return Ok(None);
@@ -411,17 +415,21 @@ fn admit_handshake(
             "Realtime WebSockets cannot enforce token budgets and are unavailable to keys with token caps",
         )));
     }
-    if key.limit_requests == 0 && !windows.iter().flatten().any(|limit| limit.requests > 0) {
+    if key.limit_requests == 0
+        && !windows.iter().flatten().any(|limit| limit.requests > 0)
+        && !limits.has_rate_limits()
+    {
         return Ok(None);
     }
 
-    match app.quota.admit(
+    match app.quota.admit_with_ip(
         &key.id,
         limits,
         key.limit_requests,
         &new_id(),
         0u64,
         Millis::now(),
+        client_ip,
     ) {
         Admission::Allowed(ticket) => Ok(Some(ticket)),
         Admission::Unmetered => Ok(None),

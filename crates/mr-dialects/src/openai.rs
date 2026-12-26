@@ -581,31 +581,11 @@ pub fn pivot_response_to_anthropic(
     }
 
     let usage = v.get("usage");
-    let prompt_tokens = usage
-        .and_then(|u| u.get("prompt_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = usage
-        .and_then(|u| u.get("completion_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    // Chat Completions' `prompt_tokens` is the inclusive total, while Anthropic's `input_tokens`
-    // excludes the cached share, which it reports separately. Passing the total through as
-    // `input_tokens` would count every cached token twice for a client that adds the fields.
-    let details = usage.and_then(|u| u.get("prompt_tokens_details"));
-    let cache_read = details
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write = details
-        .and_then(|d| d.get("cache_write_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cached_total = cache_read.saturating_add(cache_write).min(prompt_tokens);
-    let input_tokens = prompt_tokens - cached_total;
+    let (input_tokens, output_tokens, cache_read, cache_write) =
+        openai_usage_to_anthropic_parts(usage);
     let mut usage_out = json!({"input_tokens": input_tokens, "output_tokens": output_tokens});
     if cache_read > 0 {
-        usage_out["cache_read_input_tokens"] = json!(cache_read.min(prompt_tokens));
+        usage_out["cache_read_input_tokens"] = json!(cache_read);
     }
     if cache_write > 0 {
         usage_out["cache_creation_input_tokens"] = json!(cache_write);
@@ -671,6 +651,10 @@ pub struct AnthropicStreamState {
     pub message_id: String,
     /// Prompt tokens seen so far, to fill `message_delta` usage.
     pub input_tokens: u64,
+    /// Prompt tokens served from cache, to fill `message_delta` usage.
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written to cache, to fill `message_delta` usage.
+    pub cache_write_tokens: u64,
     /// Whether any tool-call delta has been emitted, which gates the no-splice guard.
     pub emitted_tool_calls: bool,
 }
@@ -803,7 +787,23 @@ fn translate_chunk(
             Some("stop") | None if state.emitted_tool_calls => json!("tool_use"),
             reason => map_finish_reason(reason),
         };
-        out.push(sse::named_frame("message_delta", &json!({"type":"message_delta", "delta":{"stop_reason":reason, "stop_sequence":Value::Null}, "usage":{"output_tokens":state.output_tokens}}).to_string()));
+        let cached_total = state
+            .cache_read_tokens
+            .saturating_add(state.cache_write_tokens)
+            .min(state.input_tokens);
+        let uncached_input = state.input_tokens - cached_total;
+        let mut usage_out = json!({
+            "input_tokens": uncached_input,
+            "output_tokens": state.output_tokens,
+        });
+        if state.cache_read_tokens > 0 {
+            usage_out["cache_read_input_tokens"] =
+                json!(state.cache_read_tokens.min(state.input_tokens));
+        }
+        if state.cache_write_tokens > 0 {
+            usage_out["cache_creation_input_tokens"] = json!(state.cache_write_tokens);
+        }
+        out.push(sse::named_frame("message_delta", &json!({"type":"message_delta", "delta":{"stop_reason":reason, "stop_sequence":Value::Null}, "usage":usage_out}).to_string()));
         out.push(sse::named_frame(
             "message_stop",
             &json!({"type": "message_stop"}).to_string(),
@@ -850,12 +850,16 @@ fn translate_chunk(
         ));
     }
 
-    if let Some(u) = chunk
-        .get("usage")
-        .and_then(|u| u.get("prompt_tokens"))
-        .and_then(Value::as_u64)
-    {
-        state.input_tokens = u;
+    if let Some(u) = chunk.get("usage") {
+        if let Some(p) = usage_count(u, &[&["prompt_tokens"], &["input_tokens"]]) {
+            state.input_tokens = state.input_tokens.max(p);
+        }
+        if let Some(c) = usage_count(u, OPENAI_CACHE_READ_PATHS) {
+            state.cache_read_tokens = state.cache_read_tokens.max(c);
+        }
+        if let Some(w) = usage_count(u, OPENAI_CACHE_WRITE_PATHS) {
+            state.cache_write_tokens = state.cache_write_tokens.max(w);
+        }
     }
 
     let delta = chunk
@@ -1133,6 +1137,87 @@ pub fn anthropic_response_to_pivot(ctx: &TranslateCtx<'_>, v: &Value) -> Result<
     }))
 }
 
+/// OpenAI-compatible paths that report cached prompt tokens (including DeepSeek/vLLM/SGLang/SEA-LION).
+const OPENAI_CACHE_READ_PATHS: &[&[&str]] = &[
+    &["prompt_tokens_details", "cached_tokens"],
+    &["prompt_tokens_details", "cache_read_tokens"],
+    &["prompt_tokens_details", "cached_prompt_tokens"],
+    &["input_tokens_details", "cached_tokens"],
+    &["input_tokens_details", "cache_read_tokens"],
+    &["prompt_cache_hit_tokens"],
+    &["prompt_cache_read_tokens"],
+    &["cache_read_input_tokens"],
+    &["cacheReadInputTokens"],
+    &["cache_read_tokens"],
+    &["cached_tokens"],
+];
+
+const OPENAI_CACHE_WRITE_PATHS: &[&[&str]] = &[
+    &["prompt_tokens_details", "cache_write_tokens"],
+    &["prompt_tokens_details", "cache_creation_tokens"],
+    &["input_tokens_details", "cache_write_tokens"],
+    &["input_tokens_details", "cache_creation_tokens"],
+    &["cache_creation_input_tokens"],
+    &["cacheCreationInputTokens"],
+    &["cache_write_tokens"],
+    &["cache_creation_tokens"],
+];
+
+fn value_as_u64(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    if let Some(f) = value.as_f64() {
+        if f.is_finite() && f >= 0.0 && f.round() < u64::MAX as f64 {
+            return Some(f.round() as u64);
+        }
+    }
+    value.as_str().and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn usage_count(usage: &Value, paths: &[&[&str]]) -> Option<u64> {
+    for path in paths {
+        let mut cursor = usage;
+        let mut found = true;
+        for key in *path {
+            match cursor.get(*key) {
+                Some(next) => cursor = next,
+                None => {
+                    found = false;
+                    break;
+                }
+            }
+        }
+        if found {
+            if let Some(n) = value_as_u64(cursor) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn openai_usage_to_anthropic_parts(usage: Option<&Value>) -> (u64, u64, u64, u64) {
+    let Some(u) = usage else {
+        return (0, 0, 0, 0);
+    };
+    let prompt_tokens = usage_count(u, &[&["prompt_tokens"], &["input_tokens"]]).unwrap_or(0);
+    let output_tokens = usage_count(u, &[&["completion_tokens"], &["output_tokens"]]).unwrap_or(0);
+    let cache_read = usage_count(u, OPENAI_CACHE_READ_PATHS).unwrap_or(0);
+    let cache_write = usage_count(u, OPENAI_CACHE_WRITE_PATHS).unwrap_or(0);
+    // Chat Completions' `prompt_tokens` is the inclusive total, while Anthropic's `input_tokens`
+    // excludes the cached share, which it reports separately. Passing the total through as
+    // `input_tokens` would count every cached token twice for a client that adds the fields.
+    let cached_total = cache_read.saturating_add(cache_write).min(prompt_tokens);
+    let input_tokens = prompt_tokens - cached_total;
+    (
+        input_tokens,
+        output_tokens,
+        cache_read.min(prompt_tokens),
+        cache_write,
+    )
+}
+
 /// Anthropic `usage` as a Chat Completions `usage` object.
 ///
 /// Anthropic reports the prompt in three mutually exclusive parts — `input_tokens` (uncached),
@@ -1143,16 +1228,18 @@ pub fn anthropic_response_to_pivot(ctx: &TranslateCtx<'_>, v: &Value) -> Result<
 /// three into `prompt_tokens` and carry the split, so a client (and this gateway's own usage
 /// tap) records the same numbers the upstream reported.
 fn anthropic_usage_to_openai(usage: Option<&Value>) -> Value {
-    let count = |key: &str| {
-        usage
-            .and_then(|u| u.get(key))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    let uncached = count("input_tokens");
-    let output = count("output_tokens");
-    let cached = count("cache_read_input_tokens");
-    let cache_write = count("cache_creation_input_tokens");
+    let uncached = usage
+        .and_then(|u| usage_count(u, &[&["input_tokens"], &["prompt_tokens"]]))
+        .unwrap_or(0);
+    let output = usage
+        .and_then(|u| usage_count(u, &[&["output_tokens"], &["completion_tokens"]]))
+        .unwrap_or(0);
+    let cached = usage
+        .and_then(|u| usage_count(u, OPENAI_CACHE_READ_PATHS))
+        .unwrap_or(0);
+    let cache_write = usage
+        .and_then(|u| usage_count(u, OPENAI_CACHE_WRITE_PATHS))
+        .unwrap_or(0);
     let prompt = uncached.saturating_add(cached).saturating_add(cache_write);
     let mut details = json!({ "cached_tokens": cached });
     if cache_write > 0 {
@@ -1217,25 +1304,21 @@ impl OpenAiStreamState {
         }
     }
 
-    /// Record the usage fields an Anthropic frame carries, keeping whatever a later frame omits.
-    ///
-    /// `message_start` nests usage under `message`; `message_delta` puts it at the top level and
-    /// is the only frame that reports `output_tokens`. Some gateways repeat the input counts on
-    /// `message_delta`, so each frame overwrites the fields it actually carries.
+    /// Record the usage fields an Anthropic frame carries, keeping whatever a later frame omits
+    /// and never letting a trailing zero overwrite a non-zero count from `message_start`.
     fn record_anthropic_usage(&mut self, usage: &Value) {
         self.usage_seen = true;
-        let number = |key: &str| usage.get(key).and_then(Value::as_u64);
-        if let Some(v) = number("input_tokens") {
-            self.input_tokens = v;
+        if let Some(v) = usage_count(usage, &[&["input_tokens"], &["prompt_tokens"]]) {
+            self.input_tokens = self.input_tokens.max(v);
         }
-        if let Some(v) = number("cache_read_input_tokens") {
-            self.cache_read_tokens = v;
+        if let Some(v) = usage_count(usage, OPENAI_CACHE_READ_PATHS) {
+            self.cache_read_tokens = self.cache_read_tokens.max(v);
         }
-        if let Some(v) = number("cache_creation_input_tokens") {
-            self.cache_write_tokens = v;
+        if let Some(v) = usage_count(usage, OPENAI_CACHE_WRITE_PATHS) {
+            self.cache_write_tokens = self.cache_write_tokens.max(v);
         }
-        if let Some(v) = number("output_tokens") {
-            self.output_tokens = v;
+        if let Some(v) = usage_count(usage, &[&["output_tokens"], &["completion_tokens"]]) {
+            self.output_tokens = self.output_tokens.max(v);
         }
     }
 

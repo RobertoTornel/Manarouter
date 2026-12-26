@@ -1230,6 +1230,7 @@ export async function renderProviders(mount, ctx) {
     const key = `${providerId}/${title}`;
     const details = h('details', {
       class: 'disclosure',
+      'data-disclosure': key,
       open: openSections.has(key),
       ontoggle: () => {
         if (details.open) openSections.add(key);
@@ -2530,68 +2531,62 @@ export async function renderProviders(mount, ctx) {
   /// offers exactly the provider's plans plus a ‘no plan’ choice, and clearing it saves
   /// ‘model_plan: null’, not a missing key.
   function buildInlineAccountPlan(p, account) {
-    const slot = `account:${p.id}:${account.id}:model_plan`;
-    const plan = typeof account.model_plan === 'string' ? account.model_plan : '';
+    const plan = typeof account.model_plan === 'string' ? account.model_plan.trim() : '';
     const plans = providerModelPlans(p);
     const cell = h('td', { class: 'plan-cell' });
-    const edit = h('button', {
-      class: 'icon-btn', type: 'button',
-      'aria-label': `Edit model plan for account ${account.id ?? ''}`,
-      title: 'Model plan for this account',
-    }, icon('pencil'));
-    edit.addEventListener('click', () => renderEditor(inlineDrafts.get(slot) ?? plan));
 
-    function renderView() {
-      cell.replaceChildren(h('div', { class: 'plan-view' },
-        plan
-          ? chip(plan, 'chip-neutral', `model plan: ${plan}`)
-          : [h('span', { class: 'hint' }, 'no plan')],
-        edit));
-    }
-
-    function renderEditor(initial) {
-      const options = [h('option', { value: '' }, 'no plan (all models)')];
-      for (const entry of plans) {
-        options.push(h('option', { value: entry.id },
-          entry.label ? `${entry.label} (${entry.id})` : entry.id));
-      }
-      const planSel = h('select', {
-        class: 'input',
-        'aria-label': `Model plan for account ${account.id ?? ''}`,
-      }, ...options);
-      planSel.value = plans.some((entry) => entry.id === initial) ? initial : '';
-      const save = h('button', { class: 'btn btn-sm btn-primary', type: 'button' }, 'Save');
-      const cancel = h('button', { class: 'btn btn-sm', type: 'button' }, 'Cancel');
-      cell.replaceChildren(h('div', { class: 'plan-edit' }, planSel, save, cancel));
-      planSel.addEventListener('input', () => inlineDrafts.set(slot, planSel.value));
-      const restore = () => { inlineDrafts.delete(slot); renderView(); };
-      const persist = async () => {
-        const next = planSel.value || null;
-        save.disabled = true;
-        save.textContent = 'Saving…';
-        try {
-          await api.put(`/api/providers/${encodeURIComponent(p.id)}/accounts/${encodeURIComponent(account.id)}`,
-            { ...account, model_plan: next });
-          inlineDrafts.delete(slot);
-          ctx.toast.success(next ? 'Model plan saved.' : 'Model plan cleared.');
-          await reload(true);
-        } catch (err) {
-          save.disabled = false;
-          save.textContent = 'Save';
-          ctx.toast.error('Could not save the account model plan', err);
+    if (!plans.length && !plan) {
+      const defineBtn = h('button', {
+        class: 'btn btn-sm btn-ghost',
+        type: 'button',
+        title: `Define plans for ${p.id}`,
+      }, '+ Plans');
+      defineBtn.addEventListener('click', () => {
+        const key = `${p.id}/Plans`;
+        openSections.add(key);
+        const target = mount.querySelector(`details[data-disclosure="${CSS.escape(key)}"]`);
+        if (target) {
+          target.open = true;
+          target.scrollIntoView({ block: 'nearest' });
+          target.querySelector('button, input')?.focus();
         }
-      };
-      save.addEventListener('click', persist);
-      cancel.addEventListener('click', restore);
-      planSel.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); persist(); }
-        if (e.key === 'Escape') { e.preventDefault(); restore(); }
       });
-      planSel.focus();
+      cell.replaceChildren(h('div', { class: 'plan-view' }, defineBtn));
+      return cell;
     }
 
-    if (inlineDrafts.has(slot)) renderEditor(inlineDrafts.get(slot));
-    else renderView();
+    const options = [h('option', { value: '' }, 'No plan (all models)')];
+    for (const entry of plans) {
+      options.push(h('option', { value: entry.id },
+        entry.label ? `${entry.label} (${entry.id})` : entry.id));
+    }
+    if (plan && !plans.some((entry) => entry.id === plan)) {
+      options.push(h('option', { value: plan }, plan));
+    }
+    const planSel = h('select', {
+      class: 'input plan-select',
+      'aria-label': `Model plan for account ${account.id ?? ''}`,
+      title: 'Select model plan (saves immediately)',
+    }, ...options);
+    planSel.value = plan;
+    planSel.addEventListener('change', async () => {
+      const previous = plan;
+      const next = planSel.value || null;
+      planSel.disabled = true;
+      try {
+        await api.put(
+          `/api/providers/${encodeURIComponent(p.id)}/accounts/${encodeURIComponent(account.id)}`,
+          { ...account, model_plan: next },
+        );
+        ctx.toast.success(next ? `Model plan set to ${next}.` : 'Model plan cleared.');
+        await reload(true);
+      } catch (err) {
+        planSel.value = previous;
+        planSel.disabled = false;
+        ctx.toast.error('Could not save the account model plan', err);
+      }
+    });
+    cell.replaceChildren(h('div', { class: 'plan-view' }, planSel));
     return cell;
   }
 

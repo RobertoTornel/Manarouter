@@ -234,46 +234,43 @@ export async function renderQuota(mount, ctx) {
     return account.label || account.identity || record?.label || account.id || record?.account || 'Account';
   }
 
-  // One line per account, its windows as colour-coded chips. The cards below are the evidence;
-  // this strip answers the question the page exists for — what is running out, right now. A chip
-  // carries its own countdown, so "when does it come back" is answered without a second line, and
-  // an account the provider never quantified has no line here at all.
+  // One line per (service, plan), showing the average remaining quota across accounts sharing
+  // that plan. Hovering a chip shows the min–max spread; selecting it jumps to the first account
+  // in that plan group.
   function renderGlance(groups) {
     const card = h('section', { class: 'card' });
     card.append(h('h2', {}, 'At a glance'));
     const list = h('div', { class: 'quota-glance' });
+    const summary = summarizeGlance(groups, records, display);
     let chips = 0;
-    for (const group of groups) {
+    for (const providerSummary of summary) {
+      const { provider, plans } = providerSummary;
       const providerLine = h('div', { class: 'quota-glance-provider' },
-        h('span', { class: 'mono' }, group.provider.id),
-        group.provider.label && group.provider.label !== group.provider.id
-          ? h('span', { class: 'hint' }, group.provider.label) : '');
+        h('span', { class: 'mono' }, provider.id),
+        provider.label && provider.label !== provider.id
+          ? h('span', { class: 'hint' }, provider.label) : '');
       list.append(providerLine);
-      for (const row of group.rows) {
-        const windows = quotaWindows(records.get(row.key)?.windows)
-          .map((window) => ({ window, usage: formatQuotaUsage(window, display) }))
-          .filter(({ usage }) => usage.kind === 'percentage' || usage.kind === 'chunks');
-        if (!windows.length) continue;
-        const index = accountRows.indexOf(row);
-        const label = accountLabel(row);
+      for (const planEntry of plans) {
+        const index = accountRows.indexOf(planEntry.firstRow);
+        const countText = `${planEntry.accountCount} ${planEntry.accountCount === 1 ? 'account' : 'accounts'}`;
         const line = h('div', { class: 'quota-glance-account' },
-          h('span', { class: 'quota-glance-name', title: `${row.provider.id} · ${label}` }, label));
+          h('div', { class: 'quota-glance-name', title: `${provider.id} · ${planEntry.planLabel} (${countText})` },
+            h('span', { class: 'quota-glance-plan' }, planEntry.planLabel),
+            h('span', { class: 'quota-glance-count' }, countText)));
         const rowChips = h('div', { class: 'quota-glance-chips' });
-        for (const { window, usage } of windows) {
-          const level = quotaStatusLevel(usage.remainingPercent);
-          const family = window?.window_label
-            || (window?.key && window?.display_name)
-            || quotaFamilyLabel(window?.family)
-            || window?.display_name
-            || 'window';
-          const reset = formatResetInLabel(window?.reset_at);
+        for (const win of planEntry.windows) {
+          const level = quotaStatusLevel(win.avgRemaining);
+          const reset = formatResetInLabel(win.soonestResetAt);
+          const rangeText = win.count > 1
+            ? `${formatPercent(win.avgRemaining)} avg left across ${win.count} accounts (${formatPercent(win.minRemaining)}–${formatPercent(win.maxRemaining)})`
+            : `${formatPercent(win.avgRemaining)} left`;
           rowChips.append(h('button', {
             class: `quota-chip quota-level-${level}`,
             type: 'button',
-            title: `${family}: ${formatPercent(usage.remainingPercent)} left · ${reset}`,
+            title: `${win.label}: ${rangeText} · ${reset}`,
             onclick: () => scrollToAccount(index),
           },
-          `${family} ${formatPercent(usage.remainingPercent)}`,
+          `${win.label} ${formatPercent(win.avgRemaining)}`,
           h('span', { class: 'quota-chip-reset' }, reset)));
           chips += 1;
         }
@@ -287,7 +284,7 @@ export async function renderQuota(mount, ctx) {
     }
     card.append(list);
     card.append(h('p', { class: 'hint' },
-      'Remaining share of each window, coloured by the scale above. Select a chip to jump to the account.'));
+      'Average remaining share per service and plan across accounts, coloured by the scale above. Select a chip to jump to the first account in that plan.'));
     return card;
   }
 
@@ -389,6 +386,8 @@ export async function renderQuota(mount, ctx) {
     }, icon('grip'));
     const titleWrap = h('div', { class: 'quota-account-title' }, grip, h('h2', { title: `${provider.id} · ${label}` }, label));
     const header = h('div', { class: 'toolbar quota-account-head' }, titleWrap);
+    const planControl = renderInlineAccountPlan(row, record);
+    if (planControl) header.append(planControl);
     const refreshButton = h('button', {
       class: 'btn',
       type: 'button',
@@ -454,6 +453,55 @@ export async function renderQuota(mount, ctx) {
       card.append(renderWindow(label, window));
     }
     return card;
+  }
+
+  function renderInlineAccountPlan(row, record) {
+    const { provider, account } = row;
+    const plans = Array.isArray(provider?.model_plans)
+      ? provider.model_plans.filter((entry) => entry && typeof entry.id === 'string' && entry.id.trim())
+      : [];
+    const currentModelPlan = typeof account.model_plan === 'string' ? account.model_plan.trim() : '';
+    if (plans.length > 0 || currentModelPlan) {
+      const options = [h('option', { value: '' }, 'No plan')];
+      for (const entry of plans) {
+        options.push(h('option', { value: entry.id },
+          entry.label ? `${entry.label} (${entry.id})` : entry.id));
+      }
+      if (currentModelPlan && !plans.some((entry) => entry.id === currentModelPlan)) {
+        options.push(h('option', { value: currentModelPlan }, currentModelPlan));
+      }
+      const select = h('select', {
+        class: 'input quota-plan-select',
+        'aria-label': `Plan for ${accountLabel(row)}`,
+        title: 'Assign this account to a provider plan',
+      }, ...options);
+      select.value = currentModelPlan;
+      select.addEventListener('change', async () => {
+        const previous = currentModelPlan;
+        const next = select.value || null;
+        select.disabled = true;
+        try {
+          await api.put(
+            `/api/providers/${encodeURIComponent(provider.id)}/accounts/${encodeURIComponent(account.id)}`,
+            { ...account, model_plan: next },
+          );
+          account.model_plan = next;
+          if (record) record.model_plan = next;
+          ctx.toast.success(next ? `Plan set to ${next}.` : 'Plan cleared.');
+          render();
+        } catch (err) {
+          select.value = previous;
+          select.disabled = false;
+          ctx.toast.error('Could not update account plan', err);
+        }
+      });
+      return select;
+    }
+    const detectedPlan = (typeof record?.plan === 'string' && record.plan.trim())
+      || (typeof account.billing_plan === 'string' && account.billing_plan.trim())
+      || '';
+    if (!detectedPlan) return null;
+    return h('span', { class: 'quota-plan-badge', title: `Plan: ${detectedPlan}` }, detectedPlan);
   }
 
   // One window: name · bar · readout, with the reset countdown on the right. The bar fills with
@@ -756,4 +804,121 @@ function errorMessage(error) {
 function finitePositiveInteger(value, fallback) {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? Math.min(200, Math.floor(number)) : fallback;
+}
+
+/**
+ * Group each provider's quantified quota accounts by plan and average their remaining quota
+ * per window. Pure and exported so contract tests can verify grouping and averaging directly.
+ */
+export function summarizeGlance(groups, records, display = DEFAULT_DISPLAY) {
+  const out = [];
+  for (const group of groups) {
+    const provider = group.provider;
+    const planLabels = new Map();
+    if (Array.isArray(provider?.model_plans)) {
+      for (const entry of provider.model_plans) {
+        if (entry && typeof entry.id === 'string' && entry.id.trim()) {
+          planLabels.set(entry.id.trim(), (entry.label && String(entry.label).trim()) || entry.id.trim());
+        }
+      }
+    }
+    const byPlan = new Map();
+    for (const row of group.rows) {
+      const record = records.get(row.key);
+      const windows = quotaWindows(record?.windows)
+        .map((window) => ({ window, usage: formatQuotaUsage(window, display) }))
+        .filter(({ usage }) => usage.kind === 'percentage' || usage.kind === 'chunks');
+      if (!windows.length) continue;
+
+      const modelPlan = typeof row.account?.model_plan === 'string' && row.account.model_plan.trim()
+        ? row.account.model_plan.trim()
+        : (typeof record?.model_plan === 'string' && record.model_plan.trim() ? record.model_plan.trim() : '');
+      const reportedPlan = typeof record?.plan === 'string' && record.plan.trim() ? record.plan.trim() : '';
+      const billingPlan = typeof row.account?.billing_plan === 'string' && row.account.billing_plan.trim()
+        ? row.account.billing_plan.trim()
+        : (typeof record?.billing_plan === 'string' && record.billing_plan.trim() ? record.billing_plan.trim() : '');
+
+      const planKey = modelPlan || reportedPlan || billingPlan || 'default';
+      const planLabel = (modelPlan && planLabels.get(modelPlan))
+        || modelPlan
+        || reportedPlan
+        || billingPlan
+        || 'default';
+
+      if (!byPlan.has(planKey)) {
+        byPlan.set(planKey, {
+          planKey,
+          planLabel,
+          accountCount: 0,
+          firstRow: row,
+          windowMap: new Map(),
+        });
+      }
+      const bucket = byPlan.get(planKey);
+      bucket.accountCount += 1;
+
+      for (const { window, usage } of windows) {
+        const baseLabel = window?.window_label
+          || (window?.key && window?.display_name)
+          || quotaFamilyLabel(window?.family)
+          || window?.display_name
+          || 'window';
+        const label = window?.pooled ? `${baseLabel} · pool ${window.pooled}` : baseLabel;
+        const winId = window?.pooled
+          ? `${window?.key || window?.family || baseLabel}::${window.pooled}`
+          : (window?.key || window?.window_label || window?.family || baseLabel);
+        if (!bucket.windowMap.has(winId)) {
+          bucket.windowMap.set(winId, {
+            id: winId,
+            label,
+            sum: 0,
+            count: 0,
+            minRemaining: usage.remainingPercent,
+            maxRemaining: usage.remainingPercent,
+            soonestResetAt: null,
+            soonestResetMs: Number.POSITIVE_INFINITY,
+          });
+        }
+        const agg = bucket.windowMap.get(winId);
+        agg.sum += usage.remainingPercent;
+        agg.count += 1;
+        if (usage.remainingPercent < agg.minRemaining) agg.minRemaining = usage.remainingPercent;
+        if (usage.remainingPercent > agg.maxRemaining) agg.maxRemaining = usage.remainingPercent;
+        const resetMs = parseResetMillis(window?.reset_at);
+        if (resetMs !== null && resetMs < agg.soonestResetMs) {
+          agg.soonestResetMs = resetMs;
+          agg.soonestResetAt = window.reset_at;
+        }
+      }
+    }
+
+    const plans = [...byPlan.values()].map((bucket) => ({
+      planKey: bucket.planKey,
+      planLabel: bucket.planLabel,
+      accountCount: bucket.accountCount,
+      firstRow: bucket.firstRow,
+      windows: [...bucket.windowMap.values()].map((agg) => ({
+        id: agg.id,
+        label: agg.label,
+        avgRemaining: agg.count > 0 ? agg.sum / agg.count : 0,
+        minRemaining: agg.minRemaining,
+        maxRemaining: agg.maxRemaining,
+        count: agg.count,
+        soonestResetAt: agg.soonestResetAt,
+      })),
+    }));
+    if (plans.length) {
+      out.push({ provider, plans });
+    }
+  }
+  return out;
+}
+
+function parseResetMillis(value) {
+  if (value == null || value === '') return null;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value > 1e12 ? value : value * 1000;
+  }
+  const parsed = Date.parse(String(value));
+  return Number.isNaN(parsed) ? null : parsed;
 }

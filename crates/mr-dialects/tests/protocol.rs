@@ -676,3 +676,105 @@ fn freecode_and_openai_streams_preserve_reasoning_cleanly() {
         vec![(0, "thinking".to_owned()), (1, "text".to_owned())]
     );
 }
+
+#[test]
+fn cache_hits_survive_anthropic_zero_delta_openai_to_anthropic_and_passthrough_normalization() {
+    use mr_core::dialect::{Dialect, RouteKind};
+    use mr_dialects::TranslateCtx;
+
+    // 1. Freecode/Anthropic SSE -> OpenAI SSE: message_delta with cache_read_input_tokens: 0
+    //    must preserve non-zero cache counts from message_start.
+    let ctx = TranslateCtx::new(RouteKind::ChatCompletions, Dialect::Freecode, "free");
+    let mut state = mr_dialects::StreamState::default();
+    let frames = [
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_cache",
+                "type": "message",
+                "role": "assistant",
+                "model": "free",
+                "content": [],
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 0,
+                    "cache_read_input_tokens": 1200,
+                    "cache_creation_input_tokens": 300
+                }
+            }
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""}
+        }),
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "Hi"}
+        }),
+        json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 45, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        }),
+        json!({"type": "message_stop"}),
+    ];
+    let mut usage_chunk: Option<Value> = None;
+    for frame in frames {
+        for wire in
+            mr_dialects::translate_sse_data_for(&ctx, &frame.to_string(), Some(&mut state)).unwrap()
+        {
+            if wire.trim() == "data: [DONE]" {
+                continue;
+            }
+            let payload = sse_payload(&wire);
+            if payload.get("usage").is_some_and(|u| !u.is_null()) {
+                usage_chunk = Some(payload["usage"].clone());
+            }
+        }
+    }
+    let usage = usage_chunk.expect("final OpenAI usage chunk emitted");
+    assert_eq!(usage["prompt_tokens"], 1510);
+    assert_eq!(usage["completion_tokens"], 45);
+    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 1200);
+
+    // 2. OpenAI SSE -> Anthropic SSE emits input_tokens & cache_read_input_tokens on message_delta.
+    let oa_to_anth = TranslateCtx::new(RouteKind::Messages, Dialect::OpenAi, "sea-lion");
+    let mut astate = mr_dialects::openai::AnthropicStreamState::new("sea-lion");
+    let mut anth_events = Vec::new();
+    for frame in [
+        json!({"choices": [{"delta": {"content": "ok"}}]}),
+        json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 200, "completion_tokens": 50, "prompt_cache_hit_tokens": 150}
+        }),
+    ] {
+        anth_events.extend(
+            mr_dialects::openai::sse_to_anthropic_for(&oa_to_anth, &frame.to_string(), Some(&mut astate))
+                .unwrap(),
+        );
+    }
+    anth_events.extend(
+        mr_dialects::openai::sse_to_anthropic_for(&oa_to_anth, "[DONE]", Some(&mut astate)).unwrap(),
+    );
+    let delta_event = anth_events
+        .iter()
+        .map(|e| sse_payload(e))
+        .find(|v| v["type"] == "message_delta")
+        .expect("message_delta emitted");
+    assert_eq!(delta_event["usage"]["input_tokens"], 50);
+    assert_eq!(delta_event["usage"]["output_tokens"], 50);
+    assert_eq!(delta_event["usage"]["cache_read_input_tokens"], 150);
+
+    // 3. OpenAI passthrough normalization promotes prompt_cache_hit_tokens into prompt_tokens_details.cached_tokens.
+    let raw = json!({
+        "id": "chatcmpl_1",
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1000, "completion_tokens": 20, "prompt_cache_hit_tokens": 800}
+    });
+    let normalized_bytes = mr_dialects::normalize_openai_content(raw.to_string().as_bytes()).expect("normalized");
+    let normalized: Value = serde_json::from_slice(&normalized_bytes).unwrap();
+    assert_eq!(normalized["usage"]["prompt_tokens_details"]["cached_tokens"], 800);
+}

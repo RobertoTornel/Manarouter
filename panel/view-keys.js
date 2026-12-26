@@ -86,7 +86,7 @@ export async function renderKeys(mount, ctx) {
     }
     tableWrap.replaceChildren(
       h('p', { class: 'hint keys-lede' },
-        'Edit a key to change its rolling caps. This API does not carry per-key usage, so it is not shown as zero — the Quota page lists the recorded request usage. Enforcement is not confirmed.'),
+        'Edit a key to change its rate limits or rolling caps. Per-key request usage is recorded on the Quota page.'),
       h('table', { class: 'tbl' },
         h('thead', {}, h('tr', {},
           h('th', { scope: 'col' }, 'Label'),
@@ -97,7 +97,7 @@ export async function renderKeys(mount, ctx) {
           h('th', { scope: 'col' }, 'Allowed routes'),
           h('th', { scope: 'col' }, 'Allowed combos'),
           h('th', { scope: 'col' }, 'Req limit'),
-          h('th', { scope: 'col' }, 'Rolling caps'),
+          h('th', { scope: 'col' }, 'Limits'),
           h('th', { scope: 'col' }, ''))),
         tbody));
   }
@@ -109,20 +109,40 @@ export async function renderKeys(mount, ctx) {
   }
 
   function rollingCaps(limits) {
+    const rateParts = [
+      ['rps', '/s'],
+      ['rpm', '/m'],
+      ['rpd', '/d'],
+      ['rpw', '/w'],
+    ]
+      .filter(([key]) => Number(limits?.[key]) > 0)
+      .map(([key, suffix]) => `${formatCompact(Number(limits[key]))}${suffix}`);
     const windows = [
       ['5h', limits?.session_5h],
       ['1w', limits?.weekly_1w],
       ['30d', limits?.monthly_30d],
     ];
-    const configured = windows.some(([, cap]) => cap && (Number(cap.tokens) > 0 || Number(cap.requests) > 0));
-    if (!configured) return h('span', { class: 'keys-caps-none' }, 'uncapped');
-    return h('div', { class: 'keys-caps' }, ...windows.map(([name, cap]) => h('div', { class: 'keys-caps-row' },
-      h('span', { class: 'keys-caps-w' }, name),
-      cap
-        ? h('span', { class: 'keys-caps-v' },
-          h('span', { class: 'keys-caps-n' }, capValue(cap.tokens)), ' tok · ',
-          h('span', { class: 'keys-caps-n' }, capValue(cap.requests)), ' req')
-        : h('span', { class: 'keys-caps-v is-none' }, 'uncapped'))));
+    const hasRolling = windows.some(([, cap]) => cap && (Number(cap.tokens) > 0 || Number(cap.requests) > 0));
+    if (!rateParts.length && !hasRolling) return h('span', { class: 'keys-caps-none' }, 'uncapped');
+    const rows = [];
+    if (rateParts.length) {
+      rows.push(h('div', { class: 'keys-caps-row' },
+        h('span', { class: 'keys-caps-w' }, limits?.per_ip ? 'ip' : 'rate'),
+        h('span', { class: 'keys-caps-v' },
+          h('span', { class: 'keys-caps-n' }, rateParts.join(' · ')),
+          limits?.per_ip ? ' per IP' : '')));
+    }
+    if (hasRolling) {
+      for (const [name, cap] of windows) {
+        if (!cap || (Number(cap.tokens) <= 0 && Number(cap.requests) <= 0)) continue;
+        rows.push(h('div', { class: 'keys-caps-row' },
+          h('span', { class: 'keys-caps-w' }, name),
+          h('span', { class: 'keys-caps-v' },
+            h('span', { class: 'keys-caps-n' }, capValue(cap.tokens)), ' tok · ',
+            h('span', { class: 'keys-caps-n' }, capValue(cap.requests)), ' req')));
+      }
+    }
+    return h('div', { class: 'keys-caps' }, ...rows);
   }
 
   function capValue(value) {
@@ -149,6 +169,19 @@ export async function renderKeys(mount, ctx) {
     }
     input.removeAttribute('aria-invalid');
     return n;
+  }
+
+  function rateLimitInputs(limits = {}) {
+    const rates = [
+      ['rps', 'Requests / second (RPS)'],
+      ['rpm', 'Requests / minute (RPM)'],
+      ['rpd', 'Requests / day (RPD)'],
+      ['rpw', 'Requests / week (RPW)'],
+    ];
+    return rates.map(([key, label]) => field(`${label} (0 = unlimited)`, h('input', {
+      class: 'input', type: 'number', min: '0', step: '1', inputmode: 'numeric',
+      'data-field': `limits.${key}`, value: limits?.[key] ?? 0,
+    })));
   }
 
   function capInputs(limits = {}) {
@@ -185,6 +218,10 @@ export async function renderKeys(mount, ctx) {
     const combos = h('textarea', { class: 'input', 'data-field': 'allow_combos', rows: '2', 'aria-label': 'Allowed combos, one per line' });
     combos.value = listToLines(k?.allow_combos);
     const limit = h('input', { class: 'input', type: 'number', min: '0', 'data-field': 'limit_requests', value: k?.limit_requests ?? 0 });
+    const perIp = toggle('Enforce rate limits per IP', {
+      checked: k?.limits?.per_ip ?? false,
+      hint: 'Each client IP gets its own RPS/RPM/RPD/RPW bucket. Ideal for shared community keys behind Tailscale Funnel.',
+    });
     const note = h('input', { class: 'input', type: 'text', 'data-field': 'note', value: k?.note ?? '' });
     const enabled = toggle('Key enabled', { checked: k?.enabled ?? true });
 
@@ -198,6 +235,12 @@ export async function renderKeys(mount, ctx) {
       h('div', { class: 'grid-fields' },
         field('Label', label),
         field('Request limit (0 = unlimited)', limit)),
+      h('fieldset', { class: 'card' },
+        h('legend', {}, 'Rate limits'),
+        h('p', { class: 'hint' }, 'Sliding-window request limits enforced in memory. Enter 0 for unlimited.'),
+        h('div', { class: 'grid-fields' },
+          ...rateLimitInputs(k?.limits)),
+        perIp.row),
       h('fieldset', { class: 'card' },
         h('legend', {}, 'Rolling caps'),
         h('p', { class: 'hint' }, 'Enter 0 for uncapped. Token caps apply to prompt + completion tokens over rolling windows.'),
@@ -215,13 +258,23 @@ export async function renderKeys(mount, ctx) {
       e.preventDefault();
       clearFieldErrors(form);
       save.disabled = true;
+      const rps = parseCap(form.querySelector('[data-field="limits.rps"]'));
+      const rpm = parseCap(form.querySelector('[data-field="limits.rpm"]'));
+      const rpd = parseCap(form.querySelector('[data-field="limits.rpd"]'));
+      const rpw = parseCap(form.querySelector('[data-field="limits.rpw"]'));
       const limits = {
         session_5h: capValuePayload(form, 'session_5h'),
         weekly_1w: capValuePayload(form, 'weekly_1w'),
         monthly_30d: capValuePayload(form, 'monthly_30d'),
+        rps,
+        rpm,
+        rpd,
+        rpw,
+        per_ip: perIp.input.checked,
       };
-      if (Object.values(limits).some((cap) => cap === null)) {
-        ctx.toast.warning('Enter whole-number caps of 0 or greater.');
+      if (rps === null || rpm === null || rpd === null || rpw === null
+        || limits.session_5h === null || limits.weekly_1w === null || limits.monthly_30d === null) {
+        ctx.toast.warning('Enter whole-number limits of 0 or greater.');
         save.disabled = false;
         return;
       }

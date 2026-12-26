@@ -566,6 +566,7 @@ async fn control_probe(
             auth: None,
             pre_admitted: None,
             ticket: None,
+            client_ip: None,
         },
         0,
         None,
@@ -706,26 +707,90 @@ async fn control_rental_death(
     )
 }
 
+/// Whether a TCP peer address is a trusted local/tailnet reverse proxy (e.g. Tailscale Funnel
+/// forwarding to `127.0.0.1` or a tailnet node in `100.64.0.0/10` / `fd7a:115c:a1e0::/48`) whose
+/// `X-Forwarded-For` header may supply the real client IP.
+fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (b & 0b1100_0000) == 64
+        }
+        std::net::IpAddr::V6(v6) => {
+            let [s0, s1, s2, ..] = v6.segments();
+            s0 == 0xfd7a && s1 == 0x115c && s2 == 0xa1e0
+        }
+    }
+}
+
+/// Resolve the client IP for per-IP rate limiting.
+///
+/// Direct peers always use their TCP peer address; forwarded headers are only consulted when the
+/// TCP peer is a trusted local/tailnet proxy, taking the rightmost non-loopback `X-Forwarded-For`
+/// entry so clients cannot spoof earlier entries in the list.
+pub(crate) fn resolve_client_ip(
+    peer: Option<std::net::SocketAddr>,
+    headers: &HeaderMap,
+) -> Option<std::net::IpAddr> {
+    let peer_ip = peer?.ip().to_canonical();
+    if !is_trusted_proxy_ip(peer_ip) {
+        return Some(peer_ip);
+    }
+    let mut forwarded = Vec::new();
+    for value in headers.get_all("x-forwarded-for") {
+        if let Ok(text) = value.to_str() {
+            for part in text.split(',') {
+                let candidate = part.trim().trim_start_matches('[').trim_end_matches(']');
+                if let Ok(ip) = candidate.parse::<std::net::IpAddr>() {
+                    forwarded.push(ip.to_canonical());
+                }
+            }
+        }
+    }
+    if let Some(ip) = forwarded.into_iter().rev().find(|ip| !ip.is_loopback()) {
+        return Some(ip);
+    }
+    if let Some(ip) = headers
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .map(|s| s.trim().trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_loopback())
+    {
+        return Some(ip);
+    }
+    Some(peer_ip)
+}
+
 /// The OpenAI-shaped surface.
 async fn dispatch_openai(
     State(app): State<AppState>,
+    peer: Option<axum::Extension<ConnectInfo<std::net::SocketAddr>>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: AxumBody,
 ) -> Response {
-    dispatch(app, Dialect::OpenAi, method, uri, headers, body).await
+    let client_ip = resolve_client_ip(peer.map(|axum::Extension(ConnectInfo(a))| a), &headers);
+    dispatch(app, Dialect::OpenAi, method, uri, headers, body, client_ip).await
 }
 
 /// The Anthropic-shaped surface.
 async fn dispatch_anthropic(
     State(app): State<AppState>,
+    peer: Option<axum::Extension<ConnectInfo<std::net::SocketAddr>>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: AxumBody,
 ) -> Response {
-    dispatch(app, Dialect::Anthropic, method, uri, headers, body).await
+    let client_ip = resolve_client_ip(peer.map(|axum::Extension(ConnectInfo(a))| a), &headers);
+    dispatch(app, Dialect::Anthropic, method, uri, headers, body, client_ip).await
 }
 
 /// `GET /v1/models`.
@@ -1547,6 +1612,7 @@ type FundedAccount<'a> = (
 /// A failure to connect is reported, not used to cool an account down. A management route runs once
 /// per job rather than once per token, so a cooldown bought here would take an account out of
 /// rotation for chat traffic on the strength of one administrative request.
+#[allow(clippy::too_many_arguments)]
 async fn forward_to_capability(
     app: AppState,
     capability: Capability,
@@ -1555,6 +1621,7 @@ async fn forward_to_capability(
     headers: HeaderMap,
     body: AxumBody,
     shape: BodyShaper,
+    client_ip: Option<std::net::IpAddr>,
 ) -> Response {
     let presented = presented_key(&headers);
     let auth = authenticate_request(&app.relay, app.no_key_required, presented.as_deref());
@@ -1598,13 +1665,14 @@ async fn forward_to_capability(
         AuthOutcome::Ok(entry) if entry.is_metered() => {
             let request_id = mr_core::ids::new_id();
             let estimate = crate::quota::estimate_prompt_tokens(bytes.len());
-            match app.quota.admit(
+            match app.quota.admit_with_ip(
                 &entry.id,
                 &entry.limits,
                 entry.limit_requests,
                 &request_id,
                 estimate,
                 mr_core::ids::Millis::now(),
+                client_ip,
             ) {
                 crate::quota::Admission::Allowed(ticket) => Some(ticket),
                 crate::quota::Admission::Unmetered => Some(app.quota.observe(
@@ -2013,11 +2081,13 @@ async fn forward_with_bytes(
 /// `POST|GET /v1/fine_tuning/jobs` and every job sub-resource.
 async fn fine_tuning(
     State(app): State<AppState>,
+    peer: Option<axum::Extension<ConnectInfo<std::net::SocketAddr>>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: AxumBody,
 ) -> Response {
+    let client_ip = resolve_client_ip(peer.map(|axum::Extension(ConnectInfo(a))| a), &headers);
     forward_to_capability(
         app,
         Capability::FineTuning,
@@ -2026,6 +2096,7 @@ async fn fine_tuning(
         headers,
         body,
         fine_tuning_body,
+        client_ip,
     )
     .await
 }
@@ -2037,11 +2108,13 @@ async fn fine_tuning(
 /// with the provider's own content type — [`build_response`] drops `content-length` and streams.
 async fn video_read(
     State(app): State<AppState>,
+    peer: Option<axum::Extension<ConnectInfo<std::net::SocketAddr>>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: AxumBody,
 ) -> Response {
+    let client_ip = resolve_client_ip(peer.map(|axum::Extension(ConnectInfo(a))| a), &headers);
     forward_to_capability(
         app,
         Capability::Video,
@@ -2050,6 +2123,7 @@ async fn video_read(
         headers,
         body,
         passthrough_body,
+        client_ip,
     )
     .await
 }
@@ -2061,11 +2135,13 @@ async fn video_read(
 /// are forwarded byte for byte.
 async fn realtime_session(
     State(app): State<AppState>,
+    peer: Option<axum::Extension<ConnectInfo<std::net::SocketAddr>>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: AxumBody,
 ) -> Response {
+    let client_ip = resolve_client_ip(peer.map(|axum::Extension(ConnectInfo(a))| a), &headers);
     forward_to_capability(
         app,
         Capability::Realtime,
@@ -2074,6 +2150,7 @@ async fn realtime_session(
         headers,
         body,
         passthrough_body,
+        client_ip,
     )
     .await
 }
@@ -2093,6 +2170,7 @@ async fn realtime_session(
 /// rendering a clip nobody asked for.
 async fn audio_voices(
     State(app): State<AppState>,
+    peer: Option<axum::Extension<ConnectInfo<std::net::SocketAddr>>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -2113,6 +2191,7 @@ async fn audio_voices(
             "the route audio.voices requires the audio-speech capability, and no step's provider declares it",
         );
     }
+    let client_ip = resolve_client_ip(peer.map(|axum::Extension(ConnectInfo(a))| a), &headers);
     forward_to_capability(
         app,
         Capability::AudioSpeech,
@@ -2121,12 +2200,14 @@ async fn audio_voices(
         headers,
         body,
         passthrough_body,
+        client_ip,
     )
     .await
 }
 
 async fn containers(
     State(app): State<AppState>,
+    peer: Option<axum::Extension<ConnectInfo<std::net::SocketAddr>>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -2149,6 +2230,7 @@ async fn containers(
              to a provider that does",
         );
     }
+    let client_ip = resolve_client_ip(peer.map(|axum::Extension(ConnectInfo(a))| a), &headers);
     forward_to_capability(
         app,
         Capability::Containers,
@@ -2157,6 +2239,7 @@ async fn containers(
         headers,
         body,
         passthrough_body,
+        client_ip,
     )
     .await
 }
@@ -2964,6 +3047,8 @@ struct DispatchRequest {
     pre_admitted: Option<String>,
     /// The quota admission ticket inherited across modality-fallback re-entries.
     ticket: Option<Arc<crate::quota::QuotaTicket>>,
+    /// The resolved client IP address, used when a key enables per-IP rate limiting.
+    client_ip: Option<std::net::IpAddr>,
 }
 
 /// Run a request through the ordinary dispatch path from inside this process.
@@ -3024,6 +3109,7 @@ pub(crate) async fn dispatch_internal(
             auth,
             pre_admitted: None,
             ticket: None,
+            client_ip: None,
         },
         0,
         None,
@@ -3038,6 +3124,7 @@ async fn dispatch(
     uri: Uri,
     headers: HeaderMap,
     body: AxumBody,
+    client_ip: Option<std::net::IpAddr>,
 ) -> Response {
     dispatch_routed(
         DispatchRequest {
@@ -3051,6 +3138,7 @@ async fn dispatch(
             auth: None,
             pre_admitted: None,
             ticket: None,
+            client_ip,
         },
         0,
         None,
@@ -3126,6 +3214,7 @@ async fn dispatch_routed(
         auth: precomputed_auth,
         pre_admitted,
         ticket: inherited_ticket,
+        client_ip,
     } = request;
     let started = std::time::Instant::now();
 
@@ -3191,13 +3280,14 @@ async fn dispatch_routed(
             AuthOutcome::Ok(entry) if entry.is_metered() => {
                 let request_id = mr_core::ids::new_id();
                 let estimate = crate::quota::estimate_prompt_tokens(bytes.len());
-                match app.quota.admit(
+                match app.quota.admit_with_ip(
                     &entry.id,
                     &entry.limits,
                     entry.limit_requests,
                     &request_id,
                     estimate,
                     mr_core::ids::Millis::now(),
+                    client_ip,
                 ) {
                     crate::quota::Admission::Allowed(ticket) => Some(ticket),
                     // Caps are configured but none of them binds, so nothing is reserved. The
@@ -4295,6 +4385,7 @@ async fn dispatch_routed(
                         // is still in hand owns the original value.
                         pre_admitted: pre_admitted.clone(),
                         ticket: ticket.clone(),
+                        client_ip,
                     },
                     fallback_depth + 1,
                     Some(table),
@@ -10798,6 +10889,7 @@ pub(crate) async fn dispatch_batch_item(
             auth: None,
             pre_admitted,
             ticket: None,
+            client_ip: None,
         },
         0,
         None,

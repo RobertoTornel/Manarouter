@@ -287,3 +287,256 @@ async fn freecode_reasoning_honors_direct_suffixes_client_effort_and_response_pr
     assert!(sse.contains("\"thinking\":\"Checking the route.\""), "{sse}");
     assert!(!sse.contains("[freecode:neon-summary]"), "{sse}");
 }
+
+#[tokio::test]
+async fn per_ip_rate_limits_and_cache_hit_reporting_end_to_end() {
+    use mr_core::model::{ClientKey, KeyLimits};
+
+    async fn fake_sealion_chat() -> Response {
+        let reply = json!({
+            "id": "chatcmpl_sealion",
+            "object": "chat.completion",
+            "model": "sea-lion-v4",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 600,
+                "completion_tokens": 25,
+                "prompt_cache_hit_tokens": 420
+            }
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(reply.to_string()))
+            .unwrap()
+    }
+
+    async fn fake_freecode_cached_stream() -> Response {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"free\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":50,\"output_tokens\":0,\"cache_read_input_tokens\":900,\"cache_creation_input_tokens\":100}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cached\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12,\"cache_read_input_tokens\":0}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(sse))
+            .unwrap()
+    }
+
+    let upstream_app = Router::new()
+        .route("/sealion/v1/chat/completions", post(fake_sealion_chat))
+        .route(
+            "/freecode/api/workspace/inference/v1/messages",
+            post(fake_freecode_cached_stream),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let mut config = Config::default();
+
+    let mut sealion = Provider::new("sea-lion", Dialect::OpenAi, format!("http://{addr}/sealion/v1"));
+    sealion.capabilities = vec![Capability::Chat];
+    sealion
+        .models
+        .push(serde_json::from_value(json!({"id": "sea-lion-v4"})).unwrap());
+    let mut sl_acc = Account::new("sl-1");
+    sl_acc.secret_ref = Some("sl-secret".to_owned());
+    sealion.accounts.push(sl_acc);
+    config.providers.push(sealion);
+
+    let mut freecode = Provider::new(
+        "freecode",
+        Dialect::Freecode,
+        format!("http://{addr}/freecode/api/workspace/inference/v1"),
+    );
+    freecode.capabilities = vec![Capability::Chat, Capability::Messages];
+    freecode
+        .models
+        .push(serde_json::from_value(json!({"id": "free"})).unwrap());
+    let mut fc_acc = Account::new("fc-1");
+    fc_acc.secret_ref = Some("fc-secret".to_owned());
+    freecode.accounts.push(fc_acc);
+    config.providers.push(freecode);
+
+    let plaintext = "mr-synthetic-test-key-for-rate-limit-check";
+    let key_hash = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(plaintext.as_bytes()))
+    };
+    let key = ClientKey {
+        id: mr_core::ids::ClientKeyId::from_raw("key-soggymug-test"),
+        label: "soggymug-test".into(),
+        owner: None,
+        key_hash,
+        prefix: Some("mr-synt".into()),
+        enabled: true,
+        allow_models: vec![],
+        allow_routes: vec![],
+        allow_combos: vec![],
+        limit_requests: 0,
+        limits: KeyLimits {
+            rpm: 2,
+            per_ip: true,
+            ..KeyLimits::default()
+        },
+        note: None,
+    };
+    let key_id = key.id.to_string();
+    config.client_keys.push(key);
+
+    let mut vault = Vault::in_memory();
+    vault.put("sl-secret", "synthetic-sl").unwrap();
+    vault.put("fc-secret", "synthetic-fc").unwrap();
+
+    let snapshot = RoutingSnapshot::compile(&config).unwrap();
+    let upstream = Upstream::new(Duration::from_secs(10), 2).unwrap();
+    let relay = Arc::new(RelayState::new(&config, snapshot, upstream));
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let state = AppState {
+        relay,
+        no_key_required: false,
+        health: Arc::new(Health::new()),
+        account_inflight: Arc::new(AccountInflight::default()),
+        vault: Arc::new(vault),
+        oauth_refreshers: Arc::new(std::collections::HashMap::new()),
+        oauth_store: Arc::clone(&store),
+        quota_store: Arc::clone(&store),
+        quota: Arc::new(QuotaManager::new(Arc::clone(&store))),
+        sticky_success: Arc::new(StickySuccess::default()),
+        activity: Arc::new(ActivityLog::new()),
+        kv_usage: Arc::new(AdmissionPool::new()),
+        batch: BatchLane::inert(),
+        jobs: Arc::new(JobLane::inert()),
+        auto_start_rentals: false,
+        waker: Arc::new(ModalWaker::new(std::env::temp_dir())),
+        kaggle_waker: Arc::new(KaggleWaker::new()),
+        rental_cooldown: RentalCooldownConfig {
+            enabled: false,
+            ..RentalCooldownConfig::default()
+        },
+        control_token: Arc::from("x".repeat(64)),
+    };
+    let app = router(state);
+
+    let send_from = |peer: SocketAddr, xff: Option<&str>, body: Value| {
+        let app = app.clone();
+        let auth = format!("Bearer {plaintext}");
+        let xff = xff.map(str::to_owned);
+        async move {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, auth);
+            if let Some(val) = xff {
+                builder = builder.header("x-forwarded-for", val);
+            }
+            let mut req = builder.body(Body::from(body.to_string())).unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let retry_after = resp.headers().get(header::RETRY_AFTER).cloned();
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, retry_after, bytes)
+        }
+    };
+
+    let loopback = SocketAddr::from(([127, 0, 0, 1], 45001));
+
+    // Request 1 from IP A -> sea-lion (verifies normalized cached_tokens in OpenAI response).
+    let (s1, _, b1) = send_from(
+        loopback,
+        Some("10.0.0.1, 198.51.100.1"),
+        json!({"model": "sea-lion/sea-lion-v4", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{}", String::from_utf8_lossy(&b1));
+    let v1: Value = serde_json::from_slice(&b1).unwrap();
+    assert_eq!(v1["usage"]["prompt_tokens_details"]["cached_tokens"], 420);
+
+    // Request 2 from IP A -> freecode streaming (verifies cache hits survive trailing 0 delta).
+    let (s2, _, b2) = send_from(
+        loopback,
+        Some("198.51.100.1"),
+        json!({"model": "freecode/free", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{}", String::from_utf8_lossy(&b2));
+    let sse = String::from_utf8(b2).unwrap();
+    assert!(sse.contains("\"cached_tokens\":900"), "{sse}");
+
+    // Request 3 from IP A (even with a spoofed leftmost XFF) exceeds 2 RPM -> 429 + Retry-After.
+    let (s3, retry3, _) = send_from(
+        loopback,
+        Some("9.9.9.9, 198.51.100.1"),
+        json!({"model": "sea-lion/sea-lion-v4", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::TOO_MANY_REQUESTS);
+    assert!(retry3.is_some(), "expected Retry-After header on 429");
+
+    // Request from IP B under the same key has its own independent 2 RPM bucket -> 200 OK.
+    let (s4, _, _) = send_from(
+        loopback,
+        Some("198.51.100.2"),
+        json!({"model": "sea-lion/sea-lion-v4", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK);
+
+    // Direct non-proxy peer cannot bypass its per-IP bucket by spoofing X-Forwarded-For.
+    let direct_peer = SocketAddr::from(([203, 0, 113, 5], 50000));
+    let (d1, _, _) = send_from(
+        direct_peer,
+        Some("198.51.100.77"),
+        json!({"model": "sea-lion/sea-lion-v4", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let (d2, _, _) = send_from(
+        direct_peer,
+        Some("198.51.100.88"),
+        json!({"model": "sea-lion/sea-lion-v4", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let (d3, _, _) = send_from(
+        direct_peer,
+        Some("198.51.100.99"),
+        json!({"model": "sea-lion/sea-lion-v4", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(d1, StatusCode::OK);
+    assert_eq!(d2, StatusCode::OK);
+    assert_eq!(d3, StatusCode::TOO_MANY_REQUESTS);
+
+    // Verify usage ledger persisted both Sea-Lion (420) and Freecode (900) cache hits!
+    let ledger = store.recent_key_usage(20, Some(&key_id)).unwrap();
+    let cached_counts: Vec<Option<u64>> = ledger.iter().map(|r| r.cached_tokens).collect();
+    assert!(
+        cached_counts.contains(&Some(420)),
+        "sea-lion cached_tokens missing from ledger: {cached_counts:?}"
+    );
+    assert!(
+        cached_counts.contains(&Some(900)),
+        "freecode cached_tokens missing from ledger: {cached_counts:?}"
+    );
+}

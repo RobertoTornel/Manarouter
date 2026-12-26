@@ -867,6 +867,9 @@ fn account_row(
     json!({
         "provider": provider.id.as_str(), "account": account.id.as_str(),
         "label": account.label.as_deref().or(account.identity.as_deref()),
+        "plan": parsed.get("plan").and_then(Value::as_str),
+        "model_plan": account.model_plan.as_deref(),
+        "billing_plan": account.billing_plan,
         "fetched_at": cached.map(|entry| entry.fetched_at),
         "source": cached.map(|entry| entry.source.as_str()),
         "windows": windows,

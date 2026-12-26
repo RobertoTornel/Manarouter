@@ -2306,7 +2306,13 @@ impl Config {
             k.enabled.hash(&mut hasher);
             k.allow_models.hash(&mut hasher);
             k.allow_routes.hash(&mut hasher);
+            k.allow_combos.hash(&mut hasher);
             k.limit_requests.hash(&mut hasher);
+            k.limits.rps.hash(&mut hasher);
+            k.limits.rpm.hash(&mut hasher);
+            k.limits.rpd.hash(&mut hasher);
+            k.limits.rpw.hash(&mut hasher);
+            k.limits.per_ip.hash(&mut hasher);
             hash_key_limit(k.limits.session_5h, &mut hasher);
             hash_key_limit(k.limits.weekly_1w, &mut hasher);
             hash_key_limit(k.limits.monthly_30d, &mut hasher);

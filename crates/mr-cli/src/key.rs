@@ -71,6 +71,21 @@ pub struct CreateArgs {
     /// Per-key request budget (0 = unlimited).
     #[arg(long, value_name = "N")]
     pub limit_requests: Option<u64>,
+    /// Requests per second rate limit (0 = unlimited).
+    #[arg(long, value_name = "N")]
+    pub rps: Option<u64>,
+    /// Requests per minute rate limit (0 = unlimited).
+    #[arg(long, value_name = "N")]
+    pub rpm: Option<u64>,
+    /// Requests per day rate limit (0 = unlimited).
+    #[arg(long, value_name = "N")]
+    pub rpd: Option<u64>,
+    /// Requests per week rate limit (0 = unlimited).
+    #[arg(long, value_name = "N")]
+    pub rpw: Option<u64>,
+    /// Enforce rps/rpm/rpd/rpw independently per client IP address.
+    #[arg(long = "per-ip")]
+    pub per_ip: bool,
     /// Descriptive note.
     #[arg(long)]
     pub note: Option<String>,
@@ -248,6 +263,14 @@ fn build_key(cfg: &Config, args: &CreateArgs) -> Result<(ClientKey, String), Cli
     }
 
     let plaintext = generate_client_key();
+    let limits = mr_core::model::KeyLimits {
+        rps: args.rps.unwrap_or(0),
+        rpm: args.rpm.unwrap_or(0),
+        rpd: args.rpd.unwrap_or(0),
+        rpw: args.rpw.unwrap_or(0),
+        per_ip: args.per_ip,
+        ..Default::default()
+    };
     let key = ClientKey {
         id: ClientKeyId::generate(),
         label: args.label.clone().unwrap_or_else(|| "default".to_owned()),
@@ -259,7 +282,7 @@ fn build_key(cfg: &Config, args: &CreateArgs) -> Result<(ClientKey, String), Cli
         allow_routes,
         allow_combos,
         limit_requests: args.limit_requests.unwrap_or(0),
-        limits: Default::default(),
+        limits,
         note: args.note.clone(),
     };
     Ok((key, plaintext))
@@ -382,11 +405,7 @@ fn list(ctx: &Ctx) -> Result<(), CliError> {
             } else {
                 k.allow_combos.join(", ")
             },
-            if k.limit_requests == 0 {
-                "unlimited".to_owned()
-            } else {
-                k.limit_requests.to_string()
-            },
+            format_key_limit(k),
             if k.enabled { "yes" } else { "no" }.to_owned(),
         ]);
     }
@@ -395,6 +414,32 @@ fn list(ctx: &Ctx) -> Result<(), CliError> {
         say("no client keys; `mr key create --label my-editor` mints one (printed once)");
     }
     Ok(())
+}
+
+/// A concise summary of a key's flat and rate limits for `mr key list`.
+fn format_key_limit(key: &ClientKey) -> String {
+    let mut parts = Vec::new();
+    if key.limit_requests > 0 {
+        parts.push(format!("{} total", key.limit_requests));
+    }
+    for (n, suffix) in [
+        (key.limits.rps, "rps"),
+        (key.limits.rpm, "rpm"),
+        (key.limits.rpd, "rpd"),
+        (key.limits.rpw, "rpw"),
+    ] {
+        if n > 0 {
+            parts.push(format!("{n}{suffix}"));
+        }
+    }
+    if parts.is_empty() {
+        return "unlimited".to_owned();
+    }
+    if key.limits.per_ip && key.limits.has_rate_limits() {
+        format!("{} (per-ip)", parts.join(", "))
+    } else {
+        parts.join(", ")
+    }
 }
 
 /// A key by id first, then by label (labels are not unique; the first match wins and the id is

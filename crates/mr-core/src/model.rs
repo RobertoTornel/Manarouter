@@ -2138,14 +2138,34 @@ pub struct ClientKey {
     pub note: Option<String>,
 }
 
-/// A client key's rolling caps, one per window family the quota panel already shows.
+#[inline]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// A client key's rolling caps and rate limits.
 ///
-/// The three windows are named explicitly rather than stored as a list of durations because they
-/// are the three the operator is actually offered, and because an explicit field cannot be
-/// silently mistyped into a fourth window nothing enforces. Each is independently optional, and
-/// `None` means *not enforced* rather than *zero allowed*.
+/// Includes both the token/request quota windows (`session_5h`, `weekly_1w`, `monthly_30d`) and
+/// rolling request-rate caps (`rps`, `rpm`, `rpd`, `rpw`) that may optionally be enforced
+/// independently per client IP (`per_ip`) for shared community keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct KeyLimits {
+    /// Requests allowed per rolling 1 second. Zero means uncapped.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rps: u64,
+    /// Requests allowed per rolling 1 minute. Zero means uncapped.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rpm: u64,
+    /// Requests allowed per rolling 24 hours. Zero means uncapped.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rpd: u64,
+    /// Requests allowed per rolling 7 days. Zero means uncapped.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rpw: u64,
+    /// When true, `rps`/`rpm`/`rpd`/`rpw` are tracked independently per client IP address
+    /// (for shared community keys behind a reverse proxy or Tailscale Funnel).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub per_ip: bool,
     /// Caps over a rolling five hours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_5h: Option<KeyLimit>,
@@ -2158,11 +2178,21 @@ pub struct KeyLimits {
 }
 
 impl KeyLimits {
+    /// Whether any rolling request-rate cap (`rps`/`rpm`/`rpd`/`rpw`) is configured.
+    #[inline]
+    pub const fn has_rate_limits(&self) -> bool {
+        self.rps > 0 || self.rpm > 0 || self.rpd > 0 || self.rpw > 0
+    }
+
     /// Whether nothing at all is capped, which is the overwhelmingly common case and is why the
     /// field is skipped on serialisation.
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.session_5h.is_none() && self.weekly_1w.is_none() && self.monthly_30d.is_none()
+        !self.has_rate_limits()
+            && !self.per_ip
+            && self.session_5h.is_none()
+            && self.weekly_1w.is_none()
+            && self.monthly_30d.is_none()
     }
 }
 

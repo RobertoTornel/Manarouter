@@ -53,7 +53,8 @@
 //! * A request that is in flight when the relay process dies leaves no row, and its reservation
 //!   dies with the process. Both are undercounts of one request, never overcounts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -63,12 +64,22 @@ use mr_core::store::{KeyUsageRecord, Store};
 
 use crate::usage_tap::{GenerationUsage, ObservedBody, UsageSink};
 
+/// The rolling one-second window, in milliseconds.
+const RATE_1S_MS: i64 = 1_000;
+/// The rolling one-minute window, in milliseconds.
+const RATE_1M_MS: i64 = 60 * 1_000;
+/// The rolling 24-hour window, in milliseconds.
+const RATE_1D_MS: i64 = 24 * 60 * 60 * 1_000;
 /// The rolling five-hour window, in milliseconds.
 const SESSION_5H_MS: i64 = 5 * 60 * 60 * 1000;
 /// The rolling seven-day window, in milliseconds.
 const WEEKLY_1W_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// The rolling thirty-day window, in milliseconds.
 const MONTHLY_30D_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Upper bound on tracked sliding-window buckets (e.g. distinct client IPs) so an abusive flood
+/// of unique IPs cannot grow memory unboundedly.
+const MAX_RATE_BUCKETS: usize = 16_384;
 
 /// Characters per token, used to estimate a prompt's size.
 ///
@@ -89,14 +100,109 @@ struct Reservation {
     reserved_prompt_tokens: u64,
 }
 
-/// The reservations that are currently in flight, per client key.
+/// The reservations that are currently in flight, per client key, plus rolling sliding-window
+/// rate-limit timestamps for `rps`/`rpm`/`rpd`/`rpw` (optionally partitioned per client IP).
 #[derive(Debug, Default)]
 struct InFlight {
     /// Client key id → its in-flight reservations.
     by_key: HashMap<String, Vec<Reservation>>,
+    /// Rate bucket (`key_id` or `key_id\0ip`) → admitted timestamps in ascending order.
+    rate_windows: HashMap<String, VecDeque<i64>>,
 }
 
 impl InFlight {
+    fn check_rate_limits(
+        &mut self,
+        bucket_key: &str,
+        limits: &KeyLimits,
+        now_ms: i64,
+    ) -> Result<(), Denial> {
+        if !limits.has_rate_limits() {
+            return Ok(());
+        }
+        let max_span = if limits.rpw > 0 {
+            WEEKLY_1W_MS
+        } else if limits.rpd > 0 {
+            RATE_1D_MS
+        } else if limits.rpm > 0 {
+            RATE_1M_MS
+        } else {
+            RATE_1S_MS
+        };
+        if let Some(stamps) = self.rate_windows.get_mut(bucket_key) {
+            let cutoff = now_ms.saturating_sub(max_span);
+            while stamps.front().is_some_and(|&ts| ts <= cutoff) {
+                stamps.pop_front();
+            }
+            for (cap, span_ms, label) in [
+                (limits.rps, RATE_1S_MS, "per-second"),
+                (limits.rpm, RATE_1M_MS, "per-minute"),
+                (limits.rpd, RATE_1D_MS, "daily"),
+                (limits.rpw, WEEKLY_1W_MS, "weekly"),
+            ] {
+                if cap == 0 {
+                    continue;
+                }
+                let window_start = now_ms.saturating_sub(span_ms);
+                // Find the oldest timestamp inside `(window_start, now_ms]`.
+                let mut count = 0u64;
+                let mut oldest_in_window: Option<i64> = None;
+                for &ts in stamps.iter().rev() {
+                    if ts > window_start {
+                        count += 1;
+                        oldest_in_window = Some(ts);
+                    } else {
+                        break;
+                    }
+                }
+                if count >= cap {
+                    let wait_ms = oldest_in_window
+                        .map(|ts| ts.saturating_add(span_ms).saturating_sub(now_ms).max(1) as u64)
+                        .unwrap_or(span_ms as u64);
+                    let scope = if limits.per_ip { " (per IP)" } else { "" };
+                    return Err(Denial {
+                        reason: DenialReason::Requests,
+                        message: format!(
+                            "this key has reached its {label} rate limit of {cap} request(s){scope}"
+                        ),
+                        retry_after_ms: Some(wait_ms),
+                    });
+                }
+            }
+            if stamps.is_empty() {
+                self.rate_windows.remove(bucket_key);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_rate_hit(&mut self, bucket_key: &str, limits: &KeyLimits, now_ms: i64) {
+        if !limits.has_rate_limits() {
+            return;
+        }
+        if !self.rate_windows.contains_key(bucket_key)
+            && self.rate_windows.len() >= MAX_RATE_BUCKETS
+        {
+            // Evict expired buckets first; if still full, drop the least-recently-active bucket.
+            let stale_cutoff = now_ms.saturating_sub(WEEKLY_1W_MS);
+            self.rate_windows
+                .retain(|_, v| v.back().is_some_and(|&ts| ts > stale_cutoff));
+            if self.rate_windows.len() >= MAX_RATE_BUCKETS {
+                if let Some(oldest_key) = self
+                    .rate_windows
+                    .iter()
+                    .min_by_key(|(_, v)| v.back().copied().unwrap_or(i64::MIN))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.rate_windows.remove(&oldest_key);
+                }
+            }
+        }
+        self.rate_windows
+            .entry(bucket_key.to_owned())
+            .or_default()
+            .push_back(now_ms);
+    }
     /// Drop a reservation, whatever key it belongs to.
     ///
     /// The lookup is by request id because the settlement path knows the request, not necessarily
@@ -237,6 +343,20 @@ impl QuotaManager {
         prompt: impl Into<PromptSize>,
         now: Millis,
     ) -> Admission {
+        self.admit_with_ip(key_id, limits, flat_requests, request_id, prompt, now, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_with_ip(
+        self: &Arc<Self>,
+        key_id: &str,
+        limits: &KeyLimits,
+        flat_requests: u64,
+        request_id: &str,
+        prompt: impl Into<PromptSize>,
+        now: Millis,
+        client_ip: Option<IpAddr>,
+    ) -> Admission {
         let prompt = prompt.into();
         if !Self::is_metered(limits, flat_requests) {
             return Admission::Unmetered;
@@ -249,6 +369,18 @@ impl QuotaManager {
             // request because of an unrelated panic would be a worse failure than carrying on.
             Err(poisoned) => poisoned.into_inner(),
         };
+
+        let rate_bucket = if limits.per_ip {
+            match client_ip {
+                Some(ip) => format!("{key_id}\0{ip}"),
+                None => key_id.to_owned(),
+            }
+        } else {
+            key_id.to_owned()
+        };
+        if let Err(denial) = in_flight.check_rate_limits(&rate_bucket, limits, now.as_millis()) {
+            return Admission::Denied(denial);
+        }
 
         // Read the counts without materializing an entry: a refusal must not leave an empty
         // vector behind for a key that may never be admitted.
@@ -321,6 +453,7 @@ impl QuotaManager {
             }
         }
 
+        in_flight.record_rate_hit(&rate_bucket, limits, now.as_millis());
         in_flight
             .by_key
             .entry(key_id.to_owned())
