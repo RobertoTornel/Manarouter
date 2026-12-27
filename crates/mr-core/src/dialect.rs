@@ -176,9 +176,12 @@ pub enum Dialect {
     ///   `Authorization: DPoP <token>` and a per-request `DPoP` proof whose `htu` names the exact
     ///   method and URL, so the headers cannot be built once and replayed. `mr-core::oauth::freecode`
     ///   makes the proof; the relay rebuilds it on every send, including retries.
-    /// - The client identity headers (`user-agent: FreeCode/<version>`, `x-freecode-version`,
-    ///   `x-freecode-platform`, `x-freecode-architecture`, `x-freecode-device-label`) are part of
-    ///   the release client's request shape.
+    /// - The Freecode Desktop client identity headers (`user-agent: FreeCode/<version>`,
+    ///   `x-freecode-version`, `x-freecode-platform`, `x-freecode-device-label`,
+    ///   `x-freecode-installation`, `x-freecode-machine-identity`) and workspace inference headers
+    ///   (`x-freecode-surface: desktop`, `x-freecode-desktop-funded-catalog: 1`,
+    ///   `x-freecode-conversation`, `x-freecode-conversation-created-at`, `accept: application/json`,
+    ///   `accept-encoding: identity`) are part of the desktop app's request shape.
     /// - The base URL already ends in `/workspace/inference/v1`, so the path this dialect builds
     ///   is `/messages` and [`crate::dialect::Dialect`] adds no version segment.
     ///

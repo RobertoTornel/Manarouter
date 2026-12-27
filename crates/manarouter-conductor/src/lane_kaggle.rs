@@ -1496,6 +1496,10 @@ struct ServeRunState {
     kernel_session_id: Option<i64>,
     /// The endpoint the kernel published, once its log has been read and it is up.
     endpoint: Option<mr_core::lane::serve::ServeEndpoint>,
+    /// The job that submitted this run, kept so the provider record written on publish carries
+    /// every field a later wake needs (including a llama.cpp source build). Absent for a run
+    /// recovered from the journal, which only stores the tunnel identity.
+    job: Option<mr_core::lane::serve::ServeJob>,
     state: RunStateEnum,
     detail: Option<String>,
 }
@@ -1545,6 +1549,7 @@ impl ServeRunState {
                 + Duration::from_secs(deadline_secs.min(MAX_DEADLINE_SECS).saturating_sub(age)),
             kernel_session_id: record.kernel_session_id,
             endpoint,
+            job: record.serve_job,
             state,
             detail: Some("recovered from the rental journal after a restart".to_owned()),
         })
@@ -1562,6 +1567,7 @@ impl ServeRunState {
                 .endpoint
                 .as_ref()
                 .map(|endpoint| endpoint.base_url.clone()),
+            serve_job: self.job.clone(),
             external_id: Some(self.slug.clone()),
             kernel_session_id: self.kernel_session_id,
             deadline_secs: Some(self.deadline_secs),
@@ -1931,6 +1937,7 @@ async fn serve_kaggle(
         routing_deadline: submitted_instant + Duration::from_secs(deadline_secs),
         kernel_session_id: session_id,
         endpoint: None,
+        job: Some(spec.job.clone()),
         state: RunStateEnum::Submitted,
         detail: None,
     };
@@ -2051,18 +2058,37 @@ async fn repoint_serve_provider(
     account_row.secret_ref = None;
     account_row.max_concurrent = 1;
     provider.accounts = vec![account_row];
-    provider.extra.insert(
-        "serve".to_owned(),
-        json!({
-            "platform": platform,
-            "account": run.account,
-            "username": run.slug.split('/').next().unwrap_or_default(),
-            "model": model_id,
-            "base_url": base_url,
-            "ephemeral": true,
-            "run_id": run.run_id,
-        }),
-    );
+    let mut serve_record = json!({
+        "platform": platform,
+        "account": run.account,
+        "username": run.slug.split('/').next().unwrap_or_default(),
+        "model": model_id,
+        "base_url": base_url,
+        "ephemeral": true,
+        "run_id": run.run_id,
+        "ctx": endpoint.ctx,
+    });
+    if let Some(job) = run.job.as_ref() {
+        // Keep the exact job that produced this tunnel so a wake can rebuild it, including a
+        // llama.cpp source build a stock release cannot replace.
+        if let Some(map) = serve_record.as_object_mut() {
+            map.insert("model_repo".to_owned(), json!(job.model_repo));
+            map.insert("model_file".to_owned(), json!(job.model_file));
+            map.insert("draft_repo".to_owned(), json!(job.draft_repo));
+            map.insert("draft_file".to_owned(), json!(job.draft_file));
+            map.insert("spec_type".to_owned(), json!(job.spec_type));
+            map.insert("spec_draft_n_max".to_owned(), json!(job.spec_draft_n_max));
+            map.insert("ctx".to_owned(), json!(job.ctx));
+            map.insert("idle_secs".to_owned(), json!(job.idle_secs));
+            map.insert("parallel".to_owned(), json!(job.parallel));
+            map.insert("kv_type".to_owned(), json!(job.kv_type));
+            map.insert("extra_args".to_owned(), json!(job.extra_args));
+            map.insert("gpu_index".to_owned(), json!(job.gpu_index));
+            map.insert("llama_repo".to_owned(), json!(job.llama_repo));
+            map.insert("llama_ref".to_owned(), json!(job.llama_ref));
+        }
+    }
+    provider.extra.insert("serve".to_owned(), serve_record);
 
     let alias_from = provider_id.clone();
     let alias_to = format!("{provider_id}/{model_id}");
@@ -2496,7 +2522,12 @@ async fn wake_serve(
         "idle_secs": serve.get("idle_secs").cloned().unwrap_or(Value::Null),
         "spec_type": serve.get("spec_type").cloned().unwrap_or(Value::Null),
         "spec_draft_n_max": serve.get("spec_draft_n_max").cloned().unwrap_or(Value::Null),
+        "parallel": serve.get("parallel").cloned().unwrap_or(Value::Null),
+        "kv_type": serve.get("kv_type").cloned().unwrap_or(Value::Null),
+        "extra_args": serve.get("extra_args").cloned().unwrap_or_else(|| json!([])),
         "gpu_index": serve.get("gpu_index").cloned().unwrap_or(Value::Null),
+        "llama_repo": serve.get("llama_repo").cloned().unwrap_or(Value::Null),
+        "llama_ref": serve.get("llama_ref").cloned().unwrap_or(Value::Null),
     });
     let job: mr_core::lane::serve::ServeJob = serde_json::from_value(job_value).map_err(|e| {
         KaggleError::Api(ApiError::bad(

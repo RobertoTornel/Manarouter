@@ -26,7 +26,7 @@
 //! - `/gravity-index` receives `x-freecode-conversation` and `x-freecode-tool-call` (both default
 //!   to the empty string when absent).
 //! - `/gravity-index`, `/monetization/index-view` and `/monetization/index-click` receive
-//!   `x-freecode-index-surface`, defaulting to `tui-v2`.
+//!   `x-freecode-index-surface`, defaulting to `desktop`.
 //! - `/template-source` and `/template-used` require `{"slug":"<slug>"}` (`^[a-z0-9]+(?:-[a-z0-9]+)*$`,
 //!   at most 80 characters; otherwise an empty 400) and become `{}` posted to
 //!   `/api/templates/<slug>/agent-source|agent-used`.
@@ -66,7 +66,7 @@ const MAX_REQUEST_BYTES: usize = 120_000;
 /// A metadata response is small; cap what the relay will read from upstream.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-const DEFAULT_INDEX_SURFACE: &str = "tui-v2";
+const DEFAULT_INDEX_SURFACE: &str = mr_core::oauth::freecode::SURFACE_DESKTOP;
 const PLACEMENT_OPERATIONS: [&str; 7] = [
     "fill",
     "render",
@@ -667,7 +667,7 @@ mod tests {
         assert_eq!(map.get("user-agent").unwrap(), "FreeCode/0.1.0");
         assert_eq!(map.get("x-freecode-conversation").unwrap(), "conv-1");
         assert_eq!(map.get("x-freecode-tool-call").unwrap(), "call-1");
-        assert_eq!(map.get("x-freecode-index-surface").unwrap(), "tui-v2");
+        assert_eq!(map.get("x-freecode-index-surface").unwrap(), "desktop");
 
         let mut empty = HeaderMap::new();
         empty.insert(

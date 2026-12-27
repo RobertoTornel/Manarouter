@@ -159,8 +159,10 @@ class GatewayTests(unittest.TestCase):
                 process.kill()
                 process.wait(timeout=5)
 
-    def call(self, port, path, data=None, method=None, key=None, timeout=5, content_type="application/json"):
+    def call(self, port, path, data=None, method=None, key=None, timeout=5, content_type="application/json", session=None):
         headers = {"Content-Type": content_type}
+        if session is not None:
+            headers["x-manarouter-session"] = session
         if key is not None:
             headers["Authorization"] = "Bearer " + key
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -189,10 +191,10 @@ class GatewayTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"{path} never returned {status}: {observed}")
 
-    def chat(self, model="work", *, key=None, stream=False, timeout=5):
+    def chat(self, model="work", *, key=None, stream=False, timeout=5, session=None):
         return self.call(self.relay_port, "/v1/chat/completions", {
             "model": model, "messages": [{"role": "user", "content": "fixture prompt"}], "stream": stream,
-        }, key=key, timeout=timeout)
+        }, key=key, timeout=timeout, session=session)
 
     def test_admission_fallback_and_streaming(self):
         self.launch("relay", self.relay_port, "/healthz")
@@ -237,6 +239,67 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual([model for _, model, _ in self.calls], ["unavailable", "healthy"])
         self.assertEqual(self.chat("lite-route", key=lite_key)[0], 200)
         self.assertEqual([model for _, model, _ in self.calls], ["unavailable", "healthy", "lite"])
+
+    def test_unrelated_throttle_does_not_retry_spent_route(self):
+        self.config["combos"][0]["steps"] = self.config["combos"][0]["steps"][:1]
+        self.config["rateLimitRetry"] = {"enabled": False}
+        self.config_path.write_text(json.dumps(self.config))
+        key = self.cli("key", "create", "--label", "Fixture direct key", "--print").strip()
+        spent = (402, {"error": {
+            "code": "credits_exhausted",
+            "message": "Your API key has been disabled due to insufficient credits.",
+        }}, {})
+        self.upstream.replies["unavailable"] = deque([spent, spent])
+        self.upstream.replies["healthy"] = deque([
+            (429, {"error": {"message": "Too many requests"}}, {"Retry-After": "60"}),
+        ])
+        self.launch("relay", self.relay_port, "/healthz")
+        self.assertEqual(self.chat(key=self.key)[0], 402)
+        self.assertEqual(self.chat("backup/healthy", key=key)[0], 429)
+        status, reply = self.chat(key=self.key)
+        self.assertEqual(status, 429)
+        self.assertIn("1 account quota-exhausted", reply["error"]["message"])
+        self.assertNotIn("rate-limited", reply["error"]["message"])
+        self.assertEqual([model for _, model, _ in self.calls], ["unavailable", "healthy"])
+
+    def test_disabled_credit_key_falls_through_to_healthy_backup(self):
+        self.upstream.replies["unavailable"] = deque([
+            (402, {"error": {
+                "code": "credits_exhausted",
+                "message": "Your API key has been disabled due to insufficient credits.",
+            }}, {}),
+        ])
+        self.launch("relay", self.relay_port, "/healthz")
+        status, reply = self.chat(key=self.key)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual([model for _, model, _ in self.calls], ["unavailable", "healthy"])
+
+    def test_desktop_client_refusal_skips_sibling_credentials(self):
+        self.cli("account", "add", "primary", "--label", "Fixture sibling",
+                 "--secret-stdin", stdin="fixture-sibling-credential\n")
+        self.upstream.replies["unavailable"] = deque([
+            (403, {
+                "type": "error",
+                "error": {"type": "api_error", "message": "Open the latest Freecode Desktop app and sign in to continue."},
+                "code": "desktop_client_required",
+            }, {}),
+            (200, COMPLETION, {}),
+        ])
+        self.launch("relay", self.relay_port, "/healthz")
+        self.assertEqual(self.chat(key=self.key)[0], 200)
+        self.assertEqual([model for _, model, _ in self.calls], ["unavailable", "healthy"])
+
+    def test_desktop_client_refusal_preserves_direct_error_and_account(self):
+        key = self.cli("key", "create", "--label", "Fixture direct key", "--print").strip()
+        refusal = {"error": {"code": "desktop_client_required", "message": "Use Desktop."}}
+        self.upstream.replies["unavailable"] = deque([(403, refusal, {}), (200, COMPLETION, {})])
+        self.launch("relay", self.relay_port, "/healthz")
+        model = "primary/unavailable"
+
+        self.assertEqual(self.chat(model, key=key), (403, refusal))
+        status, reply = self.chat(model, key=key)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual([called for _, called, _ in self.calls], ["unavailable", "unavailable"])
 
     def test_transient_throttle_retries_the_only_step(self):
         self.config["combos"][0]["steps"] = self.config["combos"][0]["steps"][:1]
@@ -286,6 +349,31 @@ class GatewayTests(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 2.7)
         self.assertEqual([model for _, model, _ in self.calls], ["unavailable"] * 2)
 
+    def test_direct_account_affinity_and_throttle_failover(self):
+        self.cli("account", "add", "backup", "--label", "Second fixture operator",
+                 "--secret-stdin", stdin="fixture-second-credential\n")
+        key = self.cli("key", "create", "--label", "Direct fixture key", "--print").strip()
+        self.config = json.loads(self.config_path.read_text())
+        self.config["providers"][1]["key_strategy"] = "round-robin"
+        self.config_path.write_text(json.dumps(self.config))
+        self.launch("relay", self.relay_port, "/healthz")
+        for session in ["thread-a", "thread-b", "thread-a"]:
+            status, reply = self.chat("backup/healthy", key=key, session=session)
+            self.assertEqual(status, 200, reply)
+        first, second, again = [auth for _, _, auth in self.calls]
+        self.assertNotEqual(first, second)
+        self.assertEqual(first, again)
+        self.upstream.replies["healthy"] = deque([
+            (429, {"error": {"type": "api_error", "message": "You are sending requests faster than Free Code allows. Try again in 49 seconds."}, "code": "model_rate_limited"}, {}),
+            (200, COMPLETION, {}),
+        ])
+        status, reply = self.chat("backup/healthy", key=key, session="thread-a")
+        self.assertEqual(status, 200, reply)
+        self.assertEqual([auth for _, _, auth in self.calls[-2:]], [first, second])
+        status, reply = self.chat("backup/healthy", key=key, session="thread-a")
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(self.calls[-1][2], second)
+
     def test_throttled_account_is_not_hidden_by_a_spent_sibling(self):
         self.cli("account", "add", "primary", "--label", "Second fixture operator",
                  "--secret-stdin", stdin=SECRET + "\n")
@@ -331,6 +419,27 @@ class GatewayTests(unittest.TestCase):
         self.config_path.write_text(json.dumps(self.config))
         self.launch("relay", self.relay_port, "/healthz")
         self.assertEqual(self.chat(key=self.key)[0], 200)
+        self.assertEqual([model for _, model, _ in self.calls], ["healthy"])
+
+    def test_account_plan_refusal_does_not_report_unrelated_cooldowns(self):
+        primary = self.config["providers"][0]
+        primary["models"].extend([{"id": "mistral/mistral-5-flash"}, {"id": "mistral/mistral-5-nano"}])
+        primary["model_plans"] = [{"id": "free", "models": ["mistral/mistral-5-nano"]}]
+        primary["accounts"][0]["model_plan"] = "free"
+        self.config_path.write_text(json.dumps(self.config))
+        key = self.cli("key", "create", "--label", "Fixture direct key", "--print").strip()
+        self.upstream.replies["healthy"] = deque([
+            (402, {"error": {"code": "credits_exhausted", "message": "Insufficient credits"}}, {}),
+        ])
+        self.launch("relay", self.relay_port, "/healthz")
+        self.assertEqual(self.chat("backup/healthy", key=key)[0], 402)
+        status, reply = self.chat("primary/mistral/mistral-5-flash", key=key)
+        self.assertEqual(status, 403, reply)
+        self.assertEqual(reply["error"]["code"], "model_not_allowed")
+        message = reply["error"]["message"]
+        self.assertIn("mistral/mistral-5-flash", message)
+        self.assertIn("account model plans", message)
+        self.assertNotIn("quota-exhausted", message)
         self.assertEqual([model for _, model, _ in self.calls], ["healthy"])
 
     def test_keyless_relay_rejects_a_present_but_invalid_client_key(self):

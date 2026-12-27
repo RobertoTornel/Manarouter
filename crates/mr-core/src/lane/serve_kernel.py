@@ -24,9 +24,13 @@ PARALLEL = int(os.environ.get("MR_PARALLEL", "0"))
 CTX_TOTAL = int(os.environ.get("MR_CTX_TOTAL", "0"))
 # KV cache type for the slots; empty leaves llama.cpp's f16 default alone.
 KV_TYPE = os.environ.get("MR_KV_TYPE", "")
+# Source build override: a model architecture that upstream llama.cpp has not released yet is
+# served from a fork. Empty means the pinned release download.
+LLAMA_REPO = os.environ.get("MR_LLAMA_REPO", "")
+LLAMA_REF = os.environ.get("MR_LLAMA_REF", "")
 ASSETS = [
-    f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/llama-{LLAMA_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz",
-    f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz",
+    f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+    f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz",
 ]
 CLOUDFLARED = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
 
@@ -49,9 +53,37 @@ def download(url, dest):
 
 
 SERVE_DIR.mkdir(parents=True, exist_ok=True)
-for url in ASSETS:
-    tar = download(url, SERVE_DIR / url.rsplit("/", 1)[-1])
-    subprocess.run(["tar", "-xzf", str(tar), "-C", str(SERVE_DIR)], check=True)
+if LLAMA_REPO:
+    # Build a fork that carries the model architecture this release does not have. Pinned to the
+    # exact ref the job names, so two identical jobs compile the same tree.
+    say("building llama.cpp from " + LLAMA_REPO + " ref " + LLAMA_REF)
+    src_dir = SERVE_DIR / "llama-src"
+    build_dir = src_dir / "build"
+    if not (build_dir / "bin" / "llama-server").exists():
+        if src_dir.exists():
+            subprocess.run(["rm", "-rf", str(src_dir)], check=True)
+        subprocess.run(["git", "clone", "--filter=blob:none",
+                        "https://github.com/" + LLAMA_REPO + ".git", str(src_dir)], check=True)
+        subprocess.run(["git", "-C", str(src_dir), "fetch", "origin", LLAMA_REF], check=True)
+        subprocess.run(["git", "-C", str(src_dir), "checkout", "--detach", "FETCH_HEAD"], check=True)
+        if subprocess.run(["which", "cmake"], capture_output=True).returncode != 0:
+            subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "cmake"], check=True)
+        # Kaggle's serving lane schedules NVIDIA_TESLA_T4 (sm_75); building just that arch keeps
+        # the compile short instead of producing code for every GPU generation.
+        configure = ["cmake", "-S", str(src_dir), "-B", str(build_dir),
+                     "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON",
+                     "-DCMAKE_CUDA_ARCHITECTURES=75", "-DGGML_NATIVE=OFF",
+                     "-DGGML_CUDA_NO_VMM=ON",
+                     "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
+                     "-DLLAMA_CURL=OFF"]
+        subprocess.run(configure, check=True)
+        subprocess.run(["cmake", "--build", str(build_dir), "--target", "llama-server",
+                        "-j", str(os.cpu_count() or 4)], check=True)
+    say("source build finished under " + str(build_dir))
+else:
+    for url in ASSETS:
+        tar = download(url, SERVE_DIR / url.rsplit("/", 1)[-1])
+        subprocess.run(["tar", "-xzf", str(tar), "-C", str(SERVE_DIR)], check=True)
 
 found = glob.glob(str(SERVE_DIR / "**" / "llama-server"), recursive=True)
 if not found:
@@ -76,7 +108,12 @@ if DRAFT_URL:
 env = dict(os.environ)
 libs = {bin_dir} | {str(p) for p in SERVE_DIR.rglob("*.so*")}
 libs |= {str(p.parent) for p in SERVE_DIR.rglob("libcudart.so*")}
+if LLAMA_REPO:
+    # Source builds link the installed toolkit, not the prebuilt release's CUDA runtime.
+    libs |= {"/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"}
 env["LD_LIBRARY_PATH"] = ":".join(sorted(libs)) + ":" + env.get("LD_LIBRARY_PATH", "")
+# T4 cannot use programmatic dependent launch. Avoid probing newer PTX on older drivers.
+env.setdefault("GGML_CUDA_PDL", "0")
 if GPUS:
     env["CUDA_VISIBLE_DEVICES"] = GPUS
 

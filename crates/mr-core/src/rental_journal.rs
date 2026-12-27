@@ -58,6 +58,10 @@ pub struct RentalSession {
     /// The OpenAI-compatible base URL, when the session serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// The serve job that produced this session, kept so a restart can rebuild the same kernel
+    /// (including a llama.cpp source build) without asking the operator to resubmit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve_job: Option<crate::lane::serve::ServeJob>,
     /// The platform's own identifier for the session, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,

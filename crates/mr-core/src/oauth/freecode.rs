@@ -68,14 +68,39 @@ const RUNTIME_NODE_VERSION: &str = "v24.22.0";
 const DEVICE_LOCKED_INTERVAL: u64 = 5;
 const DEVICE_SLOW_DOWN_INTERVAL: u64 = 10;
 
-/// Static client identity matching the Freecode app's default release wiring.
+/// Release version of the Freecode Desktop app used as the default wire identity when
+/// `FREECODE_RELEASE_VERSION` is not set in the environment.
+pub const DEFAULT_RELEASE_VERSION: &str = "0.1.0-rc.2041";
+/// Default device label sent by Freecode Desktop (`local/runtime.mjs`).
+pub const DEVICE_LABEL_DESKTOP: &str = "Freecode desktop";
+/// Surface header sent by Freecode Desktop on workspace inference and turn requests.
+pub const SURFACE_HEADER: &str = "x-freecode-surface";
+/// Surface value sent by Freecode Desktop.
+pub const SURFACE_DESKTOP: &str = "desktop";
+/// Funded catalog capability header sent by Freecode Desktop on `/api/workspace/inference/v1/messages`.
+pub const DESKTOP_FUNDED_CATALOG_HEADER: &str = "x-freecode-desktop-funded-catalog";
+/// Conversation correlation header sent by Freecode Desktop on inference and gravity-index requests.
+pub const CONVERSATION_HEADER: &str = "x-freecode-conversation";
+/// Conversation creation timestamp header sent by Freecode Desktop on inference requests.
+pub const CONVERSATION_CREATED_AT_HEADER: &str = "x-freecode-conversation-created-at";
+/// Ember fallback capability header sent on `/api/workspace/funded-models` and `muse-ember` inference.
+pub const EMBER_FALLBACK_HEADER: &str = "x-freecode-ember-fallback-v1";
+/// Turn correlation header sent alongside `x-freecode-ember-fallback-v1` on `muse-ember` inference.
+pub const EMBER_TURN_HEADER: &str = "x-freecode-ember-turn-id";
+/// Utility request marker header forwarded on `/api/workspace/inference/v1/messages`.
+pub const UTILITY_MODEL_HEADER: &str = "x-freecode-utility-model-request";
+/// Model id that carries `x-freecode-ember-fallback-v1` on inference requests.
+pub const EMBER_MODEL: &str = "muse-ember";
+
+/// Static client identity matching the Freecode Desktop app's release wiring.
 ///
-/// The live headers are built per request from `FREECODE_CLIENT` and `FREECODE_RELEASE_VERSION`;
-/// this list is the default the catalogue advertises and the contract test checks.
+/// The live headers are built per request from `FREECODE_RELEASE_VERSION`, the host platform
+/// (`linux`, `darwin`, `win32`), and `FREECODE_CLIENT`; this list is the platform-neutral floor
+/// the catalogue advertises and the contract test checks.
 pub const FINGERPRINT_HEADERS: [(&str, &str); 3] = [
-    ("User-Agent", "FreeCode/0.1.0"),
-    ("x-freecode-version", "0.1.0"),
-    ("x-freecode-platform", "darwin"),
+    ("User-Agent", "FreeCode/0.1.0-rc.2041"),
+    ("x-freecode-version", DEFAULT_RELEASE_VERSION),
+    ("x-freecode-device-label", DEVICE_LABEL_DESKTOP),
 ];
 
 /// Authenticated model catalogue used by the desktop client.
@@ -175,12 +200,13 @@ fn dpop_htu(raw: &str) -> Result<String> {
 }
 
 /// The authenticated funded-models URL and the signed headers for it, using the configured
-/// API origin. The header set carries the DPoP authorization, proof, and identity headers; the
-/// caller adds the funded-catalogue fallback header.
+/// API origin. Matches the desktop app's `cR("/funded-models")`: DPoP authorization, proof,
+/// `accept: application/json`, client/installation/machine identity, and
+/// `x-freecode-ember-fallback-v1: 1`.
 pub fn models_request(tokens: &TokenSet) -> Result<(String, Vec<(String, String)>)> {
     let origins = origins()?;
     let url = format!("{}{MODELS_PATH}", origins.api);
-    let headers = headers_for(tokens, "GET", &url)?
+    let mut headers: Vec<(String, String)> = headers_for(tokens, "GET", &url)?
         .into_iter()
         .map(|(name, value)| {
             (
@@ -189,6 +215,7 @@ pub fn models_request(tokens: &TokenSet) -> Result<(String, Vec<(String, String)
             )
         })
         .collect();
+    headers.push((EMBER_FALLBACK_HEADER.to_owned(), "1".to_owned()));
     Ok((url, headers))
 }
 
@@ -385,13 +412,13 @@ fn client_version() -> String {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "0.1.0".to_owned())
+        .unwrap_or_else(|| DEFAULT_RELEASE_VERSION.to_owned())
 }
 
 fn client_device_label() -> &'static str {
     match std::env::var("FREECODE_CLIENT").as_deref() {
-        Ok("desktop") => "Freecode desktop",
-        _ => "Freecode terminal",
+        Ok("terminal") => "Freecode terminal",
+        _ => DEVICE_LABEL_DESKTOP,
     }
 }
 
@@ -400,7 +427,7 @@ fn client_headers() -> Vec<(&'static str, String)> {
     vec![
         ("user-agent", format!("FreeCode/{version}")),
         ("x-freecode-version", version),
-        ("x-freecode-platform", "darwin".to_owned()),
+        ("x-freecode-platform", node_platform().to_owned()),
         ("x-freecode-device-label", client_device_label().to_owned()),
     ]
 }
@@ -1035,8 +1062,8 @@ fn host_raw_snapshot() -> RawSnapshot {
         os_arch: arch.clone(),
         os_hostname: hostname(),
         runtime_node_version: RUNTIME_NODE_VERSION.to_owned(),
-        runtime_platform: "darwin".to_owned(),
-        runtime_arch: "arm64".to_owned(),
+        runtime_platform: platform,
+        runtime_arch: arch,
         runtime_shell: shell_name(),
         runtime_cpu_count: cpu_count,
         runtime_memory_bucket_gib: memory_bucket_gib_host(),
@@ -1212,7 +1239,14 @@ fn headers_for(
     let authorization = header("authorization", &format!("DPoP {}", tokens.access_token))
         .ok_or_else(|| oauth_error("invalid Freecode access token"))?;
     let dpop = header("dpop", &signed).ok_or_else(|| oauth_error("invalid Freecode proof"))?;
-    let mut out = vec![authorization, dpop];
+    let mut out = vec![
+        (
+            HeaderName::from_static("accept"),
+            HeaderValue::from_static("application/json"),
+        ),
+        authorization,
+        dpop,
+    ];
     for (name, value) in identity_headers_with(installation_id_for(tokens)) {
         if let Some(pair) = header(name, &value) {
             out.push(pair);
@@ -1228,6 +1262,107 @@ pub fn request_headers(
     url: &str,
 ) -> Result<Vec<(HeaderName, HeaderValue)>> {
     headers_for(tokens, method, url)
+}
+
+/// Whether `value` matches the Freecode Desktop conversation / turn id grammar (`Io`):
+/// `/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/`.
+pub fn valid_conversation_id(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && value.len() <= 101
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Desktop wire headers attached to `POST /api/workspace/inference/v1/messages`, matching
+/// `uue` + `Wt` + `Ne` in Freecode Desktop (`local/runtime.mjs`).
+///
+/// The desktop app always sends `accept: application/json`, `accept-encoding: identity`,
+/// `x-freecode-surface: desktop`, `x-freecode-desktop-funded-catalog: 1`,
+/// `x-freecode-conversation`, and `x-freecode-conversation-created-at` on funded inference
+/// calls, plus `x-freecode-ember-fallback-v1: 1` when targeting `muse-ember`.
+pub fn inference_headers(
+    model: &str,
+    client_headers: &http::HeaderMap,
+) -> Vec<(HeaderName, HeaderValue)> {
+    let mut out = vec![
+        (
+            HeaderName::from_static("accept"),
+            HeaderValue::from_static("application/json"),
+        ),
+        (
+            HeaderName::from_static("accept-encoding"),
+            HeaderValue::from_static("identity"),
+        ),
+        (
+            HeaderName::from_static(SURFACE_HEADER),
+            HeaderValue::from_static(SURFACE_DESKTOP),
+        ),
+        (
+            HeaderName::from_static(DESKTOP_FUNDED_CATALOG_HEADER),
+            HeaderValue::from_static("1"),
+        ),
+    ];
+
+    let conversation = client_headers
+        .get(CONVERSATION_HEADER)
+        .or_else(|| client_headers.get("session-id"))
+        .or_else(|| client_headers.get("x-session-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| valid_conversation_id(v))
+        .unwrap_or("");
+    if let Ok(value) = HeaderValue::from_str(conversation) {
+        out.push((HeaderName::from_static(CONVERSATION_HEADER), value));
+    }
+
+    let created_at = client_headers
+        .get(CONVERSATION_CREATED_AT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or("");
+    if let Ok(value) = HeaderValue::from_str(created_at) {
+        out.push((
+            HeaderName::from_static(CONVERSATION_CREATED_AT_HEADER),
+            value,
+        ));
+    }
+
+    let is_utility = client_headers
+        .get(UTILITY_MODEL_HEADER)
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
+    if is_utility {
+        out.push((
+            HeaderName::from_static(UTILITY_MODEL_HEADER),
+            HeaderValue::from_static("1"),
+        ));
+    }
+
+    let is_ember = model == EMBER_MODEL || model == format!("freecode/{EMBER_MODEL}");
+    if is_ember {
+        out.push((
+            HeaderName::from_static(EMBER_FALLBACK_HEADER),
+            HeaderValue::from_static("1"),
+        ));
+        if !is_utility && !conversation.is_empty() {
+            if let Some(turn_id) = client_headers
+                .get(EMBER_TURN_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| valid_conversation_id(v))
+            {
+                if let Ok(value) = HeaderValue::from_str(turn_id) {
+                    out.push((HeaderName::from_static(EMBER_TURN_HEADER), value));
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// DPoP-only headers for open (unauthenticated) requests such as the token/device/authorize
@@ -2732,15 +2867,103 @@ mod tests {
             )
             .unwrap(),
         );
+        let expected_version = client_version();
+        assert_eq!(headers.get("accept").unwrap(), "application/json");
         assert_eq!(headers.get("authorization").unwrap(), "DPoP access");
         assert_eq!(headers.get("dpop").unwrap().split('.').count(), 3);
         assert!(headers.contains_key("x-freecode-installation"));
         assert!(headers.contains_key("x-freecode-machine-identity"));
-        assert_eq!(headers.get("x-freecode-platform").unwrap(), "darwin");
+        assert_eq!(
+            headers.get("user-agent").unwrap(),
+            &format!("FreeCode/{expected_version}")
+        );
+        assert_eq!(headers.get("x-freecode-version").unwrap(), &expected_version);
+        assert_eq!(headers.get("x-freecode-platform").unwrap(), node_platform());
         assert_eq!(
             headers.get("x-freecode-device-label").unwrap(),
-            "Freecode terminal"
+            client_device_label()
         );
+        let raw = host_raw_snapshot();
+        assert_eq!(raw.runtime_platform, raw.os_platform);
+        assert_eq!(raw.runtime_arch, raw.os_arch);
+    }
+
+    #[test]
+    fn models_request_includes_accept_and_ember_fallback() {
+        let key = DpopKey::generate().unwrap();
+        let tokens = TokenSet {
+            access_token: "access".into(),
+            refresh_token: None,
+            expires_at: crate::ids::Millis(0),
+            scopes: Vec::new(),
+            token_type: "DPoP".into(),
+            extra: [(KEY_FIELD.to_owned(), key.to_jwk())].into_iter().collect(),
+        };
+        let (url, headers) = models_request(&tokens).unwrap();
+        assert!(url.ends_with(MODELS_PATH), "{url}");
+        let map: HashMap<String, String> = headers
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .collect();
+        assert_eq!(map.get("accept").map(String::as_str), Some("application/json"));
+        assert_eq!(
+            map.get(EMBER_FALLBACK_HEADER).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(map.get("authorization").map(String::as_str), Some("DPoP access"));
+        assert_eq!(map.get("x-freecode-platform").map(String::as_str), Some(node_platform()));
+        assert_eq!(
+            map.get("x-freecode-device-label").map(String::as_str),
+            Some(client_device_label())
+        );
+    }
+
+    #[test]
+    fn inference_headers_match_desktop_wire_shape() {
+        let empty = http::HeaderMap::new();
+        let base = checklist(&inference_headers("free", &empty));
+        assert_eq!(base.get("accept").unwrap(), "application/json");
+        assert_eq!(base.get("accept-encoding").unwrap(), "identity");
+        assert_eq!(base.get(SURFACE_HEADER).unwrap(), SURFACE_DESKTOP);
+        assert_eq!(base.get(DESKTOP_FUNDED_CATALOG_HEADER).unwrap(), "1");
+        assert_eq!(base.get(CONVERSATION_HEADER).unwrap(), "");
+        assert_eq!(base.get(CONVERSATION_CREATED_AT_HEADER).unwrap(), "");
+        assert!(!base.contains_key(EMBER_FALLBACK_HEADER));
+        assert!(!base.contains_key(UTILITY_MODEL_HEADER));
+
+        let mut incoming = http::HeaderMap::new();
+        incoming.insert(
+            CONVERSATION_HEADER,
+            HeaderValue::from_static("ses_abc123-xyz"),
+        );
+        incoming.insert(
+            CONVERSATION_CREATED_AT_HEADER,
+            HeaderValue::from_static("1766865000000"),
+        );
+        incoming.insert(EMBER_TURN_HEADER, HeaderValue::from_static("msg_turn1"));
+        let ember = checklist(&inference_headers(EMBER_MODEL, &incoming));
+        assert_eq!(ember.get(CONVERSATION_HEADER).unwrap(), "ses_abc123-xyz");
+        assert_eq!(
+            ember.get(CONVERSATION_CREATED_AT_HEADER).unwrap(),
+            "1766865000000"
+        );
+        assert_eq!(ember.get(EMBER_FALLBACK_HEADER).unwrap(), "1");
+        assert_eq!(ember.get(EMBER_TURN_HEADER).unwrap(), "msg_turn1");
+
+        // Invalid conversation and non-numeric created-at collapse to empty strings.
+        let mut bad = http::HeaderMap::new();
+        bad.insert(CONVERSATION_HEADER, HeaderValue::from_static("-bad/id"));
+        bad.insert(
+            CONVERSATION_CREATED_AT_HEADER,
+            HeaderValue::from_static("not-a-timestamp"),
+        );
+        bad.insert(UTILITY_MODEL_HEADER, HeaderValue::from_static("1"));
+        let sanitized = checklist(&inference_headers("freecode/muse-ember", &bad));
+        assert_eq!(sanitized.get(CONVERSATION_HEADER).unwrap(), "");
+        assert_eq!(sanitized.get(CONVERSATION_CREATED_AT_HEADER).unwrap(), "");
+        assert_eq!(sanitized.get(UTILITY_MODEL_HEADER).unwrap(), "1");
+        assert_eq!(sanitized.get(EMBER_FALLBACK_HEADER).unwrap(), "1");
+        assert!(!sanitized.contains_key(EMBER_TURN_HEADER));
     }
 
     fn checklist(headers: &[(HeaderName, HeaderValue)]) -> HashMap<String, String> {

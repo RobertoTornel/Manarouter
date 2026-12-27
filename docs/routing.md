@@ -21,9 +21,15 @@ The supported strategies are `priority`, `round-robin`, and `reset-aware-priorit
 
 For each step, a request can select accounts explicitly or leave the step unscoped to use all eligible accounts. Account choice filters unsupported models, credentials, cooldowns, and spend limits; it prefers least-busy accounts under concurrent load. Round-robin account ordering is available, and free accounts can be preferred when configured. The relay does not widen an explicit selection that names no usable accounts. See [step ordering](../crates/manarouter-relay/src/select.rs#L558), [account candidates](../crates/manarouter-relay/src/select.rs#L662), and [account picking](../crates/manarouter-relay/src/select.rs#L837).
 
+Send a stable `X-Manarouter-Session` header for each conversation to give its account preference a separate history. The relay also recognizes `session-id` and `x-session-id`. A new conversation uses the provider's configured account order. Later requests prefer that conversation's last successful account for the provider and model while it remains eligible. If a sibling succeeds after failover, the conversation prefers that sibling on its next turn. Preferences are local to the authenticated client key and relay process and expire after 30 minutes without a successful request.
+
 ## Failure, retry, and quota behavior
 
 An unavailable or failed combo step can yield to later steps. The relay tracks failures in process-local cooldown state at account, account/model, or provider/model scope. It parses provider reset information and `Retry-After` where available. A transient 429 is held until its stated holdoff clears (or the operator's `max_total_hold_ms` ceiling is reached) and then retried so the response is served rather than surfaced as an error; sibling accounts and later steps remain available. A throttled account is not hidden by a sibling's spent-plan refusal. When the response says the account's plan/quota is spent until a stated reset, the relay treats it as exhausted quota and advances rather than sleeping and asking the same account again. An unstated throttle receives a short park and is re-probed on a growing backoff within the hold ceiling. Limits and arithmetic are in [`RateLimitRetryConfig`](../crates/mr-core/src/config.rs#L58) and [`cooldown_until`](../crates/manarouter-relay/src/select.rs#L1121); retry and failover control is in [server dispatch](../crates/manarouter-relay/src/server.rs#L3220).
+
+When every step has been skipped, the relay considers a last-resort attempt on the route with the nearest cooldown expiry. The five-minute cutoff uses that route’s own accounts and model, so a short throttle on an unrelated provider cannot trigger a retry of an account parked for exhausted credits.
+
+If the selected accounts on every step exclude the model through their configured plans or access rules, the relay returns HTTP 403 `model_not_allowed`. Cooldown counts and retry delays in relay-generated routing errors apply to the requested steps.
 
 Some limits are different ledgers and should not be conflated:
 

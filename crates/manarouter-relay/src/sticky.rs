@@ -78,9 +78,67 @@ const CONVERSATION_SEP: char = '\u{1f}';
 #[derive(Default)]
 pub struct StickySuccess {
     pins: Mutex<HashMap<String, Pin>>,
+    accounts: Mutex<HashMap<(String, String, String, String), (String, Instant)>>,
 }
 
 impl StickySuccess {
+    /// Prefer the last successful account for an explicitly identified conversation.
+    /// The caller still applies all eligibility and credential checks.
+    pub fn account(
+        &self,
+        client: &str,
+        conversation: &str,
+        provider: &str,
+        model: &str,
+        now: Instant,
+    ) -> Option<String> {
+        let mut accounts = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
+        let key = (
+            client.to_owned(),
+            conversation.to_owned(),
+            provider.to_owned(),
+            model.to_owned(),
+        );
+        match accounts.get(&key) {
+            Some((account, expires)) if *expires > now => Some(account.clone()),
+            _ => {
+                accounts.remove(&key);
+                None
+            }
+        }
+    }
+
+    /// Remember a successful account briefly, with bounded process-local storage.
+    pub fn record_account(
+        &self,
+        client: &str,
+        conversation: &str,
+        provider: &str,
+        model: &str,
+        account: &str,
+        now: Instant,
+    ) {
+        let mut accounts = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
+        let key = (
+            client.to_owned(),
+            conversation.to_owned(),
+            provider.to_owned(),
+            model.to_owned(),
+        );
+        if !accounts.contains_key(&key) && accounts.len() >= MAX_ENTRIES {
+            accounts.retain(|_, (_, expiry)| *expiry > now);
+            if accounts.len() >= MAX_ENTRIES {
+                if let Some(oldest) = accounts
+                    .iter()
+                    .min_by_key(|(_, (_, expiry))| *expiry)
+                    .map(|(key, _)| key.clone())
+                {
+                    accounts.remove(&oldest);
+                }
+            }
+        }
+        accounts.insert(key, (account.to_owned(), now + MAX_PIN_AGE));
+    }
     /// Find a still-valid pin in the current step list.
     ///
     /// The sliding inactivity window is extended on each successful request via `record_success`.
@@ -216,5 +274,35 @@ impl StickySuccess {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(&pin_key(combo_id, conversation));
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+
+    #[test]
+    fn account_pins_are_scoped_replaceable_and_expire() {
+        let pins = StickySuccess::default();
+        let now = Instant::now();
+        pins.record_account("client", "thread-a", "provider", "model", "first", now);
+        assert_eq!(
+            pins.account("client", "thread-a", "provider", "model", now)
+                .as_deref(),
+            Some("first")
+        );
+        assert_eq!(pins.account("client", "thread-b", "provider", "model", now), None);
+        assert_eq!(pins.account("other-client", "thread-a", "provider", "model", now), None);
+        assert_eq!(pins.account("client", "thread-a", "provider", "other", now), None);
+        pins.record_account("client", "thread-a", "provider", "model", "second", now);
+        assert_eq!(
+            pins.account("client", "thread-a", "provider", "model", now)
+                .as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            pins.account("client", "thread-a", "provider", "model", now + MAX_PIN_AGE),
+            None
+        );
     }
 }

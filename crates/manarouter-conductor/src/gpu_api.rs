@@ -7228,9 +7228,14 @@ async fn create_serve_deployment(state: &AppState, map: &Map<String, Value>) -> 
         "ctx": spec.job.ctx,
         "idle_secs": spec.job.idle_secs,
         "spec_draft_n_max": spec.job.spec_draft_n_max,
+        "parallel": spec.job.parallel,
+        "kv_type": spec.job.kv_type,
+        "extra_args": spec.job.extra_args,
         "base_url": base_url,
         "spec_type": spec.job.spec_type,
         "gpu_index": spec.job.gpu_index,
+        "llama_repo": spec.job.llama_repo,
+        "llama_ref": spec.job.llama_ref,
         "ephemeral": true,
     });
     provider

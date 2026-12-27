@@ -491,9 +491,9 @@ async fn sync_one(
         .map(|path| path.trim_end_matches('/').to_owned())
         .unwrap_or_else(|| "models".to_owned());
     let url = if let Some(tokens) = freecode_tokens {
-        let (url, mut headers) = mr_core::oauth::freecode::models_request(&tokens)
+        let (url, signed_headers) = mr_core::oauth::freecode::models_request(&tokens)
             .map_err(|_| CliError::failure("Freecode request signing failed"))?;
-        headers.push(("x-freecode-ember-fallback-v1".into(), "1".into()));
+        headers = signed_headers;
         url
     } else {
         format!("{base}/{models_path}{query}")

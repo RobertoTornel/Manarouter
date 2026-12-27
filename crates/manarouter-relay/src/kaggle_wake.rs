@@ -196,7 +196,12 @@ fn build_serve_request(serve: &Value) -> Result<(String, Value), String> {
         "idle_secs",
         "spec_type",
         "spec_draft_n_max",
+        "parallel",
+        "kv_type",
+        "extra_args",
         "gpu_index",
+        "llama_repo",
+        "llama_ref",
     ] {
         if let Some(val) = serve.get(key).filter(|v| !v.is_null()) {
             job_map.insert(key.to_owned(), val.clone());

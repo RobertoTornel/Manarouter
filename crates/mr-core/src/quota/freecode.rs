@@ -132,10 +132,13 @@ impl QuotaFetcher for Freecode {
         // endpoint must not hide the shared daily allowance that already answered.
         let funded_url = format!("{origin}{FUNDED_MODELS_PATH}");
         let funded_body = match signed_get(&tokens, &funded_url) {
-            Ok(request) => match ctx.http.request(request).await {
-                Ok(response) if response.is_success() => response.json().ok(),
-                _ => None,
-            },
+            Ok(request) => {
+                let request = request.header(freecode::EMBER_FALLBACK_HEADER, "1");
+                match ctx.http.request(request).await {
+                    Ok(response) if response.is_success() => response.json().ok(),
+                    _ => None,
+                }
+            }
             Err(_) => None,
         };
         parse_quota(&usage_body, funded_body.as_ref())
@@ -513,6 +516,22 @@ mod tests {
                 .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
                 .map(|(_, value)| value.as_str());
             assert_eq!(auth, Some("DPoP atomic"));
+            let accept = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("accept"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(accept, Some("application/json"));
+            let ember = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(freecode::EMBER_FALLBACK_HEADER))
+                .map(|(_, value)| value.as_str());
+            if request.url.ends_with(FUNDED_MODELS_PATH) {
+                assert_eq!(ember, Some("1"));
+            } else {
+                assert_eq!(ember, None);
+            }
             let proof = request
                 .headers
                 .iter()

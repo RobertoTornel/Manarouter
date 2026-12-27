@@ -3615,6 +3615,7 @@ async fn dispatch_routed(
         table: Arc::clone(&table),
         now_ms,
         combo,
+        client_scope: auth.key_id().unwrap_or(""),
         client_dialect,
         method: &method,
         headers: &headers,
@@ -4095,7 +4096,7 @@ async fn dispatch_routed(
                             ..
                         } => {
                             absorbing = true;
-                            let parks = park_census(&app.health, now_ms);
+                            let (parks, _) = park_census(&app.health, &table, &[*step], now_ms);
                             tracing::info!(
                                 provider = %step.provider_id,
                                 model = %step.model,
@@ -4310,12 +4311,7 @@ async fn dispatch_routed(
         if let Some(response) = last_failure {
             return response;
         }
-        let wait_secs = app
-            .health
-            .earliest_reset()
-            .filter(|until| *until > now_ms)
-            .map(|until| until.saturating_sub(now_ms) / 1000);
-        let parks = park_census(&app.health, now_ms);
+        let (parks, wait_secs) = park_census(&app.health, &table, &steps, now_ms);
         let message = skipped_steps_message(&skip_causes, wait_secs, &parks);
         let mut response = error_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -4323,13 +4319,8 @@ async fn dispatch_routed(
             "no_usable_accounts",
             &message,
         );
-        if let Some(until) = app.health.earliest_reset() {
-            let secs = until.saturating_sub(now_ms) / 1000;
-            if secs > 0 {
-                if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
-                    response.headers_mut().insert("retry-after", v);
-                }
-            }
+        if let Some(v) = wait_secs.and_then(|secs| HeaderValue::from_str(&secs.to_string()).ok()) {
+            response.headers_mut().insert("retry-after", v);
         }
         return response;
     }
@@ -4419,85 +4410,78 @@ async fn dispatch_routed(
     // failure names the account it used, and the next attempt excludes it, so one request sweeps
     // the cooling accounts in recovery order and stops at the first that answers. Bounded by the
     // number of accounts, like the main loop's account retry.
-    if last_failure.is_none() {
-        // A step whose accounts are all cooling down is normally still dialled once: a cooldown is
-        // a prediction, and the operator may have topped the account up or the window may have
-        // turned over out of band. But a *far* reset is not a prediction to question — it is the
-        // provider's own stated recovery, and dialling that account now would only re-collect the
-        // same refusal. The soonest known reset decides: when it lies beyond
-        // [`LAST_RESORT_MAX_WAIT_MS`], the step is left alone and the request answers at once with
-        // the wait it was told. When nothing is stated, the step is still tried — an unknown
-        // recovery may be imminent.
-        let soonest = app.health.earliest_reset();
-        let dial_last_resort =
-            soonest.is_none_or(|until| until <= now_ms + LAST_RESORT_MAX_WAIT_MS);
-        if dial_last_resort {
-            if let Some(step) = last_resort_step(&app, &table, &steps, &raced, now_ms) {
-                if activity.is_some() {
-                    attempted = Some(participant_id(step));
+    let recovery = last_failure
+        .is_none()
+        .then(|| last_resort_step(&app, &table, &steps, &raced, now_ms))
+        .flatten();
+    // Bound a last-resort dial by that route's reset. An unrelated provider's
+    // short throttle cannot make a spent account in this combo worth retrying.
+    if let Some((_, step)) =
+        recovery.filter(|(until, _)| *until <= now_ms.saturating_add(LAST_RESORT_MAX_WAIT_MS))
+    {
+        if activity.is_some() {
+            attempted = Some(participant_id(step));
+        }
+        tracing::debug!(
+            provider = %step.provider_id,
+            model = %step.model,
+            "every step is cooling down; trying the one that recovers soonest anyway"
+        );
+        let account_budget = table
+            .snapshot
+            .providers()
+            .get(step.provider_index as usize)
+            .map(|provider| provider.accounts.len().min(64))
+            .unwrap_or(0);
+        let mut tried: Vec<mr_core::ids::AccountId> = Vec::new();
+        let mut last_resort = attempt_step(&attempt_ctx, step, false, true, &tried).await;
+        loop {
+            match &last_resort {
+                Attempt::Answer(response) => {
+                    // Moved out below by re-matching; the borrow here ends before the move.
+                    let _ = response;
+                    break;
                 }
-                tracing::debug!(
-                    provider = %step.provider_id,
-                    model = %step.model,
-                    "every step is cooling down; trying the one that recovers soonest anyway"
-                );
-                let account_budget = table
-                    .snapshot
-                    .providers()
-                    .get(step.provider_index as usize)
-                    .map(|provider| provider.accounts.len().min(64))
-                    .unwrap_or(0);
-                let mut tried: Vec<mr_core::ids::AccountId> = Vec::new();
-                let mut last_resort = attempt_step(&attempt_ctx, step, false, true, &tried).await;
-                loop {
-                    match &last_resort {
-                        Attempt::Answer(response) => {
-                            // Moved out below by re-matching; the borrow here ends before the move.
-                            let _ = response;
-                            break;
-                        }
-                        Attempt::Failed {
-                            retry_accounts: true,
-                            account: Some(account),
-                            ..
-                        } if tried.len() + 1 < account_budget => {
-                            tried.push(account.clone());
-                            last_resort =
-                                attempt_step(&attempt_ctx, step, false, true, &tried).await;
-                        }
-                        _ => break,
-                    }
+                Attempt::Failed {
+                    retry_accounts: true,
+                    account: Some(account),
+                    ..
+                } if tried.len() + 1 < account_budget => {
+                    tried.push(account.clone());
+                    last_resort =
+                        attempt_step(&attempt_ctx, step, false, true, &tried).await;
                 }
-                match last_resort {
-                    Attempt::Answer(response) => {
-                        let wrapped = crate::recovery::wrap(
-                            response,
-                            Vec::new(),
-                            crate::recovery::RecoveryConfig {
-                                policy: combo.map(|c| c.midstream_policy).unwrap_or_default(),
-                                mode: mr_core::dialect::WinnerFailMode::PickHighestPassed,
-                                client_dialect,
-                                winner_id: participant_id(step),
-                                announceable: head.wants_stream(),
-                                rerun_factory: None,
-                                rerun_max_rounds: 0,
-                                failed_sources: std::sync::Arc::new(std::sync::Mutex::new(
-                                    std::collections::HashSet::new(),
-                                )),
-                            },
-                        );
-                        if let Some(guard) = direct_guard.take() {
-                            return crate::activity::watch(wrapped, guard);
-                        }
-                        return served_combo(&app, activity, participant_id(step), now_ms, wrapped);
-                    }
-                    Attempt::Failed {
-                        response: Some(response),
-                        ..
-                    } => last_failure = Some(response),
-                    _ => {}
-                }
+                _ => break,
             }
+        }
+        match last_resort {
+            Attempt::Answer(response) => {
+                let wrapped = crate::recovery::wrap(
+                    response,
+                    Vec::new(),
+                    crate::recovery::RecoveryConfig {
+                        policy: combo.map(|c| c.midstream_policy).unwrap_or_default(),
+                        mode: mr_core::dialect::WinnerFailMode::PickHighestPassed,
+                        client_dialect,
+                        winner_id: participant_id(step),
+                        announceable: head.wants_stream(),
+                        rerun_factory: None,
+                        rerun_max_rounds: 0,
+                        failed_sources: std::sync::Arc::new(std::sync::Mutex::new(
+                            std::collections::HashSet::new(),
+                        )),
+                    },
+                );
+                if let Some(guard) = direct_guard.take() {
+                    return crate::activity::watch(wrapped, guard);
+                }
+                return served_combo(&app, activity, participant_id(step), now_ms, wrapped);
+            }
+            Attempt::Failed {
+                response: Some(response),
+                ..
+            } => last_failure = Some(response),
+            _ => {}
         }
     }
 
@@ -4511,6 +4495,25 @@ async fn dispatch_routed(
     match last_failure {
         Some(r) => r,
         None => {
+            if !skip_causes.is_empty()
+                && skip_causes.iter().all(|cause| *cause == SkipCause::ModelNotAllowed)
+            {
+                let message = if steps.len() == 1 {
+                    format!(
+                        "the account model plans or access rules for provider {:?} exclude model {:?}",
+                        steps[0].provider_id.as_str(),
+                        steps[0].model,
+                    )
+                } else {
+                    format!("the account model plans or access rules on every step of {model_name:?} exclude its model")
+                };
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    client_dialect,
+                    "model_not_allowed",
+                    &message,
+                );
+            }
             // Every step was skipped for the same non-recoverable reason: no step can carry the
             // media this request contains and no `routing.defaults` entry rescues it. That is a
             // request problem, not a wait, so it answers 400 with the exact text naming the
@@ -4531,12 +4534,7 @@ async fn dispatch_routed(
             // The wait is named in the message, not only in `Retry-After`. A header is invisible to
             // whoever reads the error body, and "cooling down" without a duration reads as broken:
             // the operator cannot tell a four-second backoff from a four-day one.
-            let wait_secs = app
-                .health
-                .earliest_reset()
-                .filter(|until| *until > now_ms)
-                .map(|until| until.saturating_sub(now_ms) / 1000);
-            let parks = park_census(&app.health, now_ms);
+            let (parks, wait_secs) = park_census(&app.health, &table, &steps, now_ms);
             let message = skipped_steps_message(&skip_causes, wait_secs, &parks);
             let mut response = error_response(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -4544,13 +4542,8 @@ async fn dispatch_routed(
                 "no_usable_accounts",
                 &message,
             );
-            if let Some(until) = app.health.earliest_reset() {
-                let secs = until.saturating_sub(now_ms) / 1000;
-                if secs > 0 {
-                    if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
-                        response.headers_mut().insert("retry-after", v);
-                    }
-                }
+            if let Some(v) = wait_secs.and_then(|secs| HeaderValue::from_str(&secs.to_string()).ok()) {
+                response.headers_mut().insert("retry-after", v);
             }
             response
         }
@@ -4619,6 +4612,8 @@ enum SkipCause {
     ProviderMissing,
     /// No account of the step can serve the model right now.
     NoUsableAccount,
+    /// The step's selected accounts exclude this model through configured access rules.
+    ModelNotAllowed,
     /// The step's provider declares it cannot carry the request's input modality.
     UnsupportedModality,
     /// The step's provider does not declare the capability this route requires.
@@ -4638,6 +4633,7 @@ impl SkipCause {
                 "the loaded model table no longer holds a provider for this route (reload the snapshot)"
             }
             SkipCause::NoUsableAccount => "no account for this model is usable right now",
+            SkipCause::ModelNotAllowed => "account model plans or access rules exclude the model",
             SkipCause::UnsupportedModality => {
                 "this model does not support the requested input modality and no usable default is configured"
             }
@@ -4689,14 +4685,50 @@ fn skipped_steps_message(causes: &[SkipCause], wait_secs: Option<u64>, parks: &[
     message
 }
 
-/// The live park census a terminal message names: how many cooldowns are up, per reason, sorted
-/// by count descending. Non-self-healing parks (auth) carry a "needs attention" marker, because
-/// waiting does not fix them and the operator must see that difference.
-fn park_census(health: &select::Health, now_ms: u64) -> Vec<String> {
+/// Summarize cooldowns for accounts eligible for the requested steps, counting each account once.
+/// Only self-healing cooldowns contribute a retry delay.
+fn park_census(
+    health: &select::Health,
+    table: &RouteTable,
+    steps: &[&StepPlan],
+    now_ms: u64,
+) -> (Vec<String>, Option<u64>) {
+    let view = health.view();
+    let mut accounts = std::collections::HashMap::<_, &select::Cooldown>::new();
+    for step in steps {
+        let Some(provider) = table.snapshot.providers().get(step.provider_index as usize) else {
+            continue;
+        };
+        for account in provider.accounts.iter().filter(|account| {
+            select::step_allows_account(step, account)
+                && select::account_allows_model(account, &step.model)
+        }) {
+            let Some(cooldown) = select::route_cooldown(
+                provider.id.as_str(),
+                account.id.as_str(),
+                &step.model,
+                &view,
+            )
+            .filter(|c| !c.is_over(now_ms))
+            else {
+                continue;
+            };
+            let current = accounts
+                .entry((&provider.id, &account.id))
+                .or_insert(cooldown);
+            if cooldown.until_ms < current.until_ms {
+                *current = cooldown;
+            }
+        }
+    }
     let mut counts: std::collections::BTreeMap<(&'static str, bool), usize> = Default::default();
-    for cooldown in health.view().values().filter(|c| c.until_ms > now_ms) {
+    let mut earliest = None;
+    for cooldown in accounts.values() {
         let entry = (cooldown.reason.as_str(), cooldown.reason.self_healing());
         *counts.entry(entry).or_default() += 1;
+        if cooldown.reason.self_healing() {
+            earliest = Some(earliest.map_or(cooldown.until_ms, |until: u64| until.min(cooldown.until_ms)));
+        }
     }
     let mut rows: Vec<(usize, String)> = counts
         .into_iter()
@@ -4716,7 +4748,10 @@ fn park_census(health: &select::Health, now_ms: u64) -> Vec<String> {
         })
         .collect();
     rows.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
-    rows.into_iter().map(|(_, text)| text).collect()
+    let wait = earliest
+        .map(|until| until.saturating_sub(now_ms) / 1000)
+        .filter(|secs| *secs > 0);
+    (rows.into_iter().map(|(_, text)| text).collect(), wait)
 }
 
 /// A stable per-step key for the account round-robin counter.
@@ -4807,6 +4842,8 @@ struct AttemptContext<'a> {
     now_ms: u64,
     /// The combo the request resolved to, when it resolved to one.
     combo: Option<&'a mr_core::snapshot::ComboPlan>,
+    /// Authenticated client key ID; open instances share an anonymous scope.
+    client_scope: &'a str,
     /// The dialect the client speaks.
     client_dialect: Dialect,
     /// The client's method.
@@ -5158,6 +5195,12 @@ fn client_session_hint(headers: &HeaderMap) -> Option<&str> {
     })
 }
 
+fn account_session_hint(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-manarouter-session").and_then(|v| v.to_str().ok()).map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .or_else(|| client_session_hint(headers))
+}
+
 /// Run one attempt at one step, retrying across the step's sibling accounts while a failure says
 /// another credential could plausibly answer.
 ///
@@ -5422,12 +5465,44 @@ async fn attempt_step(
             }
             sticky_cleared = true;
         }
+        let mut selected = provider
+            .accounts
+            .iter()
+            .filter(|account| select::step_allows_account(step, account))
+            .peekable();
+        let cause = if selected.peek().is_some()
+            && !selected.any(|account| select::account_allows_model(account, &step.model))
+        {
+            SkipCause::ModelNotAllowed
+        } else {
+            SkipCause::NoUsableAccount
+        };
         return Attempt::Skip {
             sticky_cleared,
             fallback_target: fallback_target.take(),
-            cause: SkipCause::NoUsableAccount,
+            cause,
             note: None,
         };
+    }
+
+    // A conversation stays on its successful account while that account remains eligible.
+    // Failed attempts are excluded by the retry loop, so a sibling can take over immediately.
+    let mut candidates = candidates;
+    if let Some(session) = account_session_hint(headers) {
+        if let Some(preferred) = app.sticky_success.account(
+            actx.client_scope,
+            session,
+            step.provider_id.as_str(),
+            &step.model,
+            std::time::Instant::now(),
+        ) {
+            if let Some(index) = candidates
+                .iter()
+                .position(|account| account.id.as_str() == preferred)
+            {
+                candidates[..=index].rotate_right(1);
+            }
+        }
     }
 
     // --- The rental deployment's monthly spend cap. ---
@@ -6684,6 +6759,16 @@ async fn attempt_step(
             };
             app.health
                 .record_success(step.provider_id.as_str(), account.id.as_str(), &step.model);
+            if let Some(session) = account_session_hint(headers) {
+                app.sticky_success.record_account(
+                    actx.client_scope,
+                    session,
+                    step.provider_id.as_str(),
+                    &step.model,
+                    account.id.as_str(),
+                    std::time::Instant::now(),
+                );
+            }
             if let Some(combo) = combo.filter(|c| sticky_applies(c)) {
                 let position = combo.steps.iter().position(|candidate| {
                     candidate.provider_id.as_str() == step.provider_id.as_str()
@@ -6745,6 +6830,31 @@ async fn attempt_step(
                         .clear(&combo.id, client_session_hint(actx.headers));
                 }
                 sticky_cleared = true;
+            }
+            // This refusal describes the calling client, so switching credentials
+            // cannot recover the step and should not mark the account as invalid.
+            if response.status == StatusCode::FORBIDDEN
+                && response
+                    .body
+                    .first_frame_bytes()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+                    .is_some_and(|body| {
+                        [body.get("code"), body.pointer("/error/code")]
+                            .into_iter()
+                            .flatten()
+                            .any(|code| code.as_str() == Some("desktop_client_required"))
+                    })
+            {
+                tracing::warn!(provider = %step.provider_id, "upstream requires its desktop client");
+                return Attempt::Failed {
+                    response: Some(build_response(response, None)),
+                    account: Some(account.id.clone()),
+                    holdoff_ms: None,
+                    sticky_cleared,
+                    resource_exhausted: false,
+                    retry_accounts: false,
+                    advance_step: true,
+                };
             }
             // A refusal body can carry the account's own recovery instant, and that is worth more
             // than a status-code guess: it is the difference between parking a spent account for
@@ -7420,6 +7530,7 @@ struct OwnedAttempt {
     table: Arc<RouteTable>,
     now_ms: u64,
     combo: Option<mr_core::snapshot::ComboPlan>,
+    client_scope: String,
     client_dialect: Dialect,
     method: Method,
     headers: HeaderMap,
@@ -7447,6 +7558,7 @@ fn owned_from_actx(actx: &AttemptContext<'_>) -> OwnedAttempt {
         table: actx.table.clone(),
         now_ms: actx.now_ms,
         combo: actx.combo.cloned(),
+        client_scope: actx.client_scope.to_owned(),
         client_dialect: actx.client_dialect,
         method: actx.method.clone(),
         headers: actx.headers.clone(),
@@ -7475,6 +7587,7 @@ async fn attempt_from_owned(owned: &OwnedAttempt, step: &StepPlan, is_sticky: bo
         table: owned.table.clone(),
         now_ms: owned.now_ms,
         combo: owned.combo.as_ref(),
+        client_scope: &owned.client_scope,
         client_dialect: owned.client_dialect,
         method: &owned.method,
         headers: &owned.headers,
@@ -7827,7 +7940,7 @@ fn last_resort_step<'a>(
     steps: &[&'a StepPlan],
     raced: &[&StepPlan],
     now_ms: u64,
-) -> Option<&'a StepPlan> {
+) -> Option<(u64, &'a StepPlan)> {
     let health = app.health.view();
     steps
         .iter()
@@ -7868,7 +7981,6 @@ fn last_resort_step<'a>(
             Some((soonest, step))
         })
         .min_by_key(|(soonest, _)| *soonest)
-        .map(|(_, step)| step)
 }
 
 /// Whether a step is the one the combo's sticky preference points at.
@@ -8318,6 +8430,27 @@ fn exhausted_by_body(body: &[u8]) -> Option<BodyRefusal> {
     // one, cool briefly so a combo can retry the step soon instead of holding it for the sixty
     // second spent-account default.
     let google_short_wait = resource_exhausted.then_some(10_000);
+
+    // Free Code names short request throttles with model-specific codes. Its wording does not
+    // contain "rate limit", so classify the structured code before the spent-quota fallback.
+    let freecode_throttle =
+        |code: &str| matches!(code, "model_device_rate_limited" | "model_rate_limited");
+    if freecode_throttle(&kind_lower)
+        || value
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(freecode_throttle)
+        || error
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(freecode_throttle)
+    {
+        return Some(BodyRefusal {
+            reason: select::CooldownReason::RateLimited,
+            wait_ms: announced,
+            scope: Some(mr_core::model::CooldownScope::Account),
+        });
+    }
 
     // Freecode scopes a spent weekly Gemini promotion to that model: the response is HTTP 409 with
     // `code: "model_promo_credit_exhausted"` and "You have used your weekly Gemini allowance.
@@ -9614,6 +9747,18 @@ fn upstream_headers(
     // would never send is exactly what this dialect exists to avoid.
     if step.dialect == Dialect::Zcode {
         zcode_attribution_headers(&mut map, client_session_hint(client_headers));
+    }
+
+    // Freecode Desktop's workspace inference endpoint requires the desktop surface and funded
+    // catalog headers (`x-freecode-surface: desktop`, `x-freecode-desktop-funded-catalog: 1`),
+    // conversation correlation headers, `accept: application/json`, and `accept-encoding: identity`
+    // alongside the per-request DPoP proof and desktop client identity headers already added above.
+    if step.dialect == Dialect::Freecode {
+        for (name, value) in
+            mr_core::oauth::freecode::inference_headers(&step.model, client_headers)
+        {
+            map.insert(name, value);
+        }
     }
 
     // The Mistral platform gates on the official Vibe CLI's identity (the `user-agent` must
@@ -10972,6 +11117,19 @@ mod rate_limit_hold_tests {
     }
 
     #[test]
+    fn freecode_throttle_keeps_its_stated_wait() {
+        for code in ["model_device_rate_limited", "model_rate_limited"] {
+            let body = format!(
+                r#"{{"type":"error","error":{{"type":"api_error","message":"You are sending requests faster than Free Code allows. Try again in 49 seconds."}},"code":"{code}"}}"#
+            );
+            let refusal = exhausted_by_body(body.as_bytes()).unwrap();
+            assert_eq!(refusal.reason, select::CooldownReason::RateLimited);
+            assert_eq!(refusal.wait_ms, Some(49_000));
+            assert_eq!(refusal.scope, Some(mr_core::model::CooldownScope::Account));
+        }
+    }
+
+    #[test]
     fn a_spent_gemini_promotion_is_scoped_to_its_model() {
         let body = br#"{
             "type": "error",
@@ -11118,5 +11276,153 @@ mod audit_tests {
         let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
         assert_eq!(budget, 12288);
         assert!(budget < 16384);
+    }
+
+    #[test]
+    fn freecode_upstream_headers_override_stale_provider_headers_and_attach_desktop_surface() {
+        use axum::http::{HeaderMap, HeaderValue};
+        use mr_core::config::Config;
+        use mr_core::dialect::{AuthKind, Capability, Dialect};
+        use mr_core::model::{ModelEntry, Provider};
+        use mr_core::oauth::freecode;
+        use mr_core::snapshot::{Resolution, RoutingSnapshot};
+
+        let mut config = Config::default();
+        let mut provider = Provider::new(
+            "freecode",
+            Dialect::Freecode,
+            "https://api.freecode.sh/api/workspace/inference/v1",
+        );
+        provider.auth = AuthKind::OAuth {
+            platform: "freecode".into(),
+        };
+        // Simulate an older persisted config.toml carrying the previous stale headers.
+        provider
+            .headers
+            .insert("User-Agent".into(), "FreeCode/0.1.0".into());
+        provider
+            .headers
+            .insert("x-freecode-version".into(), "0.1.0".into());
+        provider
+            .headers
+            .insert("x-freecode-platform".into(), "darwin".into());
+        provider.capabilities = vec![Capability::Chat, Capability::Messages];
+        for id in ["free", "muse-ember"] {
+            let entry: ModelEntry =
+                serde_json::from_value(serde_json::json!({"id": id})).unwrap();
+            provider.models.push(entry);
+        }
+        config.providers.push(provider);
+        let snapshot = RoutingSnapshot::compile(&config).unwrap();
+        let plan = snapshot
+            .providers()
+            .iter()
+            .find(|p| p.id.as_str() == "freecode")
+            .unwrap();
+
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &ring::rand::SystemRandom::new(),
+        )
+        .unwrap();
+        let mut tokens = mr_core::oauth::TokenSet::new("tok_test_access");
+        tokens.extra.insert(
+            "freecode_dpop_key".into(),
+            serde_json::Value::String(base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                pkcs8.as_ref(),
+            )),
+        );
+        let per_send = freecode::request_headers(
+            &tokens,
+            "POST",
+            "https://api.freecode.sh/api/workspace/inference/v1/messages",
+        )
+        .unwrap();
+
+        let head = crate::model_scan::RequestHead {
+            model: None,
+            model_decoded: None,
+            stream: Some(true),
+            n: None,
+        };
+        let mut client_headers = HeaderMap::new();
+        client_headers.insert(
+            "x-freecode-conversation",
+            HeaderValue::from_static("ses_test123"),
+        );
+
+        let Resolution::Direct {
+            step: free_step, ..
+        } = snapshot.resolve("freecode/free")
+        else {
+            panic!("expected direct resolution for freecode/free");
+        };
+        let out = super::upstream_headers(
+            plan,
+            free_step,
+            None,
+            &client_headers,
+            &head,
+            false,
+            Some("application/json"),
+            &per_send,
+        );
+        assert_eq!(out.get("accept").unwrap(), "application/json");
+        assert_eq!(out.get("accept-encoding").unwrap(), "identity");
+        assert_eq!(out.get("content-type").unwrap(), "application/json");
+        assert_eq!(out.get("authorization").unwrap(), "DPoP tok_test_access");
+        assert!(out.get("dpop").is_some());
+        assert_eq!(
+            out.get(freecode::SURFACE_HEADER).unwrap(),
+            freecode::SURFACE_DESKTOP
+        );
+        assert_eq!(out.get(freecode::DESKTOP_FUNDED_CATALOG_HEADER).unwrap(), "1");
+        assert_eq!(out.get(freecode::CONVERSATION_HEADER).unwrap(), "ses_test123");
+        assert_eq!(
+            out.get(freecode::CONVERSATION_CREATED_AT_HEADER).unwrap(),
+            ""
+        );
+        assert_eq!(
+            out.get("x-freecode-device-label").unwrap(),
+            freecode::DEVICE_LABEL_DESKTOP
+        );
+        assert_eq!(
+            out.get("x-freecode-version").unwrap(),
+            freecode::DEFAULT_RELEASE_VERSION
+        );
+        assert_eq!(
+            out.get("user-agent").unwrap(),
+            &format!("FreeCode/{}", freecode::DEFAULT_RELEASE_VERSION)
+        );
+        let expected_platform = if cfg!(target_os = "linux") {
+            "linux"
+        } else if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(target_os = "windows") {
+            "win32"
+        } else {
+            "unknown"
+        };
+        assert_eq!(out.get("x-freecode-platform").unwrap(), expected_platform);
+        assert!(out.get(freecode::EMBER_FALLBACK_HEADER).is_none());
+
+        let Resolution::Direct {
+            step: ember_step, ..
+        } = snapshot.resolve("freecode/muse-ember")
+        else {
+            panic!("expected direct resolution for freecode/muse-ember");
+        };
+        let ember_out = super::upstream_headers(
+            plan,
+            ember_step,
+            None,
+            &client_headers,
+            &head,
+            false,
+            Some("application/json"),
+            &per_send,
+        );
+        assert_eq!(ember_out.get(freecode::EMBER_FALLBACK_HEADER).unwrap(), "1");
     }
 }

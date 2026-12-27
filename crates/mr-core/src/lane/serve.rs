@@ -41,9 +41,8 @@ use serde::{Deserialize, Serialize};
 /// deployment runs between two identical jobs, and make a failing session unreproducible. Moving
 /// the pin is a commit, so the version a run used is always the version in the tree.
 ///
-/// b13665 is the current rolling release; its CUDA 13.5 Ubuntu assets cover Blackwell and
-/// `--kv-unified-per-slot` still makes "128k per session" a hard per-slot cap rather than a pool
-/// average.
+/// The Kaggle kernel uses the CUDA 12.8 assets for T4. Modal uses the CUDA 13.5 assets for
+/// Blackwell. This release supports `--kv-unified-per-slot` for an explicit per-slot context cap.
 pub const LLAMA_TAG: &str = "b13665";
 /// Where the downloaded toolchain is unpacked inside the kernel.
 pub const SERVE_DIR: &str = "/kaggle/working/serve";
@@ -93,7 +92,7 @@ pub struct ServeJob {
     pub ctx: u32,
     /// Which of the machine's GPUs to expose, or None for all of them.
     ///
-    /// NvidiaTeslaT4 is **two** 16 GB cards, so Some(0) is how a job asks for *one* T4 while still
+    /// NvidiaTeslaT4 is **two** 16 GB cards, so Some(0) is how a job uses one visible T4 while still
     /// being scheduled on the shape Kaggle actually offers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_index: Option<u8>,
@@ -140,6 +139,16 @@ pub struct ServeJob {
     /// Extra llama-server arguments, appended verbatim after the generated ones.
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// Build llama.cpp from this GitHub repository instead of downloading the pinned release.
+    ///
+    /// A model whose architecture is not in an upstream release yet (Dory 2.0, for example) can
+    /// only run on a fork until its support merges. Both `llama_repo` and `llama_ref` are needed
+    /// together: the repository is cloned and the ref checked out inside the kernel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_repo: Option<String>,
+    /// The branch, tag or commit to check out in `llama_repo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_ref: Option<String>,
 }
 
 fn default_spec() -> String {
@@ -218,6 +227,41 @@ impl ServeJob {
                 return Err("an extra argument may not contain a newline or NUL".into());
             }
         }
+        match (&self.llama_repo, &self.llama_ref) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err("a source build needs both llama_repo and llama_ref".into())
+            }
+            (Some(repo), Some(reference)) => {
+                let repo = repo.trim();
+                let reference = reference.trim();
+                if repo.is_empty() || reference.is_empty() {
+                    return Err("llama_repo and llama_ref must not be empty".into());
+                }
+                let repo_ok = repo.split('/').count() == 2
+                    && repo.split('/').all(|part| {
+                        !part.is_empty()
+                            && !part.starts_with('.')
+                            && !part.starts_with('-')
+                            && part
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    });
+                if !repo_ok {
+                    return Err(format!(
+                        "llama_repo `{repo}` is not a GitHub owner/name repository"
+                    ));
+                }
+                if !reference
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+                {
+                    return Err(format!(
+                        "llama_ref `{reference}` must be a branch, tag or commit with only letters, digits, '.', '_', '-' or '/'"
+                    ));
+                }
+            }
+            (None, None) => {}
+        }
         Ok(())
     }
 
@@ -290,6 +334,12 @@ impl ServeJob {
                 "MR_EXTRA_ARGS".to_owned(),
                 self.extra_args.join(&ARG_SEPARATOR.to_string()),
             ));
+        }
+        if let (Some(repo), Some(reference)) =
+            (self.llama_repo.as_deref(), self.llama_ref.as_deref())
+        {
+            env.push(("MR_LLAMA_REPO".to_owned(), repo.trim().to_owned()));
+            env.push(("MR_LLAMA_REF".to_owned(), reference.trim().to_owned()));
         }
         env
     }
@@ -396,13 +446,19 @@ pub fn serve_kernel_slug(model_file: &str) -> String {
     }
     let slug = slug.trim_matches('-');
     let prefixed = format!("serve-{}", if slug.is_empty() { "model" } else { slug });
+    // Kaggle uses the slug as the kernel title and refuses titles over 50 characters
+    // (`The title cannot exceed 50 characters.`), even though the slug itself allows 63.
+    // Cap at the title limit so a long GGUF filename never makes submission fail.
     prefixed
         .chars()
-        .take(63)
+        .take(SERVE_TITLE_MAX)
         .collect::<String>()
         .trim_end_matches('-')
         .to_owned()
 }
+
+/// Kaggle's notebook title limit, applied to the derived serve slug as well.
+const SERVE_TITLE_MAX: usize = 50;
 
 /// Build the `save_notebook` MCP request payload for a Kaggle serve job.
 ///
@@ -449,5 +505,80 @@ mod tests {
     #[test]
     fn python_literals_are_valid_python_for_odd_characters() {
         assert_eq!(python_string("a\u{1}\"\n"), "\"a\\u0001\\\"\\n\"");
+    }
+
+    fn base_job() -> ServeJob {
+        ServeJob {
+            model_repo: "owner/repo".to_owned(),
+            model_file: "model.gguf".to_owned(),
+            draft_repo: None,
+            draft_file: None,
+            spec_type: "none".to_owned(),
+            spec_draft_n_max: 3,
+            ctx: 16384,
+            gpu_index: None,
+            idle_secs: 300,
+            parallel: None,
+            kv_type: None,
+            extra_args: Vec::new(),
+            llama_repo: None,
+            llama_ref: None,
+        }
+    }
+
+    #[test]
+    fn source_build_requires_repo_and_ref_together() {
+        let mut job = base_job();
+        job.llama_repo = Some("shan18/llama.cpp".to_owned());
+        assert!(job
+            .validate()
+            .unwrap_err()
+            .contains("llama_repo and llama_ref"));
+
+        let mut job = base_job();
+        job.llama_ref = Some("nemotron-academia".to_owned());
+        assert!(job
+            .validate()
+            .unwrap_err()
+            .contains("llama_repo and llama_ref"));
+
+        let mut job = base_job();
+        job.llama_repo = Some("shan18/llama.cpp".to_owned());
+        job.llama_ref = Some("nemotron-academia".to_owned());
+        assert!(job.validate().is_ok());
+        let env: std::collections::BTreeMap<_, _> = job.kernel_env().into_iter().collect();
+        assert_eq!(env["MR_LLAMA_REPO"], "shan18/llama.cpp");
+        assert_eq!(env["MR_LLAMA_REF"], "nemotron-academia");
+    }
+
+    #[test]
+    fn source_build_rejects_unsafe_repo_and_ref() {
+        let mut job = base_job();
+        job.llama_repo = Some("shan18/llama.cpp/extra".to_owned());
+        job.llama_ref = Some("main".to_owned());
+        assert!(job.validate().is_err());
+
+        let mut job = base_job();
+        job.llama_repo = Some("shan18/llama.cpp".to_owned());
+        job.llama_ref = Some("main;rm -rf /".to_owned());
+        assert!(job.validate().is_err());
+    }
+
+    #[test]
+    fn slug_fits_kaggle_title_limit() {
+        let slug = serve_kernel_slug("NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-Q4_K_M.gguf");
+        assert!(slug.len() <= 50, "{slug} is {} chars", slug.len());
+        assert_eq!(slug, "serve-nvidia-nemotron-labs-dory2-0-4b-abliterated");
+    }
+
+    #[test]
+    fn source_build_renders_env_into_the_kernel_prelude() {
+        let mut job = base_job();
+        job.llama_repo = Some("shan18/llama.cpp".to_owned());
+        job.llama_ref = Some("nemotron-academia".to_owned());
+        let script = render_serve_script(&job).unwrap();
+        assert!(script.contains("os.environ[\"MR_LLAMA_REPO\"] = \"shan18/llama.cpp\""));
+        assert!(script.contains("os.environ[\"MR_LLAMA_REF\"] = \"nemotron-academia\""));
+        assert!(script.contains("LLAMA_REPO = os.environ.get(\"MR_LLAMA_REPO\""));
     }
 }

@@ -26,4 +26,4 @@ For user services, installation options, and safe handling of credentials, see t
 
 The [main index](docs/index.md) links to the component reference and all guides. The same manual is available under Docs in the panel.
 
-> Simplify, then add lightness.
+> Simplify, then add Lightness. - Colin Chapman

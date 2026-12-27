@@ -3316,7 +3316,6 @@ async fn sync_models(
                 .map_err(|_| ApiError::bad_gateway("Freecode request signing failed"))?;
             url = models_url;
             headers = models_headers;
-            headers.push(("x-freecode-ember-fallback-v1".into(), "1".into()));
         }
         AuthKind::OAuth { .. } => {}
         AuthKind::Modal => {

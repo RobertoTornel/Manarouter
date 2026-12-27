@@ -461,14 +461,24 @@ pub fn route_reset_instant(
     model: &str,
     health: &HashMap<String, Cooldown>,
 ) -> Option<u64> {
+    route_cooldown(provider_id, account_id, model, health).map(|c| c.until_ms)
+}
+
+/// The cooldown that determines when this account can serve the model again.
+pub(crate) fn route_cooldown<'a>(
+    provider_id: &str,
+    account_id: &str,
+    model: &str,
+    health: &'a HashMap<String, Cooldown>,
+) -> Option<&'a Cooldown> {
     [
         account_id.to_owned(),
         model_key(account_id, model),
         provider_key(provider_id, model),
     ]
     .iter()
-    .filter_map(|key| health.get(key).map(|c| c.until_ms))
-    .max()
+    .filter_map(|key| health.get(key))
+    .max_by_key(|c| c.until_ms)
 }
 
 /// Whether a step has at least one usable account for `model`.
