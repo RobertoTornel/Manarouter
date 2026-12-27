@@ -9749,11 +9749,17 @@ fn upstream_headers(
         zcode_attribution_headers(&mut map, client_session_hint(client_headers));
     }
 
-    // Freecode Desktop's workspace inference endpoint requires the desktop surface and funded
-    // catalog headers (`x-freecode-surface: desktop`, `x-freecode-desktop-funded-catalog: 1`),
+    // Freecode Desktop's workspace inference endpoint requires the bundled engine User-Agent
+    // (`opencode/latest/2.5.1/cli`), desktop surface and funded catalog headers
+    // (`x-freecode-surface: desktop`, `x-freecode-desktop-funded-catalog: 1`), non-empty
     // conversation correlation headers, `accept: application/json`, and `accept-encoding: identity`
     // alongside the per-request DPoP proof and desktop client identity headers already added above.
+    // Strip legacy non-desktop headers (`x-freecode-architecture`, `x-freecode-timezone`) that may
+    // remain in older persisted provider configs.
     if step.dialect == Dialect::Freecode {
+        for legacy in mr_core::oauth::freecode::STRIP_LEGACY_PROVIDER_HEADERS {
+            map.remove(legacy);
+        }
         for (name, value) in
             mr_core::oauth::freecode::inference_headers(&step.model, client_headers)
         {
@@ -11296,7 +11302,7 @@ mod audit_tests {
         provider.auth = AuthKind::OAuth {
             platform: "freecode".into(),
         };
-        // Simulate an older persisted config.toml carrying the previous stale headers.
+        // Simulate an older persisted config.toml carrying stale legacy headers.
         provider
             .headers
             .insert("User-Agent".into(), "FreeCode/0.1.0".into());
@@ -11306,6 +11312,9 @@ mod audit_tests {
         provider
             .headers
             .insert("x-freecode-platform".into(), "darwin".into());
+        provider
+            .headers
+            .insert("x-freecode-architecture".into(), "x64".into());
         provider.capabilities = vec![Capability::Chat, Capability::Messages];
         for id in ["free", "muse-ember"] {
             let entry: ModelEntry =
@@ -11379,10 +11388,12 @@ mod audit_tests {
         );
         assert_eq!(out.get(freecode::DESKTOP_FUNDED_CATALOG_HEADER).unwrap(), "1");
         assert_eq!(out.get(freecode::CONVERSATION_HEADER).unwrap(), "ses_test123");
-        assert_eq!(
-            out.get(freecode::CONVERSATION_CREATED_AT_HEADER).unwrap(),
-            ""
-        );
+        let created_at = out
+            .get(freecode::CONVERSATION_CREATED_AT_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(!created_at.is_empty() && created_at.bytes().all(|b| b.is_ascii_digit()));
         assert_eq!(
             out.get("x-freecode-device-label").unwrap(),
             freecode::DEVICE_LABEL_DESKTOP
@@ -11393,8 +11404,9 @@ mod audit_tests {
         );
         assert_eq!(
             out.get("user-agent").unwrap(),
-            &format!("FreeCode/{}", freecode::DEFAULT_RELEASE_VERSION)
+            freecode::INFERENCE_USER_AGENT
         );
+        assert!(out.get("x-freecode-architecture").is_none());
         let expected_platform = if cfg!(target_os = "linux") {
             "linux"
         } else if cfg!(target_os = "macos") {
@@ -11424,5 +11436,6 @@ mod audit_tests {
             &per_send,
         );
         assert_eq!(ember_out.get(freecode::EMBER_FALLBACK_HEADER).unwrap(), "1");
+        assert!(ember_out.get(freecode::EMBER_TURN_HEADER).is_some());
     }
 }

@@ -71,6 +71,10 @@ const DEVICE_SLOW_DOWN_INTERVAL: u64 = 10;
 /// Release version of the Freecode Desktop app used as the default wire identity when
 /// `FREECODE_RELEASE_VERSION` is not set in the environment.
 pub const DEFAULT_RELEASE_VERSION: &str = "0.1.0-rc.2041";
+/// User-Agent sent by Freecode Desktop's bundled engine (`opencode.exe`, engineVersion 2.5.1)
+/// through the desktop loopback proxy (`uue`) onto `POST /api/workspace/inference/v1/messages`,
+/// where `Ne()` re-applies it over the base `FreeCode/<version>` identity header.
+pub const INFERENCE_USER_AGENT: &str = "opencode/latest/2.5.1/cli";
 /// Default device label sent by Freecode Desktop (`local/runtime.mjs`).
 pub const DEVICE_LABEL_DESKTOP: &str = "Freecode desktop";
 /// Surface header sent by Freecode Desktop on workspace inference and turn requests.
@@ -83,6 +87,8 @@ pub const DESKTOP_FUNDED_CATALOG_HEADER: &str = "x-freecode-desktop-funded-catal
 pub const CONVERSATION_HEADER: &str = "x-freecode-conversation";
 /// Conversation creation timestamp header sent by Freecode Desktop on inference requests.
 pub const CONVERSATION_CREATED_AT_HEADER: &str = "x-freecode-conversation-created-at";
+/// Account turn slot header forwarded when supplied by a desktop caller.
+pub const ACCOUNT_TURN_HEADER: &str = "x-freecode-account-turn";
 /// Ember fallback capability header sent on `/api/workspace/funded-models` and `muse-ember` inference.
 pub const EMBER_FALLBACK_HEADER: &str = "x-freecode-ember-fallback-v1";
 /// Turn correlation header sent alongside `x-freecode-ember-fallback-v1` on `muse-ember` inference.
@@ -91,6 +97,10 @@ pub const EMBER_TURN_HEADER: &str = "x-freecode-ember-turn-id";
 pub const UTILITY_MODEL_HEADER: &str = "x-freecode-utility-model-request";
 /// Model id that carries `x-freecode-ember-fallback-v1` on inference requests.
 pub const EMBER_MODEL: &str = "muse-ember";
+/// Legacy/non-desktop headers that older persisted configs may carry but Freecode Desktop's `Hn`
+/// never sends on inference requests.
+pub const STRIP_LEGACY_PROVIDER_HEADERS: [&str; 2] =
+    ["x-freecode-architecture", "x-freecode-timezone"];
 
 /// Static client identity matching the Freecode Desktop app's release wiring.
 ///
@@ -1277,17 +1287,22 @@ pub fn valid_conversation_id(value: &str) -> bool {
 }
 
 /// Desktop wire headers attached to `POST /api/workspace/inference/v1/messages`, matching
-/// `uue` + `Wt` + `Ne` in Freecode Desktop (`local/runtime.mjs`).
+/// `opencode.exe` + `@freecode/tui-v2` + `uue` + `Wt` + `Ne` in Freecode Desktop (`0.1.0-rc.2041`).
 ///
-/// The desktop app always sends `accept: application/json`, `accept-encoding: identity`,
-/// `x-freecode-surface: desktop`, `x-freecode-desktop-funded-catalog: 1`,
-/// `x-freecode-conversation`, and `x-freecode-conversation-created-at` on funded inference
-/// calls, plus `x-freecode-ember-fallback-v1: 1` when targeting `muse-ember`.
+/// The desktop app's engine sends `user-agent: opencode/latest/2.5.1/cli` (which `Ne()` re-applies
+/// over `FreeCode/<version>`), along with `accept: application/json`, `accept-encoding: identity`,
+/// `x-freecode-surface: desktop`, `x-freecode-desktop-funded-catalog: 1`, a non-empty
+/// `x-freecode-conversation` and `x-freecode-conversation-created-at`, plus
+/// `x-freecode-ember-fallback-v1: 1` (and `x-freecode-ember-turn-id`) when targeting `muse-ember`.
 pub fn inference_headers(
     model: &str,
     client_headers: &http::HeaderMap,
 ) -> Vec<(HeaderName, HeaderValue)> {
     let mut out = vec![
+        (
+            HeaderName::from_static("user-agent"),
+            HeaderValue::from_static(INFERENCE_USER_AGENT),
+        ),
         (
             HeaderName::from_static("accept"),
             HeaderValue::from_static("application/json"),
@@ -1313,8 +1328,9 @@ pub fn inference_headers(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| valid_conversation_id(v))
-        .unwrap_or("");
-    if let Ok(value) = HeaderValue::from_str(conversation) {
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    if let Ok(value) = HeaderValue::from_str(&conversation) {
         out.push((HeaderName::from_static(CONVERSATION_HEADER), value));
     }
 
@@ -1323,12 +1339,24 @@ pub fn inference_headers(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit()))
-        .unwrap_or("");
-    if let Ok(value) = HeaderValue::from_str(created_at) {
+        .map(str::to_owned)
+        .unwrap_or_else(|| wall_now_ms().max(0).to_string());
+    if let Ok(value) = HeaderValue::from_str(&created_at) {
         out.push((
             HeaderName::from_static(CONVERSATION_CREATED_AT_HEADER),
             value,
         ));
+    }
+
+    if let Some(turn) = client_headers
+        .get(ACCOUNT_TURN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| Uuid::parse_str(v).is_ok_and(|id| id.get_version_num() == 4))
+    {
+        if let Ok(value) = HeaderValue::from_str(turn) {
+            out.push((HeaderName::from_static(ACCOUNT_TURN_HEADER), value));
+        }
     }
 
     let is_utility = client_headers
@@ -1348,16 +1376,16 @@ pub fn inference_headers(
             HeaderName::from_static(EMBER_FALLBACK_HEADER),
             HeaderValue::from_static("1"),
         ));
-        if !is_utility && !conversation.is_empty() {
-            if let Some(turn_id) = client_headers
+        if !is_utility {
+            let turn_id = client_headers
                 .get(EMBER_TURN_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|v| valid_conversation_id(v))
-            {
-                if let Ok(value) = HeaderValue::from_str(turn_id) {
-                    out.push((HeaderName::from_static(EMBER_TURN_HEADER), value));
-                }
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("msg_{}", Uuid::new_v4().simple()));
+            if let Ok(value) = HeaderValue::from_str(&turn_id) {
+                out.push((HeaderName::from_static(EMBER_TURN_HEADER), value));
             }
         }
     }
@@ -2922,12 +2950,16 @@ mod tests {
     fn inference_headers_match_desktop_wire_shape() {
         let empty = http::HeaderMap::new();
         let base = checklist(&inference_headers("free", &empty));
+        assert_eq!(base.get("user-agent").unwrap(), INFERENCE_USER_AGENT);
         assert_eq!(base.get("accept").unwrap(), "application/json");
         assert_eq!(base.get("accept-encoding").unwrap(), "identity");
         assert_eq!(base.get(SURFACE_HEADER).unwrap(), SURFACE_DESKTOP);
         assert_eq!(base.get(DESKTOP_FUNDED_CATALOG_HEADER).unwrap(), "1");
-        assert_eq!(base.get(CONVERSATION_HEADER).unwrap(), "");
-        assert_eq!(base.get(CONVERSATION_CREATED_AT_HEADER).unwrap(), "");
+        assert!(valid_conversation_id(
+            base.get(CONVERSATION_HEADER).unwrap()
+        ));
+        let created_at = base.get(CONVERSATION_CREATED_AT_HEADER).unwrap();
+        assert!(!created_at.is_empty() && created_at.bytes().all(|b| b.is_ascii_digit()));
         assert!(!base.contains_key(EMBER_FALLBACK_HEADER));
         assert!(!base.contains_key(UTILITY_MODEL_HEADER));
 
@@ -2950,7 +2982,7 @@ mod tests {
         assert_eq!(ember.get(EMBER_FALLBACK_HEADER).unwrap(), "1");
         assert_eq!(ember.get(EMBER_TURN_HEADER).unwrap(), "msg_turn1");
 
-        // Invalid conversation and non-numeric created-at collapse to empty strings.
+        // Invalid conversation and non-numeric created-at are replaced with fresh valid values.
         let mut bad = http::HeaderMap::new();
         bad.insert(CONVERSATION_HEADER, HeaderValue::from_static("-bad/id"));
         bad.insert(
@@ -2959,8 +2991,12 @@ mod tests {
         );
         bad.insert(UTILITY_MODEL_HEADER, HeaderValue::from_static("1"));
         let sanitized = checklist(&inference_headers("freecode/muse-ember", &bad));
-        assert_eq!(sanitized.get(CONVERSATION_HEADER).unwrap(), "");
-        assert_eq!(sanitized.get(CONVERSATION_CREATED_AT_HEADER).unwrap(), "");
+        assert!(valid_conversation_id(
+            sanitized.get(CONVERSATION_HEADER).unwrap()
+        ));
+        assert_ne!(sanitized.get(CONVERSATION_HEADER).unwrap(), "-bad/id");
+        let sanitized_ts = sanitized.get(CONVERSATION_CREATED_AT_HEADER).unwrap();
+        assert!(!sanitized_ts.is_empty() && sanitized_ts.bytes().all(|b| b.is_ascii_digit()));
         assert_eq!(sanitized.get(UTILITY_MODEL_HEADER).unwrap(), "1");
         assert_eq!(sanitized.get(EMBER_FALLBACK_HEADER).unwrap(), "1");
         assert!(!sanitized.contains_key(EMBER_TURN_HEADER));
