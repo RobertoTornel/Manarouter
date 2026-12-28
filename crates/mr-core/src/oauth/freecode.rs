@@ -70,7 +70,7 @@ const DEVICE_SLOW_DOWN_INTERVAL: u64 = 10;
 
 /// Release version of the Freecode Desktop app used as the default wire identity when
 /// `FREECODE_RELEASE_VERSION` is not set in the environment.
-pub const DEFAULT_RELEASE_VERSION: &str = "0.1.0-rc.2041";
+pub const DEFAULT_RELEASE_VERSION: &str = "0.1.0-rc.2045";
 /// User-Agent sent by Freecode Desktop's bundled engine (`opencode.exe`, engineVersion 2.5.1)
 /// through the desktop loopback proxy (`uue`) onto `POST /api/workspace/inference/v1/messages`,
 /// where `Ne()` re-applies it over the base `FreeCode/<version>` identity header.
@@ -108,7 +108,7 @@ pub const STRIP_LEGACY_PROVIDER_HEADERS: [&str; 2] =
 /// (`linux`, `darwin`, `win32`), and `FREECODE_CLIENT`; this list is the platform-neutral floor
 /// the catalogue advertises and the contract test checks.
 pub const FINGERPRINT_HEADERS: [(&str, &str); 3] = [
-    ("User-Agent", "FreeCode/0.1.0-rc.2041"),
+    ("User-Agent", "FreeCode/0.1.0-rc.2045"),
     ("x-freecode-version", DEFAULT_RELEASE_VERSION),
     ("x-freecode-device-label", DEVICE_LABEL_DESKTOP),
 ];
@@ -1287,7 +1287,7 @@ pub fn valid_conversation_id(value: &str) -> bool {
 }
 
 /// Desktop wire headers attached to `POST /api/workspace/inference/v1/messages`, matching
-/// `opencode.exe` + `@freecode/tui-v2` + `uue` + `Wt` + `Ne` in Freecode Desktop (`0.1.0-rc.2041`).
+/// `opencode.exe` + `@freecode/tui-v2` + `uue` + `Wt` + `Ne` in Freecode Desktop (`0.1.0-rc.2045`).
 ///
 /// The desktop app's engine sends `user-agent: opencode/latest/2.5.1/cli` (which `Ne()` re-applies
 /// over `FreeCode/<version>`), along with `accept: application/json`, `accept-encoding: identity`,

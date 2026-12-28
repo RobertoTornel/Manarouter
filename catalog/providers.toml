@@ -240,7 +240,7 @@ auth = { type = "oauth", platform = "freecode" }
 oauth_platform = "freecode"
 capabilities = ["chat", "messages", "models", "tool-calling", "reasoning", "vision"]
 note = "Sign in with Freecode's own OAuth login (loopback browser or device code), then sync the available funded models. The workspace surface is Anthropic Messages; `chat` lets OpenAI-shaped clients reach it through the relay's translation. Requests carry an ES256 DPoP proof bound to the method and URL."
-headers = { "User-Agent" = "FreeCode/0.1.0-rc.2041", "x-freecode-version" = "0.1.0-rc.2041", "x-freecode-device-label" = "Freecode desktop" }
+headers = { "User-Agent" = "FreeCode/0.1.0-rc.2045", "x-freecode-version" = "0.1.0-rc.2045", "x-freecode-device-label" = "Freecode desktop" }
 
 [[providers]]
 id = "gemini"
