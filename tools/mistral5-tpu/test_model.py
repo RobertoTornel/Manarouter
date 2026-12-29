@@ -7,7 +7,6 @@ import numpy as np
 
 from model import Nano
 
-
 class Fixture:
     def __init__(self):
         self.config = {
@@ -68,12 +67,9 @@ class Fixture:
     def get(self, name):
         return self.tensors[name]
 
-
 class ModelTest(unittest.TestCase):
     def test_text_forward_has_expected_logits(self):
         fixture = Fixture()
-        # The real packing conversion is covered by test_weights. The zero
-        # expert fixture keeps the end-to-end attention result analytical.
         with patch("model.decode_mxfp4", side_effect=lambda weight, _: weight):
             logits = np.asarray(Nano(fixture).logits([0, 1]))
         eps = fixture.config["norm_eps"]
@@ -88,7 +84,6 @@ class ModelTest(unittest.TestCase):
     def test_rejects_context_beyond_top_k(self):
         with self.assertRaisesRegex(ValueError, "top-k"):
             Nano(Fixture()).logits([0, 1, 0, 1])
-
 
 if __name__ == "__main__":
     unittest.main()

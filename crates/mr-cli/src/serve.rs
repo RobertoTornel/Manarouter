@@ -1,5 +1,3 @@
-//! `mr serve` — run the relay and the conductor together, for a foreground session.
-
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -9,32 +7,27 @@ use tokio::sync::watch;
 use crate::output::{say, warn, CliError};
 use crate::Ctx;
 
-/// Environment variable that overrides the conductor's bind port for one run.
-///
-/// The conductor parses no command-line arguments of its own, so `--control-port` needs a channel it
-/// already understands. An environment variable rather than a rewritten `config.json` is deliberate:
-/// `mr serve --control-port` is a temporary override, and editing the operator's configuration as a
-/// side effect of starting a process would persist a change they never asked to keep.
 const CONTROL_PORT_ENV: &str = "MANAROUTER_CONTROL_PORT";
 
-/// `mr serve` is a leaf command: it carries its own argument struct, which `main`'s `Command` holds as
-/// a payload (a type implementing `clap::Args`).
 #[derive(clap::Args, Debug)]
 pub struct ServeCmd {
-    /// Relay (data plane) port; defaults to config.json's `relay.port` (20900).
-    #[arg(long, value_name = "PORT")]
+    #[arg(
+        long,
+        value_name = "PORT",
+        help = "Relay (data plane) port; defaults to config.json's `relay.port` (20900)."
+    )]
     pub relay_port: Option<u16>,
-    /// Conductor + panel port; defaults to config.json's `control.port` (20901).
-    #[arg(long = "control-port", value_name = "PORT")]
+    #[arg(
+        long = "control-port",
+        value_name = "PORT",
+        help = "Conductor + panel port; defaults to config.json's `control.port` (20901)."
+    )]
     pub control_port: Option<u16>,
 }
 
-/// Where a service binary was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Located {
-    /// Beside the running `mr` executable — a build tree or an install directory.
     Sibling(PathBuf),
-    /// On `PATH`.
     OnPath(PathBuf),
 }
 
@@ -53,15 +46,6 @@ impl Located {
     }
 }
 
-/// Find one of the service binaries.
-///
-/// The running executable's directory is checked first, then `PATH`. That order is deliberate: a build
-/// tree's `target/release/` holds a matching set of all three binaries, so `mr serve` run from a
-/// checkout uses the build that was just made rather than whatever an older installer left in
-/// `~/.local/bin` — which is exactly the mismatch that produces "my fix isn't running".
-///
-/// The error names both places it looked: a bare "not found" leaves the operator guessing which of two
-/// installations is at fault.
 fn locate(binary: &str) -> Result<Located, CliError> {
     let exe = std::env::current_exe().ok();
 
@@ -89,10 +73,6 @@ fn locate(binary: &str) -> Result<Located, CliError> {
     )))
 }
 
-/// Whether a path is a file this process could execute.
-///
-/// `is_file` alone would accept a non-executable file and defer the failure to `spawn`, where the
-/// message is a bare `Permission denied` that does not say which of the two locations was wrong.
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
@@ -100,20 +80,13 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// A running service.
 struct Child {
     name: &'static str,
     child: tokio::process::Child,
-    /// Process-group id, which equals the child's pid because it was made its own group leader.
     pgid: libc::pid_t,
 }
 
 impl Child {
-    /// Spawn one service in a new process group.
-    ///
-    /// `process_group(0)` makes the child a group leader, so `killpg` on it reaches the child and
-    /// anything it spawns. `kill_on_drop` is the backstop for the path where this process is killed
-    /// outright and never reaches its own shutdown code.
     fn spawn(
         name: &'static str,
         path: &Path,
@@ -127,10 +100,6 @@ impl Child {
         }
         command
             .stdin(Stdio::null())
-            // Inherited, not piped: this is a foreground command, and interleaving the children's lines
-            // with this process's own is the point. Piping would mean buffering them and choosing an
-            // order, which loses the one thing an operator wants — that a startup failure appears
-            // immediately, in the order it happened.
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .process_group(0)
@@ -152,12 +121,7 @@ impl Child {
         })
     }
 
-    /// Ask the whole group to stop, then wait for the direct child.
     async fn stop(&mut self) {
-        // SAFETY: `killpg` has no memory-safety contract — it takes a process-group id and a signal.
-        // The pgid came from a child this process started as its own group leader, so it names that
-        // group. It is > 0 because it is a live child's pid, and the kernel never returns 0 or a
-        // negative value as a pid; a negative pgid would signal a different set of processes entirely.
         unsafe {
             libc::killpg(self.pgid, libc::SIGTERM);
         }
@@ -165,7 +129,6 @@ impl Child {
             .await
             .is_err()
         {
-            // The group belongs to the child we just signalled.
             unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
             let _ = self.child.wait().await;
         }
@@ -190,8 +153,6 @@ pub async fn run(cmd: ServeCmd, ctx: &Ctx) -> Result<(), CliError> {
     .filter_map(|(name, port)| Some((name, port?.to_string())))
     .collect();
 
-    // Keep the diagnostic for a complete installation already listening. One occupied port
-    // must not prevent the service on the other port from starting.
     let config = ctx.load().unwrap_or_default();
     let relay_port = cmd.relay_port.unwrap_or(config.relay.port);
     let control_port = cmd.control_port.unwrap_or(config.control.port);

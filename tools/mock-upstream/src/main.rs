@@ -1,5 +1,3 @@
-//! Standalone entry point for the detached mock upstream.
-
 use std::net::SocketAddr;
 
 use mock_upstream::{app, parse_args, Exit};

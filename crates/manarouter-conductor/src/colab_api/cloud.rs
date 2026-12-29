@@ -6,9 +6,7 @@ use mr_core::oauth::flow::{Http, OAuthHttp};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{
-    stored_grant, ColabError, ColabErrorResponse, ColabState, OAuthGrant, COLAB_QUOTA_PROJECT,
-};
+use super::{stored_grant, ColabError, ColabResult, ColabState, OAuthGrant, COLAB_QUOTA_PROJECT};
 use crate::api::TypedJson;
 
 const RESOURCE_MANAGER: &str = "https://cloudresourcemanager.googleapis.com";
@@ -20,9 +18,7 @@ const ENABLE_SERVICE: &str = "serviceusage.services.enable";
 const PROJECT_LABEL: &str = "manarouter-colab";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(40);
 
-pub(super) async fn projects(
-    State(state): State<ColabState>,
-) -> Result<Json<Value>, ColabErrorResponse> {
+pub(super) async fn projects(State(state): State<ColabState>) -> ColabResult<Json<Value>> {
     let grant = cloud_grant(&state).await?;
     let page = Cloud::new(transport()?, &grant).projects().await?;
     Ok(Json(page.payload(&grant.quota_project)))
@@ -36,7 +32,7 @@ pub(super) struct SelectProject {
 pub(super) async fn select_existing(
     State(state): State<ColabState>,
     TypedJson(body): TypedJson<SelectProject>,
-) -> Result<Json<Value>, ColabErrorResponse> {
+) -> ColabResult<Json<Value>> {
     let payload = tokio::time::timeout(
         SETUP_TIMEOUT,
         select_project(&state, transport()?, &body.sign_in_project),
@@ -103,7 +99,7 @@ pub(super) struct ProjectRequest {
 pub(super) async fn create_project(
     State(state): State<ColabState>,
     TypedJson(body): TypedJson<ProjectRequest>,
-) -> Result<Json<Value>, ColabErrorResponse> {
+) -> ColabResult<Json<Value>> {
     let project = body.project.trim();
     let grant = cloud_grant(&state).await?;
     check_automatic_project(&grant, project, body.automatic)?;
@@ -119,7 +115,7 @@ pub(super) async fn create_project(
 pub(super) async fn enable(
     State(state): State<ColabState>,
     TypedJson(body): TypedJson<ProjectRequest>,
-) -> Result<Json<Value>, ColabErrorResponse> {
+) -> ColabResult<Json<Value>> {
     let project = body.project.trim();
     let setup = configure(&state, transport()?, project, body.automatic);
     tokio::time::timeout(SETUP_TIMEOUT, setup)
@@ -157,7 +153,6 @@ async fn save_quota_project(
     })?;
     let mut vault = vault.lock().await;
     let mut saved = stored_grant(&vault, &state.credential_id)?;
-    // A concurrent sign-in or project change must keep its own quota project.
     if saved.access_token.as_deref() != Some(&grant.access_token)
         || (saved.quota_project() != grant.quota_project && saved.quota_project() != project)
     {
@@ -701,7 +696,6 @@ mod tests {
         ));
         cloud.create_project(PROJECT).await.unwrap();
         assert!(replies.0.lock().unwrap().is_empty());
-        // Activation will apply the new project only once Google enables the API.
         let saved = read_grant_document(state.vault.as_ref().unwrap(), COLAB_CREDENTIAL_ID)
             .await
             .unwrap();

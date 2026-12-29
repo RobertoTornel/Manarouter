@@ -1,145 +1,49 @@
-//! The normalised quota shapes, and the rules that keep them honest.
-//!
-//! This is the Rust port of the `UsageQuota` value type and the `createQuotaFromUsage` /
-//! `parseResetTime` normalisers in OmniRoute's `open-sse/services/usage/quota.ts` (MIT,
-//! © 2026 diegosouzapw). The shape is OmniRoute's; the serialisation is Manarouter's, which is
-//! snake_case everywhere — the existing control-plane endpoints (`GET /api/quota`, the declared
-//! windows `panel/view-quota.js` reads from provider configuration) already speak snake_case, so
-//! OmniRoute's camelCase names are deliberately *not* reproduced. Field names are the ones the plan
-//! fixes: `used`, `total`, `remaining`, `remaining_percentage`, `reset_at`, `unlimited`,
-//! `fraction_reported`, `source`, `display_name`, `details`.
-//!
-//! Three decisions worth stating:
-//!
-//! * **`0` is not always exhausted.** When an upstream omits the remaining fraction, the zero that
-//!   lands in `remaining`/`remaining_percentage` is a *sentinel*, and `fraction_reported` is
-//!   `false`. [`UsageQuota::remaining_fraction`] and [`UsageQuota::reported_percentage`] return
-//!   `None` in that case, so a consumer that renders them cannot print "0%" for an upstream that
-//!   never said so.
-//! * **Counts are `f64`.** OmniRoute types them as `number` because they carry both integer token
-//!   counts and fractional credit balances (USD cents); `f64` reproduces an exact integer for every
-//!   count below 2^53 and keeps `12.34` a balance rather than a lie.
-//! * **`reset_at` is epoch milliseconds, or `None`.** The panel parses either form
-//!   (`format.js` accepts a number), a number survives a JSON round trip without re-parsing, and
-//!   [`parse_reset_time`] never invents an instant: an unrecognised shape, an epoch-zero, or a date
-//!   before 1970 all come back `None`.
-
 use serde::{Deserialize, Serialize};
 
 pub use crate::quota::window::WindowFamily;
 
-/// The most model ids kept from one catalog for one account.
-///
-/// The cap exists so a single account row cannot be unbounded: the ids are persisted in the quota
-/// payload, read on the request path, and an upstream that returned a runaway catalog would
-/// otherwise grow every row and every read. Antigravity currently lists a few dozen models; 512
-/// leaves an order of magnitude of headroom over that while staying far below anything that would
-/// show up in a payload-size or latency measurement.
 pub const MAX_AVAILABLE_MODELS: usize = 512;
 
-/// The longest model id kept from a catalog.
-///
-/// A model id is a slug. Anything past this is not a model — it is a corrupt row, or an upstream
-/// echoing something that is not an identifier — and keeping it would put an arbitrarily long
-/// string in the path of an equality test on every request. The bound is generous: the longest id
-/// any current provider publishes is well under a hundred bytes.
 pub const MAX_AVAILABLE_MODEL_ID: usize = 200;
 
-/// A money or credit line item inside a quota, from OmniRoute's `details` array.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaDetail {
-    /// What the amount is, for example `credits` or `top-up`.
     pub name: String,
-    /// The amount consumed. Fractional because credit balances are often USD.
     #[serde(default)]
     pub used: f64,
 }
 
-/// One account's allowance at one upstream, normalised.
-///
-/// Built through the constructors rather than by hand, so `fraction_reported` is always set
-/// correctly: [`UsageQuota::from_usage`] when the upstream reported the remaining fraction,
-/// [`UsageQuota::from_usage_unreported`] when it did not, and [`UsageQuota::unlimited`] for a plan
-/// where no fraction applies at all.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageQuota {
-    /// Amount consumed in the current window.
     #[serde(default)]
     pub used: f64,
-    /// The window's limit. Zero means the upstream reported no limit (see `fraction_reported`).
     #[serde(default)]
     pub total: f64,
-    /// Amount left. **A zero here is only meaningful when `fraction_reported` is true.**
     #[serde(default)]
     pub remaining: f64,
-    /// Percentage left, `0.0..=100.0`. Same sentinel rule as `remaining`.
     #[serde(default)]
     pub remaining_percentage: f64,
-    /// When the window resets, in epoch milliseconds (**not** seconds, **not** a string), or
-    /// `None` when the upstream gave no usable instant. `None` is not "now" and not "never".
     #[serde(default)]
     pub reset_at: Option<i64>,
-    /// True when the plan has no applicable limit; `used`/`total`/`remaining` carry no information.
     #[serde(default)]
     pub unlimited: bool,
-    /// Whether the upstream actually reported the remaining fraction.
-    ///
-    /// `false` means `remaining` and `remaining_percentage` are the `0` sentinel, *not* a
-    /// confirmed-exhausted state. A provider-specific signal may still prove the quota blocks
-    /// routing; the flag only says what this payload knows. [`UsageQuota::fraction_reported`] is the
-    /// method form, for callers that prefer a call to a field read.
     #[serde(default)]
     pub fraction_reported: bool,
-    /// Which upstream call produced this row, for example `retrieveUserQuota` or
-    /// `localUsageHistory`. Kept open as a string so a new fetcher needs no schema change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Operator-facing name for the plan or window, when the upstream gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// Per-currency or per-bucket breakdown, when the upstream gave one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<QuotaDetail>,
-    /// The unit these counts are denominated in, when the upstream said.
-    ///
-    /// `None` is "not stated", never "units": a percentage window and a dollar balance look
-    /// identical once reduced to `used`/`total`/`remaining`, so a consumer that compares two
-    /// accounts' `remaining` **must** require this field and must only treat `"USD"` as dollars.
-    /// The router itself interprets `"USD"` and carries every other value verbatim for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
-    /// The model ids this account's own catalog said it can serve, when the provider publishes one.
-    ///
-    /// This is an **availability** statement and nothing else: the set of models the authenticated
-    /// catalog listed for this credential, captured at fetch time. Presence means this account can
-    /// serve that model; absence from a non-empty set means it cannot, and a request for it here is
-    /// answered with a refusal that has nothing to do with quota.
-    ///
-    /// It is deliberately not derived from the quota windows. A catalog entry carrying no
-    /// `quotaInfo` is skipped by the window readers — nothing was measured, so there is no bucket to
-    /// report — yet the model is listed and servable. Deriving availability from windows therefore
-    /// loses exactly the models whose windows are unmeasured, which is the opposite of the models a
-    /// caller needs to hear about.
-    ///
-    /// Empty means "this provider published no catalog", never "can serve nothing": every consumer
-    /// must treat an empty list as unknown and decline to filter on it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_models: Vec<String>,
-    /// Separate quantified quota windows when an upstream exposes distinct pools (for example
-    /// a daily base allowance alongside a funded-model promotion pool).
-    ///
-    /// Empty means the fetcher reported only the single primary allowance above; consumers fall
-    /// back to wrapping the primary quota in one window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<QuotaWindow>,
 }
 
 impl UsageQuota {
-    /// Clamp and derive the counts exactly as `createQuotaFromUsage` does.
-    ///
-    /// With a non-positive total there is no fraction to compute, so used/remaining are zeroed
-    /// rather than divided by zero. Used is clamped into `0..=total`, so an upstream reporting
-    /// `used > total` produces `remaining == 0` instead of a negative remainder.
     fn normalized(used: f64, total: f64) -> (f64, f64, f64, f64) {
         let total = if total.is_finite() && total > 0.0 {
             total
@@ -155,14 +59,10 @@ impl UsageQuota {
             0.0
         };
         let remaining = (total - used).max(0.0);
-        // `remaining * 100 / total`, not `remaining / total * 100`: for the common `total = 100`
-        // the second form divides and re-multiplies by 100, and binary floating point turns an
-        // exact `57` into `56.99999999999999`. Multiplying first keeps whole percents whole.
         let percentage = (remaining * 100.0 / total).clamp(0.0, 100.0);
         (used, total, remaining, percentage)
     }
 
-    /// A quota whose remaining fraction the upstream **did** report.
     pub fn from_counts(used: f64, total: f64, reset_at: Option<i64>) -> Self {
         let (used, total, remaining, remaining_percentage) = Self::normalized(used, total);
         Self {
@@ -182,11 +82,6 @@ impl UsageQuota {
         }
     }
 
-    /// A quota whose remaining fraction the upstream **omitted**.
-    ///
-    /// `used` and `total` are what the upstream said; `remaining` and `remaining_percentage` are the
-    /// `0` sentinel and `fraction_reported` is `false`, so no consumer can mistake the sentinel for
-    /// exhaustion.
     pub fn from_counts_unreported(used: f64, total: f64, reset_at: Option<i64>) -> Self {
         let mut quota = Self::from_counts(used, total, reset_at);
         quota.fraction_reported = false;
@@ -195,19 +90,14 @@ impl UsageQuota {
         quota
     }
 
-    /// [`UsageQuota::from_counts`] with the upstream's raw reset value, parsed by
-    /// [`parse_reset_time`] (so an unparsable value becomes `None` rather than a guess).
     pub fn from_usage(used: f64, total: f64, reset: &serde_json::Value) -> Self {
         Self::from_counts(used, total, parse_reset_time(reset))
     }
 
-    /// [`UsageQuota::from_counts_unreported`] with the upstream's raw reset value.
     pub fn from_usage_unreported(used: f64, total: f64, reset: &serde_json::Value) -> Self {
         Self::from_counts_unreported(used, total, parse_reset_time(reset))
     }
 
-    /// A plan with no applicable limit: nothing was measured, and nothing should be rendered as a
-    /// percentage. `fraction_reported` stays `false` for that reason.
     pub fn unlimited() -> Self {
         Self {
             used: 0.0,
@@ -226,42 +116,26 @@ impl UsageQuota {
         }
     }
 
-    /// Record which upstream call produced this row.
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
         self.source = Some(source.into());
         self
     }
 
-    /// Record the operator-facing name of the plan or window.
     pub fn with_display_name(mut self, display_name: impl Into<String>) -> Self {
         self.display_name = Some(display_name.into());
         self
     }
 
-    /// Attach distinct quantified quota windows for separate upstream pools.
     pub fn with_windows(mut self, windows: Vec<QuotaWindow>) -> Self {
         self.windows = windows;
         self
     }
 
-    /// Record the unit the counts are denominated in (`"USD"`, a token class, …).
     pub fn with_unit(mut self, unit: impl Into<String>) -> Self {
         self.unit = Some(unit.into());
         self
     }
 
-    /// Record the model ids this account's catalog said it can serve, sorted and de-duplicated.
-    ///
-    /// The list is normalised here rather than at each reader so every consumer sees the same
-    /// order, and so a duplicated or reordered catalog cannot make two otherwise-identical rows
-    /// compare unequal. Blank ids and ids longer than MAX_AVAILABLE_MODEL_ID are dropped: the first
-    /// would match every request through a prefix comparison, and the second is not a model id but
-    /// a corrupt or hostile row that would bloat the persisted payload. Repeats collapse.
-    ///
-    /// Capped at MAX_AVAILABLE_MODELS entries. The cap keeps one account's payload bounded when an
-    /// upstream returns an unexpectedly large catalog; it truncates in sorted order, which is
-    /// deterministic, so a row that exceeds the cap is stable across refreshes instead of flipping
-    /// between two arbitrary subsets.
     pub fn with_available_models<I, S>(mut self, models: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -279,16 +153,6 @@ impl UsageQuota {
         self
     }
 
-    /// Whether this account's catalog proves it **cannot** serve the named model.
-    ///
-    /// False is the answer for every uncertain case, because the cost of the two errors is not
-    /// symmetric: skipping an account that could have served sends the request to a worse route,
-    /// while trying one that cannot costs a single round trip and then fails over. So an empty or
-    /// absent catalog (nothing is known), and any model id that merely differs in case or carries a
-    /// provider prefix, are all "not proven unavailable".
-    ///
-    /// Matching mirrors select::eq_model: the stored ids are bare, a step may spell the model as
-    /// provider/model, and case is not significant.
     pub fn proves_model_unavailable(&self, model: &str) -> bool {
         if self.available_models.is_empty() {
             return false;
@@ -300,20 +164,15 @@ impl UsageQuota {
             .any(|known| known.eq_ignore_ascii_case(bare))
     }
 
-    /// Attach a breakdown line item.
     pub fn with_detail(mut self, detail: QuotaDetail) -> Self {
         self.details.push(detail);
         self
     }
 
-    /// Whether the upstream reported the remaining fraction — the method form of the field, so a
-    /// caller can read `quota.fraction_reported` or `quota.fraction_reported()`.
     pub fn fraction_reported(&self) -> bool {
         self.fraction_reported
     }
 
-    /// The remaining fraction in `0.0..=1.0`, or `None` when no fraction was reported (or the plan
-    /// is unlimited). This is the accessor a consumer should render from.
     pub fn remaining_fraction(&self) -> Option<f64> {
         if self.unlimited || !self.fraction_reported || self.total <= 0.0 {
             return None;
@@ -321,9 +180,6 @@ impl UsageQuota {
         Some((self.remaining / self.total).clamp(0.0, 1.0))
     }
 
-    /// The reported remaining percentage, or `None` when nothing was reported. Contrast
-    /// [`UsageQuota::remaining_fraction`]: a genuine `Some(0.0)` here is an exhausted window.
-    /// A zero `total` is not a percentage either — there is no limit to be a fraction of.
     pub fn reported_percentage(&self) -> Option<f64> {
         if self.fraction_reported && !self.unlimited && self.total > 0.0 {
             Some(self.remaining_percentage)
@@ -332,66 +188,42 @@ impl UsageQuota {
         }
     }
 
-    /// Whether the window is provably exhausted.
-    ///
-    /// Requires a *reported* fraction and a real limit: an upstream that omitted `remaining` yields
-    /// `false`, and so does one that reported no limit at all, because a `0` sentinel is not
-    /// evidence of exhaustion.
     pub fn is_exhausted(&self) -> bool {
         !self.unlimited && self.fraction_reported && self.total > 0.0 && self.remaining <= 0.0
     }
 }
 
-/// One window of an account's allowance, with the family its real length implies.
-///
-/// `family` comes from a *duration* ([`WindowFamily::from_seconds`]), never from the upstream's key
-/// name; `key` keeps that name for routing. Build one from a [`UsageQuota`] with
-/// [`QuotaWindow::from_quota`] when an upstream reports per-window rows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
-    /// The duration band this window belongs to.
     pub family: WindowFamily,
-    /// The upstream's own key (`session`, `weekly_all`, …), kept for routing and diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// Operator-facing name for the window, when the upstream gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// Amount consumed in this window.
     #[serde(default)]
     pub used: f64,
-    /// The window's limit. Zero means no limit was reported.
     #[serde(default)]
     pub total: f64,
-    /// Amount left; the `0` sentinel rule of [`UsageQuota`] applies here too.
     #[serde(default)]
     pub remaining: f64,
-    /// Percentage left, `0.0..=100.0`.
     #[serde(default)]
     pub remaining_percentage: f64,
-    /// When this window resets, in epoch milliseconds, or `None`.
     #[serde(default)]
     pub reset_at: Option<i64>,
-    /// True when the window has no applicable limit.
     #[serde(default)]
     pub unlimited: bool,
-    /// Whether the upstream reported the remaining fraction for this window.
     #[serde(default)]
     pub fraction_reported: bool,
-    /// The unit these counts are denominated in, when the upstream said; same meaning as
-    /// [`UsageQuota::unit`]. A window without a unit cannot be compared with a dollar threshold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
 }
 
 impl QuotaWindow {
-    /// A window from its family and counts, with the same clamping as [`UsageQuota`].
     pub fn new(family: WindowFamily, used: f64, total: f64, reset_at: Option<i64>) -> Self {
         let quota = UsageQuota::from_counts(used, total, reset_at);
         Self::from_quota(family, &quota)
     }
 
-    /// Reuse a normalised [`UsageQuota`] as a window of a known family.
     pub fn from_quota(family: WindowFamily, quota: &UsageQuota) -> Self {
         Self {
             family,
@@ -408,19 +240,15 @@ impl QuotaWindow {
         }
     }
 
-    /// Record the upstream's own name for this window.
     pub fn with_key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
         self
     }
 
-    /// The label an operator reads: `5h`, `1w`, `30d`, or `other(<secs>)`.
     pub fn label(&self) -> String {
         self.family.label()
     }
 
-    /// The remaining fraction, or `None` when none was reported (see
-    /// [`UsageQuota::remaining_fraction`]).
     pub fn remaining_fraction(&self) -> Option<f64> {
         if self.unlimited || !self.fraction_reported || self.total <= 0.0 {
             return None;
@@ -428,27 +256,11 @@ impl QuotaWindow {
         Some((self.remaining / self.total).clamp(0.0, 1.0))
     }
 
-    /// Whether this window is provably exhausted (a reported fraction of zero, against a real
-    /// limit).
     pub fn is_exhausted(&self) -> bool {
         !self.unlimited && self.fraction_reported && self.total > 0.0 && self.remaining <= 0.0
     }
 }
 
-/// Parse an upstream reset value into epoch **milliseconds**, or `None`.
-///
-/// The shapes upstreams actually use:
-///
-/// | input | interpretation |
-/// |---|---|
-/// | `1700000000` / `"1700000000"` | Unix seconds (any magnitude below `1e12`) |
-/// | `1700000000000` / `"1700000000000"` | Unix milliseconds |
-/// | `"2026-01-02T03:04:05Z"` | RFC 3339, with `Z`, `±HH:MM` or `±HHMM`, fractional seconds allowed |
-/// | `"Fri, 02 Jan 2026 03:04:05 GMT"` | HTTP date (also RFC 850 and asctime) |
-///
-/// Anything else — `null`, a boolean, an object, an unparsable string, an epoch-zero or a pre-1970
-/// instant — returns `None`. Epoch zero means "no scheduled reset" in OmniRoute, and the same rule
-/// is kept here rather than rendering 1970-01-01 as a real reset.
 pub fn parse_reset_time(value: &serde_json::Value) -> Option<i64> {
     match value {
         serde_json::Value::Number(number) => number.as_f64().and_then(epoch_number_millis),
@@ -457,7 +269,6 @@ pub fn parse_reset_time(value: &serde_json::Value) -> Option<i64> {
     }
 }
 
-/// [`parse_reset_time`] for a string that is already in hand (a header value, a config field).
 pub fn parse_reset_time_str(raw: &str) -> Option<i64> {
     let text = raw.trim();
     if text.is_empty() {
@@ -474,9 +285,6 @@ pub fn parse_reset_time_str(raw: &str) -> Option<i64> {
         .and_then(system_time_millis)
 }
 
-/// Seconds-or-milliseconds, exactly as `parseResetTime` decides it: below `1e12` is seconds.
-///
-/// A non-finite, zero, or negative value yields `None`.
 fn epoch_number_millis(value: f64) -> Option<i64> {
     if !value.is_finite() {
         return None;
@@ -486,7 +294,6 @@ fn epoch_number_millis(value: f64) -> Option<i64> {
     } else {
         value
     };
-    // A saturating cast: a wild value must not wrap into a plausible date.
     let millis = millis as i64;
     if millis <= 0 {
         None
@@ -495,8 +302,6 @@ fn epoch_number_millis(value: f64) -> Option<i64> {
     }
 }
 
-/// A numeric string is a Unix timestamp too — `new Date("1700000000")` is an invalid date, which is
-/// why OmniRoute special-cases this, and so do we.
 fn numeric_millis(text: &str) -> Option<i64> {
     let digits = text.strip_prefix('-').unwrap_or(text);
     if digits.is_empty() || digits.matches('.').count() > 1 {
@@ -519,155 +324,24 @@ fn system_time_millis(time: std::time::SystemTime) -> Option<i64> {
     }
 }
 
-/// RFC 3339 (and the space-separated spelling some upstreams emit) to epoch milliseconds.
 fn rfc3339_millis(text: &str) -> Option<i64> {
-    let (date, rest) = split_date_time(text)?;
-    let (year, month, day) = parse_date(date)?;
-    let (hour, minute, second, fraction_millis, offset_seconds) = parse_clock(rest)?;
-
-    let seconds = days_from_civil(year, month, day)
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
-        .checked_sub(offset_seconds)?;
-    let millis = seconds.checked_mul(1000)?.checked_add(fraction_millis)?;
-    if millis <= 0 {
-        None
-    } else {
-        Some(millis)
+    let mut normalized = text.trim().to_owned();
+    if normalized.len() > 10 && normalized.as_bytes()[10] == b' ' {
+        normalized.replace_range(10..11, "T");
     }
-}
-
-fn split_date_time(text: &str) -> Option<(&str, &str)> {
-    let (date, rest) = text
-        .split_once('T')
-        .or_else(|| text.split_once('t'))
-        .or_else(|| text.split_once(' '))?;
-    if date.is_empty() || rest.is_empty() {
-        return None;
+    if normalized.len() >= 5 {
+        let tail = &normalized[normalized.len() - 5..];
+        let b = tail.as_bytes();
+        if matches!(b[0], b'+' | b'-') && b[1..].iter().all(u8::is_ascii_digit) {
+            let split = normalized.len() - 2;
+            normalized.insert(split, ':');
+        }
     }
-    Some((date, rest))
-}
-
-fn parse_date(date: &str) -> Option<(i64, u32, u32)> {
-    let mut parts = date.split('-');
-    let year = parse_uint(parts.next()?)?;
-    let month = parse_uint(parts.next()?)?;
-    let day = parse_uint(parts.next()?)?;
-    if parts.next().is_some() || year > 9999 || !(1..=12).contains(&month) {
-        return None;
-    }
-    if day < 1 || day > days_in_month(year, month) {
-        return None;
-    }
-    Some((i64::from(year), month, day))
-}
-
-/// `(hour, minute, second, fraction_millis, offset_seconds)`.
-///
-/// Seconds may be `60`: a leap second is added as a real second rather than rejected, which is what
-/// the arithmetic below actually means.
-fn parse_clock(rest: &str) -> Option<(u32, u32, u32, i64, i64)> {
-    let (time, offset_seconds) = split_offset(rest)?;
-    let (clock, fraction) = match time.split_once('.') {
-        Some((clock, fraction)) => (clock, Some(fraction)),
-        None => (time, None),
-    };
-
-    let mut parts = clock.split(':');
-    let hour = parse_uint(parts.next()?)?;
-    let minute = parse_uint(parts.next()?)?;
-    let second = parse_uint(parts.next()?)?;
-    if parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-
-    let fraction_millis = match fraction {
-        Some(digits) => fraction_millis(digits)?,
-        None => 0,
-    };
-    Some((hour, minute, second, fraction_millis, offset_seconds))
-}
-
-/// Split a trailing `Z` / `±HH:MM` / `±HHMM` off the clock, returning the clock and the offset.
-fn split_offset(rest: &str) -> Option<(&str, i64)> {
-    if let Some(time) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
-        return if time.is_empty() {
-            None
-        } else {
-            Some((time, 0))
-        };
-    }
-
-    // The date was consumed by the caller, so neither sign can occur inside the clock itself.
-    let index = rest.rfind('+').or_else(|| rest.rfind('-'))?;
-    let (time, offset) = rest.split_at(index);
-    if time.is_empty() {
-        return None;
-    }
-    let (sign, digits) = offset.split_at(1);
-    let (hours, minutes) = match digits.split_once(':') {
-        Some(pair) => pair,
-        None if digits.len() == 4 => digits.split_at(2),
-        None => return None,
-    };
-    let hours = parse_uint(hours)?;
-    let minutes = parse_uint(minutes)?;
-    if hours > 23 || minutes > 59 {
-        return None;
-    }
-    let magnitude = i64::from(hours) * 3600 + i64::from(minutes) * 60;
-    let offset_seconds = if sign == "-" { -magnitude } else { magnitude };
-    Some((time, offset_seconds))
-}
-
-/// The first three fractional digits, right-padded, as milliseconds.
-fn fraction_millis(digits: &str) -> Option<i64> {
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut millis = 0i64;
-    let mut count = 0;
-    for byte in digits.bytes().take(3) {
-        millis = millis * 10 + i64::from(byte - b'0');
-        count += 1;
-    }
-    for _ in count..3 {
-        millis *= 10;
-    }
-    Some(millis)
-}
-
-fn parse_uint(text: &str) -> Option<u32> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-fn is_leap_year(year: u32) -> bool {
-    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
-}
-
-fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap_year(year) => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-/// Days since 1970-01-01 for a proleptic-Gregorian civil date (Howard Hinnant's algorithm).
-///
-/// Hand-rolled because the crate's date library is not otherwise needed on the quota path, and a
-/// dependency there would add a parsing surface for four shapes we already know exactly.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let shifted_month = if month > 2 { month - 3 } else { month + 9 } as i64;
-    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+    let dt = time::OffsetDateTime::parse(
+        &normalized,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    let millis = i64::try_from(dt.unix_timestamp_nanos() / 1_000_000).ok()?;
+    (millis > 0).then_some(millis)
 }

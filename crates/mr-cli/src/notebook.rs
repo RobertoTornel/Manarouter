@@ -8,41 +8,52 @@ use crate::output::CliError;
 
 #[derive(Debug, Subcommand)]
 pub enum NotebookCmd {
-    /// Write a Jupyter notebook to standard output.
+    #[command(about = "Write a Jupyter notebook to standard output.")]
     Create(CreateArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct CreateArgs {
-    /// Public Hugging Face text-generation model in owner/repo form.
-    #[arg(long, required_unless_present = "script", conflicts_with = "script")]
+    #[arg(
+        long,
+        required_unless_present = "script",
+        conflicts_with = "script",
+        help = "Public Hugging Face text-generation model in owner/repo form."
+    )]
     model: Option<String>,
-    /// Use llama.cpp and a Hugging Face GGUF repository.
-    #[arg(long, requires = "model")]
+    #[arg(
+        long,
+        requires = "model",
+        help = "Use llama.cpp and a Hugging Face GGUF repository."
+    )]
     llama_cpp: bool,
-    /// GGUF weight quantization, for example Q4_K_M.
-    #[arg(long, requires = "llama_cpp")]
+    #[arg(
+        long,
+        requires = "llama_cpp",
+        help = "GGUF weight quantization, for example Q4_K_M."
+    )]
     quant: Option<String>,
-    /// Exact GGUF file path in the repository.
-    #[arg(long, requires = "llama_cpp")]
+    #[arg(
+        long,
+        requires = "llama_cpp",
+        help = "Exact GGUF file path in the repository."
+    )]
     gguf_file: Option<String>,
-    /// Model repository revision.
-    #[arg(long, requires = "llama_cpp")]
+    #[arg(long, requires = "llama_cpp", help = "Model repository revision.")]
     revision: Option<String>,
-    /// Type of both KV caches, for example q8_0.
-    #[arg(long, requires = "llama_cpp")]
+    #[arg(
+        long,
+        requires = "llama_cpp",
+        help = "Type of both KV caches, for example q8_0."
+    )]
     cache_quant: Option<String>,
-    /// Context size in tokens.
-    #[arg(long, requires = "llama_cpp")]
+    #[arg(long, requires = "llama_cpp", help = "Context size in tokens.")]
     context: Option<u32>,
-    /// Maximum generated tokens.
-    #[arg(long, requires = "llama_cpp")]
+    #[arg(long, requires = "llama_cpp", help = "Maximum generated tokens.")]
     max_tokens: Option<u32>,
-    /// File containing custom Python code.
-    #[arg(long)]
+    #[arg(long, help = "File containing custom Python code.")]
     script: Option<PathBuf>,
-    /// Preferred Colab GPU, for example T4.
-    #[arg(long)]
+    #[arg(long, help = "Preferred Colab GPU, for example T4.")]
     gpu: Option<String>,
 }
 

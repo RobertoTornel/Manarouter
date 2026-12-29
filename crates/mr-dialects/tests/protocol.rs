@@ -91,7 +91,7 @@ fn anthropic_error_followed_by_stop_terminates_only_once() {
     let error = mr_dialects::translate_sse_data_for(
         &context,
         r#"{"type":"error","error":{"message":"failed"}}"#,
-        Some(&mut state),
+        &mut state,
     )
     .unwrap();
     assert_eq!(
@@ -104,7 +104,7 @@ fn anthropic_error_followed_by_stop_terminates_only_once() {
     let stop = mr_dialects::translate_sse_data_for(
         &context,
         r#"{"type":"message_stop"}"#,
-        Some(&mut state),
+        &mut state,
     )
     .unwrap();
     assert!(stop.is_empty());
@@ -298,7 +298,6 @@ fn anthropic_to_openai_response_keeps_input_and_cache_tokens() {
     });
     let answer = translate_response_body(&context, response.to_string().as_bytes()).unwrap();
     let answer: Value = serde_json::from_slice(&answer).unwrap();
-    // Chat Completions' `prompt_tokens` is the inclusive total, with the cache split alongside.
     assert_eq!(answer["usage"]["prompt_tokens"], 1052);
     assert_eq!(answer["usage"]["completion_tokens"], 7);
     assert_eq!(answer["usage"]["total_tokens"], 1059);
@@ -333,7 +332,7 @@ fn anthropic_to_openai_stream_carries_input_and_cache_usage_on_the_finish_chunk(
     let mut chunks = Vec::new();
     for frame in &frames {
         for wire in
-            mr_dialects::translate_sse_data_for(&context, &frame.to_string(), Some(&mut state))
+            mr_dialects::translate_sse_data_for(&context, &frame.to_string(), &mut state)
                 .unwrap()
         {
             if let Some(data) = wire.trim().strip_prefix("data:") {
@@ -351,7 +350,6 @@ fn anthropic_to_openai_stream_carries_input_and_cache_usage_on_the_finish_chunk(
     assert_eq!(usage["completion_tokens"], 7);
     assert_eq!(usage["total_tokens"], 1019);
     assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 1000);
-    // Only the finish chunk may carry usage; an earlier chunk must not repeat a partial object.
     assert_eq!(
         chunks
             .iter()
@@ -365,7 +363,7 @@ fn anthropic_to_openai_stream_carries_input_and_cache_usage_on_the_finish_chunk(
 fn openai_interleaved_tools_are_serialized_and_trailing_usage_is_preserved() {
     for reused_index in [false, true] {
         let context = TranslateCtx::new(RouteKind::Messages, Dialect::OpenAi, "fixture");
-        let mut state = mr_dialects::openai::AnthropicStreamState::new("fixture");
+        let mut state = mr_dialects::StreamState::default();
         let second = if reused_index { 0 } else { 1 };
         let calls = [
             json!({"index":0,"id":"a","function":{"name":"first","arguments":"{\"a\":"}}),
@@ -377,12 +375,8 @@ fn openai_interleaved_tools_are_serialized_and_trailing_usage_is_preserved() {
         for call in calls {
             let frame = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
             events.extend(
-                mr_dialects::openai::sse_to_anthropic_for(
-                    &context,
-                    &frame.to_string(),
-                    Some(&mut state),
-                )
-                .unwrap(),
+                mr_dialects::translate_sse_data_for(&context, &frame.to_string(), &mut state)
+                    .unwrap(),
             );
         }
         for frame in [
@@ -390,17 +384,12 @@ fn openai_interleaved_tools_are_serialized_and_trailing_usage_is_preserved() {
             json!({"choices":[],"usage":{"completion_tokens":3}}),
         ] {
             events.extend(
-                mr_dialects::openai::sse_to_anthropic_for(
-                    &context,
-                    &frame.to_string(),
-                    Some(&mut state),
-                )
-                .unwrap(),
+                mr_dialects::translate_sse_data_for(&context, &frame.to_string(), &mut state)
+                    .unwrap(),
             );
         }
         events.extend(
-            mr_dialects::openai::sse_to_anthropic_for(&context, "[DONE]", Some(&mut state))
-                .unwrap(),
+            mr_dialects::translate_sse_data_for(&context, "[DONE]", &mut state).unwrap(),
         );
         let values: Vec<Value> = events.iter().map(|e| sse_payload(e)).collect();
         let mut active = None;
@@ -453,16 +442,12 @@ fn openai_tool_buffer_limit_and_upstream_errors_end_without_success() {
         json!({"error":{"message":"upstream failed"}}),
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":"x".repeat(1024 * 1024)}}]}}]}),
     ] {
-        let mut state = mr_dialects::openai::AnthropicStreamState::new("fixture");
-        let events = mr_dialects::openai::sse_to_anthropic_for(
-            &context,
-            &frame.to_string(),
-            Some(&mut state),
-        )
-        .unwrap();
+        let mut state = mr_dialects::StreamState::default();
+        let events =
+            mr_dialects::translate_sse_data_for(&context, &frame.to_string(), &mut state).unwrap();
         assert!(events.iter().any(|e| sse_payload(e)["type"] == "error"));
         assert!(
-            mr_dialects::openai::sse_to_anthropic_for(&context, "[DONE]", Some(&mut state))
+            mr_dialects::translate_sse_data_for(&context, "[DONE]", &mut state)
                 .unwrap()
                 .is_empty()
         );
@@ -474,7 +459,6 @@ fn openai_to_anthropic_and_freecode_request_translates_reasoning_fields() {
     for upstream in [Dialect::Anthropic, Dialect::Freecode] {
         let context = TranslateCtx::new(RouteKind::ChatCompletions, upstream, "gemini-neon");
 
-        // Effort strings map to Anthropic `thinking` and size `max_tokens` above `budget_tokens`.
         for (effort, expected_budget) in [
             ("low", 1024u64),
             ("medium", 10240),
@@ -499,7 +483,6 @@ fn openai_to_anthropic_and_freecode_request_translates_reasoning_fields() {
             );
         }
 
-        // `none` / disabled emits `thinking: {type: "disabled"}` so the relay does not inject a default budget.
         let disabled = json!({
             "model": "freecode/gemini-neon",
             "reasoning_effort": "none",
@@ -511,7 +494,6 @@ fn openai_to_anthropic_and_freecode_request_translates_reasoning_fields() {
         let wire: Value = serde_json::from_slice(&sent.body).unwrap();
         assert_eq!(wire["thinking"], json!({"type": "disabled"}));
 
-        // Explicit `max_tokens` clamps the translated budget safely below the caller's cap.
         let capped = json!({
             "model": "freecode/gemini-neon",
             "max_tokens": 4096,
@@ -527,7 +509,6 @@ fn openai_to_anthropic_and_freecode_request_translates_reasoning_fields() {
         let budget = wire["thinking"]["budget_tokens"].as_u64().unwrap();
         assert!((1024..4096).contains(&budget), "budget={budget}");
 
-        // A cap at or below 1024 leaves no legal Anthropic budget and omits `thinking`.
         let tiny = json!({
             "model": "freecode/gemini-neon",
             "max_tokens": 1024,
@@ -540,7 +521,6 @@ fn openai_to_anthropic_and_freecode_request_translates_reasoning_fields() {
         let wire: Value = serde_json::from_slice(&sent.body).unwrap();
         assert!(wire.get("thinking").is_none());
 
-        // Nested `reasoning` object (`max_tokens`, `enabled: false`) and pass-through `thinking`/`output_config`.
         let nested = json!({
             "model": "freecode/gemini-neon",
             "reasoning": {"max_tokens": 6000},
@@ -600,7 +580,6 @@ fn anthropic_to_openai_request_translates_thinking_and_output_config() {
 fn freecode_and_openai_streams_preserve_reasoning_cleanly() {
     use mr_dialects::StreamState;
 
-    // OpenAI client <- Freecode SSE: initial thinking on content_block_start + thinking_delta with neon marker.
     let openai_ctx = TranslateCtx::new(RouteKind::ChatCompletions, Dialect::Freecode, "gemini-neon");
     let mut state = StreamState::default();
     let frames = [
@@ -613,7 +592,7 @@ fn freecode_and_openai_streams_preserve_reasoning_cleanly() {
     let mut content = String::new();
     for frame in &frames {
         for wire in
-            mr_dialects::translate_sse_data_for(&openai_ctx, &frame.to_string(), Some(&mut state))
+            mr_dialects::translate_sse_data_for(&openai_ctx, &frame.to_string(), &mut state)
                 .unwrap()
         {
             let payload = sse_payload(&wire);
@@ -629,37 +608,34 @@ fn freecode_and_openai_streams_preserve_reasoning_cleanly() {
     assert_eq!(reasoning, "Start step 2");
     assert_eq!(content, "Answer");
 
-    // Anthropic client <- Freecode SSE keeps named Anthropic `event:` framing while pruning neon marker.
     let anthropic_ctx = TranslateCtx::new(RouteKind::Messages, Dialect::Freecode, "gemini-neon");
+    let mut freecode_state = StreamState::default();
     let only_marker = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"[freecode:neon-summary]\n"}}"#;
     assert!(
-        mr_dialects::translate_sse_data_for(&anthropic_ctx, only_marker, None)
+        mr_dialects::translate_sse_data_for(&anthropic_ctx, only_marker, &mut freecode_state)
             .unwrap()
             .is_empty()
     );
     let mixed = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"[freecode:neon-summary]\nThought"}}"#;
-    let out = mr_dialects::translate_sse_data_for(&anthropic_ctx, mixed, None).unwrap();
+    let out =
+        mr_dialects::translate_sse_data_for(&anthropic_ctx, mixed, &mut freecode_state).unwrap();
     assert_eq!(out.len(), 1);
     assert!(out[0].starts_with("event: content_block_delta\ndata: "));
     assert_eq!(sse_payload(&out[0])["delta"]["thinking"], "Thought");
 
-    // Anthropic client <- OpenAI SSE opens `thinking` at block 0 without a preceding empty text block,
-    // and reads `reasoning` as a fallback for `reasoning_content`.
     let oa_to_anth = TranslateCtx::new(RouteKind::Messages, Dialect::OpenAi, "fixture");
-    let mut astate = mr_dialects::openai::AnthropicStreamState::new("fixture");
+    let mut astate = StreamState::default();
     let mut events = Vec::new();
     for frame in [
         json!({"choices":[{"delta":{"reasoning":"pondering"}}]}),
         json!({"choices":[{"delta":{"content":"done"}}]}),
     ] {
         events.extend(
-            mr_dialects::openai::sse_to_anthropic_for(&oa_to_anth, &frame.to_string(), Some(&mut astate))
+            mr_dialects::translate_sse_data_for(&oa_to_anth, &frame.to_string(), &mut astate)
                 .unwrap(),
         );
     }
-    events.extend(
-        mr_dialects::openai::sse_to_anthropic_for(&oa_to_anth, "[DONE]", Some(&mut astate)).unwrap(),
-    );
+    events.extend(mr_dialects::translate_sse_data_for(&oa_to_anth, "[DONE]", &mut astate).unwrap());
     let block_starts: Vec<(u64, String)> = events
         .iter()
         .map(|e| sse_payload(e))
@@ -682,8 +658,6 @@ fn cache_hits_survive_anthropic_zero_delta_openai_to_anthropic_and_passthrough_n
     use mr_core::dialect::{Dialect, RouteKind};
     use mr_dialects::TranslateCtx;
 
-    // 1. Freecode/Anthropic SSE -> OpenAI SSE: message_delta with cache_read_input_tokens: 0
-    //    must preserve non-zero cache counts from message_start.
     let ctx = TranslateCtx::new(RouteKind::ChatCompletions, Dialect::Freecode, "free");
     let mut state = mr_dialects::StreamState::default();
     let frames = [
@@ -723,7 +697,7 @@ fn cache_hits_survive_anthropic_zero_delta_openai_to_anthropic_and_passthrough_n
     let mut usage_chunk: Option<Value> = None;
     for frame in frames {
         for wire in
-            mr_dialects::translate_sse_data_for(&ctx, &frame.to_string(), Some(&mut state)).unwrap()
+            mr_dialects::translate_sse_data_for(&ctx, &frame.to_string(), &mut state).unwrap()
         {
             if wire.trim() == "data: [DONE]" {
                 continue;
@@ -739,9 +713,8 @@ fn cache_hits_survive_anthropic_zero_delta_openai_to_anthropic_and_passthrough_n
     assert_eq!(usage["completion_tokens"], 45);
     assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 1200);
 
-    // 2. OpenAI SSE -> Anthropic SSE emits input_tokens & cache_read_input_tokens on message_delta.
     let oa_to_anth = TranslateCtx::new(RouteKind::Messages, Dialect::OpenAi, "sea-lion");
-    let mut astate = mr_dialects::openai::AnthropicStreamState::new("sea-lion");
+    let mut astate = mr_dialects::StreamState::default();
     let mut anth_events = Vec::new();
     for frame in [
         json!({"choices": [{"delta": {"content": "ok"}}]}),
@@ -751,13 +724,12 @@ fn cache_hits_survive_anthropic_zero_delta_openai_to_anthropic_and_passthrough_n
         }),
     ] {
         anth_events.extend(
-            mr_dialects::openai::sse_to_anthropic_for(&oa_to_anth, &frame.to_string(), Some(&mut astate))
+            mr_dialects::translate_sse_data_for(&oa_to_anth, &frame.to_string(), &mut astate)
                 .unwrap(),
         );
     }
-    anth_events.extend(
-        mr_dialects::openai::sse_to_anthropic_for(&oa_to_anth, "[DONE]", Some(&mut astate)).unwrap(),
-    );
+    anth_events
+        .extend(mr_dialects::translate_sse_data_for(&oa_to_anth, "[DONE]", &mut astate).unwrap());
     let delta_event = anth_events
         .iter()
         .map(|e| sse_payload(e))
@@ -767,7 +739,6 @@ fn cache_hits_survive_anthropic_zero_delta_openai_to_anthropic_and_passthrough_n
     assert_eq!(delta_event["usage"]["output_tokens"], 50);
     assert_eq!(delta_event["usage"]["cache_read_input_tokens"], 150);
 
-    // 3. OpenAI passthrough normalization promotes prompt_cache_hit_tokens into prompt_tokens_details.cached_tokens.
     let raw = json!({
         "id": "chatcmpl_1",
         "object": "chat.completion",

@@ -70,7 +70,6 @@ pub fn valid_gguf_file(file: &str) -> bool {
     valid_model_file(file, ".gguf")
 }
 
-/// A safe relative path to a `.basalt` pack inside a Hugging Face repository.
 pub fn valid_basalt_file(file: &str) -> bool {
     valid_model_file(file, ".basalt")
 }

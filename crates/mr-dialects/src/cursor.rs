@@ -1,58 +1,3 @@
-//! The Cursor `agent.v1.AgentService` wire codec.
-//!
-//! # Why this is not a JSON dialect
-//!
-//! Cursor's agent endpoint is a **bidirectional** Connect-RPC stream. The client writes one
-//! protobuf message inside a 5-byte-prefixed frame and leaves the request body open; the server
-//! answers with a stream of framed protobuf messages that are *not* a finished answer — several of
-//! them are questions the client must answer before the turn can proceed (request-context, blob
-//! store reads and writes, interaction queries). A port that only decoded the text deltas would
-//! appear to work and then stall on the first request-context message, with the server sending
-//! nothing but heartbeats forever.
-//!
-//! That is why this module holds the whole conversation state machine, and why the relay calls it
-//! from a dedicated branch rather than from the JSON translate pipeline: the request body is
-//! binary, so `serde_json::from_slice` on the outgoing body would reject it before a byte was sent.
-//!
-//! # What lives here, and what does not
-//!
-//! * Framing, gzip, and the minimal protobuf reader/writer — here, so every byte can be unit-tested
-//!   against canned frames.
-//! * The OpenAI Chat Completions ↔ Cursor mapping, including the SSE rendering — here.
-//! * Sockets, TLS, HTTP/2 and the credential — **not** here. `manarouter-relay::cursor_transport`
-//!   owns the exchange behind a trait, and `mr-core` owns the token.
-//!
-//! # Tool calling
-//!
-//! Cursor's agent loop owns tool execution, so its tool list travels in the *agent* frame, not in a
-//! Chat-Completions `tools` array: `AgentRunRequest.mcp_tools` (field 4) declares the tools and the
-//! `request_context` exec message asks the client to restate them (`RequestContext.tools`, field
-//! 7). This port fills both from the client's `tools`, and surfaces the calls the server makes as
-//! ordinary OpenAI `tool_calls` deltas finished with `finish_reason: "tool_calls"`. The next turn
-//! carries the `tool` role message back, which `flatten` renders for the agent loop to continue.
-//!
-//! That split is why the `mcp_args` exec request (field 11) is *declined* rather than executed: the
-//! caller owns tool execution on this route, and the server's request is answered with `McpResult`'s
-//! own `tool_not_found` arm (field 5), echoed with the requested name. Running the tool here as well
-//! would execute it twice and feed the agent a result the caller never produced. Every other exec
-//! obligation a text-only client has is answered; a variant this port has no schema for still
-//! surfaces as [`CursorError::UnanswerableExec`] with its field number, never as a silent stall.
-//!
-//! # What this port deliberately does not carry
-//!
-//! The verified schema has no place for these, and inventing one would be worse than refusing:
-//!
-//! * **Images and other non-text content parts.** `SelectedContext.selected_images` exists but its
-//!   shape is not in the verified subset, so a multimodal request is refused rather than flattened
-//!   into a prompt that drops the picture.
-//! * **Generation parameters** (`temperature`, `top_p`, `max_tokens`, `stop`, `n`, …). The agent
-//!   frame carries no such fields in the verified subset. They are dropped, which is visible here
-//!   and in the report rather than pretended: the parameter is not "applied approximately", it is
-//!   absent.
-//! * **Reasoning tiers.** No effort field exists; [`mr_core::Dialect::Cursor`] advertises only
-//!   `none`, so a level the operator asked for is rerouted by the ordinary `-<level>` rule instead
-//!   of being sent as something else.
-
 use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
@@ -61,111 +6,56 @@ use sha2::{Digest, Sha256};
 
 use crate::{TranslateCtx, TranslateError, SSE_DONE};
 
-/// Largest frame payload this decoder will buffer.
-///
-/// The reference implementation caps at 16 MiB. A declared length above the cap is a hard error
-/// rather than a reason to grow the buffer: the length is attacker-controlled, and "allocate what
-/// the peer asked for" is how a stream decoder becomes a memory-exhaustion bug.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// The reference port's safety timeout: five minutes of wall clock, not of idleness.
-///
-/// It is deliberately *not* an idle timer. Cursor sends heartbeats while a turn is alive, so an
-/// idle timer would never fire and a stuck turn would hold the client connection open forever.
 pub const STREAM_TIMEOUT_MS: u64 = 300_000;
 
-/// How long a composer turn is given to send anything else after a blob-store write.
-///
-/// Some composer models never send the authoritative `turn_ended`; their last act is a blob write.
-/// Ending on it immediately would be wrong for every other model, which is why this is bounded to
-/// composer models and to a short grace window.
 pub const KV_GRACE_MS: u64 = 2_000;
 
-/// The HTTP/2 request path of the agent stream.
 pub const RUN_PATH: &str = "/agent.v1.AgentService/Run";
 
-/// The server-streaming path the reference client uses for a turn.
-///
-/// Not a preference: the bidi [`RUN_PATH`] accepts the connection and its head is answered with
-/// `200`, but the server never grants flow-control capacity for a request body on that stream, so a
-/// client that writes its turn there waits forever while the turn never starts. The CLI maps `run`
-/// onto this path and delivers the turn out of band through [`BIDI_APPEND_PATH`].
 pub const RUN_SSE_PATH: &str = "/agent.v1.AgentService/RunSSE";
 
-/// The unary endpoint that carries every client message for an open turn.
-///
-/// The request body is a `BidiAppendRequest` naming the id the run was opened with; the run stream
-/// itself is read-only. See [`bidi_append_request`].
 pub const BIDI_APPEND_PATH: &str = "/aiserver.v1.BidiService/BidiAppend";
 
-/// The backend a turn is opened on.
-///
-/// One origin serves both halves of a turn — the `RunSSE` stream and every `BidiAppend` — so a turn
-/// never hops hosts mid-conversation. The reference client also has an agent-host discovery step;
-/// this transport does not, because the backend answers both RPCs directly and a discovered host
-/// would only add a second place to send a bearer token. [`backend_origin`] turns the provider's
-/// configured url into this origin.
 pub const BACKEND_ORIGIN: &str = "https://api2.cursor.sh";
 
-/// The Connect protocol version the endpoint expects.
 pub const CONNECT_PROTOCOL_VERSION: &str = "1";
 
-/// The user agent the reference client sends. Cursor fingerprints the CLI's shape; this one is the
-/// pinned value from the spec, not a guess at a browser identity.
 pub const CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
 
-/// The CLI version sent as `x-cursor-client-version` when the environment does not override it.
 pub const PINNED_CLIENT_VERSION: &str = "cli-2026.07.08-0c04a8a";
 
-/// The environment variable that overrides [`PINNED_CLIENT_VERSION`].
 pub const CLIENT_VERSION_ENV: &str = "CURSOR_AGENT_CLI_VERSION";
 
 const FLAG_GZIP: u8 = 0x01;
 const FLAG_END_STREAM: u8 = 0x02;
 
-/// A Connect-RPC or protobuf failure.
-///
-/// Kept separate from [`TranslateError`] because the relay needs to distinguish "the upstream said
-/// something we could not decode" from "we refused to build the request", and because the unit
-/// tests assert on these values.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CursorError {
-    /// A frame header declared more bytes than the cap allows.
     #[error("cursor frame declares {declared} bytes; the cap is {cap}")]
     FrameTooLarge {
-        /// The declared payload length.
         declared: usize,
-        /// The cap that was exceeded.
         cap: usize,
     },
 
-    /// A frame declared gzip but did not contain a valid gzip stream.
     #[error("cursor frame is not valid gzip")]
     Gzip,
 
-    /// A protobuf message was truncated or used a wire type this codec does not read.
     #[error("malformed cursor protobuf: {0}")]
     Protobuf(&'static str),
 
-    /// The server asked us to execute something this transport cannot answer.
-    ///
-    /// Reported immediately rather than after the reference implementation's 15-second watchdog:
-    /// there is nothing to wait for once the variant is known to be unanswerable, and a silent
-    /// stall is the failure mode this whole module exists to avoid.
     #[error(
         "cursor asked this transport to execute protobuf field {field} of ExecServerMessage, which \
          a text-only transport cannot answer; the turn would stall here"
     )]
     UnanswerableExec {
-        /// The `ExecServerMessage` field number of the request variant.
         field: u32,
     },
 
-    /// The server ended the stream with an error.
     #[error("cursor reported an error: {0}")]
     Server(String),
 
-    /// A header value this transport refused to send.
     #[error("refusing to send cursor header {0}: the value is empty or would forge a new header")]
     Header(&'static str),
 }
@@ -179,20 +69,12 @@ impl From<CursorError> for TranslateError {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Framing
-// ---------------------------------------------------------------------------------------------
-
-/// One decoded Connect frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
-    /// The payload, with gzip already removed.
     pub payload: Vec<u8>,
-    /// Whether this frame is the end-of-stream trailer (`flags & 0x02`).
     pub trailer: bool,
 }
 
-/// Build an uncompressed frame: 1 flag byte, 4-byte big-endian length, payload.
 pub fn encode_frame(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + payload.len());
     out.push(0);
@@ -201,8 +83,6 @@ pub fn encode_frame(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Build a gzip-compressed frame. Used for the request when the payload is large enough that the
-/// compressor earns its keep; the endpoint accepts either form on the same stream.
 pub fn encode_gzip_frame(payload: &[u8]) -> Result<Vec<u8>, CursorError> {
     use std::io::Write as _;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -215,32 +95,16 @@ pub fn encode_gzip_frame(payload: &[u8]) -> Result<Vec<u8>, CursorError> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------------------------
-// Turn delivery: the bidi request id and the append that carries the turn
-// ---------------------------------------------------------------------------------------------
-
-/// `BidiRequestId { request_id: 1 }`, the message a `RunSSE` request opens with.
-///
-/// The generation is a server-streaming call: its request side takes one small message and is then
-/// closed. Everything the client has to say afterwards goes through [`bidi_append_request`], which
-/// is what this id is for.
 pub fn bidi_request_id(request_id: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + request_id.len());
     pb::put_str(&mut out, 1, request_id);
     out
 }
 
-/// The framed body of the `RunSSE` request.
-///
-/// The stream's content type is `application/connect+proto`, so its body is a sequence of Connect
-/// envelopes: the message alone is unfinished framing and the server answers "incomplete envelope".
-/// Nothing follows the one envelope — the client half is closed, and every later message is an
-/// append instead.
 pub fn bidi_request_body(request_id: &str) -> Vec<u8> {
     encode_frame(&bidi_request_id(request_id))
 }
 
-/// Lowercase hex, the encoding an append's `data` field uses.
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(2 * bytes.len());
@@ -251,23 +115,6 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// `BidiAppendRequest { data: 1, request_id: 2, append_seqno: 3 }`.
-///
-/// Field 2 is a *message* — the same `BidiRequestId` [`bidi_request_id`] builds — and not the bare
-/// uuid string. A bare string looks like a protobuf message to the server, which then parses the
-/// uuid as fields and fails on whichever ASCII character carries wire type 4 ("parse binary: cant
-/// skip wire type 4"). The nesting is load-bearing.
-///
-/// `append_seqno` is the CLI's counter starting at zero.
-///
-/// The payload goes in field 1 as hex, not in field 4 (`data_binary`) as bytes. The reference client
-/// picks between the two with a `binaryEncoding` flag that only the HTTP/2 path sets: on the
-/// HTTP/1.1 fallback the append transport is built without any options, so `binaryEncoding` is
-/// false and every append is hex. A `data_binary`-only request is answered with "Malformed bidi
-/// request payload" — the server looks at `data` and finds nothing to decode.
-///
-/// The payload itself is the bare client message, never a Connect envelope: the append is unary and
-/// the envelope belongs to the stream it stands in for.
 pub fn bidi_append_request(request_id: &str, append_seqno: u32, data: &[u8]) -> Vec<u8> {
     let id = bidi_request_id(request_id);
     let mut out = Vec::with_capacity(16 + id.len() + 2 * data.len());
@@ -277,30 +124,21 @@ pub fn bidi_append_request(request_id: &str, append_seqno: u32, data: &[u8]) -> 
     out
 }
 
-/// A streaming frame decoder.
-///
-/// Bytes arrive in arbitrary chunks; frames do not. The decoder buffers until a whole frame is
-/// present, which is why the declared length is checked *before* anything is allocated for it.
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
-    /// Set once a frame header was rejected; the stream cannot be resynchronised after that, and a
-    /// second error would replace the first, more useful one.
     poisoned: Option<CursorError>,
 }
 
 impl FrameDecoder {
-    /// A decoder with an empty buffer.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Bytes buffered but not yet part of a complete frame.
     pub fn buffered(&self) -> usize {
         self.buf.len()
     }
 
-    /// Feed bytes and take every complete frame they complete.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Frame>, CursorError> {
         if let Some(e) = &self.poisoned {
             return Err(e.clone());
@@ -324,8 +162,6 @@ impl FrameDecoder {
                     cap: MAX_FRAME_BYTES,
                 };
                 self.poisoned = Some(e.clone());
-                // Drop the buffer: it can never be decoded, and holding it keeps the memory the
-                // cap exists to protect.
                 self.buf = Vec::new();
                 return Err(e);
             }
@@ -347,10 +183,6 @@ impl FrameDecoder {
         Ok(frames)
     }
 
-    /// Finish the stream, rejecting a trailing partial frame.
-    ///
-    /// A partial frame at `END_STREAM` means the peer truncated a message. Returning `Ok` would
-    /// turn a broken answer into a short one, which the client cannot tell from a complete answer.
     pub fn finish(&mut self) -> Result<(), CursorError> {
         if let Some(e) = &self.poisoned {
             return Err(e.clone());
@@ -367,9 +199,6 @@ fn gunzip(payload: &[u8]) -> Result<Vec<u8>, CursorError> {
     use std::io::Read as _;
     let mut decoder = flate2::read::GzDecoder::new(payload);
     let mut out = Vec::new();
-    // Bounded by the frame cap already: the decoder reads from a slice whose length was checked
-    // against `MAX_FRAME_BYTES`, and a gzip bomb is still bounded by that input size only if the
-    // output is bounded too. `take` is what bounds it.
     let limit = MAX_FRAME_BYTES as u64 + 1;
     decoder
         .by_ref()
@@ -385,20 +214,9 @@ fn gunzip(payload: &[u8]) -> Result<Vec<u8>, CursorError> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------------------------
-// Protobuf: just enough to read and write the messages in the verified schema
-// ---------------------------------------------------------------------------------------------
-
-/// A hand-written protobuf subset.
-///
-/// `prost` would be the obvious dependency, and it was rejected deliberately: the schema here is
-/// fifteen messages with field numbers the spec calls authoritative, and a generated module would
-/// hide the exact bytes this port has to be tested against. The reader is total — every short read
-/// is an error, never a panic — because it runs on the request path with `panic = "abort"`.
 pub mod pb {
     use super::CursorError;
 
-    /// Append a base-128 varint.
     pub fn put_varint(out: &mut Vec<u8>, mut value: u64) {
         while value >= 0x80 {
             out.push((value as u8) | 0x80);
@@ -407,53 +225,38 @@ pub mod pb {
         out.push(value as u8);
     }
 
-    /// Append a tag for `field` with the given wire type.
     pub fn put_tag(out: &mut Vec<u8>, field: u32, wire: u8) {
         put_varint(out, (u64::from(field) << 3) | u64::from(wire));
     }
 
-    /// Append a `uint64`/`bool`/`enum` field.
     pub fn put_uint(out: &mut Vec<u8>, field: u32, value: u64) {
         put_tag(out, field, 0);
         put_varint(out, value);
     }
 
-    /// Append a `bool` field, including when it is `false`.
-    ///
-    /// Proto3 would normally omit a `false` value. `exclude_workspace_context` is written
-    /// explicitly anyway because the reference client does, and because "the field was considered
-    /// and set false" is what tells the server not to attach workspace context.
     pub fn put_bool(out: &mut Vec<u8>, field: u32, value: bool) {
         put_uint(out, field, u64::from(value));
     }
 
-    /// Append a length-delimited field (`bytes`, `string`, or an embedded message).
     pub fn put_bytes(out: &mut Vec<u8>, field: u32, value: &[u8]) {
         put_tag(out, field, 2);
         put_varint(out, value.len() as u64);
         out.extend_from_slice(value);
     }
 
-    /// Append a `string` field.
     pub fn put_str(out: &mut Vec<u8>, field: u32, value: &str) {
         put_bytes(out, field, value.as_bytes());
     }
 
-    /// A decoded protobuf value.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Value<'a> {
-        /// Wire type 0.
         Varint(u64),
-        /// Wire type 1, always eight bytes.
         Fixed64(&'a [u8]),
-        /// Wire type 2, the raw bytes (not necessarily UTF-8).
         Bytes(&'a [u8]),
-        /// Wire type 5, always four bytes.
         Fixed32(&'a [u8]),
     }
 
     impl<'a> Value<'a> {
-        /// The value as a length-delimited byte slice, if it is one.
         pub fn bytes(self) -> Option<&'a [u8]> {
             match self {
                 Self::Bytes(b) => Some(b),
@@ -461,7 +264,6 @@ pub mod pb {
             }
         }
 
-        /// The value as a varint, if it is one.
         pub fn uint(self) -> Option<u64> {
             match self {
                 Self::Varint(v) => Some(v),
@@ -469,13 +271,11 @@ pub mod pb {
             }
         }
 
-        /// The value as UTF-8, if it is a length-delimited field containing text.
         pub fn str(self) -> Option<&'a str> {
             std::str::from_utf8(self.bytes()?).ok()
         }
     }
 
-    /// A cursor over one protobuf message.
     #[derive(Debug, Clone)]
     pub struct Reader<'a> {
         buf: &'a [u8],
@@ -483,21 +283,14 @@ pub mod pb {
     }
 
     impl<'a> Reader<'a> {
-        /// Read `buf` as one message.
         pub fn new(buf: &'a [u8]) -> Self {
             Self { buf, pos: 0 }
         }
 
-        /// Bytes not yet consumed.
         pub fn remaining(&self) -> usize {
             self.buf.len().saturating_sub(self.pos)
         }
 
-        /// The next field, or `None` at the end.
-        ///
-        /// Named for what it returns rather than `next`: this is a wire reader, not an iterator —
-        /// it borrows from the buffer it was built over and stops at a malformed field with an
-        /// error, which is not a shape `Iterator` can express.
         pub fn next_field(&mut self) -> Result<Option<(u32, Value<'a>)>, CursorError> {
             if self.pos >= self.buf.len() {
                 return Ok(None);
@@ -520,7 +313,6 @@ pub mod pb {
                     Value::Bytes(self.take(len)?)
                 }
                 5 => Value::Fixed32(self.take(4)?),
-                // Groups were removed from proto3 and nothing in this schema uses them.
                 3 | 4 => return Err(CursorError::Protobuf("group wire type")),
                 _ => return Err(CursorError::Protobuf("unknown wire type")),
             };
@@ -557,8 +349,6 @@ pub mod pb {
         }
     }
 
-    /// The first length-delimited occurrence of `field`, for the many messages that have exactly
-    /// one.
     pub fn message(buf: &[u8], field: u32) -> Result<Option<&[u8]>, CursorError> {
         let mut r = Reader::new(buf);
         while let Some((f, v)) = r.next_field()? {
@@ -573,74 +363,35 @@ pub mod pb {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Request assembly
-// ---------------------------------------------------------------------------------------------
-
-/// One tool the client declared, in the shape the Cursor agent frame carries.
-///
-/// Cursor's own `McpToolDefinition` has both a structured schema and a JSON string; this port fills
-/// the string (field 6) because the client supplies one and leaves `provider_identifier`/`tool_name`
-/// empty — those name a server the Cursor CLI has already dialled, which a proxy has not.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ToolDef {
-    /// The function name.
     pub name: String,
-    /// The function description, when the client sent one.
     pub description: String,
-    /// The JSON-schema text exactly as the client sent it.
     pub schema: String,
 }
 
-/// A run request ready to be framed onto the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedRun {
-    /// The model id the frame names.
     pub model: String,
-    /// The conversation id, also used as `conversation_group_id`.
     pub conversation_id: String,
-    /// The user message id.
     pub message_id: String,
-    /// The flattened prompt actually sent.
     pub text: String,
-    /// The tools the request declared, in the form the mid-turn `request_context` ask expects.
     pub tools: Vec<ToolDef>,
-    /// The framed client message (Connect header included).
-    ///
-    /// The shape the request stream of a bidi call would have carried. Kept because it documents the
-    /// turn exactly, not because anything is sent in it.
-    pub frame: Vec<u8>,
-    /// The `AgentClientMessage` holding the run request, unframed.
-    ///
-    /// What an append carries: the reference client appends `message.toBinary()`, so the payload is
-    /// the message and never an envelope — the Connect framing belongs to the stream that the append
-    /// stands in for. The oneof wrapper *is* part of the message: the server reads appended payloads
-    /// as `AgentClientMessage`, and a bare `AgentRunRequest` is refused as a malformed payload.
     pub payload: Vec<u8>,
 }
 
-/// The OpenAI request as Cursor's `UserMessage` sees it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Conversation {
     system: Option<String>,
     text: String,
-    /// The tools the request declared, already reduced to their wire form.
     tools: Vec<ToolDef>,
 }
 
-/// Build the run frame from an OpenAI Chat Completions body.
-///
-/// `message_id` is supplied by the caller because it must be unique per turn; the codec has no
-/// random source and generating one here would make the unit tests non-deterministic.
 pub fn prepare_run(
     ctx: &TranslateCtx<'_>,
     body: &[u8],
     message_id: &str,
 ) -> Result<PreparedRun, TranslateError> {
-    // The body is expected to be OpenAI-shaped regardless of which dialect the client spoke: the
-    // relay translates an Anthropic request first (`mr_dialects::translate_request`), so by the time
-    // a frame is built there is one shape. What is rejected here is a body that is not chat-shaped
-    // at all, which `flatten` reports with an actionable detail.
     let value: Value =
         serde_json::from_slice(body).map_err(|e| TranslateError::MalformedRequest {
             dialect: "openai",
@@ -660,12 +411,10 @@ pub fn prepare_run(
         message_id: message_id.to_owned(),
         text: conversation.text,
         tools: conversation.tools,
-        frame: encode_frame(&payload),
         payload,
     })
 }
 
-/// `auto` is Cursor's automatic model picker; the agent endpoint spells it `default`.
 fn wire_model(model: &str) -> String {
     if model.is_empty() || model.eq_ignore_ascii_case("auto") {
         "default".to_owned()
@@ -674,11 +423,6 @@ fn wire_model(model: &str) -> String {
     }
 }
 
-/// Encode one `McpToolDefinition`.
-///
-/// Cursor's schema has both a structured schema and a JSON string; this port fills the string
-/// (field 6) because the client supplies one, and leaves `provider_identifier`/`tool_name` empty
-/// — those name an MCP server the Cursor CLI has already dialled, which a proxy has not.
 fn tool_definition(tool: &ToolDef) -> Vec<u8> {
     let mut out = Vec::new();
     pb::put_str(&mut out, 1, &tool.name);
@@ -689,8 +433,6 @@ fn tool_definition(tool: &ToolDef) -> Vec<u8> {
     out
 }
 
-/// Encode the `McpTools` wrapper of `AgentRunRequest.mcp_tools` (field 4): repeated definitions
-/// in field 1.
 fn mcp_tools(tools: &[ToolDef]) -> Vec<u8> {
     let mut out = Vec::new();
     for tool in tools {
@@ -699,18 +441,10 @@ fn mcp_tools(tools: &[ToolDef]) -> Vec<u8> {
     out
 }
 
-/// Why a request could not be flattened.
 enum FlattenError {
     Malformed(String),
 }
 
-/// Decode a `google.protobuf.Value` into JSON.
-///
-/// `McpArgs.args` is a `map<string, google.protobuf.Value>`, so an argument value can be any JSON
-/// shape and arrives as the protobuf well-known type rather than as text. The oneof is read by field
-/// number; an unset kind (a present-but-empty `Value`) is `null`, which is what the well-known type
-/// means by it.
-/// Maximum nesting depth for protobuf `google.protobuf.Struct` / `ListValue` decoding.
 const MAX_PROTO_DEPTH: usize = 32;
 
 fn proto_value(buf: &[u8]) -> Value {
@@ -724,9 +458,7 @@ fn proto_value_at(buf: &[u8], depth: usize) -> Value {
     let mut reader = pb::Reader::new(buf);
     while let Ok(Some((field, value))) = reader.next_field() {
         match (field, value) {
-            // NullValue. The enum is all zeroes, so the varint itself carries nothing to read.
             (1, _) => return Value::Null,
-            // number_value is a `double`, which is wire type 1.
             (2, pb::Value::Fixed64(raw)) => {
                 let Ok(bytes) = <[u8; 8]>::try_from(raw) else {
                     continue;
@@ -746,11 +478,6 @@ fn proto_value_at(buf: &[u8], depth: usize) -> Value {
     Value::Null
 }
 
-/// Decode a `google.protobuf.Struct` into a JSON object.
-///
-/// `Struct.fields` is a map, so it is a repeated entry message on the wire: field 1 is the key and
-/// field 2 is the value. A later duplicate key wins, which is the last-writer rule protobuf map
-/// decoding uses.
 fn proto_struct_at(buf: &[u8], depth: usize) -> Value {
     if depth >= MAX_PROTO_DEPTH {
         return Value::Null;
@@ -787,7 +514,6 @@ fn proto_struct_at(buf: &[u8], depth: usize) -> Value {
     Value::Object(object)
 }
 
-/// Decode a `google.protobuf.ListValue` into a JSON array.
 fn proto_list_value_at(buf: &[u8], depth: usize) -> Value {
     if depth >= MAX_PROTO_DEPTH {
         return Value::Null;
@@ -805,7 +531,6 @@ fn proto_list_value_at(buf: &[u8], depth: usize) -> Value {
     Value::Array(items)
 }
 
-/// Insert one `map<string, google.protobuf.Value>` entry into `map`.
 fn mcp_argument_entry(entry: &[u8], map: &mut serde_json::Map<String, Value>) {
     let mut key: Option<String> = None;
     let mut val = Value::Null;
@@ -826,12 +551,6 @@ fn mcp_argument_entry(entry: &[u8], map: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// The name, id and arguments of an MCP tool call, when the tool call carries one.
-///
-/// A `ToolCall` names its arm by field number. Only the MCP arm (field 15) is one this transport
-/// can render faithfully: the others — shell, edit, read, and so on — are Cursor's own agent tools,
-/// whose argument messages this port has no schema for, and inventing arguments for a tool the
-/// client never declared would be worse than staying quiet about it.
 fn mcp_call(tool_call: &[u8]) -> Option<(String, String, String)> {
     let mut reader = pb::Reader::new(tool_call);
     while let Ok(Some((field, value))) = reader.next_field() {
@@ -841,7 +560,6 @@ fn mcp_call(tool_call: &[u8]) -> Option<(String, String, String)> {
         let pb::Value::Bytes(mcp_tool_call) = value else {
             continue;
         };
-        // McpToolCall { 1: args (McpArgs) }
         let mut name = String::new();
         let mut args_map = serde_json::Map::new();
         let mut has_args = false;
@@ -854,8 +572,6 @@ fn mcp_call(tool_call: &[u8]) -> Option<(String, String, String)> {
             if field != 1 {
                 continue;
             }
-            // McpArgs { 1: name, 2: args (map<string, google.protobuf.Value>),
-            // 3: tool_call_id }
             let mut args = pb::Reader::new(bytes);
             while let Ok(Some((field, value))) = args.next_field() {
                 match field {
@@ -893,13 +609,6 @@ fn mcp_call(tool_call: &[u8]) -> Option<(String, String, String)> {
     None
 }
 
-/// The declared tools, in the order the client sent them.
-///
-/// One `ToolDef` per OpenAI `{"type":"function","function":{...}}` entry. Anything else — a
-/// non-function tool, an entry with no usable name, a duplicate of a name already taken — is
-/// skipped rather than refused: a request that also carries a tool this port cannot describe still
-/// has a prompt to run, and refusing the whole turn over the shape of one tool would be worse than
-/// running it without that tool.
 fn parse_tools(value: &Value) -> Vec<ToolDef> {
     let Some(entries) = value.get("tools").and_then(Value::as_array) else {
         return Vec::new();
@@ -938,11 +647,6 @@ fn parse_tools(value: &Value) -> Vec<ToolDef> {
     tools
 }
 
-/// The refusal reaches the operator as a message.
-///
-/// `TranslateError::Unsupported` carries only a dialect pairing, which would leave a caller holding
-/// "unsupported" and no idea what is wrong; the detail is what makes the refusal actionable, and
-/// `MalformedRequest` is the variant that preserves it.
 fn flatten_error(e: FlattenError) -> TranslateError {
     match e {
         FlattenError::Malformed(detail) => TranslateError::MalformedRequest {
@@ -1024,10 +728,6 @@ fn flatten(value: &Value) -> Result<Conversation, FlattenError> {
         }
     }
 
-    // The agent frame has exactly one `text` field and no role structure, so history becomes text.
-    // A single user message is sent verbatim, because prefixing it with "User: " would change the
-    // prompt for the common case; anything longer gets the `User:`/`Assistant:` labels so the model
-    // can tell the turns apart.
     let text = if turns == 1 && user_messages == 1 {
         user_texts.first().cloned().unwrap_or_default()
     } else {
@@ -1043,9 +743,6 @@ fn flatten(value: &Value) -> Result<Conversation, FlattenError> {
     } else {
         Some(system.join("\n\n"))
     };
-    // The system prompt is prepended to the user text: the frame has no system role and the
-    // conversation state is sent empty (see `run_request`), so this is the only way it reaches the
-    // model.
     let text = match &system {
         Some(system) => format!("{system}\n\n{text}"),
         None => text,
@@ -1072,7 +769,6 @@ fn format_tool_call(call: &Value) -> String {
     format!("Assistant called tool {name} ({id}) with arguments: {arguments}")
 }
 
-/// The text of a message's `content`, accepting the string and text-parts forms.
 fn content_text(message: &Value) -> Result<String, FlattenError> {
     match message.get("content") {
         None | Some(Value::Null) => Ok(String::new()),
@@ -1105,23 +801,6 @@ fn content_text(message: &Value) -> Result<String, FlattenError> {
     }
 }
 
-/// The conversation id, stable for a session and identical to `conversation_group_id`.
-///
-/// Cursor keys the agent's memory on this id. It must therefore be stable across the turns of one
-/// conversation, **and** must not be shared between conversations that merely happen to start with
-/// the same words. The two inputs are used in that order:
-///
-/// * `session_id` when the relay could derive one. It is the only per-conversation value available
-///   without state, and hashing it means a change of model or system prompt does not silently start
-///   a new conversation.
-/// * otherwise a fingerprint that includes the message id, which is unique per turn: no
-///   continuity, but also no state leaking between two callers with an identical first prompt.
-///
-/// The reference client's fallback is a fingerprint of the system prompt, first user message and
-/// tools with *no* per-turn value, which buys a prompt-cache hit at the cost of two unrelated
-/// callers who open with the same words sharing one Cursor conversation — and therefore one
-/// memory. Given the choice between a cache miss and answering one person with another person's
-/// context, this takes the miss. A caller that wants continuity supplies `session_id`.
 fn wire_conversation_id(
     session_id: Option<&str>,
     conversation: &Conversation,
@@ -1142,22 +821,16 @@ fn wire_conversation_id(
     }
 }
 
-/// A UUID-shaped id from a SHA-256 of the seed.
-///
-/// Version 4 and the RFC 4122 variant bits are set so the value is a *valid* UUID rather than merely
-/// a 36-character string: the endpoint parses these ids as UUIDs.
 fn uuid_from_hash(seed: &str) -> String {
     let digest = Sha256::digest(seed.as_bytes());
     hex_or_zero(&digest, 16)
 }
 
-/// Render the first sixteen bytes of a digest as a version-4-shaped UUID.
 fn hex_or_zero(digest: &[u8], take: usize) -> String {
     let mut bytes = [0u8; 16];
     for (slot, byte) in bytes.iter_mut().zip(digest.iter().take(take)) {
         *slot = *byte;
     }
-    // Version 4, variant RFC 4122.
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let mut out = String::with_capacity(36);
@@ -1170,7 +843,6 @@ fn hex_or_zero(digest: &[u8], take: usize) -> String {
     out
 }
 
-/// The bytes of a framed `AgentRunRequest`.
 fn run_request(
     model: &str,
     conversation: &Conversation,
@@ -1179,31 +851,12 @@ fn run_request(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(512);
 
-    // 1: conversation_state — present and empty.
-    //
-    // A first turn has no checkpoint to resume, and the field is not free-form: its
-    // `root_prompt_messages_json` holds *blob ids* that the server hydrates over the KV channel
-    // during the turn, not prompt text. An id it cannot resolve fails the whole turn, and the
-    // server reports that failure as `Action is required` — a message that names neither the state
-    // nor the blob, which is why this cost a day to find. An empty state is what the reference
-    // client sends for a fresh conversation, and it is the only shape observed to stream.
-    //
-    // The system prompt therefore travels in the user text (see `flatten`), not here.
     pb::put_bytes(&mut out, 1, &[]);
 
-    // 2: action -> user_message_action -> user_message
-    //
-    // Three levels, and the middle one is not optional: `ConversationAction` wraps a
-    // `UserMessageAction`, which wraps the `UserMessage`. Flattening the message up one level
-    // produces a payload the server accepts as a *parse* and then rejects as `Action is required`.
     let mut user_message = Vec::new();
     pb::put_str(&mut user_message, 1, &conversation.text);
     pb::put_str(&mut user_message, 2, message_id);
-    // 3: selected_context — an empty *message*, present but zero-length. The reference client sends
-    // it on every turn; the server does not require it, but a turn without it is not the shape the
-    // CLI is known to work in.
     pb::put_bytes(&mut user_message, 3, &[]);
-    // 4: mode = 1 (the CLI's "agent" mode).
     pb::put_uint(&mut user_message, 4, 1);
     let mut user_message_action = Vec::new();
     pb::put_bytes(&mut user_message_action, 1, &user_message);
@@ -1211,57 +864,32 @@ fn run_request(
     pb::put_bytes(&mut action, 1, &user_message_action);
     pb::put_bytes(&mut out, 2, &action);
 
-    // 3: model_details
     let mut details = Vec::new();
     pb::put_str(&mut details, 1, model);
     pb::put_str(&mut details, 3, model);
     pb::put_str(&mut details, 4, model);
     pb::put_bytes(&mut out, 3, &details);
 
-    // 4: mcp_tools — the client's declared tools, wrapped in `McpTools`. A present-but-empty
-    // wrapper is how the reference client says "no tools"; omitting the message entirely reads as
-    // "this client does not implement tools".
     pb::put_bytes(&mut out, 4, &mcp_tools(&conversation.tools));
 
-    // 5: conversation_id
     pb::put_str(&mut out, 5, conversation_id);
 
-    // 9: requested_model — model id only. No parameters: the verified subset has no parameter id
-    // the server is documented to accept, and an unknown one is a rejection.
     let mut requested = Vec::new();
     pb::put_str(&mut requested, 1, model);
     pb::put_bytes(&mut out, 9, &requested);
 
-    // 12: exclude_workspace_context = false, written explicitly.
     pb::put_bool(&mut out, 12, false);
 
-    // 16: conversation_group_id — the same id, deliberately.
     pb::put_str(&mut out, 16, conversation_id);
 
     out
 }
 
-/// The origin a turn is opened on when the bidi stream is unavailable.
-///
-/// The reference client normally opens `Run` as a bidirectional stream and writes the turn onto it.
-/// When the server disables that — or the local configuration forces it — the client switches to
-/// `RunSSE` and delivers the turn through `BidiAppend` instead, and in that mode it points the agent
-/// client at its *backend* url rather than at a discovered agent host. Both halves of the turn then
-/// share one server, which matters because the append names a stream that server is holding.
-///
-/// This is the mode [`crate::cursor::RUN_SSE_PATH`] and [`crate::cursor::BIDI_APPEND_PATH`] exist
-/// for, so this is the origin a turn uses.
-///
-/// `hint` is the provider's configured base url. It is operator configuration rather than a value
-/// out of a response, but it is about to carry a bearer token, so it is still checked: a typo must
-/// not send the credential to whatever host it happens to name. Anything that is not a Cursor host
-/// falls back to [`BACKEND_ORIGIN`] instead of failing the turn.
 pub fn backend_origin(hint: Option<&str>) -> String {
     hint.and_then(|url| cursor_host_origin(url).ok())
         .unwrap_or_else(|| BACKEND_ORIGIN.to_owned())
 }
 
-/// Reduce a configured base url to an origin, if it points at Cursor.
 fn cursor_host_origin(url: &str) -> Result<String, &'static str> {
     let rest = url
         .strip_prefix("https://")
@@ -1289,29 +917,13 @@ fn cursor_host_origin(url: &str) -> Result<String, &'static str> {
     Ok(format!("https://{lower}"))
 }
 
-// ---------------------------------------------------------------------------------------------
-// Response rendering
-// ---------------------------------------------------------------------------------------------
-
-/// The two identifiers that must agree with each other on every request.
-///
-/// `request_id` is a fresh UUID v4 per turn and `traceparent` is a W3C trace context whose trace id
-/// is unrelated to it. The reference client sends the *same* request id in both `x-request-id` and
-/// `x-original-request-id`, which is what makes a retry deduplicable server-side; sending different
-/// values makes the server treat a retry as a second turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestIdentity {
-    /// UUID v4, lowercase, hyphenated.
     pub request_id: String,
-    /// `00-<32 hex trace id>-<16 hex span id>-01`.
     pub traceparent: String,
 }
 
 impl RequestIdentity {
-    /// Validate both halves, returning the offending value's name on failure.
-    ///
-    /// The point is not tidiness: these strings are interpolated into headers, so a value carrying
-    /// a newline would forge additional headers.
     pub fn validate(&self) -> Result<(), &'static str> {
         if !is_uuid_v4(&self.request_id) {
             return Err("x-request-id");
@@ -1342,7 +954,6 @@ pub fn is_uuid_v4(value: &str) -> bool {
     true
 }
 
-/// Whether `value` is a W3C trace context this transport would send.
 pub fn is_traceparent(value: &str) -> bool {
     let parts: Vec<&str> = value.split('-').collect();
     if parts.len() != 4 {
@@ -1360,10 +971,6 @@ pub fn is_traceparent(value: &str) -> bool {
     hex(parts[1], 32) && hex(parts[2], 16)
 }
 
-/// A client version this transport will put in `x-cursor-client-version`.
-///
-/// The server is known to reject unknown build dates, so anything that is not shaped like
-/// `cli-YYYY.MM.DD-<hex>` is replaced by [`PINNED_CLIENT_VERSION`] rather than sent.
 pub fn is_client_version(value: &str) -> bool {
     let Some(rest) = value.strip_prefix("cli-") else {
         return false;
@@ -1393,11 +1000,6 @@ pub fn is_client_version(value: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-/// The headers a run request carries, in a fixed order so a test can compare the whole list.
-///
-/// Only gzip is advertised. The reference client sends no `x-cursor-checksum`, no `x-client-key`,
-/// no `x-session-id`, no timezone and no `Host` override; adding any of them changes the request
-/// fingerprint the server sees, so their absence is asserted rather than left to chance.
 pub fn request_headers(
     authorization: &str,
     ghost_mode: bool,
@@ -1431,9 +1033,6 @@ pub fn request_headers(
             "x-ghost-mode".to_owned(),
             if ghost_mode { "true" } else { "false" }.to_owned(),
         ),
-        // Set by the reference client on every request of a bidi-disabled session, which is the
-        // shape this transport implements. The h2 session does not carry it, so it is a marker of
-        // *how* the turn is delivered rather than of who is calling.
         ("x-cursor-streaming".to_owned(), "true".to_owned()),
         ("x-request-id".to_owned(), identity.request_id.clone()),
         (
@@ -1448,16 +1047,6 @@ pub fn request_headers(
     ])
 }
 
-/// The header list for a unary `BidiAppend`.
-///
-/// The append endpoint is the agent service itself, so the client fingerprint and the credential
-/// travel with it; only the content type changes. `application/connect+proto` describes a Connect
-/// *stream*, and an append body is one bare protobuf message, so a request that claimed streaming
-/// would be framed wrongly at both ends.
-///
-/// UNCERTAIN: the append call was reconstructed from the installed CLI bundle, which shows the
-/// message and the endpoint but not the full header set. Every header here is one the CLI already
-/// sends somewhere on the same connection; none of them is invented.
 pub fn append_headers(
     authorization: &str,
     ghost_mode: bool,
@@ -1473,57 +1062,31 @@ pub fn append_headers(
     Ok(headers)
 }
 
-/// Token counts from `turn_ended`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// Prompt tokens.
     pub input_tokens: u64,
-    /// Generated tokens.
     pub output_tokens: u64,
-    /// Prompt tokens served from cache.
     pub cache_read: u64,
-    /// Prompt tokens written to cache.
     pub cache_write: u64,
-    /// Reasoning tokens, a subset of the output count.
     pub reasoning: u64,
 }
 
-/// Why the turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndReason {
-    /// The authoritative `turn_ended` field.
     TurnEnded,
-    /// The HTTP/2 stream ended, or the trailer carried no error.
     ServerEnd,
-    /// The wall clock expired; the partial answer is finished with `length`.
     Timeout,
-    /// A composer model wrote a blob and sent nothing else within the grace window.
     KvAfterText,
 }
 
-/// What one decoded frame produced.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Effects {
-    /// Bare client messages to deliver back to the server, one append each.
-    ///
-    /// Not framed: an append is a unary call carrying one protobuf message, so a Connect envelope
-    /// here would be read as part of the message.
     pub outbound: Vec<Vec<u8>>,
-    /// OpenAI SSE bytes to hand to the client.
     pub sse: Vec<u8>,
-    /// Whether the turn is over.
     pub ended: bool,
-    /// When set, a composer turn may be finished if nothing else arrives by this deadline
-    /// (milliseconds on the caller's monotonic clock). The caller arms a timer; any later frame
-    /// cancels it by simply being processed first.
     pub kv_grace_deadline_ms: Option<u64>,
 }
 
-/// The per-turn response state machine.
-///
-/// One instance per HTTP/2 stream. It owns the blob store, the set of exec messages already
-/// answered (Cursor retries them), and the SSE bytes' shape — all of which are per-turn, which is
-/// why none of it lives in a thread-local like the Command Code translator's state.
 #[derive(Debug)]
 pub struct StreamState {
     model: String,
@@ -1540,21 +1103,15 @@ pub struct StreamState {
     answered_queries: HashSet<u64>,
     last_text_at_ms: Option<u64>,
     tool_activity: bool,
-    /// The name of each MCP tool call, keyed by the id the client will answer on.
     tool_names: HashMap<String, String>,
-    /// Maps a Cursor call id to the `index` an OpenAI client needs on each `tool_calls` delta.
     tool_index: HashMap<String, u64>,
-    /// The next index to hand out.
     next_tool_index: u64,
-    /// The call ids whose name has already travelled, so later fragments stay arguments-only.
     claimed_tool_calls: HashSet<String>,
-    /// The tools the client declared, restated on a `request_context` ask.
     tools: Vec<ToolDef>,
     composer: bool,
 }
 
 impl StreamState {
-    /// A state machine for one turn.
     pub fn new(model: impl Into<String>, response_id: impl Into<String>, created: u64) -> Self {
         let model = model.into();
         let composer = is_composer_model(&model);
@@ -1582,44 +1139,27 @@ impl StreamState {
         }
     }
 
-    /// Attach the tools the client declared.
-    ///
-    /// The turn's run request already carried them; this is what lets the mid-turn
-    /// `request_context` ask be answered with the same list.
     pub fn with_tools(mut self, tools: Vec<ToolDef>) -> Self {
         self.tools = tools;
         self
     }
 
-    /// Whether any answer text has been rendered yet.
-    ///
-    /// The relay uses this to decide how to report a mid-stream failure: an error before any text
-    /// can still be an HTTP-level error object, while one after text must be a graceful finish so
-    /// the client keeps the answer it already rendered.
     pub fn has_text(&self) -> bool {
         self.text_seen
     }
 
-    /// Whether the turn is over.
     pub fn ended(&self) -> bool {
         self.ended
     }
 
-    /// Why the turn ended, once it has.
     pub fn end_reason(&self) -> Option<EndReason> {
         self.end_reason
     }
 
-    /// The usage the server reported, if the turn reached `turn_ended`.
     pub fn usage(&self) -> Option<Usage> {
         self.usage
     }
 
-    /// Decode one frame and produce everything it implies.
-    ///
-    /// `at_ms` is the caller's monotonic clock in milliseconds. It is passed in rather than read
-    /// here so the state machine stays testable and so the 300-second budget is measured against
-    /// the same clock the relay's timer uses.
     pub fn on_frame(&mut self, frame: &Frame, at_ms: u64) -> Result<Effects, CursorError> {
         let mut effects = Effects::default();
         if self.ended {
@@ -1629,64 +1169,42 @@ impl StreamState {
             return Ok(self.on_trailer(&frame.payload, at_ms, effects));
         }
 
-        // 1. A JSON error body can arrive as an ordinary frame on some failure paths. It is checked
-        // before protobuf decoding because the protobuf reader would either fail with a useless
-        // message or, worse, find a plausible-looking field in the JSON text's bytes.
         if frame.payload.first() == Some(&b'{') {
             if let Ok(value) = serde_json::from_slice::<Value>(&frame.payload) {
                 if let Some(message) = json_error_message(&value) {
                     return Ok(self.on_server_error(&message, effects));
                 }
-                // `{}` or unrelated JSON: not a message this port knows; ignore it.
                 return Ok(effects);
             }
         }
 
-        // 2. AgentServerMessage oneof.
         let mut reader = pb::Reader::new(&frame.payload);
         while let Some((field, value)) = reader.next_field()? {
             match (field, value) {
-                // 1: InteractionUpdate
                 (1, pb::Value::Bytes(body)) => {
                     self.on_interaction_update(body, at_ms, &mut effects)?
                 }
-                // 2: ExecServerMessage
                 (2, pb::Value::Bytes(body)) => self.on_exec(body, &mut effects)?,
-                // 4: KvServerMessage
                 (4, pb::Value::Bytes(body)) => self.on_kv(body, at_ms, &mut effects)?,
-                // 7: InteractionQuery
                 (7, pb::Value::Bytes(body)) => self.on_interaction_query(body, &mut effects)?,
-                // Anything else is either a new server message this port does not know (ignore it:
-                // the stream continues) or a non-message field. Neither is fatal.
                 _ => {}
             }
         }
         Ok(effects)
     }
 
-    /// The end-of-stream trailer.
-    ///
-    /// `{}` means "clean end" — but the end is the HTTP/2 `END_STREAM` that follows, so nothing is
-    /// emitted here. `{"error": {...}}` is not a clean end, and is reported the same way a
-    /// mid-stream JSON error is.
     fn on_trailer(&mut self, payload: &[u8], _at_ms: u64, effects: Effects) -> Effects {
         match serde_json::from_slice::<Value>(payload) {
             Ok(value) => match json_error_message(&value) {
                 Some(message) => self.on_server_error(&message, effects),
                 None => effects,
             },
-            // Lenient by design: a trailer that is not JSON ends the stream cleanly, exactly as the
-            // reference implementation treats it.
             Err(_) => effects,
         }
     }
 
-    /// A failure the server reported in-band, or a transport failure the relay passes through.
     fn on_server_error(&mut self, message: &str, mut effects: Effects) -> Effects {
         if self.text_seen {
-            // The client already has text. Cutting it off with an error object would discard an
-            // answer the user can see, so the turn is finished normally and the stream ends. A call
-            // already surfaced still ends the turn as `tool_calls`, or the client never answers it.
             let reason = self.stop_reason();
             effects.sse.extend(self.finish(reason));
         } else {
@@ -1701,17 +1219,11 @@ impl StreamState {
         effects
     }
 
-    /// Finish the turn because the HTTP/2 stream ended.
-    ///
-    /// This is the `server_end` end condition. A turn that already ended (via `turn_ended`) is left
-    /// alone, so a clean trailer after a completed turn emits nothing.
     pub fn on_server_end(&mut self) -> Effects {
         let mut effects = Effects::default();
         if self.ended {
             return effects;
         }
-        // A tool call already handed to the client must still end the turn as `tool_calls`: that is
-        // the only reason an OpenAI client answers the call.
         let reason = self.stop_reason();
         effects.sse.extend(self.finish(reason));
         effects.ended = true;
@@ -1720,11 +1232,6 @@ impl StreamState {
         effects
     }
 
-    /// Finish a partial turn because the safety timeout expired.
-    ///
-    /// The answer is *not* discarded and no error object is emitted: the client receives the text it
-    /// already has with `finish_reason: "length"`, which is what OpenAI uses for a truncated
-    /// completion. An in-band error would tell the client to throw the partial answer away.
     pub fn on_timeout(&mut self) -> Effects {
         let mut effects = Effects::default();
         if self.ended {
@@ -1737,7 +1244,6 @@ impl StreamState {
         effects
     }
 
-    /// Finish the turn because the transport failed.
     pub fn on_transport_error(&mut self, message: &str) -> Effects {
         let mut effects = Effects::default();
         if self.ended {
@@ -1753,7 +1259,6 @@ impl StreamState {
         effects
     }
 
-    /// Apply the composer grace deadline, if the caller armed one and it has passed.
     pub fn on_kv_grace_expired(&mut self) -> Effects {
         let mut effects = Effects::default();
         if self.ended {
@@ -1775,7 +1280,6 @@ impl StreamState {
         let mut reader = pb::Reader::new(body);
         while let Some((field, value)) = reader.next_field()? {
             match (field, value) {
-                // 1: text_delta -> {"content": "..."}
                 (1, pb::Value::Bytes(delta)) => {
                     let text = pb::message(delta, 1)?
                         .and_then(|b| std::str::from_utf8(b).ok())
@@ -1787,7 +1291,6 @@ impl StreamState {
                         effects.sse.extend(self.content_chunk(text));
                     }
                 }
-                // 4: thinking_delta -> {"reasoning_content": "..."}
                 (4, pb::Value::Bytes(delta)) => {
                     let text = pb::message(delta, 1)?
                         .and_then(|b| std::str::from_utf8(b).ok())
@@ -1798,31 +1301,13 @@ impl StreamState {
                         effects.sse.extend(self.reasoning_chunk(text));
                     }
                 }
-                // 5: thinking_completed — nothing to emit; the block simply stops.
                 (5, _) => self.thinking_open = false,
-                // 8: token_delta — an advisory running count. Deliberately ignored: it is not the
-                // authoritative usage, and guessing from it would put wrong numbers in the ledger.
                 (8, _) => {}
-                // 13: heartbeat — ignored, but its presence is what makes a wall-clock timeout the
-                // right choice instead of an idle one.
                 (13, _) => {}
-                // 2: tool_call_started — the model has committed to a call. The id is allocated
-                // and the name remembered; the arguments follow on later deltas.
                 (2, pb::Value::Bytes(update)) => self.on_tool_call(update, false, effects)?,
-                // 3: tool_call_completed — the call is complete. This is where a call whose
-                // arguments never arrived as deltas is surfaced whole, so that a client that sent
-                // `tools` is not left with a stop reason and no call to answer.
                 (3, pb::Value::Bytes(update)) => self.on_tool_call(update, true, effects)?,
-                // 7: partial_tool_call — the whole call so far plus the newest argument fragment.
-                // This is the only arm that carries `args_text_delta`, so it is where MCP arguments
-                // are actually surfaced.
                 (7, pb::Value::Bytes(update)) => self.on_partial_tool_call(update, effects)?,
-                // 15: tool_call_delta — a delta for one of Cursor's own agent tools. `ToolCallDelta`
-                // has arms only for shell, task, edit and replace_env: the arguments live in
-                // messages this port has no schema for. Nothing is emitted, and the tool-call
-                // finish is not claimed, because no OpenAI tool call could be named faithfully.
                 (15, _) => {}
-                // 14: turn_ended — the authoritative terminal signal, with usage.
                 (14, pb::Value::Bytes(ended)) => {
                     self.usage = Some(parse_turn_usage(ended)?);
                     let reason = self.stop_reason();
@@ -1831,8 +1316,6 @@ impl StreamState {
                     self.ended = true;
                     self.end_reason = Some(EndReason::TurnEnded);
                 }
-                // Unknown interaction fields (future additions) are ignored: the turn continues,
-                // and the authoritative end will still arrive.
                 _ => {}
             }
         }
@@ -1857,10 +1340,6 @@ impl StreamState {
                 (10, pb::Value::Bytes(v)) => request_context = Some(v),
                 (11, pb::Value::Bytes(v)) => mcp_args = Some(v),
                 (36, pb::Value::Bytes(v)) => mcp_state = Some(v),
-                // Any other variant is a tool execution request this port has no schema for.
-                // Silence stalls the turn and inventing an answer would be worse than refusing:
-                // report it by field number so the operator sees exactly which request could not
-                // be answered.
                 (other, _) if other != 1 && other != 15 => unknown = Some(other),
                 _ => {}
             }
@@ -1873,11 +1352,6 @@ impl StreamState {
         if request_context.is_some() {
             let key = format!("{id}:{exec_id}:10");
             if self.answered_exec.insert(key) {
-                // RequestContextResult{success: {request_context: {tools: [...]}}}. The server asks
-                // the client to restate the tools the run request declared, and treats the answer as
-                // its own source: an empty one runs the turn as if the client had no tools.
-                // `RequestContext.tools` (field 7) is a repeated *unwrapped* `McpToolDefinition`,
-                // unlike the wrapper in `AgentRunRequest.mcp_tools`.
                 let mut context = Vec::new();
                 for tool in &self.tools {
                     pb::put_bytes(&mut context, 7, &tool_definition(tool));
@@ -1897,19 +1371,6 @@ impl StreamState {
         if let Some(args) = mcp_args {
             let key = format!("{id}:{exec_id}:11");
             if self.answered_exec.insert(key) {
-                // The server's agent loop asked this transport to *execute* a tool. It cannot,
-                // and refusing is the honest answer rather than pretending a result: the tools
-                // declared on the run request came from the calling client, the calls the server
-                // makes are surfaced to that client as ordinary OpenAI `tool_calls`, and the
-                // caller's real result comes back on the next turn as a `tool` role message that
-                // `flatten` renders into the agent's prompt. Executing here as well would run the
-                // caller's tool twice and hand the account a result the caller never produced.
-                //
-                // `ExecClientMessage.mcp_result` (field 11) carries `McpResult`, whose
-                // `tool_not_found` arm (field 5, `McpToolNotFound`) is the schema's own answer for
-                // a requested tool the client cannot run. `name` is required and is echoed from
-                // `McpArgs.name` (field 1); `available_tools` is left empty because this port has
-                // no client-side tool catalogue to suggest alternatives from.
                 let mut reader = pb::Reader::new(args);
                 let mut name = String::new();
                 while let Some((field, value)) = reader.next_field()? {
@@ -1963,8 +1424,6 @@ impl StreamState {
 
         if let Some(get) = get {
             let blob_id = pb::message(get, 1)?.unwrap_or_default();
-            // A missing blob is an empty blob, not an error: the server asks for its own conversation
-            // state and "I have nothing" is a valid answer on the first turn.
             let data = self.blobs.get(blob_id).cloned().unwrap_or_default();
             let mut result = Vec::new();
             pb::put_bytes(&mut result, 1, &data);
@@ -1972,7 +1431,6 @@ impl StreamState {
             pb::put_uint(&mut kv, 1, id);
             pb::put_bytes(&mut kv, 2, &result);
             if let Some(metadata) = metadata {
-                // Echoed verbatim: it is an opaque routing token the server expects back.
                 pb::put_bytes(&mut kv, 4, metadata);
             }
             effects.outbound.push(client_message(3, &kv));
@@ -1984,16 +1442,12 @@ impl StreamState {
             self.blobs.insert(blob_id, data);
             let mut kv = Vec::new();
             pb::put_uint(&mut kv, 1, id);
-            // An empty SetBlobResult message: the ack is the whole answer.
             pb::put_bytes(&mut kv, 3, &[]);
             if let Some(metadata) = metadata {
                 pb::put_bytes(&mut kv, 4, metadata);
             }
             effects.outbound.push(client_message(3, &kv));
 
-            // The ack of a blob write is the last thing some composer models ever send. Only those
-            // models, only after text, and only when no tool activity has happened: for other models
-            // ending here would cut off a tool call that is still coming.
             if self.composer && self.text_seen && !self.tool_activity {
                 effects.kv_grace_deadline_ms = Some(at_ms.saturating_add(KV_GRACE_MS));
             }
@@ -2012,7 +1466,6 @@ impl StreamState {
         while let Some((field, value)) = reader.next_field()? {
             match (field, value) {
                 (1, pb::Value::Varint(v)) => query_id = v,
-                // The query payload is itself a oneof; its field number is the variant.
                 (other, pb::Value::Bytes(_)) => variant = other,
                 _ => {}
             }
@@ -2024,27 +1477,9 @@ impl StreamState {
             return Ok(());
         }
 
-        // 2/5/6/9 are the search and fetch approvals; 3/4/7 are the question, mode-switch and
-        // plan-creation requests; 8 is VM setup.
-        //
-        // UNCERTAIN: the inner shape of every response message is not in the verified schema, so the
-        // response is sent as an empty message with only the oneof variant selected. If the server
-        // requires a boolean field inside (rather than treating presence as assent), it will treat
-        // these as unanswered and the turn will stall. The alternative — leaving them unanswered —
-        // stalls for certain, so this is the better guess, and the relay logs the query so an
-        // operator sees it happening.
-        // The reply reuses the query's own field number. That is what the reference implementation
-        // does, and the only reading that works: `InteractionResponse` also carries `query_id` at
-        // field 1, so `approved` cannot be field 1 as the schema fragment claims — the two would
-        // collide on one message field. This is a real contradiction in the source material.
-        //
-        // UNCERTAIN: the reply field number for an approval. If the server expects a dedicated
-        // approval field instead of the query's number, the approval is silently dropped and the
-        // turn stalls after the tool call.
         let answer_field = match variant {
             2 | 5 | 6 | 9 => variant,
             3 | 4 | 7 => variant,
-            // 8 (setupVm) has no meaning for a transport with no VM; any other variant is unknown.
             _ => return Ok(()),
         };
         let mut response = Vec::new();
@@ -2054,15 +1489,11 @@ impl StreamState {
         Ok(())
     }
 
-    // -- SSE rendering -------------------------------------------------------------------------
-
     fn ensure_role(&mut self, effects: &mut Effects) {
         if self.role_sent {
             return;
         }
         self.role_sent = true;
-        // Role only, no empty `content`: that is the shape OpenAI clients are written against, and
-        // an empty string here makes some of them open an empty text block.
         effects
             .sse
             .extend(self.chunk(serde_json::json!({"role": "assistant"}), None));
@@ -2072,15 +1503,6 @@ impl StreamState {
         self.chunk(serde_json::json!({"content": text}), None)
     }
 
-    /// A `tool_call_started` (field 2) or `tool_call_completed` (field 3) update.
-    ///
-    /// Both carry a call id, the `ToolCall` itself and the model call it belongs to. Only the MCP
-    /// arm can be handed to an OpenAI client faithfully: the other arms name Cursor's own agent
-    /// tools, which the client never declared.
-    ///
-    /// A call whose arguments streamed as `partial_tool_call` deltas has already been surfaced, so
-    /// nothing is emitted for it here. A call that reached this point without ever streaming is
-    /// surfaced whole on completion, using the argument text the `McpArgs` message carries.
     fn on_tool_call(
         &mut self,
         body: &[u8],
@@ -2107,8 +1529,6 @@ impl StreamState {
             self.tool_names.insert(call_id.clone(), name.clone());
         }
         if !completed || named.is_none() || self.tool_index.contains_key(&call_id) {
-            // Not complete yet, not a call this port can name, or already streamed fragment by
-            // fragment. Either way there is nothing new to say.
             return Ok(());
         }
         let (name, _, arguments) = named.expect("checked above");
@@ -2116,7 +1536,6 @@ impl StreamState {
         Ok(())
     }
 
-    /// A `partial_tool_call` (field 7) update: the call so far plus the newest arguments fragment.
     fn on_partial_tool_call(
         &mut self,
         body: &[u8],
@@ -2143,13 +1562,9 @@ impl StreamState {
         }
         let named = call.and_then(mcp_call);
         if let Some((name, _, _)) = &named {
-            // The wrapper carries the id it knows; the update's own id is the one the client would
-            // answer on, so it wins when the two disagree.
             self.tool_names.insert(call_id.clone(), name.clone());
         }
         if named.is_none() && !self.tool_index.contains_key(&call_id) {
-            // A non-MCP tool call: its arguments are for a tool the client never declared, so there
-            // is no OpenAI tool call to stream.
             return Ok(());
         }
         let name = self.tool_names.get(&call_id).cloned().unwrap_or_default();
@@ -2157,7 +1572,6 @@ impl StreamState {
         Ok(())
     }
 
-    /// The `index` this call id is known by, allocating one if the call is new.
     fn tool_index(&mut self, call_id: &str) -> u64 {
         if let Some(index) = self.tool_index.get(call_id) {
             return *index;
@@ -2168,7 +1582,6 @@ impl StreamState {
         index
     }
 
-    /// A `tool_calls` delta: the OpenAI shape a client that sent `tools` is waiting for.
     fn tool_call_chunk(&self, index: u64, id: &str, name: &str, arguments: &str) -> Vec<u8> {
         self.chunk(
             serde_json::json!({
@@ -2183,10 +1596,6 @@ impl StreamState {
         )
     }
 
-    /// Why the turn stopped, for the finish chunk.
-    ///
-    /// A turn that produced a tool call ends with `tool_calls`, which is the reason an OpenAI client
-    /// keys on to answer the call; everything else reads as an ordinary stop.
     fn stop_reason(&self) -> &'static str {
         if self.tool_activity {
             "tool_calls"
@@ -2195,11 +1604,6 @@ impl StreamState {
         }
     }
 
-    /// Render an OpenAI `tool_calls` delta for one call.
-    ///
-    /// OpenAI streams arguments in pieces and gives the name only on the first piece, so a call that
-    /// has already been seen keeps an empty function name on later deltas; a client merges the
-    /// pieces by `index`.
     fn emit_tool_call(
         &mut self,
         call_id: &str,
@@ -2237,13 +1641,9 @@ impl StreamState {
         sse_data(&body)
     }
 
-    /// The finish chunk, the usage chunk (when known) and `[DONE]`.
     fn finish(&mut self, reason: &str) -> Vec<u8> {
         let mut out = self.chunk(serde_json::json!({}), Some(reason));
         if let Some(usage) = self.usage {
-            // `input` may or may not already include the cached part, depending on which flavour of
-            // the protocol produced the count, so the prompt is the larger of the two readings. The
-            // cached part is a subset of the prompt and can never exceed it.
             let prompt = usage
                 .input_tokens
                 .max(usage.cache_read.saturating_add(usage.cache_write));
@@ -2269,11 +1669,6 @@ impl StreamState {
     }
 
     fn error_chunk(&self, message: &str, kind: &str) -> Vec<u8> {
-        // The chunk keeps its `id`/`object`/`created`/`model` identity and closes with
-        // `finish_reason: "error"`, because a client that keys on `finish_reason` would otherwise
-        // sit on a stream that only ever produced an `error` object. The provider's HTTP status is
-        // not part of this shape: by the time a stream is open the status is long spent, and
-        // inventing one would report a 200 turn as a 502.
         let body = serde_json::json!({
             "id": self.response_id,
             "object": "chat.completion.chunk",
@@ -2301,7 +1696,6 @@ impl StreamState {
     }
 }
 
-/// Wrap a JSON value as one SSE `data:` frame.
 fn sse_data(value: &Value) -> Vec<u8> {
     let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
     let mut out = Vec::with_capacity(text.len() + 8);
@@ -2311,7 +1705,6 @@ fn sse_data(value: &Value) -> Vec<u8> {
     out
 }
 
-/// Wrap a payload as an `AgentClientMessage` with the given oneof field.
 fn client_message(field: u32, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 4);
     pb::put_bytes(&mut out, field, body);
@@ -2336,7 +1729,6 @@ fn parse_turn_usage(body: &[u8]) -> Result<Usage, CursorError> {
     Ok(usage)
 }
 
-/// The message of a `{"error": {"message": ...}}` object, if that is what this is.
 fn json_error_message(value: &Value) -> Option<String> {
     let error = value.get("error")?;
     if let Some(message) = error.get("message").and_then(Value::as_str) {
@@ -2348,41 +1740,17 @@ fn json_error_message(value: &Value) -> Option<String> {
     Some(value.to_string())
 }
 
-/// A refusal the server sent in-band, classified.
-///
-/// "In-band" is the point: the turn was already accepted at the HTTP level — a `200` and an open
-/// stream — so this object is the only thing that says the turn will not happen. It is classified
-/// rather than left as prose because the relay acts on it, and *whether to fail over* and *which
-/// state to park* must not be decided by matching words in a sentence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    /// The server's code, e.g. `resource_exhausted`.
     pub code: String,
-    /// The server's own sentence, already flattened for a human.
     pub message: String,
-    /// Whether the server told the client to switch model.
-    ///
-    /// Cursor reports a model the account's plan does not include under `resource_exhausted` — the
-    /// same code a rate limit uses — and separates the two only by offering a model switch in the
-    /// error's buttons. That structure is the signal: a rate limit carries no such button. Matching
-    /// the sentence instead would be wrong twice over, because the wording is nobody's contract and
-    /// the sentence for a genuine rate limit can name a model too.
     pub model_unavailable: bool,
 }
 
 impl Refusal {
-    /// The HTTP status this refusal becomes when it stands in for the turn.
-    ///
-    /// A refusal of the *request* stays a `400`: another account would refuse it identically, so the
-    /// relay must neither cool anything down nor fail over. A refusal about the account becomes the
-    /// status that makes the relay treat it as one — `429` rather than `402`, because the account is
-    /// not out of money, it is out of this model.
     pub fn status(&self) -> u16 {
         match self.code.as_str() {
             "invalid_argument" | "failed_precondition" => 400,
-            // A model id the upstream's catalogue does not contain is the request's mistake, not the
-            // credential's. `404` keeps it in the branch that neither parks the account nor fails
-            // over, which is what a typo deserves; a `502` would park every model on the account.
             "not_found" => 404,
             "unauthenticated" => 401,
             "permission_denied" => 403,
@@ -2393,20 +1761,6 @@ impl Refusal {
     }
 }
 
-/// Classify a frame that is a JSON refusal, if it is one.
-///
-/// Both shapes the server uses are accepted: an ordinary frame carrying `{"error": …}` and the
-/// end-of-stream trailer carrying the same object. A frame that is not JSON, or JSON without an
-/// `error` member, is not a refusal and returns `None` — the caller keeps its existing behaviour
-/// rather than inventing a cause.
-///
-/// An `error` member with nothing readable in it *is* a refusal, with a message this function writes
-/// itself. That case is not academic: the server sometimes sends `{"error":{"message":"Error",
-/// "type":"invalid_request_error"}}` — the placeholder and nothing else — and returning `None` for it
-/// let the frame through as an ordinary in-band server error. The caller's whole point in asking is
-/// to decide *before* the response head is committed, so "the server refused and did not say why"
-/// must still be a refusal: otherwise a non-streaming client is handed `200` with an error body, and
-/// the account that should have been failed over is the one that keeps the traffic.
 pub fn refusal(frame: &Frame) -> Option<Refusal> {
     if frame.payload.first() != Some(&b'{') {
         return None;
@@ -2418,9 +1772,6 @@ pub fn refusal(frame: &Frame) -> Option<Refusal> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    // The server's own sentence when it wrote one, and an honest stand-in when it did not. Saying
-    // "without saying why" is better than repeating its placeholder: `Error` as a message is
-    // indistinguishable from a bug in this port.
     let message = refusal_message(&value).unwrap_or_else(|| {
         if code.is_empty() {
             "the server refused the turn without saying why".to_owned()
@@ -2447,15 +1798,7 @@ pub fn refusal(frame: &Frame) -> Option<Refusal> {
     })
 }
 
-/// The server's own sentence for a refusal.
-///
-/// The top-level `message` of these errors is the placeholder `"Error"`. What the reference client
-/// actually shows lives one level down, under each detail's debug structure: `detail` is the sentence
-/// (what happened, and what to do about it) and `title` is its short form. Reading only the top-level
-/// member would hand the operator a `429` whose body says `Error`, which is no more actionable than
-/// the status code alone — so the placeholder is skipped rather than preferred.
 fn refusal_message(value: &Value) -> Option<String> {
-    /// Wordings that carry no information; the caller has more to say than these do.
     const PLACEHOLDERS: [&str; 2] = ["error", "unknown error"];
     let top = json_error_message(value).filter(|message| {
         let trimmed = message.trim();
@@ -2484,19 +1827,10 @@ fn refusal_message(value: &Value) -> Option<String> {
     None
 }
 
-/// Whether a model id belongs to the Composer family, the one that may end a turn with a blob write.
 fn is_composer_model(model: &str) -> bool {
     model.to_ascii_lowercase().contains("composer")
 }
 
-// ---------------------------------------------------------------------------------------------
-// Non-streaming folding
-// ---------------------------------------------------------------------------------------------
-
-/// Fold the SSE this module renders into one `chat.completion` object.
-///
-/// Used for a non-streaming OpenAI client: the upstream exchange always streams, so the relay
-/// renders SSE and then folds it here rather than asking Cursor for a JSON answer it cannot give.
 pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes, TranslateError> {
     let text = std::str::from_utf8(body).map_err(|e| TranslateError::MalformedResponse {
         dialect: "cursor",
@@ -2646,30 +1980,24 @@ pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes, T
         })
 }
 
-/// Fold the SSE into one Anthropic Messages response.
-///
-/// The fold happens on the OpenAI pivot first, because the Anthropic adapter already knows how to
-/// rebuild a `chat.completion` object's reasoning blocks and usage. A turn that ended in an error
-/// is returned as an error instead of an empty message: the Anthropic adapter would render the
-/// error envelope as a normal end-of-turn with no content, which looks like a successful empty
-/// answer.
-pub fn to_anthropic_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes, TranslateError> {
-    let pivot = to_pivot_response(ctx, body)?;
-    if let Ok(value) = serde_json::from_slice::<Value>(&pivot) {
-        if let Some(error) = value.get("error") {
-            return Err(TranslateError::MalformedResponse {
-                dialect: "cursor",
-                detail: json_error_message(&value).unwrap_or_else(|| error.to_string()),
-            });
-        }
+pub fn to_anthropic_response(_ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes, TranslateError> {
+    let pivot = to_pivot_response(_ctx, body)?;
+    let value: Value =
+        serde_json::from_slice(&pivot).map_err(|e| TranslateError::MalformedResponse {
+            dialect: "cursor",
+            detail: e.to_string(),
+        })?;
+    if let Some(error) = value.get("error") {
+        return Err(TranslateError::MalformedResponse {
+            dialect: "cursor",
+            detail: json_error_message(&value).unwrap_or_else(|| error.to_string()),
+        });
     }
-    crate::openai::to_anthropic_response(ctx, &pivot)
+    let out = crate::openai::pivot_response_to_anthropic(&value)?;
+    serde_json::to_vec(&out)
+        .map(Bytes::from)
+        .map_err(|e| TranslateError::MalformedResponse {
+            dialect: "cursor",
+            detail: e.to_string(),
+        })
 }
-
-// ---------------------------------------------------------------------------------------------
-// Tests
-//
-// Every byte here is canned: no credential, no socket, and no request to Cursor. The framing and
-// protobuf tests are the ones that must hold for a live turn to work at all; the exchange itself is
-// exercised in `manarouter-relay` against a canned `H2Exchange`.
-// ---------------------------------------------------------------------------------------------

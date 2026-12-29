@@ -49,7 +49,7 @@ Write labels as a verb and an object where it helps distinguish actions, such as
 
 ## Keep the panel light
 
-Keep the panel install-local, with static HTML, CSS, and JavaScript. Reuse shared components and change view-specific styles at their source. Keep model math and other business rules in their existing helpers so two forms using the same inputs produce the same result.
+Keep the panel install-local, with static HTML, CSS, and JavaScript. Do not leave comments in panel HTML, CSS, or JavaScript; keep names and structure clear enough to read directly. Reuse shared components and change view-specific styles at their source. Keep model math and other business rules in their existing helpers so two forms using the same inputs produce the same result.
 
 Make conductor requests through [api.js](../../panel/api.js) using relative paths. Let it handle an expired panel session and preserve structured API errors. Build DOM with `h()` so labels and other data enter as text. Use the existing poller for periodic refresh. Preserve focus and unsaved edits when updating a view, and cancel work or ignore stale results after navigation or dialog close. [DOM helpers](../../panel/dom.js), [Poll scheduler](../../panel/poll.js)
 

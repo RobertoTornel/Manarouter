@@ -1,9 +1,3 @@
-//! Local admission for self-hosted providers.
-//!
-//! A hosted provider meters requests; a self-hosted vLLM endpoint meters KV tokens and wall-clock.
-//! [`AdmissionPool`] holds reservations for the requests currently in flight so a new request is
-//! rejected before its prompt is serialized and scheduled past the configured GPU capacity.
-
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -13,9 +7,6 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use mr_core::store::{GpuUsageRecord, Store};
 
-/// One self-hosted endpoint usage settlement. The relay may record a GPU-seconds row only after
-/// the upstream returns a successful response; failed admission/upstream attempts release the
-/// reservation without fabricating a billable row.
 #[derive(Debug)]
 pub struct KvBudgetLease {
     pool: Arc<AdmissionPool>,
@@ -25,23 +16,17 @@ pub struct KvBudgetLease {
     settled: bool,
 }
 
-/// Metadata for one settled GPU-second charge.
 #[derive(Debug, Clone)]
 pub struct GpuBilling {
     pub store: Arc<Store>,
     pub provider_id: String,
     pub model: String,
     pub price_per_second: Option<f64>,
-    /// The rental account this request dials, when one is known. Billing is per account so a
-    /// per-account allowance can be reported; `None` stays a stored `NULL`, not a zero.
     pub account_id: Option<String>,
     pub started: Instant,
 }
 
 impl KvBudgetLease {
-    /// Mark the upstream attempt as having started successfully. The drop handler releases the
-    /// local reservation and records elapsed request-body lifetime; a client disconnect can therefore
-    /// still account for GPU time already spent.
     pub fn mark_success(&mut self) {
         self.settled = true;
     }
@@ -73,8 +58,6 @@ impl Drop for KvBudgetLease {
     }
 }
 
-/// A body wrapper whose whole job is to keep a [`KvBudgetLease`] alive for exactly as long as
-/// bytes are being delivered to the client.
 pub struct BudgetedBody<B> {
     inner: B,
     _lease: KvBudgetLease,
@@ -104,31 +87,21 @@ where
     }
 }
 
-/// Why a self-hosted admission failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvBudgetDenial {
-    /// The request exceeds the configured model context window.
     ContextExceeded,
-    /// The requested context does not fit in the configured KV-token pool.
     PoolTooSmall,
-    /// The pool is already reserved by in-flight requests.
     PoolFull,
-    /// The configured max-concurrent slot count is already occupied.
     ConcurrencyFull,
 }
 
-/// Admission limits copied from a compiled provider plan.
 #[derive(Debug, Clone, Copy)]
 pub struct KvBudgetLimits {
-    /// Maximum KV tokens held by concurrent requests.
     pub pool_tokens: Option<u64>,
-    /// Maximum context length per request, from declared model metadata/provider override.
     pub max_context: Option<u64>,
-    /// Maximum simultaneous concurrent requests.
     pub max_concurrent: Option<u32>,
 }
 
-/// Process-local reservation ledger for self-hosted endpoint budgets.
 #[derive(Debug, Default)]
 pub struct AdmissionPool {
     reservations: Mutex<std::collections::HashMap<String, Vec<KvReservation>>>,
@@ -141,12 +114,10 @@ struct KvReservation {
 }
 
 impl AdmissionPool {
-    /// Construct an empty local admission pool.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Reserve space for one request, returning a lease released on drop.
     pub fn reserve(
         self: &Arc<Self>,
         key: String,
@@ -202,7 +173,6 @@ impl AdmissionPool {
         })
     }
 
-    /// Release a reservation if it is still present.
     fn release(&self, key: &str, request_id: &str) {
         let mut reservations = self
             .reservations
@@ -219,7 +189,6 @@ impl AdmissionPool {
         }
     }
 
-    /// Number of requests currently admitted for this key.
     pub fn count(&self, key: &str) -> usize {
         self.reservations
             .lock()

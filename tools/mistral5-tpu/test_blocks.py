@@ -8,10 +8,8 @@ import numpy as np
 
 from blocks import dense_ffn, rms_norm, route_moe, wide_read, wide_write
 
-
 def sigmoid(x):
     return 1 / (1 + np.exp(-x))
-
 
 class BlocksTests(unittest.TestCase):
     def test_wide_residual_read_write(self):
@@ -25,7 +23,6 @@ class BlocksTests(unittest.TestCase):
         actual = jax.jit(wide_write)(jnp.array(streams), jnp.array(update), jnp.array(write), jnp.array(retention), 0.1)
         np.testing.assert_allclose(actual, expected, rtol=2e-6)
         np.testing.assert_allclose(wide_read(actual, jnp.array(read)), np.sum(expected * sigmoid(read)[None, :, None], axis=1), rtol=2e-6)
-        # A zero read logit gives 0.5 per stream, rather than a softmax mean.
         np.testing.assert_allclose(wide_read(jnp.ones((3, 4)), jnp.zeros(3)), np.full(4, 1.5))
 
     def test_rms_norm_and_bfloat16_rounding(self):
@@ -65,7 +62,6 @@ class BlocksTests(unittest.TestCase):
         np.testing.assert_array_equal(weights, [[0.5, 0.5]])
         with self.assertRaises(ValueError):
             route_moe(jnp.ones((1, 2)), jnp.zeros((4, 2)), None, 5, 1.0)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -140,8 +140,7 @@ fn relay_for_freecode(upstream_addr: SocketAddr) -> Router {
         account_inflight: Arc::new(AccountInflight::default()),
         vault: Arc::new(vault),
         oauth_refreshers: Arc::new(std::collections::HashMap::new()),
-        oauth_store: Arc::clone(&store),
-        quota_store: Arc::clone(&store),
+        store: Arc::clone(&store),
         quota: Arc::new(QuotaManager::new(Arc::clone(&store))),
         sticky_success: Arc::new(StickySuccess::default()),
         activity: Arc::new(ActivityLog::new()),
@@ -183,7 +182,6 @@ async fn freecode_reasoning_honors_direct_suffixes_client_effort_and_response_pr
     let (addr, captured) = start_fake_upstream().await;
     let app = relay_for_freecode(addr);
 
-    // 1. Direct `-low`, `-medium`, `-high`, `-none` suffixes on OpenAI `/v1/chat/completions`.
     for (model, expected_thinking, expected_min_max) in [
         ("freecode/gemini-neon-low", Some(1024u64), 8192u64),
         ("freecode/gemini-neon-medium", Some(10240), 14336),
@@ -219,8 +217,6 @@ async fn freecode_reasoning_honors_direct_suffixes_client_effort_and_response_pr
         }
     }
 
-    // 2. Client `reasoning_effort` on OpenAI `/v1/chat/completions` overrides default level
-    //    (including `none` -> `thinking: {type: "disabled"}` without budget splicing).
     let (status, _) = post_json(
         &app,
         "/v1/chat/completions",
@@ -249,7 +245,6 @@ async fn freecode_reasoning_honors_direct_suffixes_client_effort_and_response_pr
     let sent = captured.bodies.lock().unwrap().pop().unwrap();
     assert_eq!(sent["thinking"], json!({"type": "disabled"}));
 
-    // 3. Streaming OpenAI `/v1/chat/completions` -> Freecode preserves cleaned `reasoning_content`.
     let (status, raw) = post_json(
         &app,
         "/v1/chat/completions",
@@ -266,8 +261,6 @@ async fn freecode_reasoning_honors_direct_suffixes_client_effort_and_response_pr
     assert!(!sse.contains("[freecode:neon-summary]"), "{sse}");
     assert!(sse.contains("\"content\":\"Done.\""), "{sse}");
 
-    // 4. Streaming Anthropic `/v1/messages` -> Freecode prunes `[freecode:neon-summary]` while
-    //    preserving Anthropic `event:` framing and direct `-low` suffix.
     let (status, raw) = post_json(
         &app,
         "/v1/messages",
@@ -416,8 +409,7 @@ async fn per_ip_rate_limits_and_cache_hit_reporting_end_to_end() {
         account_inflight: Arc::new(AccountInflight::default()),
         vault: Arc::new(vault),
         oauth_refreshers: Arc::new(std::collections::HashMap::new()),
-        oauth_store: Arc::clone(&store),
-        quota_store: Arc::clone(&store),
+        store: Arc::clone(&store),
         quota: Arc::new(QuotaManager::new(Arc::clone(&store))),
         sticky_success: Arc::new(StickySuccess::default()),
         activity: Arc::new(ActivityLog::new()),
@@ -463,7 +455,6 @@ async fn per_ip_rate_limits_and_cache_hit_reporting_end_to_end() {
 
     let loopback = SocketAddr::from(([127, 0, 0, 1], 45001));
 
-    // Request 1 from IP A -> sea-lion (verifies normalized cached_tokens in OpenAI response).
     let (s1, _, b1) = send_from(
         loopback,
         Some("10.0.0.1, 198.51.100.1"),
@@ -474,7 +465,6 @@ async fn per_ip_rate_limits_and_cache_hit_reporting_end_to_end() {
     let v1: Value = serde_json::from_slice(&b1).unwrap();
     assert_eq!(v1["usage"]["prompt_tokens_details"]["cached_tokens"], 420);
 
-    // Request 2 from IP A -> freecode streaming (verifies cache hits survive trailing 0 delta).
     let (s2, _, b2) = send_from(
         loopback,
         Some("198.51.100.1"),
@@ -485,7 +475,6 @@ async fn per_ip_rate_limits_and_cache_hit_reporting_end_to_end() {
     let sse = String::from_utf8(b2).unwrap();
     assert!(sse.contains("\"cached_tokens\":900"), "{sse}");
 
-    // Request 3 from IP A (even with a spoofed leftmost XFF) exceeds 2 RPM -> 429 + Retry-After.
     let (s3, retry3, _) = send_from(
         loopback,
         Some("9.9.9.9, 198.51.100.1"),
@@ -495,7 +484,6 @@ async fn per_ip_rate_limits_and_cache_hit_reporting_end_to_end() {
     assert_eq!(s3, StatusCode::TOO_MANY_REQUESTS);
     assert!(retry3.is_some(), "expected Retry-After header on 429");
 
-    // Request from IP B under the same key has its own independent 2 RPM bucket -> 200 OK.
     let (s4, _, _) = send_from(
         loopback,
         Some("198.51.100.2"),
@@ -504,7 +492,6 @@ async fn per_ip_rate_limits_and_cache_hit_reporting_end_to_end() {
     .await;
     assert_eq!(s4, StatusCode::OK);
 
-    // Direct non-proxy peer cannot bypass its per-IP bucket by spoofing X-Forwarded-For.
     let direct_peer = SocketAddr::from(([203, 0, 113, 5], 50000));
     let (d1, _, _) = send_from(
         direct_peer,
@@ -528,7 +515,6 @@ async fn per_ip_rate_limits_and_cache_hit_reporting_end_to_end() {
     assert_eq!(d2, StatusCode::OK);
     assert_eq!(d3, StatusCode::TOO_MANY_REQUESTS);
 
-    // Verify usage ledger persisted both Sea-Lion (420) and Freecode (900) cache hits!
     let ledger = store.recent_key_usage(20, Some(&key_id)).unwrap();
     let cached_counts: Vec<Option<u64>> = ledger.iter().map(|r| r.cached_tokens).collect();
     assert!(

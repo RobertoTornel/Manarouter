@@ -1,5 +1,3 @@
-//! Reference model prices. Lookup preserves the complete model name, including variants.
-
 use std::{collections::HashMap, sync::LazyLock};
 
 use serde_json::Value;
@@ -29,7 +27,6 @@ static CATALOG: LazyLock<HashMap<String, PricingPlan>> = LazyLock::new(|| {
 fn lookup(id: &str) -> Option<&'static PricingPlan> {
     CATALOG.get(id).or_else(|| {
         let (namespace, model) = id.split_once('/')?;
-        // These are spellings of the same vendor in model-list APIs.
         let canonical = match namespace {
             "z-ai" | "z.ai" => "zai",
             _ => return None,
@@ -51,15 +48,12 @@ pub fn reference_price(provider: &str, model: &ModelEntry) -> Option<&'static Pr
     lookup(&format!("{provider}/{id}"))
         .or_else(|| lookup(id))
         .or_else(|| {
-            // Bare GLM identifiers use the publisher's reference rate when there is no
-            // provider-specific rate. Leave unfamiliar or ambiguous identifiers unpriced.
             id.starts_with("glm-")
                 .then(|| lookup(&format!("zai/{id}")))
                 .flatten()
         })
 }
 
-/// Apply a price without overwriting a higher-priority source or legacy manual rates.
 pub fn apply(model: &mut ModelEntry, price: &PricingPlan) -> bool {
     if let Some(current) = &model.pricing {
         if current == price
@@ -81,7 +75,6 @@ pub fn apply_reference_price(provider: &str, model: &mut ModelEntry) -> bool {
     reference_price(provider, model).is_some_and(|price| apply(model, price))
 }
 
-/// Parse OpenRouter-style USD-per-token rates advertised in a provider's model list.
 pub fn provider_price(pricing: &Value) -> Option<PricingPlan> {
     let rate = |name| {
         let value = &pricing[name];

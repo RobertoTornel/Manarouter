@@ -1,87 +1,9 @@
-//! The resumable upload surface: `POST /v1/uploads` and the three steps that follow it.
-//!
-//! A client that wants to send a large file — a batch of tens of thousands of requests, or a corpus
-//! for a future fine-tune — opens an upload, sends the bytes in parts, and completes the upload,
-//! which turns the assembled bytes into the same `file` object `POST /v1/files` produces. The point
-//! of the shape is that a connection that dies halfway costs one part, not the whole file.
-//!
-//! ```text
-//! POST /v1/uploads                    {"filename","purpose","bytes"} -> upload (pending)
-//! POST /v1/uploads/{id}/parts         multipart "data"              -> upload.part
-//! POST /v1/uploads/{id}/complete      {"part_ids": [...]}           -> file
-//! POST /v1/uploads/{id}/cancel                                      -> upload (cancelled)
-//! ```
-//!
-//! `mime_type` is accepted on create and ignored: OpenAI takes it there, but neither the upload nor
-//! the file record has a field for it, so there is nothing here to store it in.
-//!
-//! # The file is the lane's file
-//!
-//! Complete does not write a second kind of record. It assembles the parts and hands the bytes to
-//! [`crate::batch::BatchLane::put_file`], the same function `POST /v1/files` calls, so the object
-//! returned by complete is byte-for-byte the object a one-shot upload returns, the file has the same
-//! id shape, and `GET /v1/files/{id}/content` and `POST /v1/batches` find it without knowing that it
-//! arrived in parts. Nothing in the file record says "this one was resumable": that is a transport
-//! detail, not a property of the file.
-//!
-//! # Storage
-//!
-//! One directory per upload under `state_dir()/uploads/<id>/`:
-//!
-//! ```text
-//! upload.json                 the upload record (id, size, status, parts)
-//! part-000000000000.bin       the first part, in arrival order
-//! part-000000000001.bin       the second part
-//! ```
-//!
-//! `upload.json` is written to a temporary name and renamed into place, so a reader sees the old
-//! record or the new one and never half of either. The part *names* come from an internal sequence
-//! number, never from anything a client sent: a client filename is metadata that is stored in the
-//! record and copied into the file record, and it is never used to open a path. The upload id in the
-//! URL *is* used as a path component, so [`valid_id`] checks it first — see the security note there.
-//!
-//! # Status machine
-//!
-//! ```text
-//! pending --complete--> completed
-//!    |
-//!    +-----cancel-------> cancelled
-//! ```
-//!
-//! There is no transition out of `completed` or `cancelled`. A part sent to either is refused with
-//! `400 invalid_request_error`; completing a cancelled upload, or completing twice, is refused the
-//! same way. A cancelled upload may be cancelled again: the state is already what the caller asked
-//! for, so the answer is the same object rather than an error.
-//!
-//! # Expiry
-//!
-//! An upload expires 24 hours after it was created. The parts of an expired upload are deleted the
-//! next time its id is used, and that request gets a 404 that says the upload expired and that a new
-//! one should be started.
-//!
-//! Deleting on access rather than on a timer is deliberate. The only reader of an upload's parts is
-//! a request that names the upload, so the access that discovers the expiry is also the access that
-//! would have used the parts; a timer per upload would cost a task and a wakeup per open upload to
-//! reclaim disk that only that upload's own requests can spend. The cost of this choice is that an
-//! upload whose client never comes back keeps its parts until an operator (or a future sweeper)
-//! removes them; that cost is bounded per upload by [`MAX_UPLOAD_BYTES`], and a sweep of the
-//! `uploads/` directory is the natural place to add one. What lazy deletion does not cost is
-//! correctness: an expired upload never serves a byte, whether or not its files are still on disk.
-//!
-//! # The cap
-//!
-//! [`MAX_UPLOAD_BYTES`] is *the lane's file cap*, not a second opinion about size: the bytes are
-//! going to be stored by the batch lane, so an upload larger than the lane accepts could never
-//! become a file. The constant aliases [`crate::batch::MAX_FILE_BYTES`], and when that number moves
-//! this one moves with it.
-
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsStr;
 use std::hash::{Hash, Hasher};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path as RoutePath, Request, State};
 use axum::http::StatusCode;
@@ -92,44 +14,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
-use crate::batch::{Refusal, MAX_FILE_BYTES};
-use crate::local_api::valid_id;
-use crate::local_api::Authorized;
+use crate::batch::MAX_FILE_BYTES;
+use crate::local_api::{now_seconds, valid_id, Authorized, Refusal};
 use crate::server::{json_response, AppState};
 
-/// The largest upload this surface will store, in bytes.
-///
-/// The bytes end up in the batch lane's file store, so the ceiling is the lane's own file cap, and
-/// it is aliased rather than restated: a second, larger number here would only produce uploads that
-/// complete into a refusal, and a second, smaller one would refuse files the lane would have taken.
-/// When the lane's cap moves, this moves with it.
 pub const MAX_UPLOAD_BYTES: usize = MAX_FILE_BYTES;
 
-/// How long an upload stays usable after it is created.
 const UPLOAD_TTL_SECONDS: u64 = 24 * 60 * 60;
 
-/// A JSON body larger than this is not an upload or completion request; refuse before buffering it.
 const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
 
-/// A filename is metadata, not a path, but it is still stored; keep it to a size a record can hold.
 const MAX_FILENAME_BYTES: usize = 1024;
 
-/// The lane stores the purpose verbatim; a purpose longer than this is not one of anyone's.
 const MAX_PURPOSE_BYTES: usize = 64;
 
-/// The number of lock shards used to serialize operations on one upload.
 const LOCK_SHARDS: usize = 64;
 
-/// Room for the multipart envelope (boundaries, part headers) on top of the part's own bytes.
-///
-/// A part may be as large as the file cap, so the request body is the cap plus this much. It is not
-/// a second size policy: the checks that decide whether a part is acceptable are the declared size
-/// and [`MAX_UPLOAD_BYTES`], applied to the part's data as it streams.
 pub(crate) const MULTIPART_OVERHEAD_BYTES: usize = 64 * 1024;
 
-// --- Records --------------------------------------------------------------------------------
-
-/// Where an upload is in its life. Persisted as `snake_case`, which is also how it is rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum UploadStatus {
@@ -148,8 +50,6 @@ impl UploadStatus {
     }
 }
 
-/// One stored part. `sequence` is internal: it names the file, and it is the order the parts are
-/// assembled in when the client does not name an order itself.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PartRecord {
     id: String,
@@ -169,26 +69,20 @@ impl PartRecord {
     }
 }
 
-/// The on-disk record. This is the whole state of an upload; there is no in-memory index, which is
-/// what makes an upload survive a restart without replaying anything.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UploadRecord {
     id: String,
-    /// The total the client said it would send. A promise, checked against what actually arrives.
     bytes: u64,
     created_at: u64,
     expires_at: u64,
     filename: String,
     purpose: String,
     status: UploadStatus,
-    /// The next sequence number to hand out. A part that fails does not consume one.
     next_sequence: u64,
     parts: Vec<PartRecord>,
 }
 
 impl UploadRecord {
-    /// The object shape OpenAI documents for an upload. Only these fields: the record's internal
-    /// bookkeeping (`parts`, `next_sequence`) stays on disk.
     fn view(&self) -> Value {
         json!({
             "id": self.id,
@@ -203,16 +97,10 @@ impl UploadRecord {
     }
 }
 
-// --- Paths ----------------------------------------------------------------------------------
-
 fn uploads_root() -> PathBuf {
     mr_core::config::state_dir().join("uploads")
 }
 
-/// The directory holding one upload.
-///
-/// The `id` is a path component here, so every caller must have validated it with [`valid_id`]
-/// first. The only ids that reach this function otherwise are ones this module generated.
 fn upload_dir(id: &str) -> PathBuf {
     uploads_root().join(id)
 }
@@ -221,18 +109,8 @@ fn record_path(id: &str) -> PathBuf {
     upload_dir(id).join("upload.json")
 }
 
-/// The path of one part. The name is derived from the sequence number, never from client input.
 fn part_path(id: &str, sequence: u64) -> PathBuf {
     upload_dir(id).join(format!("part-{sequence:012}.bin"))
-}
-
-// --- Failure helpers ------------------------------------------------------------------------
-
-fn now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
 }
 
 fn bad_request(message: impl Into<String>) -> Refusal {
@@ -247,8 +125,6 @@ fn no_such_upload(id: &str) -> Refusal {
     Refusal::not_found("upload", id)
 }
 
-/// The 404 an expired upload gets. It says what happened and what to do, unlike a bare "not found",
-/// because the client did nothing wrong and a retry of the same id will never work.
 fn expired_upload(id: &str, expires_at: u64) -> Refusal {
     Refusal::with_status(
         StatusCode::NOT_FOUND,
@@ -259,13 +135,6 @@ fn expired_upload(id: &str, expires_at: u64) -> Refusal {
     )
 }
 
-// --- Persistence ----------------------------------------------------------------------------
-
-/// Read a record, distinguishing "there is none" from "it could not be read".
-///
-/// A missing file is a normal answer: the id is unknown, or the upload expired and was cleaned up.
-/// A file that exists but cannot be parsed is not a normal answer — something is wrong with the
-/// state directory — so it is a 500 rather than a 404 that would invite the client to keep asking.
 async fn load_record(id: &str) -> Result<Option<UploadRecord>, Refusal> {
     let bytes = match tokio::fs::read(record_path(id)).await {
         Ok(bytes) => bytes,
@@ -283,10 +152,6 @@ async fn load_record(id: &str) -> Result<Option<UploadRecord>, Refusal> {
     })
 }
 
-/// Read an unexpired record, deleting the upload's directory if it has expired.
-///
-/// This is the lazy-deletion point described in the module docs: every route that names an upload
-/// arrives here, and the one that finds it expired is the one that removes it.
 async fn load_live(id: &str) -> Result<UploadRecord, Refusal> {
     let Some(record) = load_record(id).await? else {
         return Err(no_such_upload(id));
@@ -298,11 +163,6 @@ async fn load_live(id: &str) -> Result<UploadRecord, Refusal> {
     Ok(record)
 }
 
-/// Write a record atomically: a temporary file next to it, then a rename.
-///
-/// The rename is the commit. A crash before it leaves the previous record — and possibly a `.tmp`
-/// file, which [`delete_part_files`] removes — while a crash after it leaves the new record and
-/// never a truncated one.
 async fn write_record(record: &UploadRecord) -> Result<(), String> {
     let dir = upload_dir(&record.id);
     tokio::fs::create_dir_all(&dir)
@@ -322,7 +182,6 @@ async fn write_record(record: &UploadRecord) -> Result<(), String> {
     }
 }
 
-/// Remove an upload's whole directory, ignoring an already-absent one.
 async fn remove_upload_dir(id: &str) {
     match tokio::fs::remove_dir_all(upload_dir(id)).await {
         Ok(()) => {}
@@ -333,12 +192,6 @@ async fn remove_upload_dir(id: &str) {
     }
 }
 
-/// Delete everything in an upload's directory except its record.
-///
-/// The directory is this module's own: the only things that can be in it are the record, the parts,
-/// and the temporary files this module creates. Removing everything but the record therefore
-/// reclaims exactly what a cancel or a complete no longer needs without having to trust the part
-/// list, which may be out of date after a crash.
 async fn delete_part_files(id: &str) {
     let dir = upload_dir(id);
     let mut entries = match tokio::fs::read_dir(&dir).await {
@@ -368,13 +221,6 @@ async fn delete_part_files(id: &str) {
     }
 }
 
-/// Serialize operations on one upload without keeping a map that grows with every id ever seen.
-///
-/// Parts of one upload arrive concurrently and each one appends to the same record, so the
-/// read-modify-write has to be serialized. A lock map would need an entry per upload id and a
-/// policy for when to drop it; a fixed set of shards needs neither, at the cost of two unrelated
-/// uploads occasionally waiting on each other. The shard is held across the disk work, which is the
-/// point — but it is a `tokio` mutex, so waiting does not block the runtime.
 fn upload_lock(id: &str) -> &'static tokio::sync::Mutex<()> {
     static SHARDS: OnceLock<[tokio::sync::Mutex<()>; LOCK_SHARDS]> = OnceLock::new();
     let shards = SHARDS.get_or_init(|| std::array::from_fn(|_| tokio::sync::Mutex::new(())));
@@ -383,31 +229,20 @@ fn upload_lock(id: &str) -> &'static tokio::sync::Mutex<()> {
     &shards[(hasher.finish() as usize) % LOCK_SHARDS]
 }
 
-// --- Bodies ---------------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 struct CreateUploadRequest {
     filename: String,
     #[serde(default)]
     purpose: Option<String>,
     bytes: u64,
-    // `mime_type` is accepted and ignored: OpenAI takes it on the request but does not put it on the
-    // upload or the file, and this relay has nothing that would use it. An unknown field is ignored
-    // by serde, so there is no field here to keep in sync.
 }
 
 #[derive(Debug, Deserialize)]
 struct CompleteUploadRequest {
-    /// Omitted, `null`, or empty all mean "every part, in arrival order".
     #[serde(default)]
     part_ids: Option<Vec<String>>,
 }
 
-/// Buffer and parse a JSON body with this surface's error envelope.
-///
-/// The body is read here rather than by a `Json` extractor so that authentication and id validation
-/// happen before a byte of the body is buffered, and so that a malformed body comes back as the
-/// relay's error envelope instead of the extractor's plain-text rejection.
 async fn read_json<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, Refusal> {
     let bytes = axum::body::to_bytes(request.into_body(), MAX_JSON_BODY_BYTES)
         .await
@@ -416,34 +251,22 @@ async fn read_json<T: serde::de::DeserializeOwned>(request: Request) -> Result<T
         .map_err(|error| bad_request(format!("the request body is not valid JSON: {error}")))
 }
 
-// --- Handlers -------------------------------------------------------------------------------
-
-/// Mount this surface. `server::router` merges the result.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/uploads", post(create_upload))
         .route("/v1/uploads/{id}/parts", post(add_part))
         .route("/v1/uploads/{id}/complete", post(complete_upload))
         .route("/v1/uploads/{id}/cancel", post(cancel_upload))
-        // `Multipart` otherwise inherits axum's 2 MiB default for extractors, which would cap a
-        // part far below the file cap. Raise the ceiling to one full part plus its envelope rather
-        // than disabling it: disabled, a field the client put before `data` could make the relay
-        // read an unbounded body that no size check ever sees. Within this bound the part is still
-        // judged by its declared size and the cap while it streams, which is where the useful
-        // messages live.
         .layer(DefaultBodyLimit::max(
             MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES,
         ))
 }
 
-/// `POST /v1/uploads`.
 pub async fn create_upload(_: Authorized, request: Request) -> Response {
     let body = match read_json::<CreateUploadRequest>(request).await {
         Ok(body) => body,
         Err(refusal) => return refusal.into_response(),
     };
-    // The name is metadata (it is copied into the file record and never opened as a path), but it is
-    // still the name a person will see, so it must not be empty and must not be unbounded.
     let filename = body.filename.trim().to_owned();
     if filename.is_empty() {
         return bad_request("filename must not be empty").into_response();
@@ -454,8 +277,6 @@ pub async fn create_upload(_: Authorized, request: Request) -> Response {
         ))
         .into_response();
     }
-    // A batch submission is the one kind of file this lane stores today, so an omitted purpose
-    // means `batch`; an explicit one is passed through to the lane unchanged.
     let purpose = body
         .purpose
         .map(|purpose| purpose.trim().to_owned())
@@ -466,9 +287,6 @@ pub async fn create_upload(_: Authorized, request: Request) -> Response {
         ))
         .into_response();
     }
-    // The declaration is a promise, and the surface refuses a part that would break it. A promise
-    // larger than the hard cap can never be kept, so the honest answer is here rather than after
-    // the client has spent a connection sending bytes.
     if body.bytes > MAX_UPLOAD_BYTES as u64 {
         return bad_request(format!(
             "this upload declares {} bytes, over the {MAX_UPLOAD_BYTES}-byte limit for one file",
@@ -494,7 +312,6 @@ pub async fn create_upload(_: Authorized, request: Request) -> Response {
     json_response(StatusCode::OK, record.view())
 }
 
-/// `POST /v1/uploads/{id}/parts`.
 pub async fn add_part(
     RoutePath(id): RoutePath<String>,
     _: Authorized,
@@ -506,7 +323,6 @@ pub async fn add_part(
     crate::local_api::json_result(add_part_inner(&id, request).await)
 }
 
-/// Refuse a part for an upload that is no longer pending.
 fn require_pending(record: &UploadRecord, id: &str) -> Result<(), Refusal> {
     match record.status {
         UploadStatus::Pending => Ok(()),
@@ -519,13 +335,6 @@ fn require_pending(record: &UploadRecord, id: &str) -> Result<(), Refusal> {
     }
 }
 
-/// Receive a part's bytes without the upload's lock, then commit it under the lock.
-///
-/// The part streams from a client that may be arbitrarily slow, and the lock is a shard shared by
-/// other uploads (and by this upload's complete and cancel), so it is not held while bytes arrive:
-/// a stalled connection must not freeze every upload that hashes to the same shard. The streamed
-/// file is judged against a snapshot of the record; [`commit_part`] repeats the checks that
-/// concurrent requests could have changed once the lock is held.
 async fn add_part_inner(id: &str, request: Request) -> Result<Value, Refusal> {
     let snapshot = load_live(id).await?;
     require_pending(&snapshot, id)?;
@@ -545,7 +354,6 @@ async fn add_part_inner(id: &str, request: Request) -> Result<Value, Refusal> {
 async fn commit_part(id: &str, temp: &Path, bytes: u64) -> Result<Value, Refusal> {
     let mut record = load_live(id).await?;
     require_pending(&record, id)?;
-    // Another part may have landed while this one streamed; the total is judged again.
     let arrived = record
         .parts
         .iter()
@@ -577,8 +385,6 @@ async fn commit_part(id: &str, temp: &Path, bytes: u64) -> Result<Value, Refusal
     record.next_sequence += 1;
     record.parts.push(part.clone());
     if let Err(error) = write_record(&record).await {
-        // The bytes are already on disk; without a record that names them they are unreachable, so
-        // remove them rather than leave a file no request can ever read or reclaim.
         let _ = tokio::fs::remove_file(&path).await;
         return Err(internal(format!(
             "the part was stored but its record could not be written: {error}"
@@ -587,15 +393,6 @@ async fn commit_part(id: &str, temp: &Path, bytes: u64) -> Result<Value, Refusal
     Ok(part.view(id))
 }
 
-/// Read the `data` field and write it to a temporary file, returning the path and the byte count.
-///
-/// The field is streamed through [`axum::extract::multipart::Field::chunk`] rather than buffered:
-/// an upload's whole point is that it can be larger than memory, and the size checks can be applied
-/// to each chunk before it is written, so a client that lies about its size is cut off at the first
-/// chunk beyond the limit instead of after the relay has held the lie in RAM.
-///
-/// The temporary file is cleaned up if anything fails. Its name carries a random suffix as well as
-/// the sequence number, so a retry after a failure cannot collide with the debris of the failure.
 async fn stream_part(
     form: &mut Multipart,
     record: &UploadRecord,
@@ -626,11 +423,6 @@ async fn stream_into_temp(
         .await
         .map_err(|error| bad_request(format!("the part form could not be read: {error}")))?
     {
-        // Only `data` carries bytes. Anything else is a field a client library added, and it is
-        // dropped rather than refused: axum drains it when the next field is asked for.
-        // The first `data` field *is* the part, and the function returns from inside it, so any
-        // field after it is left unread: the connection is done with, and reading to the end of a
-        // body nobody asked for would only cost bandwidth.
         if field.name() != Some("data") {
             continue;
         }
@@ -659,9 +451,6 @@ async fn stream_into_temp(
                     record.bytes
                 )));
             }
-            // A backstop, not the first line of defence: create refuses a declaration above the cap,
-            // so a record written through the API can never reach this branch. It stays because a
-            // record is on disk, and a number on disk is not a promise this process made.
             if arrived > MAX_UPLOAD_BYTES as u64 {
                 return Err(bad_request(format!(
                     "this part would put the upload over the {MAX_UPLOAD_BYTES}-byte limit for one file"
@@ -680,7 +469,6 @@ async fn stream_into_temp(
     Err(bad_request("the part form must contain a \"data\" part"))
 }
 
-/// `POST /v1/uploads/{id}/complete`.
 pub async fn complete_upload(
     State(app): State<AppState>,
     RoutePath(id): RoutePath<String>,
@@ -690,8 +478,6 @@ pub async fn complete_upload(
     if !valid_id(&id) {
         return no_such_upload(&id).into_response();
     }
-    // The body is tiny and independent of the record, so it is read before the lock: a slow client
-    // must not hold an upload's lock while it finishes sending its JSON.
     let body = match read_json::<CompleteUploadRequest>(request).await {
         Ok(body) => body,
         Err(refusal) => return refusal.into_response(),
@@ -760,10 +546,6 @@ async fn complete_locked(
             Some(record.purpose.clone()),
         )
         .await?;
-    // The file exists in the lane now. Marking the upload complete is what makes a second complete a
-    // 400 instead of a second file; the window between the two is one atomic rename, and the order
-    // is deliberate: a completed record with no file would be a broken reference, while a file with
-    // a still-pending upload is merely an unreferenced file that a retry would duplicate.
     let mut record = record;
     record.status = UploadStatus::Completed;
     if let Err(error) = write_record(&record).await {
@@ -771,17 +553,10 @@ async fn complete_locked(
             "the file was stored but the upload record could not be updated: {error}"
         )));
     }
-    // The bytes are the file's now; the parts are a second copy nobody can read through this
-    // surface any more. Keep the record (it documents what was assembled) and reclaim the bytes.
     delete_part_files(id).await;
     Ok(file)
 }
 
-/// Assemble the selected parts, in the given order, into one buffer.
-///
-/// The parts are copied through the filesystem with a fixed-size buffer rather than read into
-/// memory one at a time and concatenated: the assembled file is going to be read once at the end
-/// for the lane, and this way it is never held twice. The final read is the one copy the lane needs.
 async fn assemble(id: &str, parts: &[PartRecord]) -> Result<Vec<u8>, Refusal> {
     if parts.is_empty() {
         return Ok(Vec::new());
@@ -832,7 +607,6 @@ async fn assemble_into(id: &str, parts: &[PartRecord], path: &Path) -> Result<Ve
         .map_err(|error| internal(format!("the upload could not be read back: {error}")))
 }
 
-/// `POST /v1/uploads/{id}/cancel`.
 pub async fn cancel_upload(RoutePath(id): RoutePath<String>, _: Authorized) -> Response {
     if !valid_id(&id) {
         return no_such_upload(&id).into_response();
@@ -845,7 +619,6 @@ pub async fn cancel_upload(RoutePath(id): RoutePath<String>, _: Authorized) -> R
 async fn cancel_locked(id: &str) -> Result<Value, Refusal> {
     let mut record = load_live(id).await?;
     match record.status {
-        // Already what the caller asked for. Cancelling twice is a retry, not a mistake.
         UploadStatus::Cancelled => return Ok(record.view()),
         UploadStatus::Completed => {
             return Err(bad_request(format!(

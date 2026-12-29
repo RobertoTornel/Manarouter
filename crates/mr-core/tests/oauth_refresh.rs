@@ -68,7 +68,6 @@ impl OAuthPlatform for TokenEndpoint {
     }
     async fn refresh(&self, token: &str) -> Result<TokenSet> {
         self.calls.lock().unwrap().push(token.to_owned());
-        // Other callers can enter Refresher while the first exchange is still pending.
         tokio::task::yield_now().await;
         let (expected, reply) = self
             .script

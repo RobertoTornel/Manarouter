@@ -1,14 +1,8 @@
-/* lab-providers.css — view-level overrides for the 20902 lab. Tokens and shared components live in lab.css. */
-
-/* The providers list is the view's whole page, so the shell's saturated primary button (a
-   gradient with a glow) reads as an alarm next to the calm rose accent. A tinted rose fill keeps
-   it the one primary action without turning it into the loudest thing on the screen. */
 .providers-view .btn-primary {
   background: var(--pink-dim);
   border-color: rgba(224, 112, 155, 0.52);
   color: #f2c9d9;
   font-weight: 600;
-  box-shadow: none;
 }
 .providers-view .btn-primary:hover {
   background: rgba(224, 112, 155, 0.2);
@@ -20,8 +14,6 @@
   outline: 2px solid rgba(224, 112, 155, 0.5);
   outline-offset: 2px;
 }
-
-/* ---------------------------------------------------------------- toolbar */
 
 .providers-view .provider-toolbar {
   display: flex;
@@ -75,7 +67,10 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  color: var(--tx3);
+  font-size: 11px;
 }
+.providers-view .provider-sort .hint { margin: 0; white-space: nowrap; }
 .providers-view .provider-sort-label {
   color: var(--tx3);
   font-size: 9.5px;
@@ -114,14 +109,12 @@
   color: var(--tx2);
   font-size: 11.5px;
 }
-.providers-view .provider-refresh svg.i { width: 13px; height: 13px; }
+.providers-view .provider-refresh svg.i,
+.providers-view .provider-add svg.i { width: 13px; height: 13px; }
 .providers-view .provider-add {
   height: 28px;
   padding: 0 12px;
 }
-.providers-view .provider-add svg.i { width: 13px; height: 13px; }
-
-/* ---------------------------------------------------------------- table */
 
 .providers-view .table-scroll {
   border-color: var(--line);
@@ -136,7 +129,13 @@
   table-layout: fixed;
   min-width: 780px;
 }
-.providers-view .provider-table .pin-col { width: 56px; }
+.providers-view .provider-table .pin-col {
+  width: 56px;
+  text-align: left;
+  padding-right: 0;
+  padding-left: 10px;
+  white-space: nowrap;
+}
 .providers-view .provider-table th:nth-child(2) { width: auto; }
 .providers-view .provider-table .provider-accounts-col { width: 118px; }
 .providers-view .provider-table .provider-models-col { width: 102px; }
@@ -177,13 +176,6 @@
   box-shadow: inset 2px 0 0 var(--pink);
 }
 
-/* The pin column stays quiet until the row is touched; a pinned row keeps only its icon and
-   hairline, not a permanent pill. */
-.providers-view .provider-table .pin-col {
-  padding-right: 0;
-  padding-left: 10px;
-  white-space: nowrap;
-}
 .providers-view .pin-btn {
   opacity: 0.18;
   transition: opacity 120ms var(--ease), background 120ms var(--ease), color 120ms var(--ease);
@@ -193,6 +185,10 @@
 .providers-view .pin-btn.pinned { opacity: 1; background: transparent; }
 .providers-view .pin-btn.pinned:hover { background: var(--pink-dim); }
 .providers-view .provider-grip {
+  width: 14px;
+  height: 16px;
+  padding: 0;
+  color: var(--tx3);
   opacity: 0.18;
   cursor: grab;
   transition: opacity 120ms var(--ease);
@@ -203,8 +199,6 @@ body.provider-dragging .providers-view .provider-grip { cursor: grabbing; }
 body.provider-dragging { user-select: none; cursor: grabbing; }
 body.provider-dragging .providers-view .provider-table tr.row-draggable { cursor: grabbing; }
 
-/* Same movement language as combo steps: the source row dims, the destination gets one insertion
-   line, and the pointer changes while a row is in flight. */
 .providers-view .provider-table tr.dragging td {
   opacity: 0.4;
   background: transparent;
@@ -216,8 +210,6 @@ body.provider-dragging .providers-view .provider-table tr.row-draggable { cursor
 .providers-view .provider-table tr.drag-over td:first-child {
   box-shadow: inset 0 2px 0 var(--pink), inset 2px 0 0 rgba(224, 112, 155, 0.42);
 }
-
-/* ---------------------------------------------------------------- identity */
 
 .providers-view .provider-cell { overflow: hidden; }
 .providers-view .provider-title-row {
@@ -272,7 +264,6 @@ body.provider-dragging .providers-view .provider-table tr.row-draggable { cursor
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* A hairline separator keeps the name and the machine ID from reading as one long string. */
 .providers-view .provider-id::before {
   content: '·';
   margin-right: 7px;
@@ -309,8 +300,6 @@ body.provider-dragging .providers-view .provider-table tr.row-draggable { cursor
   white-space: nowrap;
 }
 
-/* ---------------------------------------------------------------- metrics */
-
 .providers-view .provider-metric {
   display: inline-flex;
   align-items: baseline;
@@ -339,8 +328,6 @@ body.provider-dragging .providers-view .provider-table tr.row-draggable { cursor
   color: rgba(217, 164, 65, 0.78);
   font-size: 10px;
 }
-
-/* ---------------------------------------------------------------- health */
 
 .providers-view .provider-health-cell { overflow: hidden; }
 .providers-view .provider-health {
@@ -379,11 +366,7 @@ body.provider-dragging .providers-view .provider-table tr.row-draggable { cursor
   white-space: nowrap;
 }
 
-/* ---------------------------------------------------------------- actions */
-
-.providers-view .provider-table .actions {
-  padding-left: 4px;
-}
+.providers-view .provider-table .actions { padding-left: 4px; }
 .providers-view .provider-open {
   min-width: 52px;
   border-color: transparent;
@@ -406,28 +389,31 @@ body.provider-dragging .providers-view .provider-table tr.row-draggable { cursor
   opacity: 1;
 }
 
-/* ---------------------------------------------------------------- detail */
-
-.providers-view .provider-work {
-  padding: 0 12px 14px 54px;
+.provider-work:empty { display: none; }
+.providers-view .provider-work { padding: 0 12px 14px 54px; }
+.providers-view .provider-detail-row > td {
+  padding: 0;
+  background: var(--bg0);
+  border-bottom: 1px solid var(--line);
 }
-.providers-view .provider-work .work-panel {
+.providers-view .provider-detail-row:hover > td { background: var(--bg0); }
+
+.work-panel {
   display: flex;
   flex-direction: column;
-  max-height: none !important;
   margin: 0;
-  border-radius: 0 !important;
   border: 1px solid var(--line2);
   border-left: 3px solid var(--pink);
   background: var(--bg1);
-  box-shadow: none !important;
+  overflow: hidden;
 }
-/* A long provider form used to push its Save button below the fold. The panel keeps its heading
-   and actions in place while the body scrolls, so the decision is always reachable. */
-.providers-view .provider-work .drawer-body {
+.work-panel .drawer-head { background: var(--bg2); }
+.work-panel .drawer-body {
   min-height: 0;
-  overflow: visible !important;
-  max-height: none !important;
+  padding: 12px 14px 24px;
+  overflow: visible;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line2) transparent;
 }
 .providers-view .provider-form-actions {
   position: sticky;
@@ -437,26 +423,8 @@ body.provider-dragging .providers-view .provider-table tr.row-draggable { cursor
   padding: 12px 0 2px;
   background: var(--bg1);
 }
-.providers-view .provider-work .drawer-body {
-  scrollbar-width: thin;
-  scrollbar-color: var(--line2) transparent;
-}
-/* Five accounts used to be cut through the middle of the next row by a 200px inner cap. Let the
-   panel's own scrollbar carry the section instead of nesting a second, barely visible scroller. */
-.providers-view .provider-accounts-scroll {
-  max-height: none;
-}
-.providers-view .provider-detail-row > td {
-  padding: 0;
-  background: var(--bg0);
-  border-bottom: 1px solid var(--line);
-}
-.providers-view .provider-detail-row:hover > td { background: var(--bg0); }
+.providers-view .provider-accounts-scroll { max-height: none; }
 
-/* ---------------------------------------------------------------- account order */
-
-/* Account rows share the provider table's drag language: grip, dim, insertion line. The
-   selectors are scoped to the account table so the provider rows are untouched. */
 .providers-view .provider-accounts-scroll tr.row-draggable { cursor: grab; }
 .providers-view .provider-accounts-scroll tr.row-draggable.dragging td { opacity: 0.4; }
 .providers-view .provider-accounts-scroll tr.row-draggable.drag-over td {
@@ -478,27 +446,6 @@ body.provider-dragging .providers-view .provider-table tr.row-draggable { cursor
 body.provider-account-dragging { user-select: none; cursor: grabbing; }
 body.provider-account-dragging .providers-view .provider-accounts-scroll tr.row-draggable { cursor: grabbing; }
 
-/* ---------------------------------------------------------------- account tags */
-
-/* Tags are short words an operator scans, so they sit as chips in one wrapping row. The cell is
-   capped in width: a long note must not push the state and actions columns off the visible pane,
-   which scrolls as a whole anyway. */
-.providers-view .tags-cell { max-width: 240px; }
-.providers-view .tags-view {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-}
-.providers-view .tags-view .hint { margin: 0; }
-.providers-view .tags-edit {
-  display: flex;
-  gap: 4px;
-  align-items: center;
-  flex-wrap: wrap;
-}
-
-/* Model-access patterns are also scanned as chips; the editor may open two inputs at once. */
 .providers-view .model-access-cell { max-width: 260px; }
 .providers-view .model-access-view {
   display: flex;
@@ -513,8 +460,6 @@ body.provider-account-dragging .providers-view .provider-accounts-scroll tr.row-
   align-items: center;
   flex-wrap: wrap;
 }
-
-/* ---------------------------------------------------------------- empty states */
 
 .providers-view .provider-empty {
   max-width: 560px;
@@ -560,8 +505,6 @@ body.provider-account-dragging .providers-view .provider-accounts-scroll tr.row-
 .providers-view .provider-empty.is-filtered h2 { font-size: 14px; }
 .providers-view .provider-empty.is-filtered .btn { margin-top: 14px; }
 
-/* ---------------------------------------------------------------- footer */
-
 .providers-view .provider-list-foot {
   display: flex;
   align-items: flex-start;
@@ -597,25 +540,6 @@ body.provider-account-dragging .providers-view .provider-accounts-scroll tr.row-
 }
 .providers-view .provider-list-foot[hidden] { display: none; }
 
-/* ---------------------------------------------------------------- narrow */
-
-@media (max-width: 860px) {
-  .providers-view .provider-filter-wrap {
-    flex-basis: 100%;
-    max-width: none;
-  }
-  .providers-view .provider-filter { max-width: none; }
-  .providers-view .provider-tools {
-    width: 100%;
-    margin-left: 0;
-    justify-content: flex-end;
-    flex-wrap: wrap;
-  }
-  .providers-view .provider-tools .count { margin-right: auto; }
-  .providers-view .provider-work { padding-left: 12px; }
-}
-
-/* Provider models test all & hide failed toggle */
 .provider-models-head {
   display: flex;
   align-items: center;
@@ -635,11 +559,38 @@ body.provider-account-dragging .providers-view .provider-accounts-scroll tr.row-
   white-space: nowrap;
 }
 
-/* Unbox provider models table so the website flows naturally down */
 .providers-view .model-table-scroll {
-  max-height: none !important;
-  overflow: visible !important;
+  max-height: none;
+  overflow: visible;
 }
+.tbl .model-price { white-space: nowrap; }
+.model-editor-row td { padding: 0; background: var(--bg2); }
+.model-editor-row[hidden] { display: none; }
+.model-editor {
+  padding: 12px 14px 14px;
+  border-left: 2px solid var(--pink-dim);
+}
+.model-editor-title { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.model-editor-title .mono { color: var(--tx3); font-size: 11.5px; overflow-wrap: anywhere; }
+.model-field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px 12px;
+}
+.model-field-grid .field { margin: 0; }
+.model-editor-group { margin-top: 10px; }
+.model-editor-label {
+  display: block;
+  color: var(--tx3);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.model-chip-row { display: flex; flex-wrap: wrap; gap: 4px; margin: 5px 0 0; }
+.model-editor-chip { cursor: pointer; font: inherit; font-size: 11px; padding: 2px 8px; }
+.model-editor-chip:hover { border-color: var(--pink); }
+.model-editor-chip.active { background: var(--pink-dim); border-color: var(--pink); color: var(--tx1); }
+.model-editor-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 
 .provider-models-title-wrap {
   display: flex;
@@ -667,7 +618,6 @@ body.provider-account-dragging .providers-view .provider-accounts-scroll tr.row-
   color: var(--tx3);
 }
 
-/* Direct 1-click inline plan picker in the accounts table */
 .plan-cell .plan-view {
   display: flex;
   align-items: center;
@@ -680,4 +630,20 @@ body.provider-account-dragging .providers-view .provider-accounts-scroll tr.row-
   height: 26px;
   padding: 0 8px;
   font-size: 11.5px;
+}
+
+@media (max-width: 860px) {
+  .providers-view .provider-filter-wrap {
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .providers-view .provider-filter { max-width: none; }
+  .providers-view .provider-tools {
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .providers-view .provider-tools .count { margin-right: auto; }
+  .providers-view .provider-work { padding-left: 12px; }
 }

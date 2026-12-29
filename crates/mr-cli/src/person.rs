@@ -1,10 +1,3 @@
-//! `mr person` — the people whose machines accounts egress through.
-//!
-//! A person is a tag plus a proxy. Tagging an account with that tag is the whole configuration:
-//! the account's traffic then leaves through that person's proxy, and a combo step can select the
-//! account by the same tag. Nothing here stores a credential — the proxy's own secret lives in the
-//! vault under the proxy's `secret_ref`, exactly as it does for a proxy configured by hand.
-
 use clap::Subcommand;
 
 use mr_core::config::PersonConfig;
@@ -14,30 +7,37 @@ use crate::Ctx;
 
 #[derive(Subcommand, Debug)]
 pub enum PersonCmd {
-    /// Declare a person: a tag, and the proxy their accounts should egress through.
+    #[command(
+        about = "Declare a person: a tag, and the proxy their accounts should egress through."
+    )]
     Add(AddArgs),
-    /// List the declared people.
+    #[command(about = "List the declared people.")]
     List,
-    /// Remove a person. Accounts keep their tag; they simply stop being routed through it.
+    #[command(
+        about = "Remove a person. Accounts keep their tag; they simply stop being routed through it."
+    )]
     Remove {
-        /// The person's tag.
+        #[arg(help = "The person's tag.")]
         tag: String,
     },
 }
 
 #[derive(clap::Args, Debug)]
 pub struct AddArgs {
-    /// The tag that names this person, for example `alice`.
+    #[arg(help = "The tag that names this person, for example `alice`.")]
     pub tag: String,
-    /// The proxy id their accounts should use, for example a Tailscale peer's SOCKS5 endpoint.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The proxy id their accounts should use, for example a Tailscale peer's SOCKS5 endpoint."
+    )]
     pub proxy: String,
-    /// A human-readable name, shown instead of the tag where there is room.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "A human-readable name, shown instead of the tag where there is room."
+    )]
     pub label: Option<String>,
 }
 
-/// Run a person subcommand.
 pub async fn run(cmd: PersonCmd, ctx: &Ctx) -> Result<(), CliError> {
     match cmd {
         PersonCmd::Add(a) => add(ctx, a),
@@ -52,10 +52,6 @@ fn add(ctx: &Ctx, args: AddArgs) -> Result<(), CliError> {
     if tag.is_empty() {
         return Err(CliError::validation("a person's tag cannot be empty"));
     }
-    // The proxy has to exist: a person pointing at a proxy id that is not configured would send
-    // their accounts out directly, which is the opposite of what the operator asked for. The
-    // request path tolerates it (a missing proxy is a direct connection), but a *new* declaration
-    // that cannot work is worth refusing while the operator is still looking at it.
     if cfg.proxy(&args.proxy).is_none() {
         let known: Vec<String> = cfg.proxies.iter().map(|p| p.id.clone()).collect();
         let mut e = CliError::not_found(format!("no proxy with id `{}`", args.proxy));
@@ -74,8 +70,6 @@ fn add(ctx: &Ctx, args: AddArgs) -> Result<(), CliError> {
             ))
             .with_detail("remove it first with `mr person remove <tag>` to change the proxy"));
         }
-        // Nothing to write, so nothing is saved: a no-op must not rewrite the config and bump the
-        // routing digest, which would make every relay reload for no reason.
         if ctx.json {
             return print_json(&serde_json::json!({
                 "tag": tag,
@@ -114,8 +108,6 @@ fn list(ctx: &Ctx) -> Result<(), CliError> {
     }
     let mut t = Table::new(["TAG", "LABEL", "PROXY", "ACCOUNTS"]);
     for person in &cfg.people {
-        // Counting the accounts that resolve to this person is the useful number: it is what the
-        // operator is about to route, and it is the only way to notice a tag that matches nothing.
         let mut accounts = 0usize;
         for provider in &cfg.providers {
             for account in &provider.accounts {
@@ -156,9 +148,6 @@ fn remove(ctx: &Ctx, tag: &str) -> Result<(), CliError> {
         return Err(e);
     };
     let removed = cfg.people.remove(index);
-    // Accounts keep the tag: it is a note about who the account belongs to, and it stays true after
-    // the person stops being routed. Only the egress changes, and it changes to a direct
-    // connection, which is what the request path does for a tag that names nobody.
     let mut affected = Vec::new();
     for provider in &cfg.providers {
         for account in &provider.accounts {

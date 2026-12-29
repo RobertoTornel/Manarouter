@@ -1,59 +1,32 @@
-//! The `manarouter-relay` binary.
-//!
-//! Kept deliberately thin. Everything it does lives in the library so that the integration tests and
-//! the latency benchmark exercise the same code the shipped binary runs — a startup routine that only
-//! exists in `main.rs` is a startup routine that is never tested.
-//!
-//! The global allocator is declared in `lib.rs` for the same reason.
-
 use clap::Parser;
 
-/// The data plane: accepts OpenAI- and Anthropic-shaped requests and routes them.
-///
-/// It evaluates no routing policy. The control plane compiles the routing table; this process looks
-/// up what it was given and moves bytes, which is what keeps the added latency in the hundreds of
-/// microseconds rather than milliseconds.
 #[derive(Debug, Parser)]
-#[command(name = "manarouter-relay", version, about, long_about = None)]
+#[command(
+    name = "manarouter-relay",
+    version,
+    about = "The data plane: accepts OpenAI- and Anthropic-shaped requests and routes them.",
+    long_about = None
+)]
 struct Args {
-    /// Interface to bind. Overrides the configuration file.
-    ///
-    /// Optional rather than defaulted, so that "not passed" stays distinguishable from "passed the
-    /// default value". A `String` with `default_value = "127.0.0.1"` cannot tell those apart and
-    /// would silently override a config file that says something else.
-    #[arg(long)]
+    #[arg(long, help = "Interface to bind. Overrides the configuration file.")]
     host: Option<String>,
 
-    /// TCP port. Overrides the configuration file.
-    #[arg(long)]
+    #[arg(long, help = "TCP port. Overrides the configuration file.")]
     port: Option<u16>,
 
-    /// Configuration directory. Defaults to `~/.config/manarouter`.
-    ///
-    /// Honoured by setting `MANAROUTER_CONFIG_DIR`, which is the same variable the rest of the code
-    /// already reads, so there is one definition of where the configuration lives rather than two
-    /// that can disagree.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Configuration directory. Defaults to ~/.config/manarouter."
+    )]
     config_dir: Option<std::path::PathBuf>,
 
-    /// Log filter, in `tracing-subscriber` syntax.
-    ///
-    /// `RUST_LOG` still wins when it is set, because that is the variable an operator already reaches
-    /// for and a flag that silently overrode it would be a surprise.
-    #[arg(long)]
+    #[arg(long, help = "Log filter, in tracing-subscriber syntax.")]
     log: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    // Set the configuration directory before anything reads it, and before the runtime starts.
-    //
-    // `std::env::set_var` is not thread-safe against a concurrent `getenv`, and Rust 2024 marks it
-    // `unsafe` for exactly that reason. Doing it here — in `main`, single-threaded, before the tokio
-    // runtime exists — is the only placement where it is sound. It is also deliberately conditional:
-    // when `--config-dir` was not passed, an existing `MANAROUTER_CONFIG_DIR` from the environment is
-    // left alone.
     if let Some(dir) = &args.config_dir {
         std::env::set_var("MANAROUTER_CONFIG_DIR", dir);
     }
@@ -66,9 +39,6 @@ fn main() -> anyhow::Result<()> {
         "manarouter-relay starting"
     );
 
-    // The startup sequence lives in `manarouter_relay::startup` so `mr serve` composes exactly the
-    // same code path. `main` only owns the two things a library must not: the process-wide log
-    // subscriber and the environment, both set above, plus the exit code below.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -82,7 +52,6 @@ fn main() -> anyhow::Result<()> {
         .await
     });
 
-    // Listener failures use exit code 2 so service logs can distinguish them from a panic.
     match outcome {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -92,13 +61,9 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Install the log subscriber.
 fn init_tracing(flag: Option<&str>) {
     use tracing_subscriber::EnvFilter;
 
-    // Precedence: `RUST_LOG`, then `--log`, then the crate default. `RUST_LOG` first because it is
-    // the variable an operator already has set and reaching for, and a flag that silently overrode it
-    // would be a surprise rather than a convenience.
     let filter = std::env::var("RUST_LOG")
         .ok()
         .or_else(|| flag.map(str::to_owned))

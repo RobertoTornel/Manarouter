@@ -1,13 +1,3 @@
-/* Manarouter panel — design language
- *
- * Greys carry all structure: backgrounds, borders, dividers, hierarchy.
- * One accent, pink, used sparingly for interaction and emphasis only
- * (active nav, focus rings, primary button, selected row, links).
- * Semantic colours only semantically:
- *   green #4cc38a success/healthy · amber #d9a441 warning/degraded/pending · red #ef6a6a error/destructive.
- * Pink is never destructive and never an error; red is never decorative.
- */
-
 :root {
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
@@ -26,7 +16,6 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Every interactive element gets a visible pink focus ring. */
 :focus { outline: none; }
 
 .mono, code { font-family: var(--mono); font-size: 12px; }
@@ -44,15 +33,11 @@ body {
 
 .noscript { padding: 24px; color: var(--tx2); }
 
-/* ---------- shell ---------- */
-
 #shell {
   display: grid;
   height: 100vh;
 }
 
-/* The display rules above would beat the UA stylesheet's [hidden] { display: none },
- * so hide-ability is restated explicitly. #shell toggles hidden for the login gate. */
 #shell[hidden], #login-root[hidden], [hidden] { display: none !important; }
 
 .sidebar {
@@ -67,7 +52,6 @@ body {
   color: var(--tx1);
 }
 
-/* The mark is decorative here: the name is right next to it, so the alt text is empty. */
 .brand-mark {
   display: block;
   flex: none;
@@ -75,34 +59,17 @@ body {
 
 .brand-name { letter-spacing: 0.02em; }
 
-.sidebar nav ul {
-  list-style: none;
-}
+.sidebar nav ul { list-style: none; }
 
 .sidebar nav a {
   text-decoration: none;
   border-left: 2px solid transparent;
 }
 
+.sidebar nav a[aria-current="page"] { border-left-color: var(--pink); }
 
-/* Pink appears here exactly once per the design language: the active nav item. */
-.sidebar nav a[aria-current="page"] {
-  border-left-color: var(--pink);
-}
-
-/* ---------- live combo visualizer ----------
- *
- * Sits inside the Combos <li>, under its link. The height is fixed on purpose: the block fills and
- * empties as requests come and go, and every nav item below it must stay exactly where it was.
- * Fixed height means the longest route must be clipped rather than wrapped — the full text is in
- * the element's title, so nothing is lost, and the layout never moves.
- *
- * Colour never carries meaning alone: the state ("live", "12s ago", "control plane unreachable")
- * remains in the live region and the title, and the live edge has a pulsing dot.
- */
 .combo-live {
   overflow: hidden;
-  border-left: 2px solid var(--line2);
   font-family: var(--mono);
   font-size: 11px;
   line-height: 1.35;
@@ -114,38 +81,22 @@ body {
 }
 .combo-live-link:focus-visible { outline: 1px solid var(--pink); outline-offset: 2px; }
 
-.combo-live-head {
-  justify-content: space-between;
-}
+.combo-live-head { justify-content: space-between; }
 
 .combo-live-combo,
-.combo-live-route {
+.combo-live-route,
+.combo-live-empty {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-
-.combo-live-route {
-  margin-top: 3px;
 }
 
 .combo-live-empty {
   display: flex;
   align-items: center;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-/* Resting the pointer on the block opens it in place. The fixed height above is what keeps every
- * nav item below exactly where it was while requests come and go; hover is a deliberate act, so
- * the block is allowed to grow (and to wrap the route it could only ellipsize) for as long as the
- * pointer stays. Nothing is hidden behind a tooltip any more. */
-.combo-live:hover {
-  overflow: visible;
-}
-
+.combo-live:hover { overflow: visible; }
 .combo-live:hover .combo-live-combo,
 .combo-live:hover .combo-live-route,
 .combo-live:hover .combo-live-empty {
@@ -155,11 +106,7 @@ body {
   overflow-wrap: anywhere;
 }
 
-/* In flight: a green edge and a dot that pulses while it is true. The animation is decoration —
- * removing it (reduced motion, or a browser that will not run it) leaves the green edge, and the
- * live region still says "live". */
 .combo-live[data-state="live"] { border-left-color: var(--green); }
-
 .combo-live[data-state="live"] .combo-live-combo::before {
   content: "";
   display: inline-block;
@@ -176,12 +123,6 @@ body {
   50% { opacity: 1; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .combo-live[data-state="live"] .combo-live-combo::before { animation: none; opacity: 1; }
-}
-
-/* Cannot ask: amber, and the line says so. Not an error dump — the sidebar is not the place for
- * one, and the reason (relay down) is already named in the word. */
 .combo-live[data-state="unreachable"] { border-left-color: var(--amber); }
 .combo-live[data-state="unreachable"] .combo-live-empty { color: var(--amber); }
 
@@ -226,14 +167,12 @@ body {
 .dot-amber { background: var(--amber); }
 .dot-red { background: var(--red); }
 
-/* ---------- main area ---------- */
-
 #main {
   overflow-y: auto;
   min-height: 0;
   flex: 1;
 }
-#main:focus { outline: none; } /* programmatic focus target; ring would be noise */
+#main:focus { outline: none; }
 
 .toolbar {
   display: flex;
@@ -241,7 +180,16 @@ body {
 }
 .toolbar .spacer { flex: 1; }
 
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.stack > .field,
+.stack > .card { margin-bottom: 0; }
+
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.grid-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0 12px; }
 
 .stat-grid {
   display: grid;
@@ -251,18 +199,12 @@ body {
 .stat .v { font-size: 15px; margin-top: 2px; overflow-wrap: anywhere; }
 .stat .s { color: var(--tx3); font-size: 11px; }
 
-/* ---------- tables ---------- */
-
 .table-scroll {
-  /* A wide table must not widen the mobile layout viewport. Making the
-     scroller a containing block keeps its sticky header's overflow inside it. */
   position: relative;
   max-height: calc(100vh - 210px);
 }
 
-table.tbl {
-  font-size: 13px;
-}
+table.tbl { font-size: 13px; }
 
 .tbl th {
   text-align: left;
@@ -286,19 +228,11 @@ table.tbl {
   overflow-wrap: anywhere;
 }
 .tbl tr:last-child td { border-bottom: none; }
-
-/* Selected row is one of the sanctioned pink uses. */
 .tbl tbody tr.row-click { cursor: pointer; }
-
 .tbl .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-/* The compact numeric cell pairs a value with a pencil; without this the two wrap onto two lines in
-   a narrow drawer column. */
 .tbl .num .icon-btn { margin-left: 3px; }
 .tbl .actions { text-align: right; white-space: nowrap; }
 .tbl .actions > * { margin-left: 4px; }
-
-/* A model row's three controls belong on one line. Stacked, the visibility toggle alone made every
-   row 126px tall and the 4,288-row table more than half a million pixels. */
 
 .pager {
   display: flex;
@@ -322,8 +256,6 @@ table.tbl {
 .pager .input { width: auto; padding: 4px 6px; font-size: 12px; }
 .pager-pages { color: var(--tx3); font-size: 11.5px; white-space: nowrap; }
 
-/* ---------- chips ---------- */
-
 .chip {
   color: var(--tx2);
   background: var(--bg2);
@@ -333,40 +265,13 @@ table.tbl {
 .chip-red   { color: var(--red);   border-color: color-mix(in srgb, var(--red) 45%, transparent);   background: var(--red-dim); }
 .chip-pink  { color: var(--pink);  border-color: color-mix(in srgb, var(--pink) 40%, transparent);  background: var(--pink-dim); }
 .chip-neutral { color: var(--tx2); }
-/* A chip that is also a button, and whether it is currently on.
- *
- * The modality editor is a row of toggle chips, so "selected" has to be visible without reading
- * the label: the state lives in the fill, not in the text. `chip-active` had no rule at all, so
- * every chip in that editor rendered identically and an operator could not tell which modalities
- * were already enabled. */
 button.chip {
   cursor: pointer;
   font: inherit;
   line-height: 1.6;
 }
-.chip-active,
-button.chip.chip-active {
-  color: var(--bg0);
-  border-color: var(--pink);
-  background: var(--pink);
-  font-weight: 600;
-}
 
-/* ---------- buttons ---------- */
-
-.btn {
-  appearance: none;
-}
-/* A button label never wraps: "Edit" broken across two lines reads as a rendering bug. */
-
-/* Primary action: pink fill, white text — the strongest accent on any screen. */
-
-/* Destructive actions are red — never pink. */
-
-
-
-/* The per-model test is a labelled button: an icon alone reads as decoration in a dense table, and
-   this is the first thing an operator reaches for when a model stops answering. */
+.btn { appearance: none; }
 .btn-test {
   display: inline-flex;
   align-items: center;
@@ -390,12 +295,23 @@ button.chip.chip-active {
 .icon-btn:disabled { opacity: 0.4; cursor: default; }
 .icon-btn.danger:hover { color: var(--red); background: var(--red-dim); }
 
+.pin-btn {
+  border: 0;
+  background: none;
+  color: var(--tx3);
+  line-height: 1;
+  padding: 2px 3px;
+  cursor: pointer;
+}
+.pin-btn:hover,
+.pin-btn.pinned { color: var(--pink); background: var(--pink-dim); }
+.pin-btn svg.i { width: 13px; height: 13px; }
+.pin-btn.pinned svg.i { fill: currentColor; stroke-width: 1; }
+
 svg.i { width: 14px; height: 14px; display: block; }
 
 .spin { animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-
-/* ---------- forms ---------- */
 
 .field { margin-bottom: 10px; min-width: 0; }
 .field > label {
@@ -404,12 +320,9 @@ svg.i { width: 14px; height: 14px; display: block; }
   color: var(--tx2);
   margin-bottom: 3px;
 }
-.input {
-  width: 100%;
-}
-.input.mono { font-family: var(--mono); font-size: 12px; }
+.input { width: 100%; }
+.input.mono,
 textarea.input { font-family: var(--mono); font-size: 12px; }
-
 .input[aria-invalid="true"] { border-color: var(--red); }
 
 .secret-field { border: 2px solid var(--pink-deep); padding: 6px; background: var(--bg2); }
@@ -419,11 +332,6 @@ textarea.input { font-family: var(--mono); font-size: 12px; }
 .hint { margin: 3px 0 0; }
 .hint .mono { color: var(--tx2); }
 
-/* ---------- help affordance (I2) ---------- */
-
-/* A tiny "?" beside a setting's label. Deliberately quiet: it must be findable when wanted and
- * invisible when not. Hover and keyboard focus reveal the same text — a hover-only tooltip is
- * unusable without a mouse, which is the whole reason this is a button and not a `title`. */
 .help-dot {
   appearance: none;
   background: var(--bg2);
@@ -436,43 +344,15 @@ textarea.input { font-family: var(--mono); font-size: 12px; }
   cursor: help;
   vertical-align: middle;
   position: relative;
-  flex: none;          /* never squeezed by a long label in the same flex row */
+  flex: none;
   line-height: 1;
 }
 .help-dot:hover, .help-dot:focus-visible { color: var(--tx1); border-color: var(--pink); }
 
-/* Fixed-position pseudo-element escapes the overflow boxes (#main, drawer, dialog and tables),
- * unlike an absolute ::after, and stays next to its dot during scrolling. dom.js measures the
- * wrapped bubble once, then sets viewport coordinates in these custom properties. `data-tip`
- * supplies the content, with the same rule for hover and keyboard focus. */
-.help-dot:hover::after, .help-dot:focus-visible::after {
-  content: attr(data-tip);
-  position: fixed;
-  top: var(--tip-top, 50vh);
-  left: var(--tip-left, 50vw);
-  z-index: 90;                       /* above the drawer (40), dialogs (60) and toasts (80) */
-  width: max-content;
-  max-width: min(320px, calc(100vw - 16px));
-  max-height: calc(100vh - 16px);    /* a full paragraph stays inside the viewport too */
-  overflow-y: auto;
-  white-space: normal;
-  overflow-wrap: anywhere;           /* a 60-character unbroken provider id still wraps */
-  text-align: start;                 /* follows the document direction, not a hard-coded left */
-  background: var(--bg3);
-  color: var(--tx1);
-  border: 1px solid var(--line2);
-  padding: 6px 8px;
-  font: 11.5px/1.45 var(--sans);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
-  pointer-events: none;              /* cannot swallow the hover that opened it */
-}
-/* Off-screen, visually hidden twin used only to measure exact wrapped dimensions before showing
- * the pseudo-element. It lives on <body>; it is not an aria-description (the sr-only span is). */
+.help-dot:hover::after,
+.help-dot:focus-visible::after,
 .tip-measure {
   position: fixed;
-  top: 0;
-  left: -10000px;
-  z-index: -1;
   width: max-content;
   max-width: min(320px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
@@ -486,9 +366,21 @@ textarea.input { font-family: var(--mono); font-size: 12px; }
   padding: 6px 8px;
   font: 11.5px/1.45 var(--sans);
 }
+.help-dot:hover::after,
+.help-dot:focus-visible::after {
+  content: attr(data-tip);
+  top: var(--tip-top, 50vh);
+  left: var(--tip-left, 50vw);
+  z-index: 90;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+.tip-measure {
+  top: 0;
+  left: -10000px;
+  z-index: -1;
+}
 
-/* The label line, used only when a field has help text: the label and the dot share one line
- * without nesting the button inside the label (a label may not contain labelable elements). */
 .label-line { display: flex; align-items: center; gap: 5px; margin-bottom: 3px; min-width: 0; }
 .label-line > label {
   font-size: 12px;
@@ -496,11 +388,6 @@ textarea.input { font-family: var(--mono); font-size: 12px; }
   margin: 0;
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.sr-only {
-  position: absolute;
-  clip-path: inset(50%);
 }
 
 .field-error {
@@ -521,8 +408,6 @@ textarea.input { font-family: var(--mono); font-size: 12px; }
 .form-errors ul { margin: 4px 0 0; padding-left: 18px; }
 .form-errors li { margin: 2px 0; }
 
-/* The one OAuth failure a click can clear: the link to Google's verification page, with the
-   instruction beside it. Also shown inside toasts (there without the button styling). */
 .verification-cta {
   display: flex;
   align-items: center;
@@ -546,265 +431,47 @@ textarea.input { font-family: var(--mono); font-size: 12px; }
 }
 .form-ok ul { margin: 4px 0 0; padding-left: 18px; }
 
-fieldset.hedge {
+fieldset.hedge,
+fieldset.plain {
   border: 1px solid var(--line);
   padding: 10px 12px;
   margin: 0 0 12px;
 }
-fieldset.hedge legend, fieldset.plain legend {
+fieldset.hedge legend,
+fieldset.plain legend {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--tx3);
   padding: 0 6px;
 }
-fieldset.plain { border: 1px solid var(--line); padding: 10px 12px; margin: 0 0 12px; }
 
-/* One on/off row: box, its label, optional "?" dot, optional hint. Wraps rather than overflowing,
- * so a long label at 360px drops to a second line instead of pushing the box off-screen. */
 .check-row { display: flex; align-items: center; gap: 3px 7px; margin-bottom: 8px; flex-wrap: wrap; }
 .check-row label { color: var(--tx2); cursor: pointer; min-width: 0; overflow-wrap: anywhere; }
-/* The hint takes a line of its own inside the flex row; the sr-only description stays absolute. */
 .check-row .hint { flex: 1 0 100%; margin: 0; }
-/* Existing hand-built check rows have the label as the final node; let it fill spare room so the
- * help dot remains visibly beside its text in both directions, and can wrap at narrow widths. */
 .check-row.has-help label { flex: 1 1 auto; }
 
-/* ---------- checkboxes and switches use the pink accent (I3) ---------- */
-
-/* accent-color paints the native control, so a ticked box is pink in every browser that supports
- * it (all current ones) without a hand-built control to keep accessible. A checkbox with no
- * label of its own gets a pointer cursor from its wrapping label; standalone ones are set here. */
 input[type="checkbox"], input[type="radio"] {
   cursor: pointer;
   flex: none;
 }
-/* The global :focus-visible ring applies here too, but a 14px box needs a little air around it or
- * the ring reads as part of the border. Explicit so it survives any per-view outline resets. */
 input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
   outline: 2px solid var(--pink);
   outline-offset: 2px;
 }
 
-/* Custom switch, for settings that read better as on/off than as ticked/unticked. The real
- * checkbox stays in the DOM and keeps focus, keyboard and screen-reader behaviour; only its
- * painted box is replaced. */
-.switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
-.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
-.switch .track {
-  width: 30px;
-  height: 17px;
-  background: var(--bg3);
-  border: 1px solid var(--line2);
-  position: relative;
-  transition: background 120ms linear, border-color 120ms linear;
-  flex: none;
-}
-.switch .track::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  inset-inline-start: 2px;      /* logical, so the knob starts on the reading-direction side */
-  width: 11px;
-  height: 11px;
-  background: var(--tx3);
-  transition: transform 120ms ease-out, background 120ms linear;
-}
-.switch input:checked + .track { background: var(--pink-dim); border-color: var(--pink); }
-.switch input:checked + .track::after { transform: translateX(13px); background: var(--pink); }
-/* The same 13px slide, mirrored: translateX is physical even when inset-inline-start is not. */
-.switch:dir(rtl) input:checked + .track::after { transform: translateX(-13px); }
-.switch input:focus-visible + .track { outline: 2px solid var(--pink); outline-offset: 2px; }
-
-.grid-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0 12px; }
-
-/* ---------- quota chunks (Feature 1) ---------- */
-
-/* Filled pink = REMAINING. That inversion is the point of the widget: an operator reads a full
- * bar as "plenty left", which is true here and false in the usual used-meter. The view states it
- * in words as well — colour alone must never be the only explanation. */
-.chunks {
-  display: inline-flex;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-  gap: 2px;
-  align-items: center;
-  vertical-align: middle;
-}
-.chunk {
-  width: 9px;
-  height: 14px;
-  flex: 1 1 9px;
-  min-width: 2px;
-  max-width: 9px;
-  background: var(--bg3);
-  border: 1px solid var(--line2);
-  display: inline-block;
-}
-.chunk.on { background: var(--quota-tone, var(--pink)); border-color: var(--quota-tone, var(--pink)); }
-.chunk.half {
-  background: linear-gradient(to right, var(--quota-tone, var(--pink)) 50%, var(--bg3) 50%);
-  border-color: var(--quota-tone, var(--pink));
-}
-.chunks-na { color: var(--tx3); font-family: var(--mono); font-size: 12px; }
-.quota-pct { font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; }
-.quota-legend { margin: 6px 0 0; }
-
-/* ---------- quota windows: one colour scale, bars, glance chips ---------- */
-
-/* Green above 50% left, amber at 50% or less, red at 20% or less — the thresholds live in
- * format.js (QUOTA_STATUS_*) and every element here only consumes the tone they pick. Pink is
- * deliberately absent: in this panel pink means "interactive", never "healthy". */
-.quota-level-ok { --quota-tone: var(--green); --quota-tone-dim: var(--green-dim); }
-.quota-level-alert { --quota-tone: var(--amber); --quota-tone-dim: var(--amber-dim); }
-.quota-level-critical { --quota-tone: var(--red); --quota-tone-dim: var(--red-dim); }
-.quota-level-unknown { --quota-tone: var(--tx3); --quota-tone-dim: var(--bg3); }
-
-.quota-legend-dot {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  background: var(--quota-tone);
-  margin-right: 5px;
-  vertical-align: 0;
-}
-
-/* Accounts share the width. One card per row left a single short row of numbers stranded in a
- * 1200 px card and pushed the request ledger below thirteen screens of mostly empty space. */
-.quota-cards {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
-  align-items: start;
-  margin-bottom: 12px;
-}
-.quota-cards .quota-account { margin-bottom: 0; }
-
-/* Providers are the outer grouping. The block is a drop target and its heading is the handle;
- * accounts keep the same grid they had before, so a provider with several quotas still reads as
- * one row of cards rather than a column of full-width panels. */
-.quota-provider {
-  transition: border-color .12s, box-shadow .12s;
-}
-.quota-provider.dragging { opacity: .45; }
-.quota-provider.drag-over { border-color: var(--pink); }
-.quota-provider-head {
-  min-width: 0;
-  margin-bottom: 9px;
-  padding-bottom: 7px;
-}
-.quota-provider-head h2 {
-  margin: 0 0 0 3px;
-  min-width: 0;
-  font-family: var(--mono);
-  font-size: 13px;
-  letter-spacing: 0;
-  text-transform: none;
-  color: var(--tx1);
-}
-.quota-provider-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--tx3);
-  font-size: 11.5px;
-}
-.quota-provider-count {
-  margin-left: auto;
-  flex: 0 0 auto;
-  font-family: var(--mono);
-  text-transform: uppercase;
-  letter-spacing: .04em;
-}
-.quota-provider .quota-cards { margin-bottom: 0; }
-
-.quota-account { transition: border-color .12s, box-shadow .12s; }
-.quota-account.dragging { opacity: .45; }
-.quota-account-title { display: flex; gap: 4px; }
-.quota-account-title h2 { flex: 1 1 auto; }
-.quota-grip { flex: 0 0 auto; cursor: grab; color: var(--tx3); opacity: .7; }
-.quota-account:hover .quota-grip,
-.quota-provider-head:hover .quota-grip { opacity: 1; }
-
-/* The account name can contain an e-mail address; a flex item's automatic minimum width would
- * otherwise push the refresh button out of a narrow card instead of wrapping the address. */
-.quota-account > .toolbar h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-
-/* An account whose worst window is empty should be visible from the page edge, not only from the
- * row that says so. Grey means "no window was quantified", not "fine". */
-.quota-account { border-left: 3px solid var(--line2); }
-.quota-account.quota-level-ok { border-left-color: var(--green); }
-.quota-account.quota-level-alert { border-left-color: var(--amber); }
-.quota-account.quota-level-critical { border-left-color: var(--red); }
-
-/* name · bar · readout, with the reset countdown trailing on the right. */
-.quota-window {
-  display: grid;
-  grid-template-columns: 58px minmax(0, 1fr);
-  column-gap: 12px;
-  row-gap: 2px;
-  align-items: center;
-  padding: 9px 0;
-  border-top: 1px solid var(--line);
-}
-.quota-window:first-of-type { border-top: 0; padding-top: 2px; }
-.quota-window-name { font-family: var(--mono); }
-.quota-window-usage { display: flex; align-items: center; gap: 10px; row-gap: 4px; flex-wrap: wrap; min-width: 0; }
-.quota-bar {
-  flex: 0 1 320px;
-  min-width: 80px;
-  height: 8px;
-  background: var(--bg3);
-  border: 1px solid var(--line2);
-  overflow: hidden;
-}
-.quota-bar-fill { display: block; height: 100%; background: var(--quota-tone); }
-.quota-readout { display: inline-flex; gap: 8px; align-items: baseline; white-space: nowrap; }
-.quota-window .quota-pct { color: var(--quota-tone); }
-.quota-used { color: var(--tx3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
-/* Pushed to the right edge of the row: it qualifies the number, it is not a footnote under it. */
-.quota-reset-in { margin-left: auto; color: var(--tx3); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-
-/* The at-a-glance strip: one line per account, its windows as chips that jump to the card. */
-.quota-glance { flex-direction: column; margin: 4px 0 8px; }
-.quota-glance-provider {
+.checkbox-row {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  margin-top: 8px;
-  padding: 5px 0 3px;
-  border-top: 1px solid var(--line2);
-}
-.quota-glance-provider:first-child { border-top: 0; }
-.quota-glance-provider .mono { color: var(--tx1); font-size: 12px; }
-.quota-glance-provider .hint { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.quota-glance-provider + .quota-glance-account { border-top: 0; }
-.quota-glance-account {
-  flex-wrap: wrap;
-  border-top: 1px solid var(--line);
-}
-.quota-glance-account:first-child { border-top: 0; }
-.quota-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  font-family: var(--mono);
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--quota-tone);
-  background: var(--quota-tone-dim);
-  border: 1px solid color-mix(in srgb, var(--quota-tone) 40%, transparent);
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0.5rem 0 0.25rem;
+  font-size: 0.875rem;
+  line-height: 1.35;
   cursor: pointer;
 }
-.quota-chip:hover { border-color: var(--quota-tone); }
-/* The countdown rides inside the chip, a shade quieter than the number it qualifies. */
-.quota-chip-reset { opacity: .72; }
+.checkbox-row input[type="checkbox"] { margin: 0.15rem 0 0; flex: 0 0 auto; }
+.checkbox-row input:disabled + span { opacity: 0.6; }
 
-/* ---------- banners, callouts ---------- */
-
-/* Amber: a warning that a change is saved but not live. Never red — nothing is wrong. */
 .banner {
   display: flex;
   align-items: center;
@@ -828,91 +495,6 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
   font-size: 12.5px;
 }
 .callout strong { color: var(--tx1); }
-
-/* .empty-state lives in lab.css, which loads after this sheet. */
-
-/* ---------- combo steps ---------- */
-
-.combo-layout {
-  display: grid;
-  gap: 12px;
-}
-
-.combo-list button {
-  display: block;
-  width: 100%;
-  text-align: left;
-  background: transparent;
-  border: none;
-  border-bottom: 1px solid var(--line);
-  color: var(--tx1);
-  padding: 7px 8px;
-  cursor: pointer;
-  font: 13px var(--sans);
-}
-.combo-list li:last-child button { border-bottom: none; }
-.combo-list button:hover { background: var(--bg3); }
-.combo-list button[aria-current="true"] { background: var(--pink-dim); box-shadow: inset 2px 0 0 var(--pink); }
-
-ol.steps { list-style: none; margin: 0; padding: 0; }
-
-.step-level { max-width: 148px; }
-.step-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 6px;
-  border: 1px solid var(--line);
-  background: var(--bg2);
-  margin-bottom: 6px;
-}
-.step-row.drag-over { border-color: var(--pink); }
-.step-row.dragging { opacity: 0.5; }
-
-.step-pos {
-  font-family: var(--mono);
-  color: var(--pink);
-  font-size: 12px;
-  min-width: 20px;
-  text-align: center;
-  flex: none;
-}
-.step-ref { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
-.step-flag {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  color: var(--tx3);
-  font-size: 11px;
-  flex: none;
-  cursor: pointer;
-}
-.step-edit { flex: 1 1 auto; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-.step-edit .input { width: auto; flex: 1 1 120px; }
-
-/* The step editor is two rows when an operator restricts a step to some of a provider's accounts,
-   so it becomes a column of rows and the inner row keeps .step-edit's own layout. */
-.step-edit-wrap { flex: 1 1 auto; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.step-accounts {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--line);
-}
-/* `display: flex` would otherwise beat the hidden attribute a combo target sets. */
-.step-accounts[hidden] { display: none; }
-.step-accounts-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
-.step-accounts-head strong { font-size: 12px; font-weight: 600; }
-.step-accounts .checkbox-row { flex-wrap: wrap; align-items: center; gap: 6px; margin: 3px 0; font-size: 12px; }
-.step-accounts .checkbox-row input[type="checkbox"] { margin-top: 0; }
-.step-accounts .checkbox-row .hint { margin: 0; flex: 0 1 auto; overflow-wrap: anywhere; }
-
-/* A step picker: an input plus a list the page draws. The list floats over the rows below, so
-   the row must not clip it (overflow stays visible) and the wrapper owns the stacking order. */
-.add-step-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
-.add-step-row .add-kind { flex: 0 0 82px; width: 82px; }
-.add-step-row > .input { flex: 1 1 140px; min-width: 120px; }
 
 .search-select { position: relative; flex: 1 1 150px; min-width: 120px; }
 .search-select > .input { width: 100%; }
@@ -948,98 +530,10 @@ ol.steps { list-style: none; margin: 0; padding: 0; }
 .search-select-empty { color: var(--tx3); font-family: var(--sans); cursor: default; }
 .search-select-empty:hover { background: transparent; }
 
-/* ---------- key/value list ---------- */
-
 dl.kv { margin: 0; display: grid; grid-template-columns: minmax(120px, max-content) 1fr; gap: 4px 14px; }
 dl.kv dt { color: var(--tx3); }
 dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 
-/* ---------- provider list: sort, pins, inline detail ---------- */
-
-.provider-sort {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--tx3);
-  font-size: 11px;
-}
-.provider-sort .input {
-  width: auto;
-  min-width: 138px;
-  padding: 4px 7px;
-  font-size: 12px;
-}
-.provider-sort .hint { margin: 0; white-space: nowrap; }
-
-.provider-table .pin-col { width: 1%; padding-right: 2px; text-align: left; white-space: nowrap; }
-.pin-btn {
-  border: 0;
-  background: none;
-  color: var(--tx3);
-  line-height: 1;
-  padding: 2px 3px;
-  cursor: pointer;
-}
-.pin-btn:hover { color: var(--pink); background: var(--pink-dim); }
-.pin-btn.pinned { color: var(--pink); background: var(--pink-dim); }
-.pin-btn svg.i { width: 13px; height: 13px; }
-.pin-btn.pinned svg.i { fill: currentColor; stroke-width: 1; }
-.provider-grip { width: 14px; height: 16px; padding: 0; color: var(--tx3); cursor: grab; opacity: .65; }
-.provider-grip:active { cursor: grabbing; }
-.tbl tr:hover .provider-grip { opacity: 1; }
-.tbl tr.row-draggable { cursor: grab; }
-.tbl tr.row-draggable.dragging { opacity: 0.45; }
-.tbl tr.row-draggable.drag-over td { box-shadow: inset 0 2px 0 var(--pink); }
-.tbl tr.pinned-row td:first-child { box-shadow: inset 2px 0 0 var(--pink-dim); }
-
-.provider-work:empty { display: none; }
-.provider-work { padding: 10px 0 14px; }
-.tbl tr.provider-detail-row > td { padding: 0; background: var(--bg0); border-bottom: 1px solid var(--line2); }
-.tbl tr.provider-detail-row:hover > td { background: var(--bg0); }
-.tbl tr.provider-detail-row .work-panel { margin: 0 0 0 30px; scroll-margin-top: 24px; }
-.work-panel {
-  background: var(--bg1);
-  border: 1px solid var(--line2);
-  overflow: hidden;
-}
-.work-panel .drawer-head { background: var(--bg2); }
-.work-panel .drawer-body { padding: 12px 14px 24px; overflow: visible; }
-
-/* ---------- per-model editor ---------- */
-
-.model-table-scroll { max-height: min(48vh, 460px); }
-.tbl .model-price { white-space: nowrap; }
-.model-editor-row td { padding: 0; background: var(--bg2); }
-.model-editor-row[hidden] { display: none; }
-.model-editor {
-  padding: 12px 14px 14px;
-  border-left: 2px solid var(--pink-dim);
-}
-.model-editor-title { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-.model-editor-title .mono { color: var(--tx3); font-size: 11.5px; overflow-wrap: anywhere; }
-.model-field-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 8px 12px;
-}
-.model-field-grid .field { margin: 0; }
-.model-editor-group { margin-top: 10px; }
-.model-editor-label {
-  display: block;
-  color: var(--tx3);
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-.model-chip-row { display: flex; flex-wrap: wrap; gap: 4px; margin: 5px 0 0; }
-.model-editor-chip { cursor: pointer; font: inherit; font-size: 11px; padding: 2px 8px; }
-.model-editor-chip:hover { border-color: var(--pink); }
-.model-editor-chip.active { background: var(--pink-dim); border-color: var(--pink); color: var(--tx1); }
-.model-editor-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
-
-/* The per-model "Request overrides" disclosure (panel/model-overrides.js). It is an escape hatch
- * for a provider-specific knob, so it stays folded away — and every other override editor keeps the
- * same shape whether it sits in the Providers editor or the Models drawer. */
 .model-overrides { margin-top: 8px; }
 .model-overrides > summary {
   cursor: pointer;
@@ -1063,8 +557,6 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .model-overrides > summary:hover { color: var(--tx1); }
 .model-overrides > .hint { margin: 4px 0 6px; max-width: 76ch; line-height: 1.55; }
 .model-overrides textarea.input { min-height: 72px; width: 100%; }
-
-/* ---------- drawer (combo detail) ---------- */
 
 .drawer {
   position: fixed;
@@ -1101,8 +593,6 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   padding-bottom: 4px;
 }
 
-/* ---------- dialogs ---------- */
-
 .dialog-backdrop {
   position: fixed;
   inset: 0;
@@ -1112,13 +602,10 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   padding: 10vh 16px 16px;
   z-index: 60;
 }
-
 .dialog h2 { margin: 0 0 8px; font-size: 14px; }
 .dialog .dialog-msg { overflow-wrap: anywhere; }
 .dialog .dialog-warn { color: var(--amber); margin: 0 0 6px; }
 .dialog-actions { display: flex; justify-content: flex-end; }
-
-/* A content dialog's title row: heading on the left, close on the right. */
 .dialog-head {
   display: flex;
   align-items: baseline;
@@ -1129,17 +616,7 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .dialog-head .dialog-title { margin: 0; font-size: 14px; }
 .dialog-body { max-height: 60vh; overflow-y: auto; }
 
-/* ---------- copy affordances ---------- */
-
-/* Green is the panel's "this worked" colour (chips, health). A copy button flashing green for
- * 1.6 s is the same statement, so it borrows the same token rather than inventing a new one. */
 .copy-ok { color: var(--green) !important; border-color: var(--green) !important; }
-
-/* A value that is itself the copy target: monospace, and it says so on hover. */
-
-
-/* ---------- Quick Connect (Overview) ---------- */
-
 
 .key-reveal {
   display: flex;
@@ -1147,8 +624,6 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   margin: 10px 0;
 }
 .key-reveal .input { flex: 1; font-family: var(--mono); }
-
-/* ---------- toasts ---------- */
 
 .toasts {
   position: fixed;
@@ -1180,7 +655,6 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 @keyframes toast-in { from { transform: translateY(6px); opacity: 0; } }
 .toast-out { transition: opacity 0.15s; opacity: 0; }
 
-/* Semantic colours on toasts, used only semantically. */
 .toast-success { border-left-color: var(--green); }
 .toast-error   { border-left-color: var(--red); }
 .toast-warning { border-left-color: var(--amber); }
@@ -1189,85 +663,10 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .toast-msg { flex: 1; overflow-wrap: anywhere; }
 .toast ul { margin: 6px 0 0; padding-left: 18px; color: var(--tx2); }
 
-/* ---------- docs view ---------- */
-
-.docs-layout {
-  display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
-  gap: 12px;
-  align-items: start;
-}
-.docs-nav { list-style: none; margin: 0; padding: 0; }
-.docs-nav button {
-  display: block;
-  width: 100%;
-  text-align: left;
-  background: transparent;
-  border: none;
-  border-bottom: 1px solid var(--line);
-  color: var(--tx1);
-  padding: 7px 8px;
-  cursor: pointer;
-  font: 13px var(--sans);
-}
-.docs-nav li:last-child button { border-bottom: none; }
-.docs-nav button:hover { background: var(--bg3); }
-.docs-nav button[aria-current="true"] { background: var(--pink-dim); box-shadow: inset 2px 0 0 var(--pink); }
-
-/* Legacy, unused: view-docs.js renders documents as markdown via markdown.js
-   (HTML-escaped, fixed tag set) into .md-body. This block only suits verbatim text. */
-
-/* ---------- narrow screens ---------- */
-
-/* The panel targets 1280×720 with no page-level horizontal scroll; below 1100px the
-   sidebar narrows and the combo/docs panes stack. */
-@media (max-width: 1100px) {
-  .combo-layout, .docs-layout { grid-template-columns: minmax(0, 1fr); }
-}
-
-/* A quota row is name · bar · readout · reset on one line. Once the card is phone-narrow the name
-   column squeezes the bar into a sliver, so the name gets its own line and the bar the card's full
-   width. The chunks themselves shrink (with a 2px floor) instead of overflowing the row. */
-@media (max-width: 520px) {
-  .quota-window { grid-template-columns: minmax(0, 1fr); }
-  .quota-window-usage { grid-column: 1; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .spin { animation: none; }
-  .toast { animation: none; }
-}
-
-/* A checkbox and its sentence: the label has to read as one clickable target, and the box must
-   stay aligned with the text rather than drifting when the sentence wraps. */
-.checkbox-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.5rem;
-  margin: 0.5rem 0 0.25rem;
-  font-size: 0.875rem;
-  line-height: 1.35;
-  cursor: pointer;
-}
-
-.checkbox-row input[type="checkbox"] {
-  margin: 0.15rem 0 0;
-  flex: 0 0 auto;
-}
-
-.checkbox-row input:disabled + span {
-  opacity: 0.6;
-}
-
-/* --- degraded-configuration banner (panel/config-fixes.js) --------------------------------
-   Shown only while the configuration has problems, and it is the recovery surface when the
-   control plane started against an unloadable file: the panel is serving the error instead of a
-   working configuration, so this block has to be readable and its buttons obvious. Amber rather
-   than red — the router is up and the operator can fix this from here. */
 .config-fixes-slot:empty { display: none; }
 
 .config-fixes {
-  border-left: 3px solid var(--amber, #d9a441);
+  border-left: 3px solid var(--amber);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1294,12 +693,50 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 }
 
 .config-fixes-detail { line-height: 1.45; word-break: break-word; }
-
 .config-fixes-action { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .config-fixes-note { font-size: 0.8rem; opacity: 0.8; }
 .config-fixes-status { font-size: 0.8rem; }
-.config-fixes-status.kv-ok { color: var(--green, #4caf7d); }
-.config-fixes-status.kv-err { color: var(--red, #e05c5c); }
-
+.config-fixes-status.kv-ok { color: var(--green); }
+.config-fixes-status.kv-err { color: var(--red); }
 .config-fixes-foot { display: flex; justify-content: flex-end; }
 
+.peers-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.peers-head h2 { margin: 0; }
+.peers-badges { display: flex; gap: 8px; align-items: center; }
+.peers-code-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.peers-code { font-size: 1.35rem; letter-spacing: 0.08em; }
+.peers-conflict { border-color: var(--amber); margin-top: 12px; }
+.peers-diff {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+.peers-pre {
+  max-height: 180px;
+  overflow: auto;
+  padding: 8px;
+  margin: 4px 0 0;
+  background: var(--bg2);
+  border-radius: var(--radius-sm);
+  font-size: 0.8rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .combo-live[data-state="live"] .combo-live-combo::before { animation: none; opacity: 1; }
+  .spin { animation: none; }
+  .toast { animation: none; }
+}

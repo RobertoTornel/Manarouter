@@ -30,78 +30,24 @@ APP_NAME = os.environ.get("APP_NAME", "manarouter-vllm-qwen38")
 MODEL_ID = os.environ.get("MODEL_ID", "orcarouter/Qwen3.8-27B-Uncensored-NVFP4")
 GPU = os.environ.get("GPU", "RTX-PRO-6000")
 
-# Context window: 256k tokens. The model's own max_position_embeddings, so this is the largest
-# honest context rather than a number its rope table was never trained for.
 MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "262144"))
 
-# Longest single answer the engine will produce: 128k tokens, half the context.
-#
-# vLLM has no "max output" flag of its own - a request's max_tokens is bounded only by
-# max_model_len - so the ceiling is expressed through the generation config the engine starts
-# with. Without it a client that omits max_tokens inherits the checkpoint's own default, which is
-# far smaller and silently truncates long answers; with it the documented 128k is what the
-# deployment actually honours. The value must stay below MAX_MODEL_LEN, or a full-length answer
-# would not fit alongside any prompt at all.
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "131072"))
-# 32 slots rather than 6. Measured on this card at 6: kv_cache_usage_perc ~0.35, preemptions 0,
-# 8.6 GiB free - so the six-slot ceiling was starving the GPU, not protecting it. The binding
-# limit is max_num_batched_tokens (8192), which caps how much prefill work is in flight at once;
-# extra slots mostly add decode interleaving, which is what raises utilisation.
 MAX_NUM_SEQS = int(os.environ.get("MAX_NUM_SEQS", "32"))
 MAX_NUM_BATCHED_TOKENS = int(os.environ.get("MAX_NUM_BATCHED_TOKENS", "8192"))
 KV_CACHE_DTYPE = os.environ.get("KV_CACHE_DTYPE", "fp8")
-# 0.92 leaves ~8 GiB for the driver and CUDA context on a 96 GiB card. 0.90 measured 88,703 MiB
-# used, so this is a small, safe step rather than a leap to 1.0 (which would OOM the context).
 GPU_MEMORY_UTILIZATION = os.environ.get("GPU_MEMORY_UTILIZATION", "0.92")
 
-# MTP is real here: the checkpoint carries 15 mtp.* tensors and mtp_num_hidden_layers: 1. Measured
-# acceptance at 3 speculative tokens is 50.5% (see README); the knob stays env-driven so the
-# 2-vs-3 comparison needs no code change.
 SPEC_METHOD = os.environ.get("SPEC_METHOD", "mtp")
 NUM_SPECULATIVE_TOKENS = int(os.environ.get("NUM_SPECULATIVE_TOKENS", "3"))
 
-# How long an idle container is kept before the platform reclaims it.
-#
-# This is the dial that decides whether the next request is warm or pays a cold start, and it was
-# 1200 s (20 min) - which is why a normal working pause produced "no upstreams available" 503s: the
-# card had already been reclaimed and vLLM needs ~306 s to answer again. An hour keeps a card that
-# was used in the last hour warm, which covers ordinary pauses between turns without paying to hold
-# a GPU around the clock. Paired with MIN_CONTAINERS below, which is the stronger of the two.
 SCALEDOWN_WINDOW = int(os.environ.get("SCALEDOWN_WINDOW", "3600"))
 
-# How many containers the platform keeps warm regardless of idleness.
-#
-# scaledown_window alone is not enough: it bounds how long a *stopped* container waits, and the
-# platform is free to reclaim earlier under capacity pressure. min_containers is the explicit
-# "keep N warm" instruction.
-#
-# Zero, not one. An always-warm card is billed around the clock whether or not a request
-# arrives - roughly $2,180 a month for a card that may sit idle all day - and a cold start is
-# the price of not paying that. The relay rents the card when a request needs it
-# (`auto_start_rentals`) and holds the request through the boot, so idle time costs nothing.
-# Raising this to 1 is a deliberate decision to trade money for a warm first byte.
 MIN_CONTAINERS = int(os.environ.get("MIN_CONTAINERS", "0"))
 
-# How long enter() waits for the engine to answer /health before failing the container.
-# It must sit below startup_timeout (300 s): enter() polling is what keeps the port closed
-# until vLLM actually serves, so the platform's boot budget is the outer bound and this is
-# the inner one. A genuinely broken image fails here with a readable error instead of being
-# killed by the platform cap.
 ENGINE_READY_TIMEOUT_S = int(os.environ.get("ENGINE_READY_TIMEOUT_S", "270"))
 PROBE_INTERVAL_S = 5
 
-
-# Whether the platform proxy requires a Modal token to reach the server.
-#
-# This was hardcoded True, which makes the endpoint callable by anyone holding the URL:
-# authentication is the only thing between a stranger and unlimited inference on this
-# workspace, and max_containers=1 does not bound spend - it bounds concurrency, so a
-# stranger simply queues. It defaults to authenticated now, and the open posture is an
-# explicit opt-in so enabling it is a decision rather than an inherited default.
-#
-# This is independent of the provider credentials in manarouter: those authenticate the
-# router to the endpoint. With this false, the Modal proxy token is required as well,
-# which is what the other rental providers on this workspace already send.
 UNAUTHENTICATED = os.environ.get("UNAUTHENTICATED", "false").strip().lower() in ("1", "true", "yes")
 
 HF_CACHE = "/root/.cache/huggingface"
@@ -123,10 +69,6 @@ VOLUMES = {
     FLASHINFER_CACHE: flashinfer_cache,
 }
 
-# CUDA 13 devel: vLLM 0.34 resolves torch 2.14.0+cu130, so the toolkit must agree with it, and
-# FlashInfer compiles kernels with nvcc at runtime, which the runtime image does not ship. Verified
-# on this image: nvcc 13.0, torch 2.14.0+cu130, vLLM 0.34.0, transformers 5.22.2, FlashInfer
-# 0.7.3, device capability (12, 0).
 vllm_image = (
     modal.Image.from_registry("nvidia/cuda:13.0.1-devel-ubuntu22.04", add_python="3.12")
     .apt_install("git", "curl", "build-essential", "ninja-build")
@@ -144,13 +86,9 @@ vllm_image = (
             "TORCHINDUCTOR_CACHE_DIR": TORCH_CACHE + "/inductor",
             "TRITON_CACHE_DIR": TORCH_CACHE + "/triton",
             "FLASHINFER_CACHE_DIR": FLASHINFER_CACHE,
-            # HF_TOKEN is deliberately absent: it arrives from the manarouter-hf secret at runtime.
-            # An empty entry here would override the secret, which is exactly how the first deploy
-            # failed with "You are trying to access a gated repo".
         }
     )
 )
-
 
 def _engine_command():
     cmd = [
@@ -178,9 +116,7 @@ def _engine_command():
         ]
     return cmd
 
-
 _OVERRIDE_FLAG = None
-
 
 def _generation_config_flag():
     """The vLLM flag that overrides the checkpoint generation config, or None.
@@ -209,17 +145,12 @@ def _generation_config_flag():
     _OVERRIDE_FLAG = ""
     return None
 
-
 @app.server(
     image=vllm_image,
     gpu=GPU,
     volumes=VOLUMES,
     secrets=[modal.Secret.from_name("manarouter-hf")],
     port=8000,
-    # Boot budget: 300 s, per the operator. Measured cold boots through the waker are ~152 s,
-    # so this holds a 2x margin; the older 45-minute cap kept a broken boot (a bad image pull,
-    # a weight mismatch) pinned and silent for three quarters of an hour before it failed.
-    # A container killed at the cap fails the request visibly, which is the honest failure.
     startup_timeout=300,
     scaledown_window=SCALEDOWN_WINDOW,
     min_containers=MIN_CONTAINERS,
@@ -234,17 +165,6 @@ class ServingServer:
         cmd = _engine_command()
         print("engine starting: " + " ".join(cmd), flush=True)
         self.proc = subprocess.Popen(cmd, env=os.environ.copy())
-        # Block until the engine actually accepts connections.
-        #
-        # This used to return the moment Popen succeeded. app.server() then checks that the
-        # port is open, finds it closed - vLLM needs ~306 s to load weights, JIT FlashInfer and
-        # capture CUDA graphs - and gives up on registering the upstream. The container stays
-        # alive and /metrics answers 200 on loopback, but the platform proxy reports
-        # "no upstreams available" forever after, because nothing re-registers it. That is the
-        # exact 503 this endpoint kept returning.
-        #
-        # Polling here instead keeps enter() inside startup_timeout, so the port is up before
-        # the platform looks at it.
         self._await_engine()
 
     def _await_engine(self):
@@ -280,11 +200,6 @@ class ServingServer:
         except subprocess.TimeoutExpired:
             self.proc.kill()
 
-
-# ---------------------------------------------------------------------------------------------
-# Custom jobs
-# ---------------------------------------------------------------------------------------------
-
 JOB_IMAGES = {
     "torch": modal.Image.from_registry("nvidia/cuda:13.0.1-devel-ubuntu22.04", add_python="3.12")
     .apt_install("git", "curl", "build-essential")
@@ -292,7 +207,6 @@ JOB_IMAGES = {
     "vllm": vllm_image,
     "plain": modal.Image.debian_slim(python_version="3.12").apt_install("git", "curl", "jq"),
 }
-
 
 @app.function(
     image=JOB_IMAGES["torch"],
@@ -322,7 +236,7 @@ def run_job(command, image="torch", timeout_s=3600, env_json="{}", script="", fi
 
     Nothing is left behind: the temp tree is removed after the command finishes.
     """
-    timeout_s = int(timeout_s)  # the CLI may hand over a string
+    timeout_s = int(timeout_s)
     env = os.environ.copy()
     try:
         env.update({str(k): str(v) for k, v in json.loads(env_json).items()})
@@ -331,14 +245,11 @@ def run_job(command, image="torch", timeout_s=3600, env_json="{}", script="", fi
 
     started = time.time()
 
-    # A per-job working tree, so uploaded files and the script have somewhere to live that cannot
-    # collide with the image or the mounted Volumes.
     job_dir = tempfile.mkdtemp(prefix="job-")
     env["JOB_DIR"] = job_dir
     try:
         for rel, content in json.loads(files_json or "{}").items():
             dest = os.path.normpath(os.path.join(job_dir, rel.lstrip("/")))
-            # The docstring promises files under $JOB_DIR; a "../" path would write elsewhere.
             if not dest.startswith(job_dir + os.sep):
                 raise ValueError("path escapes the job directory: %s" % rel)
             os.makedirs(os.path.dirname(dest) or job_dir, exist_ok=True)
@@ -363,8 +274,6 @@ def run_job(command, image="torch", timeout_s=3600, env_json="{}", script="", fi
             cwd=job_dir,
         )
         elapsed = time.time() - started
-        # Commit the caches on the way out, so a job that populates the HF or model cache keeps
-        # its work for the next one; without this the write is lost at teardown.
         for v in (hf_cache, vllm_cache, torch_cache):
             try:
                 v.commit()
@@ -377,8 +286,6 @@ def run_job(command, image="torch", timeout_s=3600, env_json="{}", script="", fi
             "image": image,
             "stdout": completed.stdout[-20000:],
             "stderr": completed.stderr[-8000:],
-            # Any file the job dropped in its working directory comes back with the result, so a
-            # job can return a plot or a JSON blob without a Volume round trip.
             "outputs": _collect_outputs(job_dir),
         }
     except subprocess.TimeoutExpired as e:
@@ -392,9 +299,7 @@ def run_job(command, image="torch", timeout_s=3600, env_json="{}", script="", fi
             "stdout": out[-8000:],
         }
     finally:
-        # The docstring promises the temp tree is removed; warm containers would otherwise keep it.
         shutil.rmtree(job_dir, ignore_errors=True)
-
 
 def _collect_outputs(job_dir, limit=64 * 1024):
     """Files a job wrote into its working directory, as {name: text} for the small ones."""
@@ -404,7 +309,6 @@ def _collect_outputs(job_dir, limit=64 * 1024):
             for name in names:
                 path = os.path.join(root, name)
                 rel = os.path.relpath(path, job_dir)
-                # The staged script is an input, not an output.
                 if rel == "job_script.py":
                     continue
                 try:
@@ -418,7 +322,6 @@ def _collect_outputs(job_dir, limit=64 * 1024):
     except OSError:
         pass
     return out
-
 
 @app.local_entrypoint()
 def cli(command="", image="torch", timeout_s=3600, script_file=""):

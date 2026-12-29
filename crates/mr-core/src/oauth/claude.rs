@@ -1,51 +1,3 @@
-//! Anthropic Claude: the subscription login Claude Code performs, finished by hand.
-//!
-//! ## Why this flow is "paste", not loopback or device
-//!
-//! Claude's OAuth client is registered to a redirect on **Anthropic's** origin,
-//! [`claude::CODE_CALLBACK`]. That page cannot redirect anywhere local, so the browser leaves this
-//! machine and never comes back: it renders the authorization code (as `code#state`) for the human
-//! to copy into the panel. In the trait's vocabulary the platform is therefore neither
-//! [`begins_with_loopback`](OAuthPlatform::begins_with_loopback) nor a device flow — there is no
-//! user code to type at the provider and nothing to poll. It declares
-//! [`paste_redirect_uri`](OAuthPlatform::paste_redirect_uri), which is exactly the signal the
-//! session layer uses to skip binding a listener and wait for a submitted redirect instead.
-//!
-//! The practical consequence is that **this is the one login that works on a headless box with the
-//! browser on a different machine**, without a tunnel: the URL is opened wherever the human is, and
-//! the code is typed back. It is also the flow OmniRoute, CLIProxyAPI and every other Claude Code
-//! impersonator implements, which is why the shape is well attested even though Anthropic
-//! documents none of it.
-//!
-//! ## The exchange is JSON and repeats the state
-//!
-//! The token endpoint takes `application/json`, not a form ([`flow::Http::post_json`]), and requires
-//! the same `state` the authorization request carried — not merely the verifier. That is why this
-//! platform implements [`exchange_code_with_state`](OAuthPlatform::exchange_code_with_state) and
-//! refuses the stateless [`exchange_code`](OAuthPlatform::exchange_code): a verifier without its
-//! state is answered with `invalid_request`.
-//!
-//! ## Tokens
-//!
-//! The response is `{access_token, refresh_token, expires_in, scope, token_type, account?}`.
-//! Refresh tokens **rotate**: the response always carries a new one, and the presented one stops
-//! working. A refresh that somehow omits it therefore keeps the old value rather than dropping the
-//! credential — see [`refresh_with_context`](OAuthPlatform::refresh_with_context).
-//!
-//! `// UNCERTAIN:` no primary source states the access-token lifetime. `expires_in` is honoured
-//! when present (observed: 8 hours); [`DEFAULT_TTL_SECS`] only covers a response that omits it, and
-//! is deliberately short so an unlabelled token is refreshed early rather than used dead.
-//!
-//! The access token is `sk-ant-oat01-…` and is sent as `Authorization: Bearer`, **never**
-//! `x-api-key`; the relay's `AuthKind::OAuth` path does that, and the catalogue template for
-//! `claude-code` declares OAuth so no key-shaped credential can be configured by accident.
-//!
-//! ## Identity
-//!
-//! The token response's `account` object (`uuid`, `email_address`) is persisted in
-//! [`TokenSet::extra`], so multi-account identity costs no request. Only a refresh — which returns
-//! no `account` — falls back to `GET /api/oauth/profile`, and only when the extras were lost.
-
 use async_trait::async_trait;
 use http::{HeaderName, HeaderValue};
 use serde_json::{json, Value};
@@ -61,32 +13,16 @@ use crate::error::Result;
 use crate::published::{claude, CLAUDE_CODE_CLIENT_ID};
 use crate::quota::claude::CLAUDE_CODE_VERSION;
 
-/// Anthropic's Claude subscription, logged in the way the Claude Code CLI logs in.
 pub struct Claude;
 
 impl Claude {
-    /// Registry id, matching `oauth_platform` on the `claude-code` catalogue template.
     pub const ID: &'static str = "claude";
 }
 
-/// Fallback access-token lifetime when the response omits `expires_in`, in seconds. An hour is
-/// shorter than the observed eight, so the worst case is one unnecessary refresh.
 const DEFAULT_TTL_SECS: i64 = 3600;
 
-/// Refresh four hours before expiry, the window `docs/10-oauth-overview.md §5` records for Claude.
-///
-/// `// UNCERTAIN:` that number appears in no primary source. If the real window is shorter, a
-/// request can fail with a 401 that the refresher repairs on the spot; if it is longer, a still-valid
-/// token is renewed early, which is cheap and rotates the refresh credential sooner. Neither outcome
-/// loses the account.
 const REFRESH_LEAD_SECS: u64 = 4 * 60 * 60;
 
-/// Build the authorization URL.
-///
-/// `code=true` comes first and is not a boolean the endpoint reads: the CLI sends the literal
-/// string, and the page uses it to render the code for copy-and-paste instead of attempting a
-/// redirect. Dropping it produces a page that tries to reach the redirect URI and leaves the human
-/// with no code.
 fn authorization_url(state: &str, pkce: &Pkce) -> String {
     format!(
         "{}?code=true&client_id={}&response_type=code&redirect_uri={}&scope={}\
@@ -100,10 +36,6 @@ fn authorization_url(state: &str, pkce: &Pkce) -> String {
     )
 }
 
-/// Turn a token response into a [`TokenSet`].
-///
-/// `previous_refresh` carries the presented refresh token: a rotating response replaces it, and a
-/// response without one leaves it intact.
 fn token_set_from(body: &str, previous_refresh: Option<&str>) -> Result<TokenSet> {
     let value: Value = serde_json::from_str(body)
         .map_err(|e| oauth_error(format!("Claude token response is not JSON: {e}")))?;
@@ -137,10 +69,6 @@ fn token_set_from(body: &str, previous_refresh: Option<&str>) -> Result<TokenSet
     Ok(tokens)
 }
 
-/// Copy the `account` object out of a token response into the token set's extras.
-///
-/// Only the two fields that make a useful identity line are kept. The organization id is stored
-/// because the profile endpoint is scoped by it, but it is never sent anywhere by this module.
 fn carry_account(tokens: &mut TokenSet, value: &Value) {
     let Some(account) = value.get("account").and_then(Value::as_object) else {
         return;
@@ -158,11 +86,6 @@ fn carry_account(tokens: &mut TokenSet, value: &Value) {
     }
 }
 
-/// Read an identity out of `/api/oauth/profile`.
-///
-/// The payload is `{account: {uuid, email_address, full_name}, organization: {...}}`. It is parsed
-/// tolerantly — a missing `account` wrapper, `email` instead of `email_address`, and a plan under
-/// the organization — because the endpoint is undocumented and its shape has changed before.
 fn identity_from_profile(body: &str) -> Result<AccountIdentity> {
     let value: Value = serde_json::from_str(body)
         .map_err(|e| oauth_error(format!("Claude profile response is not JSON: {e}")))?;
@@ -223,14 +146,11 @@ impl OAuthPlatform for Claude {
         false
     }
 
-    /// The signal that makes this a paste flow: a redirect URI that belongs to someone else.
     fn paste_redirect_uri(&self) -> Option<&'static str> {
         Some(claude::CODE_CALLBACK)
     }
 
     fn redirect_ports(&self) -> RedirectPorts {
-        // Inert: no listener is bound for this flow. Callers must consult
-        // `paste_redirect_uri()`/`begins_with_loopback()` before using these.
         RedirectPorts {
             host: "",
             primary: 0,
@@ -252,9 +172,6 @@ impl OAuthPlatform for Claude {
         Ok(authorization_url(state, pkce))
     }
 
-    /// Refused: the exchange needs the `state` the authorization request carried, which a
-    /// stateless call cannot supply. The session layer routes this platform through
-    /// [`exchange_code_with_state`](Self::exchange_code_with_state).
     async fn exchange_code(
         &self,
         _code: &str,
@@ -301,9 +218,6 @@ impl OAuthPlatform for Claude {
         token_set_from(&reply.body, None)
     }
 
-    /// Refresh: same endpoint, **JSON** body. The presented refresh token is single-use, so a
-    /// response that omits the replacement keeps the old one instead of leaving the account
-    /// without a way to renew itself.
     async fn refresh(&self, refresh_token: &str) -> Result<TokenSet> {
         let http = Http::shared()?;
         let body = json!({
@@ -328,9 +242,6 @@ impl OAuthPlatform for Claude {
         token_set_from(&reply.body, Some(refresh_token))
     }
 
-    /// Keep the account facts across a refresh: the token response for a refresh grant carries no
-    /// `account`, and re-fetching the profile on every renewal would turn a local refresh into a
-    /// network round trip.
     async fn refresh_with_context(
         &self,
         refresh_token: &str,
@@ -379,8 +290,6 @@ impl OAuthPlatform for Claude {
         identity_from_profile(&reply.body)
     }
 
-    /// The bearer, exactly as the CLI sends it. No `x-api-key`: a subscription token is refused on
-    /// that header, and the catalogue template cannot carry one.
     fn apply_credential(&self, tokens: &TokenSet) -> Vec<(HeaderName, HeaderValue)> {
         header("Authorization", &format!("Bearer {}", tokens.access_token))
             .into_iter()
@@ -399,8 +308,6 @@ impl OAuthPlatform for Claude {
         Duration::from_secs(REFRESH_LEAD_SECS)
     }
 
-    /// Not a device flow: there is no user code and nothing to poll, which is why
-    /// [`paste_redirect_uri`](Self::paste_redirect_uri) is what selects this platform's login shape.
     async fn device_start(&self) -> Result<DeviceAuthorization> {
         Err(oauth_error(
             "Claude login has no device-code flow; use the paste-the-code login",

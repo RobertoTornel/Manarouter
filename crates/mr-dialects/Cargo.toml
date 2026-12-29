@@ -15,6 +15,5 @@ serde_json = { workspace = true }
 bytes = { workspace = true }
 thiserror = { workspace = true }
 memchr = { workspace = true }
-# Cursor's prompt digest is a sha256; the codec computes it, not mr-core.
 sha2 = { workspace = true }
 flate2 = { workspace = true }

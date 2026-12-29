@@ -1,44 +1,3 @@
-//! Freebuff transport: the catalog-era device protocol around one chat turn.
-//!
-//! Freebuff's backend (`www.codebuff.com/api/v1`) admits a chat turn only when it looks like the
-//! CLI's, and the released CLI (0.2.39, the catalog era) never opens a free *session* at all —
-//! the identity the server checks is carried per request instead:
-//!
-//! 1. **Device key** — the CLI registers an Ed25519 key once per install
-//!    (`POST /api/v1/freebuff/device-keys`, body `{"publicKey": <b64url>, "client": "cli"}`) and
-//!    signs every catalog/chat request with it. The relay registers one per credential and caches
-//!    it in [`FreebuffState`]; the signature covers `freebuff-device-v1`, the method, the path,
-//!    the millisecond timestamp, the SHA-256 of the exact bytes sent (the gzipped bytes when the
-//!    body is gzipped; the empty-body hash for GETs), and the catalog `fetchId` — joined with
-//!    `\n`, no trailing newline.
-//! 2. **Catalog** — `GET /api/v1/freebuff/models` returns the account's model catalog: stable
-//!    row `key`s, per-account `handle`s (which rotate), display labels and a `fetchId` tying
-//!    later requests to the fetch. The chat body's `model` must be the row's *handle* — a legacy
-//!    wire id is refused with `free_mode_invalid_agent_model`. A row is matched to a wire model
-//!    id by the FNV-style legacy digest (`mr_dialects::freebuff::legacy_model_digest`) against
-//!    the row's `legacyDigests` (and by display name when the digest names an older id). Handles
-//!    rotate, so the catalog is refetched when its TTL passes.
-//! 3. **Run chain** — `POST /api/v1/agent-runs` `START` with `agentId: base3-free-catalog`
-//!    (one root for every model now; the server picks the model from the handle), which mints
-//!    the `runId` the chat body's `codebuff_metadata` carries, and a `FINISH` after the turn.
-//! 4. **The turn** — `POST /api/v1/chat/completions` with the enveloped body
-//!    (`mr_dialects::freebuff::envelope`: the Buffy system-prompt marker, the handle, the
-//!    metadata), **gzipped** (`Content-Encoding: gzip` — the CLI gzips every chat body), signed
-//!    with the device key, and the CLI's ai-sdk User-Agent. The answer is OpenAI SSE, which the
-//!    relay renders like any other OpenAI-wire upstream's.
-//!
-//! 5. **Session** — the released CLI also admits a one-hour free session per account
-//!    (`POST /api/v1/freebuff/session/admission`), refreshes it with GET heartbeats (which never
-//!    extend the fixed `expiresAt`), and ends it with DELETE (`/attempt` for a `cli:` id). The
-//!    relay keeps one session per credential and reuses it across turns, ending a previous
-//!    model's session before switching. The ad prelude is requested with the CLI's `cli_chat`
-//!    shape; without a UI nothing is rendered, so only a real, rendered first-party impression
-//!    could ever be reported — this transport never fabricates impressions or engagement.
-//!
-//! Everything here is HTTP request/response over the relay's pooled client. Failures surface as
-//! [`UpstreamError::Connect`] at the call site so the relay's ordinary failover treats a refused
-//! Freebuff turn like any other provider failure.
-
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -52,53 +11,35 @@ use tokio::sync::Mutex;
 
 use crate::upstream::{Upstream, UpstreamRequest, UpstreamResponse};
 
-/// How long a fetched catalog (handles + `fetchId`) is trusted. The handles rotate server-side;
-/// ten minutes is well inside the rotation the capture observed while keeping the per-turn cost
-/// at one signed GET instead of two.
 const CATALOG_TTL: Duration = Duration::from_secs(600);
 
-/// Cap on a side-call's error body read, for the log line and error text only.
 const MAX_ERROR_BODY: usize = 4_096;
 
-/// The CLI's session call timeout (`FRL` in 0.2.39): 20 seconds.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The fixed free-session window: one hour from admission.
 const SESSION_WINDOW_MS: u64 = 3_600_000;
 
-/// The chat User-Agent the released CLI sends — server-checked (the older
-/// `runtime/bun/...` spelling is refused), captured verbatim.
 const CHAT_USER_AGENT: &str =
     "ai-sdk/openai-compatible/0.0.0-test/codebuff ai-sdk/provider-utils/3.0.25 runtime/browser";
 
-/// The User-Agent the CLI's agent-runs and other non-chat calls carry.
 const BUN_USER_AGENT: &str = "Bun/1.3.14";
 
-/// The User-Agent on ad calls (`POST /api/v1/ads*`).
 const AD_USER_AGENT: &str = "Freebuff-CLI/0.2.39";
 
-/// The browser User-Agent the ad request claims as its device (`BR("linux")` in the CLI).
 const CHROME_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
 
-/// The client version the released CLI reports.
 const CLIENT_VERSION: &str = "0.2.39";
 
-/// Errors the transport reports upward. All of them are connect-class: the relay cools the
-/// account, tries the next step, and never blames the client for a refusal the provider aimed
-/// at the account.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// A side call or the turn itself could not be completed.
     #[error("freebuff transport: {0}")]
     Transport(String),
-    /// The credential was refused by a registration or catalog call.
     #[error("freebuff transport: credential refused: {0}")]
     Auth(String),
 }
 
 impl Error {
-    /// The body of the OpenAI-shaped error the relay renders for this failure.
     pub fn body(&self) -> Bytes {
         Bytes::from(
             serde_json::json!({
@@ -113,15 +54,11 @@ impl Error {
     }
 }
 
-/// One registered device key. The private key lives only here, in process memory; the wire sees
-/// the registered `keyId` and Ed25519 signatures made with [`ring`].
 struct DeviceKey {
     key_id: String,
     key_pair: Ed25519KeyPair,
 }
 
-/// One catalog row's request metadata: the rotating handle and the display label the prompt's
-/// `Model:` line carries.
 #[derive(Clone)]
 struct CatalogHandle {
     key: String,
@@ -129,20 +66,15 @@ struct CatalogHandle {
     display_name: String,
 }
 
-/// One fetched model catalog: the per-account handles and the `fetchId` that ties a chat request
-/// to the fetch the handles came from.
 #[derive(Clone)]
 struct Catalog {
     fetch_id: String,
-    /// wire model id (and catalog row key) → catalog row handle and display label.
     handles: std::collections::HashMap<String, CatalogHandle>,
-    /// slugified display name → catalog row handle and display label (name fallback).
     by_name: std::collections::HashMap<String, CatalogHandle>,
     fetched_at: SystemTime,
 }
 
 impl Catalog {
-    /// Resolve a configured wire id, row key or display name to the catalog handle.
     fn resolve(&self, requested: &str) -> Option<&CatalogHandle> {
         if let Some(found) = self.handles.get(requested) {
             return Some(found);
@@ -159,33 +91,16 @@ fn name_slug(s: &str) -> String {
         .collect::<String>()
 }
 
-/// Per-credential caches: one device key, one live catalog, and one admitted session per
-/// credential.
-///
-/// The key is the credential *value* rather than the account id: the transport sees the header
-/// the relay's auth layer produced, and keying on it is correct under key rotation by
-/// construction.
 #[derive(Default)]
 pub struct FreebuffState {
     devices: Mutex<std::collections::HashMap<String, Arc<DeviceKey>>>,
     catalogs: Mutex<std::collections::HashMap<String, Catalog>>,
     sessions: Mutex<std::collections::HashMap<String, Session>>,
-    /// One admission at a time per credential: an account has a single live session, and a second
-    /// concurrent admission would supersede the first one's instance mid-turn.
     admission_locks: Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
-    /// The credential's Freebuff user id (the OAuth `me` id), set once per process by the
-    /// call site. The CLI sends it as `x-freebuff-acting-user-id` on every authenticated
-    /// call and uses its install id as `codebuff_metadata.client_id`.
     user_ids: Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl FreebuffState {
-    /// Record the account's Freebuff user id for `x-freebuff-acting-user-id`.
-    ///
-    /// Async, like every other accessor on this state: the call site runs on the relay's
-    /// tokio workers, and a `blocking_lock` there panics ("Cannot block the current thread
-    /// from within a runtime") — which is exactly what a release relay did on 2026-12-16,
-    /// taking the process down on the first Freebuff turn.
     pub async fn set_user_id(&self, credential: &str, user_id: String) {
         if user_id.is_empty() {
             return;
@@ -197,8 +112,6 @@ impl FreebuffState {
             .or_insert(user_id);
     }
 
-    /// The recorded user id, or an empty string (the header is then omitted — the CLI only
-    /// adds it when it knows the id).
     async fn user_id(&self, credential: &str) -> String {
         self.user_ids
             .lock()
@@ -210,24 +123,17 @@ impl FreebuffState {
 }
 
 impl FreebuffState {
-    /// The process-wide state. One relay process shares one set of caches: the device key and
-    /// the catalog belong to the *account*, not to the request that happened to register them,
-    /// and two workers registering two keys for one account would multiply the account's
-    /// registered devices for nothing.
     pub fn shared() -> Arc<Self> {
         static SHARED: std::sync::OnceLock<Arc<FreebuffState>> = std::sync::OnceLock::new();
         Arc::clone(SHARED.get_or_init(|| Arc::new(Self::default())))
     }
 }
 
-/// Read one response's body to bytes (bounded) for the side calls.
 async fn collect_bounded(resp: &mut UpstreamResponse, max: usize) -> Vec<u8> {
     match &mut resp.body {
         crate::upstream::Body::Complete(bytes) => bytes[..bytes.len().min(max)].to_vec(),
         crate::upstream::Body::Empty => Vec::new(),
         crate::upstream::Body::Streaming { .. } | crate::upstream::Body::Channel(_) => {
-            // The side calls are unary JSON answers; the pooled client may still hand them back
-            // as streams, so poll to completion with the same cap the error paths use.
             let mut out = Vec::new();
             let body = std::mem::replace(&mut resp.body, crate::upstream::Body::Empty);
             let mut body = std::pin::pin!(body);
@@ -248,11 +154,6 @@ async fn collect_bounded(resp: &mut UpstreamResponse, max: usize) -> Vec<u8> {
     }
 }
 
-/// Issue one side call and return `(status, body)`.
-///
-/// The `Upstream` client owns the pool, the proxy policy and the timeouts; the transport only
-/// picks the URL, headers and body. A transport-level failure (DNS, TLS, reset) is an `Error`
-/// rather than a status, so the caller can tell "the provider refused" from "we never got there".
 async fn side_call(
     upstream: &Upstream,
     request: UpstreamRequest,
@@ -260,8 +161,6 @@ async fn side_call(
     side_call_bounded(upstream, request, MAX_ERROR_BODY).await
 }
 
-/// [`side_call`] with an explicit body cap — the catalog is a real payload (dozens of model
-/// rows), not an error body, and needs the larger bound.
 async fn side_call_bounded(
     upstream: &Upstream,
     request: UpstreamRequest,
@@ -277,12 +176,8 @@ async fn side_call_bounded(
     Ok((status, headers, body))
 }
 
-/// Build the header set a side call carries: bearer, the CLI's Bun UA, and extras.
 fn side_headers(credential: &str, extra: &[(&str, String)]) -> HeaderMap {
     let mut map = HeaderMap::with_capacity(4 + extra.len());
-    // A credential that is not a valid header value (a stray newline, say) must not panic the
-    // request task: the header is left off and the provider answers 401, which the callers already
-    // report as a refused credential.
     if let Ok(value) = HeaderValue::from_str(&format!("Bearer {credential}")) {
         map.insert(http::header::AUTHORIZATION, value);
     }
@@ -292,8 +187,6 @@ fn side_headers(credential: &str, extra: &[(&str, String)]) -> HeaderMap {
     );
     map.insert(http::header::ACCEPT, HeaderValue::from_static("*/*"));
     for (name, value) in extra {
-        // An empty value is worse than an absent header (the CLI adds
-        // `x-freebuff-acting-user-id` only when it knows the id), so empties are dropped.
         if value.is_empty() {
             continue;
         }
@@ -311,9 +204,6 @@ fn base(url: &str) -> String {
     url.trim_end_matches('/').to_owned()
 }
 
-/// The scheme+host origin of a base URL (`https://www.codebuff.com`), for URLs that live outside
-/// the `/api/v1` base (device-keys lives at the origin's `/api/v1/freebuff/device-keys` too, so
-/// this matches the CLI's `apiHost`).
 fn base_origin(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -352,13 +242,10 @@ fn refusal_text(body: &[u8]) -> String {
     if trimmed.is_empty() {
         "(no body)".to_owned()
     } else {
-        // Characters, not bytes: the body is the provider's, and a byte cut can land inside a
-        // multi-byte character, which would panic here.
         trimmed.chars().take(300).collect()
     }
 }
 
-/// A random UUID v4 (lowercase, hyphenated) for the client-minted instance id.
 fn uuid_like() -> String {
     let rng = ring::rand::SystemRandom::new();
     let mut bytes = [0u8; 16];
@@ -387,7 +274,6 @@ fn sha256_hex(data: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Milliseconds since the epoch, the device-signature timestamp's unit.
 fn now_ms() -> Result<u64, Error> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -395,16 +281,10 @@ fn now_ms() -> Result<u64, Error> {
         .map_err(|_| Error::Transport("clock before the epoch".to_owned()))
 }
 
-/// The device-signature payload: `freebuff-device-v1\nMETHOD\npath\ntimestampMs\nbodySha256\nfetchId`,
-/// joined with `\n`, no trailing newline. `body_sha` is the hash of the exact bytes sent — the
-/// gzipped bytes when `Content-Encoding: gzip` is on, the empty-body hash for a GET.
 fn signature_payload(method: &str, path: &str, ts: u64, body_sha: &str, fetch_id: &str) -> String {
     format!("freebuff-device-v1\n{method}\n{path}\n{ts}\n{body_sha}\n{fetch_id}")
 }
 
-/// Sign one request with the device key and add the signature headers. `body` is the exact
-/// bytes that will go on the wire (already gzipped when `Content-Encoding: gzip` is on). The
-/// bearer and any other extras ride `extra` so the header order is built in one place.
 fn signed_headers(
     key: &DeviceKey,
     method: &Method,
@@ -439,8 +319,6 @@ fn signed_headers(
             .map_err(|_| Error::Transport("device signature is not a header value".to_owned()))?,
     );
     for (name, value) in extra {
-        // Empties are dropped: an `x-freebuff-acting-user-id: ` header is a worse signal
-        // than none (the CLI adds it only when it knows the id).
         if value.is_empty() {
             continue;
         }
@@ -454,15 +332,12 @@ fn signed_headers(
     Ok(headers)
 }
 
-/// The persisted device-key record (the CLI's `device-key.json` shape): one Ed25519 key per
-/// install and a `registrations` map of scope → registered `keyId`.
 fn device_key_path() -> std::path::PathBuf {
     mr_core::config::state_dir()
         .join("freebuff")
         .join("device-key.json")
 }
 
-/// Load the persisted key and registrations, if the file is present and valid.
 fn load_stored_device_key() -> Option<(
     Ed25519KeyPair,
     String,
@@ -494,7 +369,6 @@ fn load_stored_device_key() -> Option<(
     Some((key_pair, public_key, private_key, registrations))
 }
 
-/// Persist the device key (mode 0600 inside a 0700 directory), like the CLI's store.
 fn save_stored_device_key(
     public_key: &str,
     private_key: &str,
@@ -528,7 +402,6 @@ fn save_stored_device_key(
     }
 }
 
-/// The CLI's registration scope: `<apiHost> token:<sha256(token) first 32 hex>`.
 fn device_scope(credential: &str, api_origin: &str) -> String {
     format!(
         "{} token:{}",
@@ -537,7 +410,6 @@ fn device_scope(credential: &str, api_origin: &str) -> String {
     )
 }
 
-/// Register (or reuse) the credential's device key.
 async fn device_key(
     upstream: &Upstream,
     state: &FreebuffState,
@@ -613,9 +485,6 @@ async fn device_key(
     Ok(key)
 }
 
-/// Fetch the account's model catalog: handles for every row plus the `fetchId`. Cached per
-/// credential for [`CATALOG_TTL`]; handles rotate and a stale one is refused, so the TTL is a
-/// rotation bound, not a correctness claim — a refusal on the turn refetches.
 async fn catalog(
     upstream: &Upstream,
     state: &FreebuffState,
@@ -629,8 +498,6 @@ async fn catalog(
             return Ok(cached.clone());
         }
     }
-    // The signature's path is the request's absolute path; the base URL already ends in
-    // /api/v1, so the path here is only its suffix. The signature covers the full path.
     let suffix = "/freebuff/models";
     let full_path = "/api/v1/freebuff/models";
     let url = format!("{base}{suffix}", base = base(base_url));
@@ -639,7 +506,6 @@ async fn catalog(
         &Method::GET,
         full_path,
         b"",
-        // The catalog fetch itself carries no fetchId; the payload's last element is empty.
         "",
         &[
             ("Authorization", format!("Bearer {credential}")),
@@ -671,15 +537,6 @@ async fn catalog(
     let fetch_id = value["fetchId"].as_str().unwrap_or_default().to_owned();
     let mut handles = std::collections::HashMap::new();
     let mut by_name = std::collections::HashMap::new();
-    // The candidate wire ids the digest match runs over: every id upstream has ever served on
-    // this wire (upstream's constants, read 2026-12-16). A row names the ids it replaces by
-    // their legacy digests; a configured model outside this list cannot be matched and is
-    // reported as such rather than guessed.
-    //
-    // Rows whose digests name ids older than any snapshot cannot match by digest at all — the
-    // second pass matches those by display name: the wire id's model tail and the row's display
-    // name, reduced to lowercase alphanumerics, compare equal. The digest pass always wins when
-    // it matches; the name pass only fills rows the digest pass could not.
     for row in value["rows"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         let Some(handle) = row["handle"].as_str() else {
             continue;
@@ -714,7 +571,7 @@ async fn catalog(
     }
     for wire_id in KNOWN_WIRE_MODELS {
         if handles.contains_key(*wire_id) {
-            continue; // the digest pass already resolved this id
+            continue;
         }
         let tail = name_slug(wire_id.rsplit('/').next().unwrap_or(wire_id));
         if let Some(resolved) = by_name.get(&tail) {
@@ -735,11 +592,6 @@ async fn catalog(
     Ok(catalog)
 }
 
-/// The wire model ids the digest match runs over: every id upstream has served on this wire
-/// (read from upstream's `common/src/constants/*`, 2026-12-16, including the legacy ids the
-/// pre-catalog dialect map carried). The catalog names legacy ids only by digest, so this list
-/// is the match space; an id missing here resolves to no handle and the turn fails with an
-/// explicit "no catalog handle" rather than a guess.
 const KNOWN_WIRE_MODELS: &[&str] = &[
     "anthropic/claude-fable-5.1",
     "anthropic/claude-opus-4.8",
@@ -810,33 +662,19 @@ const KNOWN_WIRE_MODELS: &[&str] = &[
     "z-ai/glm-5.3-prime",
 ];
 
-/// One admitted free session: the account's live slot, pinned to one model. The instance id
-/// is the `cli:` id the client minted; admission binds it server-side. A session's window is
-/// fixed for one hour at admission — heartbeats report state but never extend `expiresAt`.
 #[derive(Clone)]
 struct Session {
     instance_id: String,
-    /// The catalog row key admission echoed back in `model`.
     model: String,
-    /// The catalog handle this session was admitted for.
     handle: String,
-    /// Wall-clock ms at which the server stops honouring the session (admission's fixed
-    /// `expiresAt`). Heartbeats never move this value.
     expires_at_ms: u64,
-    /// Per-session trace id carried in `codebuff_metadata.trace_session_id`.
     trace_session_id: String,
-    /// Per-session chat id used in the ad prelude (`sessionId`).
     chat_session_id: String,
-    /// Turns already run in this session; the next turn's `llm_step_number`.
     step_number: u32,
 }
 
-/// Re-admit this long before the window closes, so a turn never starts on a session that
-/// lapses mid-request.
 const SESSION_MARGIN_MS: u64 = 60_000;
 
-/// The per-turn inputs admission needs: where to call, which row pin, and the catalog fetch
-/// the signature must name.
 struct Admission<'a> {
     base_url: &'a str,
     model: &'a str,
@@ -845,23 +683,16 @@ struct Admission<'a> {
     proxy: Option<&'a crate::proxy::ProxyEndpoint>,
 }
 
-/// The instance-id prefix the CLI mints (`oxA` in 0.2.39). The instance header carries it; the
-/// desktop attempt id is the same id with it stripped (`y9`).
 const INSTANCE_PREFIX: &str = "cli:";
 
-/// The client-environment profile. The relay has no terminal to describe, so it sends the CLI's
-/// own collector-failed form (`v1;err=1`), the same value the chat metadata carries.
 const CLIENT_ENV: &str = "v1;err=1";
 
-/// What a session call answered. The statuses mirror the CLI's `xaA` handling: a live session,
-/// an absent one, or a refusal the caller acts on.
 #[derive(Debug)]
 enum SessionReply {
     Active(SessionState),
     None,
 }
 
-/// The active-session fields the admission/heartbeat answer carries.
 #[derive(Clone, Debug)]
 struct SessionState {
     instance_id: String,
@@ -869,8 +700,6 @@ struct SessionState {
     expires_at_ms: u64,
 }
 
-/// The session path for a method and instance id: admission is its own route, DELETE uses
-/// `/attempt` for a `cli:`-prefixed id, and GET/DELETE otherwise hit `/session`.
 fn session_path(method: &Method, instance_id: Option<&str>) -> String {
     match *method {
         Method::POST => "/api/v1/freebuff/session/admission".to_owned(),
@@ -885,17 +714,6 @@ fn session_path(method: &Method, instance_id: Option<&str>) -> String {
     }
 }
 
-/// The headers of the CLI's session wire (`xaA` in 0.2.39, captured on the wire).
-///
-/// - Every call carries bearer, the host timezone (omitted for UTC), the client env and version,
-///   and the catalog protocol/fetch pair.
-/// - Multi-session (`cli:`-prefixed instance) adds the multi-session + purchase-continuity pair;
-///   POST/DELETE add the bare-UUID `x-freebuff-desktop-attempt-id`; GET heartbeat adds
-///   `x-freebuff-heartbeat` and `x-freebuff-include-unused-rate-limits`; a compact GET adds
-///   `x-freebuff-compact-session`.
-/// - The instance id rides on GET/DELETE (or when multi-session); POST adds the model handle and
-///   `x-freebuff-wallet-spend-limit: session`.
-/// - Session calls never carry the chat-only `x-freebuff-acting-user-id`.
 fn session_extras(
     method: &Method,
     credential: &str,
@@ -958,9 +776,6 @@ fn session_extras(
     extras
 }
 
-/// Read a session answer's active fields. The server's `expiresAt` (ISO-8601) is authoritative;
-/// when it is absent the answer's `remainingMs` is used from `now`. A heartbeat answer that
-/// omits `expiresAt` keeps the previous session's fixed expiry passed in as `fallback`.
 fn parse_session_active(
     value: &serde_json::Value,
     instance_id: &str,
@@ -999,7 +814,6 @@ fn parse_session_active(
     })
 }
 
-/// Parse an ISO-8601 UTC timestamp with millisecond precision (`2026-12-20T13:25:57.653Z`).
 fn parse_rfc3339_ms(text: &str) -> Option<u64> {
     let text = text.trim();
     let (date, time) = text.split_once('T')?;
@@ -1021,7 +835,6 @@ fn parse_rfc3339_ms(text: &str) -> Option<u64> {
     let year: i64 = parts.next()?.parse().ok()?;
     let month: i64 = parts.next()?.parse().ok()?;
     let day: i64 = parts.next()?.parse().ok()?;
-    // The text is the server's: keep the date arithmetic and the millisecond product in range.
     if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
@@ -1037,7 +850,6 @@ fn parse_rfc3339_ms(text: &str) -> Option<u64> {
     Some(secs * 1000 + millis)
 }
 
-/// Howard Hinnant's `days_from_civil`: proleptic Gregorian date to days since 1970-01-01.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -1048,7 +860,6 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// RFC-3339 with milliseconds (`2026-12-20T13:25:57.653Z`) for `expiresAt`/`admittedAt`.
 fn rfc3339_from_ms(ms: u64) -> String {
     let secs = ms / 1000;
     let millis = ms % 1000;
@@ -1072,8 +883,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// The host's IANA time zone for `x-fb-timezone`, or `None` for UTC — the CLI omits the header
-/// for UTC and for unresolvable zones, and so does this.
 fn local_timezone() -> Option<String> {
     let zone = std::env::var("TZ")
         .ok()
@@ -1120,7 +929,6 @@ fn local_timezone() -> Option<String> {
     }
 }
 
-/// What the server answers a refused admission, in words an operator can act on.
 fn admission_refusal(status: StatusCode, body: &[u8]) -> String {
     let parsed: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     let word = parsed["status"]
@@ -1135,8 +943,6 @@ fn admission_refusal(status: StatusCode, body: &[u8]) -> String {
     }
 }
 
-/// One session request on the CLI's exact wire (`xaA`): signed with the device key, with the
-/// method-specific headers and path, and the CLI's status mapping.
 #[allow(clippy::too_many_arguments)]
 async fn session_call(
     upstream: &Upstream,
@@ -1254,8 +1060,6 @@ async fn session_call(
     )))
 }
 
-/// End one session with DELETE (`/attempt` for `cli:` ids). The CLI treats a DELETE that does
-/// not answer `status: "ended"` as an unconfirmed release.
 #[allow(clippy::too_many_arguments)]
 async fn end_session(
     upstream: &Upstream,
@@ -1307,13 +1111,6 @@ async fn end_session(
     Ok(())
 }
 
-/// Admit (or reuse) the account's free session for one model, on the CLI's exact session wire:
-/// a signed POST to `/api/v1/freebuff/session/admission` with **no body**, the catalog `fetchId`
-/// inside the device signature, the multi-session + purchase-continuity pair, the client-minted
-/// `cli:` instance id in `x-freebuff-instance-id`, and the model pin in `x-freebuff-model` — the
-/// *handle*, not the wire id. An existing session for the same handle is heartbeated with GET
-/// (never extending its fixed `expiresAt`); a session for another model is ended first, and a
-/// `model_locked` answer repeats that switch for the active model.
 async fn ensure_session(
     upstream: &Upstream,
     state: &FreebuffState,
@@ -1339,7 +1136,6 @@ async fn ensure_session(
     let now = now_ms()?;
     if let Some(existing) = state.sessions.lock().await.get(credential).cloned() {
         if existing.handle == handle && now + SESSION_MARGIN_MS < existing.expires_at_ms {
-            // Heartbeat: the server's state is refreshed, but the window is fixed at admission.
             match session_call(
                 upstream,
                 state,
@@ -1370,7 +1166,6 @@ async fn ensure_session(
                     state.sessions.lock().await.remove(credential);
                 }
                 Err(Error::Auth(error)) => return Err(Error::Auth(error)),
-                // A transient heartbeat failure does not lose a session still inside its window.
                 Err(Error::Transport(_)) => return Ok(existing),
             }
         } else {
@@ -1424,8 +1219,6 @@ async fn ensure_session(
             return Err(Error::Auth(format!("{word} ({status})")));
         }
         if status == StatusCode::CONFLICT && word == "model_locked" && !locked_retry {
-            // The CLI ends the active session named by `currentModel` (when it differs from the
-            // requested model) with GET + DELETE, then admits the requested model.
             let current_model = parsed["currentModel"]
                 .as_str()
                 .unwrap_or_default()
@@ -1527,7 +1320,6 @@ async fn ensure_session(
     }
 }
 
-/// Start the turn's agent run and return its `runId`.
 async fn start_run(
     upstream: &Upstream,
     state: &FreebuffState,
@@ -1573,8 +1365,6 @@ async fn start_run(
         .ok_or_else(|| Error::Transport("agent run START answered without runId".to_owned()))
 }
 
-/// Finish the turn's agent run. Fire-and-hope: the turn already happened, and the CLI's own
-/// FINISH is telemetry.
 async fn finish_run(
     upstream: &Upstream,
     state: &FreebuffState,
@@ -1630,12 +1420,10 @@ async fn finish_run(
     .await;
 }
 
-/// Milliseconds since the epoch as the CLI's ISO timestamp (`2026-12-16T13:13:23.965Z`).
 fn rfc3339_ms(ms: u64) -> String {
     rfc3339_from_ms(ms)
 }
 
-/// The last user prompt in the client's body, for the ad prelude's `messages`.
 fn last_user_prompt(body: &[u8]) -> String {
     let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     let messages = value["messages"].as_array();
@@ -1663,9 +1451,6 @@ fn last_user_prompt(body: &[u8]) -> String {
     String::new()
 }
 
-/// Render the ad request's `clientContext` from facts the relay actually has. Nothing here is
-/// fabricated: system facts read `/proc` and `/sys`; attention, session and network fields use
-/// the CLI's "never/0" resting values because the relay has no screen and no user session.
 fn ad_client_context(agent_id: &str, model_key: &str) -> serde_json::Value {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1742,17 +1527,12 @@ fn ad_client_context(agent_id: &str, model_key: &str) -> serde_json::Value {
     })
 }
 
-/// One requested ad. Only the fields the ad server answered are kept; the transport never
-/// invents a row.
 #[derive(Debug, Clone)]
 struct AdRow {
     imp_url: String,
     provider: String,
 }
 
-/// Request one ad for the turn's prompt. The CLI's reply may be withheld (`withheld: true` with
-/// an empty row list) or simply empty — either means nothing is shown. Rows without a real
-/// `impUrl` are ignored. Returns the first-party rows the reply carried.
 #[allow(clippy::too_many_arguments)]
 async fn request_ad(
     upstream: &Upstream,
@@ -1820,9 +1600,6 @@ async fn request_ad(
     parse_ad_reply(&response_body)
 }
 
-/// Parse an ad reply honestly: a withheld answer (`withheld: true`, empty `ads`) or an empty
-/// list yields nothing shown; rows without a real `impUrl` are ignored; only `first_party` rows
-/// have a local impression beacon in the CLI.
 fn parse_ad_reply(body: &[u8]) -> Vec<AdRow> {
     let parsed: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     if parsed["withheld"].as_bool() == Some(true) {
@@ -1845,11 +1622,6 @@ fn parse_ad_reply(body: &[u8]) -> Vec<AdRow> {
         .unwrap_or_default()
 }
 
-/// Acknowledge a rendered first-party impression. The CLI only sends this beacon for a
-/// `first_party` row whose `impUrl` it actually rendered, with a fresh event id and the observed
-/// render delay. This transport has no screen: the relay's client renders nothing, so an
-/// impression is never reported. The helper stays for a future renderer, but is intentionally not
-/// called from `run_turn` while no UI exists.
 #[allow(dead_code)]
 async fn record_impression(
     upstream: &Upstream,
@@ -1902,20 +1674,10 @@ async fn record_impression(
     let _ = side_call(upstream, request).await;
 }
 
-/// One turn, CLI-shaped end to end. Returns the upstream's response, ready for the relay's
-/// ordinary rendering.
-///
-/// `model` is the resolved upstream model name (the legacy wire id). `data_collection` is the
-/// provider's configured privacy choice (`deny` unless the operator said otherwise). `proxy` is
-/// the endpoint the relay already resolved for this provider — the side calls ride the same
-/// egress, because a key registered from one address and a turn sent from another is exactly the
-/// split an abuse detector would flag.
 pub struct Turn<'a> {
     pub upstream: &'a Upstream,
     pub state: &'a FreebuffState,
     pub credential: &'a str,
-    /// The account's Freebuff user id (the OAuth `me` id), for `x-freebuff-acting-user-id`
-    /// and `codebuff_metadata.client_id`.
     pub user_id: &'a str,
     pub base_url: &'a str,
     pub model: &'a str,
@@ -1942,8 +1704,6 @@ pub async fn run_turn(
     let mut refetched = false;
     loop {
         let catalog = catalog(upstream, state, &key, credential, &root, proxy).await?;
-        // The chat body must name the row's handle, not the wire id. Unknown wire id: the
-        // catalog has no row for it, which is a request-shape refusal, not a transport error.
         let Some(resolved) = catalog.resolve(model).cloned() else {
             return Err(Error::Transport(format!(
                 "no catalog handle for model {model}"
@@ -1967,12 +1727,8 @@ pub async fn run_turn(
         )
         .await?;
 
-        // A refresh rotation may have moved the catalog; keep the handle the session was
-        // admitted with so the metadata's `compaction_root_model` names the same row.
         let session_handle = session.handle.as_str();
 
-        // Optional ad prelude: only when the client sent a prompt. Withheld/empty replies show
-        // nothing; this relay has no UI, so no impression or engagement is ever reported.
         let _ad_rows = request_ad(
             upstream,
             state,
@@ -1988,7 +1744,6 @@ pub async fn run_turn(
 
         let run_id = start_run(upstream, state, credential, &root, proxy).await?;
 
-        // Advance the session's per-turn counters.
         let trace_session_id = session.trace_session_id.clone();
         let step_number = session.step_number.saturating_add(1);
         state
@@ -2028,7 +1783,6 @@ pub async fn run_turn(
             Some(value) => Bytes::from(value.to_string()),
             None => body.clone(),
         };
-        // The CLI gzips every chat body and signs the gzipped bytes.
         let gzipped = {
             use std::io::Write as _;
             let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -2040,8 +1794,6 @@ pub async fn run_turn(
             )
         };
 
-        // The signature covers the absolute path; the URL is base + suffix (the base already
-        // ends in /api/v1).
         let path = "/api/v1/chat/completions";
         let suffix = path.trim_start_matches("/api/v1");
         let url = format!("{root}{suffix}");
@@ -2062,7 +1814,6 @@ pub async fn run_turn(
                 ("Connection", "keep-alive".to_owned()),
             ],
         )?;
-        // The chat UA is its own constant — server-checked.
         let mut headers = headers;
         headers.insert(
             http::header::USER_AGENT,
@@ -2085,7 +1836,6 @@ pub async fn run_turn(
             Err(e) => return Err(Error::Transport(e.to_string())),
         };
 
-        // A handle the server no longer accepts (rotation mid-TTL) is repaired by one refetch.
         if status == StatusCode::FORBIDDEN && !refetched {
             let peek = collect_bounded(&mut resp, MAX_ERROR_BODY).await;
             let text = String::from_utf8_lossy(&peek).into_owned();
@@ -2120,9 +1870,6 @@ pub async fn run_turn(
     }
 }
 
-/// The `chatcmpl-…` id of the answer — the `messageId` the CLI's FINISH step entry carries.
-/// For a buffered body it is read from the JSON; a streaming body is passed through to the
-/// client untouched, so the id is unknown there and the step entry names nothing.
 fn message_id(resp: &UpstreamResponse) -> String {
     match &resp.body {
         crate::upstream::Body::Complete(bytes) => {

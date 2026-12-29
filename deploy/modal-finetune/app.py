@@ -44,21 +44,12 @@ from fastapi.responses import JSONResponse, Response
 logger = logging.getLogger("manarouter.finetune")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-# --------------------------------------------------------------------------------------
-# Deployment constants
-# --------------------------------------------------------------------------------------
-
 APP_NAME = "manarouter-finetune"
 GPU = "RTX-PRO-6000"
 
-# A small instruct model that fits comfortably in the 96 GB card and is not gated. Set
-# BASE_MODEL at deploy time (or per job with the ``model`` field) to use another model.
 BASE_MODEL = os.environ.get("BASE_MODEL", "Qwen/Qwen2.5-1.5B-Instruct")
 MAX_SEQ_LENGTH = int(os.environ.get("MAX_SEQ_LENGTH", "1024"))
 
-# The card is billed while the container exists, including the scale-down tail. 1200 s is
-# Modal's maximum for scaledown_window, and keeps the container alive across a training
-# run that is being polled. See README.md for the honest idle/cost story.
 SCALEDOWN_WINDOW = 1200
 
 STATE_DIR = os.environ.get("STATE_DIR", "/state")
@@ -68,15 +59,7 @@ MAX_LIMIT = 100
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 ACTIVE_STATUSES = frozenset({"validating_files", "queued", "running"})
 
-# A job whose job.json has not been touched for this long is treated as orphaned by a
-# container that starts later. A running trainer touches its job once per optimizer step,
-# so this only fires after a container death or a truly wedged step.
 ACTIVE_STALE_SECONDS = 60 * 30
-
-# --------------------------------------------------------------------------------------
-# Errors
-# --------------------------------------------------------------------------------------
-
 
 class ApiError(Exception):
     """An error that becomes an OpenAI-shaped JSON error response."""
@@ -107,23 +90,14 @@ class ApiError(Exception):
             }
         }
 
-
 def _error_response(status_code: int, exc: ApiError) -> JSONResponse:
     return JSONResponse(status_code=status_code, content=exc.body())
-
-
-# --------------------------------------------------------------------------------------
-# Pure helpers (kept free of Modal, FastAPI and torch so they are testable on a CPU box)
-# --------------------------------------------------------------------------------------
-
 
 def new_id(prefix: str) -> str:
     """Return a new opaque id such as ``ftjob-1f0c...``."""
     return f"{prefix}-{uuid.uuid4().hex[:24]}"
 
-
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-
 
 def _require_id(value: Any, kind: str) -> str:
     """Validate a client-supplied id before it is used as a path component.
@@ -137,7 +111,6 @@ def _require_id(value: Any, kind: str) -> str:
     if not _SAFE_ID.fullmatch(value):
         raise ValueError(f"{kind} id contains characters that are not allowed in a path")
     return value
-
 
 def validate_jsonl(data: bytes | str | None) -> tuple[list[dict[str, Any]], str | None]:
     """Parse and check an uploaded JSONL fine-tuning file.
@@ -189,18 +162,16 @@ def validate_jsonl(data: bytes | str | None) -> tuple[list[dict[str, Any]], str 
         return [], "the training file has no examples"
     return records, None
 
-
 def _as_int(value: Any, name: str) -> int:
     if isinstance(value, bool):
         raise ValueError(f"{name} must be an integer, not a boolean")
     try:
         number = int(value)
-    except (TypeError, ValueError, OverflowError):  # JSON "Infinity" makes int() raise OverflowError
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{name} must be an integer") from None
     if isinstance(value, float) and value != number:
         raise ValueError(f"{name} must be a whole number")
     return number
-
 
 def _as_float(value: Any, name: str) -> float:
     if isinstance(value, bool):
@@ -212,7 +183,6 @@ def _as_float(value: Any, name: str) -> float:
     if number != number or number in (float("inf"), float("-inf")):
         raise ValueError(f"{name} must be finite")
     return number
-
 
 def resolve_hyperparameters(payload: dict[str, Any]) -> dict[str, Any]:
     """Resolve flat and nested hyperparameters, with the nested form winning.
@@ -243,8 +213,6 @@ def resolve_hyperparameters(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("method.supervised.hyperparameters must be a JSON object")
 
     merged: dict[str, Any] = {}
-    # OpenAI clients send the older flat shape as ``"hyperparameters": {...}``. Accept it,
-    # then top-level fields, then the nested object, each layer winning over the last.
     flat = payload.get("hyperparameters")
     if flat is not None:
         if not isinstance(flat, dict):
@@ -270,7 +238,6 @@ def resolve_hyperparameters(payload: dict[str, Any]) -> dict[str, Any]:
         "learning_rate_multiplier": multiplier,
     }
 
-
 def derive_fine_tuned_model(
     base_model: str, suffix: str | None = None, job_id: str = ""
 ) -> str:
@@ -292,7 +259,6 @@ def derive_fine_tuned_model(
 
     short = (job_id.rsplit("-", 1)[-1] if job_id else uuid.uuid4().hex[:8])[:8]
     return f"ft:{slug}:{suffix}:{short}"
-
 
 def make_checkpoint(
     job: dict[str, Any],
@@ -316,8 +282,6 @@ def make_checkpoint(
         "created_at": int(time.time()),
         "fine_tuned_model_checkpoint": name,
         "step_number": step,
-        # This reference trainer does not compute per-token accuracy. The fields are
-        # present and null rather than omitted, so an OpenAI client sees the full shape.
         "metrics": {
             "step": step,
             "train_loss": train_loss,
@@ -329,7 +293,6 @@ def make_checkpoint(
         },
         "fine_tuning_job_id": job["id"],
     }
-
 
 def choose_target_modules(
     names: list[str], linear_leaves: list[str] | None = None
@@ -368,7 +331,6 @@ def choose_target_modules(
         return projections[:4]
     return ["q_proj", "k_proj", "v_proj", "o_proj"]
 
-
 def _fallback_chat_text(record: dict[str, Any]) -> str:
     parts = []
     for message in record.get("messages", []):
@@ -376,7 +338,6 @@ def _fallback_chat_text(record: dict[str, Any]) -> str:
         if isinstance(content, str) and content:
             parts.append(f"{message.get('role', 'user')}: {content}")
     return "\n".join(parts)
-
 
 def render_example(tokenizer: Any, record: dict[str, Any]) -> str | None:
     """Render one conversation to text with the model's own chat template."""
@@ -395,11 +356,9 @@ def render_example(tokenizer: Any, record: dict[str, Any]) -> str | None:
     fallback = _fallback_chat_text(record)
     return fallback if fallback.strip() else None
 
-
 def public_job(job: dict[str, Any]) -> dict[str, Any]:
     """Strip the provider's internal bookkeeping before returning a job to a client."""
     return {key: value for key, value in job.items() if not key.startswith("_")}
-
 
 def _is_stale(job: dict[str, Any], threshold: float = ACTIVE_STALE_SECONDS) -> bool:
     timestamp = job.get("_updated_at") or job.get("created_at") or 0
@@ -408,7 +367,6 @@ def _is_stale(job: dict[str, Any], threshold: float = ACTIVE_STALE_SECONDS) -> b
     except (TypeError, ValueError):
         return True
 
-
 def _clamp_limit(limit: Any) -> int:
     try:
         value = int(limit)
@@ -416,17 +374,13 @@ def _clamp_limit(limit: Any) -> int:
         return DEFAULT_LIMIT
     return max(1, min(value, MAX_LIMIT))
 
-
 def _after_index(items: list[dict[str, Any]], after: Any) -> int:
     if not isinstance(after, str) or not after:
         return 0
     for index, item in enumerate(items):
         if item.get("id") == after:
             return index + 1
-    # An unknown cursor is treated as "from the beginning" rather than as an error, which
-    # is what a client that lost its cursor needs. It is also cheap to reason about.
     return 0
-
 
 def _page(
     items: list[dict[str, Any]], limit: Any, after: Any
@@ -435,12 +389,6 @@ def _page(
     start = _after_index(items, after)
     page = items[start : start + size]
     return page, start + len(page) < len(items)
-
-
-# --------------------------------------------------------------------------------------
-# The on-Volume store
-# --------------------------------------------------------------------------------------
-
 
 class Store:
     """All mutable state, rooted at ``STATE_DIR``.
@@ -466,8 +414,6 @@ class Store:
         with self._lock:
             self._commit = commit
             self._reload = reload
-
-    # -- persistence ------------------------------------------------------------------
 
     def commit(self) -> None:
         if self._commit is None:
@@ -542,13 +488,7 @@ class Store:
                 values.append(value)
         return values
 
-    # -- path safety ------------------------------------------------------------------
-
     def _safe_path(self, directory: Path, name: str, kind: str) -> Path:
-        # ``name`` is a single file or directory component here (callers validate ids with
-        # ``_require_id`` before adding a suffix such as ``.json``), so this only rejects
-        # separators and the two directory aliases. The resolved-parent check below is the
-        # second line of defence against a traversal.
         component = str(name or "")
         if (
             not component
@@ -572,8 +512,6 @@ class Store:
 
     def job_dir(self, job_id: str) -> Path:
         return self._safe_path(self.jobs, job_id, "job")
-
-    # -- files --------------------------------------------------------------------------
 
     def create_file(self, filename: str, purpose: str, data: bytes) -> dict[str, Any]:
         file_id = new_id("file")
@@ -624,8 +562,6 @@ class Store:
         metas.sort(key=lambda item: (item.get("created_at", 0), item.get("id", "")), reverse=True)
         return metas
 
-    # -- job storage --------------------------------------------------------------------
-
     def _all_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
             if not self.jobs.exists():
@@ -652,8 +588,6 @@ class Store:
 
     def list_jobs(self) -> list[dict[str, Any]]:
         jobs = self._all_jobs()
-        # created_at has second resolution, so two jobs made in the same second need the
-        # nanosecond stamp (or their random ids) to break the tie deterministically.
         jobs.sort(
             key=lambda item: (
                 item.get("created_at", 0),
@@ -719,8 +653,6 @@ class Store:
             job["finished_at"] = int(time.time())
             job["_updated_at"] = job["finished_at"]
             if status == "succeeded":
-                # The name is derived when the job is created (and is what the checkpoint
-                # references); only publish it once there is a trained adapter to serve.
                 job["fine_tuned_model"] = (
                     job.get("fine_tuned_model") or job.get("_fine_tuned_model")
                 )
@@ -750,8 +682,6 @@ class Store:
             self.commit()
             return job
 
-    # -- events and checkpoints ---------------------------------------------------------
-
     def append_event(
         self,
         job_id: str,
@@ -761,8 +691,6 @@ class Store:
         *,
         event_type: str | None = None,
     ) -> dict[str, Any]:
-        # ``level`` is one of info/warn/error; a metrics event is an info event whose
-        # ``type`` is ``"metrics"``, not a level of its own.
         if level == "metrics":
             level = "info"
             event_type = event_type or "metrics"
@@ -804,8 +732,6 @@ class Store:
             return []
         return self._read_lines(path)
 
-    # -- control file ------------------------------------------------------------------
-
     def write_control(self, job_id: str, updates: dict[str, bool]) -> dict[str, bool]:
         with self._lock:
             self._ensure_job_dir(job_id)
@@ -838,8 +764,6 @@ class Store:
             "pause": bool(current.get("pause", False)),
             "cancel": bool(current.get("cancel", False)),
         }
-
-    # -- active job marker ----------------------------------------------------------------
 
     def set_active(self, job_id: str) -> None:
         with self._lock:
@@ -913,8 +837,6 @@ class Store:
             except FileNotFoundError:
                 return
             self.commit()
-
-    # -- job lifecycle ------------------------------------------------------------------
 
     def create_job(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Validate a create request, persist a ``validating_files`` job, return it.
@@ -992,8 +914,6 @@ class Store:
         if integrations is not None and not isinstance(integrations, list):
             raise ApiError(400, "integrations must be a JSON array.", param="integrations")
 
-        # The active-job check lives inside the lock below, next to the marker it protects.
-
         job_id = new_id("ftjob")
         created_at = int(time.time())
         fine_tuned_model = derive_fine_tuned_model(model, suffix, job_id)
@@ -1020,7 +940,6 @@ class Store:
                 "type": "supervised",
                 "supervised": {"hyperparameters": dict(hyperparameters)},
             },
-            # Internal fields; public_job() removes them.
             "_fine_tuned_model": fine_tuned_model,
             "_updated_at": created_at,
             "_created_ns": time.time_ns(),
@@ -1030,9 +949,6 @@ class Store:
         }
 
         with self._lock:
-            # Refuse a second job before touching the GPU. The marker lives on the Volume
-            # so a second container sees it; O_EXCL acquisition makes the check atomic
-            # across containers, and the lock serializes requests in this container.
             active = self.read_active(fresh=True)
             active_id = active.get("job_id") if isinstance(active, dict) else None
             if active_id:
@@ -1046,9 +962,6 @@ class Store:
                             "finish, cancel it, or retry after it stops.",
                             code="job_running",
                         )
-                    # The container that owned this job is gone (the marker has not been
-                    # touched for ACTIVE_STALE_SECONDS). Record the loss rather than
-                    # leaving a job that says "running" forever.
                     self.finish_job(
                         active_id,
                         "failed",
@@ -1078,8 +991,6 @@ class Store:
 
             acquired = self.try_acquire_active(job_id)
             if not acquired:
-                # Another container won the race between the check above and our acquire.
-                # If its marker is already stale (or points at nothing), reclaim it once.
                 current = self.read_active(fresh=True)
                 current_id = current.get("job_id") if isinstance(current, dict) else None
                 current_job = self.get_job(current_id) if current_id else None
@@ -1128,7 +1039,6 @@ class Store:
 
         self.write_control(job_id, {"cancel": True})
         if status in ("validating_files", "queued"):
-            # No optimizer step has run, so there is nothing to wait for.
             return self.finish_job(job_id, "cancelled")
         self.append_event(
             job_id,
@@ -1228,20 +1138,13 @@ class Store:
             if job is None or job.get("status") in TERMINAL_STATUSES:
                 self.clear_active(active_id)
 
-
 STORE = Store(STATE_DIR, commit=None, reload=None)
 
-# --------------------------------------------------------------------------------------
-# FastAPI application
-# --------------------------------------------------------------------------------------
-
 asgi_app = FastAPI(title="Manarouter fine-tuning reference", version="0.1.0")
-
 
 @asgi_app.exception_handler(ApiError)
 def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
     return _error_response(exc.status_code, exc)
-
 
 @asgi_app.exception_handler(HTTPException)
 def _handle_http_error(request: Request, exc: HTTPException) -> JSONResponse:
@@ -1260,10 +1163,6 @@ def _handle_http_error(request: Request, exc: HTTPException) -> JSONResponse:
         },
     )
 
-
-# -- files ------------------------------------------------------------------------------
-
-
 @asgi_app.post("/v1/files")
 async def create_file(
     file: UploadFile = File(...),
@@ -1279,12 +1178,10 @@ async def create_file(
     purpose = (purpose or "fine-tune").strip() or "fine-tune"
     return STORE.create_file(filename, purpose, data)
 
-
 @asgi_app.get("/v1/files")
 def list_files(limit: int = DEFAULT_LIMIT, after: str | None = None) -> dict[str, Any]:
     page, has_more = _page(STORE.list_files(), limit, after)
     return {"object": "list", "data": page, "has_more": has_more}
-
 
 @asgi_app.get("/v1/files/{file_id}/content")
 def get_file_content(file_id: str) -> Response:
@@ -1301,17 +1198,12 @@ def get_file_content(file_id: str) -> Response:
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
-
 @asgi_app.get("/v1/files/{file_id}")
 def get_file(file_id: str) -> dict[str, Any]:
     meta = STORE.get_file(file_id)
     if meta is None:
         raise ApiError(404, f"No file with id {file_id!r} exists.", code="file_not_found", param="file_id")
     return meta
-
-
-# -- fine-tuning jobs -------------------------------------------------------------------
-
 
 @asgi_app.post("/v1/fine_tuning/jobs")
 def create_fine_tuning_job(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1333,7 +1225,7 @@ def create_fine_tuning_job(payload: dict[str, Any]) -> dict[str, Any]:
     )
     try:
         thread.start()
-    except Exception as exc:  # pragma: no cover - thread start failure is exotic
+    except Exception as exc:
         logger.exception("could not start the training thread")
         STORE.finish_job(
             job["id"],
@@ -1352,17 +1244,12 @@ def create_fine_tuning_job(payload: dict[str, Any]) -> dict[str, Any]:
             code="trainer_start_failed",
             error_type="server_error",
         ) from None
-    # Return the object as created. A fast validation can already have moved the stored job
-    # to queued/running by now, but OpenAI clients expect this response to say
-    # ``validating_files``; later status is observed through GET.
     return public_job(job)
-
 
 @asgi_app.get("/v1/fine_tuning/jobs")
 def list_fine_tuning_jobs(limit: int = DEFAULT_LIMIT, after: str | None = None) -> dict[str, Any]:
     page, has_more = _page(STORE.list_jobs(), limit, after)
     return {"object": "list", "data": [public_job(job) for job in page], "has_more": has_more}
-
 
 @asgi_app.get("/v1/fine_tuning/jobs/{job_id}")
 def get_fine_tuning_job(job_id: str) -> dict[str, Any]:
@@ -1371,21 +1258,17 @@ def get_fine_tuning_job(job_id: str) -> dict[str, Any]:
         raise ApiError(404, f"No fine-tuning job with id {job_id!r} exists.", code="job_not_found")
     return public_job(job)
 
-
 @asgi_app.post("/v1/fine_tuning/jobs/{job_id}/cancel")
 def cancel_fine_tuning_job(job_id: str) -> dict[str, Any]:
     return public_job(STORE.cancel_job(job_id))
-
 
 @asgi_app.post("/v1/fine_tuning/jobs/{job_id}/pause")
 def pause_fine_tuning_job(job_id: str) -> dict[str, Any]:
     return public_job(STORE.pause_job(job_id))
 
-
 @asgi_app.post("/v1/fine_tuning/jobs/{job_id}/resume")
 def resume_fine_tuning_job(job_id: str) -> dict[str, Any]:
     return public_job(STORE.resume_job(job_id))
-
 
 @asgi_app.get("/v1/fine_tuning/jobs/{job_id}/events")
 def list_fine_tuning_events(
@@ -1396,7 +1279,6 @@ def list_fine_tuning_events(
     page, has_more = _page(STORE.list_events(job_id), limit, after)
     return {"object": "list", "data": page, "has_more": has_more}
 
-
 @asgi_app.get("/v1/fine_tuning/jobs/{job_id}/checkpoints")
 def list_fine_tuning_checkpoints(
     job_id: str, limit: int = DEFAULT_LIMIT, after: str | None = None
@@ -1405,10 +1287,6 @@ def list_fine_tuning_checkpoints(
         raise ApiError(404, f"No fine-tuning job with id {job_id!r} exists.", code="job_not_found")
     page, has_more = _page(STORE.list_checkpoints(job_id), limit, after)
     return {"object": "list", "data": page, "has_more": has_more}
-
-
-# -- inference --------------------------------------------------------------------------
-
 
 @asgi_app.get("/v1/models")
 def list_models() -> dict[str, Any]:
@@ -1434,7 +1312,6 @@ def list_models() -> dict[str, Any]:
         )
     return {"object": "list", "data": data}
 
-
 @asgi_app.delete("/v1/models/{model:path}")
 def delete_model(model: str) -> dict[str, Any]:
     """Hide a fine-tuned model from the listing; the adapter is kept for audit."""
@@ -1452,7 +1329,6 @@ def delete_model(model: str) -> dict[str, Any]:
     STORE.update_job(job["id"], _deleted=True)
     return {"id": model, "object": "model", "deleted": True}
 
-
 @asgi_app.get("/healthz")
 def healthz() -> dict[str, Any]:
     """Liveness only: no volume commit, no GPU touch, no model load."""
@@ -1464,17 +1340,11 @@ def healthz() -> dict[str, Any]:
         "active_job": _ACTIVE_JOB,
     }
 
-
-# --------------------------------------------------------------------------------------
-# Training
-# --------------------------------------------------------------------------------------
-
 _ACTIVE_JOB: str | None = None
 _ACTIVE_LOCK = threading.Lock()
 
 _MODEL_CACHE: dict[str, Any] = {}
 _MODEL_LOCK = threading.RLock()
-
 
 def _find_succeeded_job(model_name: str) -> dict[str, Any] | None:
     for job in STORE._all_jobs():
@@ -1485,7 +1355,6 @@ def _find_succeeded_job(model_name: str) -> dict[str, Any] | None:
         ):
             return job
     return None
-
 
 def _clear_model_cache() -> None:
     """Drop the cached model and return its GPU memory to the allocator, best effort."""
@@ -1501,11 +1370,9 @@ def _clear_model_cache() -> None:
     except Exception:
         pass
 
-
 def _evict_models() -> None:
     with _MODEL_LOCK:
         _clear_model_cache()
-
 
 def _active_job_id() -> str | None:
     """The job currently holding the GPU, from memory or the cross-container marker."""
@@ -1521,12 +1388,10 @@ def _active_job_id() -> str | None:
         return None
     return job_id
 
-
 def _trusted_model_code(repo: str) -> bool:
     """Only deployment operators can opt a repository into local code execution."""
     allowed = os.environ.get("MANAROUTER_TRUSTED_MODEL_CODE", "")
     return repo in {entry.strip() for entry in allowed.split(",") if entry.strip()}
-
 
 def _get_model(model_name: str):
     """Load the base model, or the base plus a PEFT adapter, and cache one entry.
@@ -1591,7 +1456,6 @@ def _get_model(model_name: str):
         model.eval()
         _MODEL_CACHE[model_name] = (model, tokenizer, base_model)
         return _MODEL_CACHE[model_name]
-
 
 @asgi_app.post("/v1/chat/completions")
 def chat_completions(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1701,12 +1565,6 @@ def chat_completions(payload: dict[str, Any]) -> dict[str, Any]:
         },
     }
 
-
-# --------------------------------------------------------------------------------------
-# The training thread
-# --------------------------------------------------------------------------------------
-
-
 def _fail_job(job_id: str, code: str, message: str, param: str | None = None) -> None:
     job = STORE.get_job(job_id)
     if job is None or job.get("status") in TERMINAL_STATUSES:
@@ -1716,7 +1574,6 @@ def _fail_job(job_id: str, code: str, message: str, param: str | None = None) ->
         "failed",
         error={"code": code, "message": message, "param": param},
     )
-
 
 def _run_job(job_id: str) -> None:
     """Validate the file, train, save the adapter, and record a terminal status."""
@@ -1764,7 +1621,6 @@ def _run_job(job_id: str) -> None:
         except Exception:
             logger.exception("could not clear the active-job marker for %s", job_id)
 
-
 def _train(job_id: str, job: dict[str, Any], records: list[dict[str, Any]]) -> None:
     """Run one LoRA fine-tune with trl 1.17's SFTTrainer.
 
@@ -1778,7 +1634,6 @@ def _train(job_id: str, job: dict[str, Any], records: list[dict[str, Any]]) -> N
     from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback
     from trl import SFTConfig, SFTTrainer
 
-    # Training gets the whole card: drop any chat model first.
     _evict_models()
 
     hyperparameters = job["hyperparameters"]
@@ -1823,8 +1678,6 @@ def _train(job_id: str, job: dict[str, Any], records: list[dict[str, Any]]) -> N
     for name, module in named_modules:
         if isinstance(module, torch.nn.Linear):
             candidate = name.rsplit(".", 1)[-1]
-            # Adapting the output head is not what "first linear layers" means here;
-            # skip it so an architecture without q/k/v/o still gets a useful adapter.
             if candidate not in ("lm_head", "embed_out", "output") and candidate not in linear_leaves:
                 linear_leaves.append(candidate)
     target_modules = choose_target_modules(
@@ -1842,8 +1695,6 @@ def _train(job_id: str, job: dict[str, Any], records: list[dict[str, Any]]) -> N
     torch.manual_seed(seed)
     peft_model = get_peft_model(model, lora)
     if has_cuda and hasattr(peft_model, "enable_input_require_grads"):
-        # Gradient checkpointing with a frozen base model needs inputs that require grad,
-        # otherwise the checkpointed blocks have nothing to backpropagate into.
         peft_model.enable_input_require_grads()
     trainable = sum(p.numel() for p in peft_model.parameters() if p.requires_grad)
 
@@ -1901,9 +1752,6 @@ def _train(job_id: str, job: dict[str, Any], records: list[dict[str, Any]]) -> N
                 time.sleep(1.0)
                 ticks += 1
                 if ticks % 30 == 0:
-                    # Keep the job looking alive while paused, otherwise a request served
-                    # by another container would treat it as a dead container's job and
-                    # fail it after ACTIVE_STALE_SECONDS.
                     try:
                         STORE.touch_job(job_id)
                     except Exception:
@@ -2051,8 +1899,6 @@ def _train(job_id: str, job: dict[str, Any], records: list[dict[str, Any]]) -> N
 
     trained_tokens = int(getattr(trainer.state, "num_input_tokens_seen", 0) or 0)
     if trained_tokens <= 0:
-        # ``include_num_input_tokens_seen="non_padding"`` needs an attention mask; if a
-        # trl version stops propagating it, count the prepared (truncated) examples.
         try:
             trained_tokens = int(sum(len(ids) for ids in trainer.train_dataset["input_ids"]))
         except Exception:
@@ -2068,17 +1914,9 @@ def _train(job_id: str, job: dict[str, Any], records: list[dict[str, Any]]) -> N
     )
     STORE.finish_job(job_id, "succeeded", trained_tokens=trained_tokens)
 
-
-# --------------------------------------------------------------------------------------
-# Modal plumbing
-# --------------------------------------------------------------------------------------
-
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git")
-    # RTX-PRO-6000 is Blackwell (sm_120), which needs the CUDA 12.8 PyTorch build. The
-    # PyTorch index is not a full PyPI mirror, so PyPI is added for torch's own deps
-    # (sympy, networkx, ...). ``+cu128`` pins the CUDA wheel rather than a PyPI build.
     .run_commands(
         "pip install --no-cache-dir 'torch==2.8.0+cu128' "
         "--index-url https://download.pytorch.org/whl/cu128 "
@@ -2109,13 +1947,9 @@ volume = modal.Volume.from_name("manarouter-finetune-state", create_if_missing=T
 
 app = modal.App(APP_NAME)
 
-
 @app.cls(
     image=image,
     gpu="RTX-PRO-6000",
-    # Modal's default request is 0.125 CPU cores and 128 MiB of RAM, which is not enough
-    # to load a model, tokenize a dataset, or run the Python trainer. Request explicit
-    # resources so the host side does not OOM before the GPU is the bottleneck.
     cpu=8,
     memory=32768,
     volumes={STATE_DIR: volume},
@@ -2171,7 +2005,6 @@ class FineTuneService:
                 time.sleep(0.05)
             _SERVER = server
             logger.info("%s listening on 0.0.0.0:8000", APP_NAME)
-
 
 _SERVER = None
 _SERVER_LOCK = threading.Lock()

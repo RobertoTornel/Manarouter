@@ -1,9 +1,3 @@
-//! `mr alias` — alternative spellings that resolve to a real model or combo.
-//!
-//! The target check here is mr-core's own validation rule wearing a better error message: an
-//! alias must point at a combo, a provider, or a bare model the config can actually reach.
-//! Anything else never reaches disk (`Ctx::save` re-validates anyway, as a second net).
-
 use clap::Subcommand;
 
 use mr_core::model::Alias;
@@ -13,23 +7,26 @@ use crate::Ctx;
 
 #[derive(Subcommand, Debug)]
 pub enum AliasCmd {
-    /// List aliases: the spelling and where it points.
+    #[command(about = "List aliases: the spelling and where it points.")]
     List,
-    /// Add a spelling: a combo name (or id), a provider id, or a bare model id.
+    #[command(
+        about = "Add a spelling: a combo name (or id), a provider id, or a bare model id."
+    )]
     Add {
-        /// What a client sends (`gpt-5`).
+        #[arg(help = "What a client sends (`gpt-5`).")]
         from: String,
-        /// What it resolves to (a combo name, or a bare model id the router can reach).
+        #[arg(
+            help = "What it resolves to (a combo name, or a bare model id the router can reach)."
+        )]
         to: String,
     },
-    /// Remove an alias.
+    #[command(about = "Remove an alias.")]
     Remove {
-        /// The spelling to remove.
+        #[arg(help = "The spelling to remove.")]
         from: String,
     },
 }
 
-/// Run an alias subcommand.
 pub async fn run(cmd: AliasCmd, ctx: &Ctx) -> Result<(), CliError> {
     match cmd {
         AliasCmd::List => list(ctx),
@@ -38,11 +35,6 @@ pub async fn run(cmd: AliasCmd, ctx: &Ctx) -> Result<(), CliError> {
     }
 }
 
-/// Which kind of thing the alias points at, for the list table (never a guess: `stale` when the
-/// target has gone stale, which is exactly what an operator needs to see).
-///
-/// `reachable` is `cfg.reachable_model_ids()` computed once by the caller: this runs per row,
-/// and rebuilding the model list for every alias is wasteful on a large catalog.
 fn kind_of(cfg: &mr_core::config::Config, reachable: &[String], to: &str) -> &'static str {
     if cfg.combo(to).is_some() {
         "combo"
@@ -92,8 +84,6 @@ fn add(ctx: &Ctx, from: &str, to: &str) -> Result<(), CliError> {
         return Err(CliError::usage("the alias target (`to`) cannot be empty"));
     }
 
-    // An alias whose spelling is already a callable name could never be reached: the router
-    // resolves the real thing first. Refuse the ambiguity now rather than at request time.
     if cfg.combo(from).is_some() {
         return Err(CliError::validation(format!(
             "`{from}` is already a combo name; an alias with that spelling could never be reached"
@@ -130,14 +120,6 @@ fn add(ctx: &Ctx, from: &str, to: &str) -> Result<(), CliError> {
     )
 }
 
-/// Is `to` something the router can resolve?
-///
-/// This mirrors mr-core's validation rule exactly — combo (id or name), provider id, or a bare
-/// model id the config can actually reach — because anything looser here would pass this check
-/// and then be refused by `Ctx::save`'s validation with a less helpful message. Notably,
-/// qualified `provider/model` targets are **not** accepted by mr-core's validator today; when the
-/// bare model exists, this says so with a `did you mean` hint instead of leaving the operator to
-/// decode the validator's wording.
 fn resolve_target(cfg: &mr_core::config::Config, to: &str) -> Result<(), CliError> {
     if cfg.combo(to).is_some() || cfg.provider(to).is_some() {
         return Ok(());
@@ -146,10 +128,6 @@ fn resolve_target(cfg: &mr_core::config::Config, to: &str) -> Result<(), CliErro
     if reachable.iter().any(|m| m == to) {
         return Ok(());
     }
-    // A qualified `provider/model` target is exactly what the compiled index answers with, and
-    // the snapshot resolves an alias after rewriting its key, so it is a valid destination here.
-    // The old rule refused it and forced a bare model id, which only works while that id happens
-    // to be unique across every provider.
     if let Some((provider, model)) = to.split_once('/') {
         if cfg
             .providers
@@ -190,13 +168,12 @@ fn resolve_target(cfg: &mr_core::config::Config, to: &str) -> Result<(), CliErro
             }
         ))
         .with_detail(format!("reachable models: {}", {
-            let ids = reachable;
+            let mut ids = reachable;
             if ids.is_empty() {
                 "(none yet — sync a model list with `mr models sync <provider>`, or add a \
-                     combo step)"
+                 combo step)"
                     .to_owned()
             } else {
-                let mut ids = ids;
                 ids.truncate(8);
                 ids.join(", ")
             }

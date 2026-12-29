@@ -1,19 +1,5 @@
-// dom.js — the only place this panel builds DOM.
-//
-// WHY there is no innerHTML anywhere in this panel: provider labels, model ids, doc text and
-// error messages all come from the server and from third-party catalogues. Anything built with
-// innerHTML turns those strings into markup; a malicious or merely unlucky provider name would
-// become script. Text nodes cannot execute, so every server-supplied string enters the DOM
-// through createTextNode (h() does this for plain strings) or el.textContent. If you are about
-// to type innerHTML, stop and use h().
-
 let uid = 0;
 
-/**
- * Build an element. attrs keys: class, text (textContent), dataset, aria / data passthrough,
- * `on*` event listeners, `true` for boolean attributes. Children: strings become text nodes,
- * null/false are skipped, arrays are flattened.
- */
 export function h(tag, attrs = null, ...children) {
   const el = document.createElement(tag);
   if (attrs) {
@@ -43,8 +29,6 @@ export function clear(el) {
   return el;
 }
 
-// Inline SVG icons. SVG built through createElementNS — never a string, so an icon name can
-// never smuggle markup. Names are internal constants, not server data.
 const ICON_PATHS = {
   plus: 'M8 3v10M3 8h10',
   x: 'M4 4l8 8M12 4l-8 8',
@@ -59,7 +43,7 @@ const ICON_PATHS = {
   link: 'M6.5 9.5l3-3M5.4 8.6L4.1 9.9a2.4 2.4 0 0 0 3.4 3.4l1.3-1.3M10.6 7.4l1.3-1.3a2.4 2.4 0 0 0-3.4-3.4L7.2 4',
   play: 'M5 3.5l7 4.5-7 4.5z',
   pin: 'M9.4 2.2H6.6l.5 4.1L4 9.4V11h3.3v3.7L8 16l.7-1.3V11H12V9.4L8.9 6.3z',
-  grip: null, // drawn with circles below
+  grip: null,
 };
 
 export function icon(name) {
@@ -102,19 +86,6 @@ export function chip(text, cls = 'chip-neutral', title = null) {
   return h('span', { class: `chip ${cls}`, title, text });
 }
 
-/* ---------- the help affordance (I2) ---------- */
-
-// The bubble is a CSS ::after on the dot, with position:fixed. Fixed-position descendants escape
-// the overflow boxes (#main, .drawer-body, .dialog-body, .table-wrap) that would clip an absolute
-// popup; app.css has no transformed ancestor that would establish a nearer containing block.
-// JavaScript measures the text in an invisible, style-matched node and sets viewport coordinates
-// on the dot as --tip-top / --tip-left. The pseudo-element owns visibility and content: hover and
-// :focus-visible both reveal attr(data-tip), with no extra event-state styling. Clamping the
-// coordinates and max-width keep the bubble readable at narrow widths and in either direction.
-//
-// The text is duplicated on purpose: `data-tip` feeds the CSS bubble, while a `.sr-only` span is
-// what the control's aria-describedby points at, so a screen reader hears the explanation with the
-// setting and never as a detached "?" button.
 let measureEl = null;
 let tipOwner = null;
 let helpEventsReady = false;
@@ -122,8 +93,6 @@ let helpEventsReady = false;
 function ensureHelpEvents() {
   if (helpEventsReady) return;
   helpEventsReady = true;
-  // Delegated from the document, so a .help-dot built anywhere gets the same behaviour, and a
-  // re-render that throws the dot away leaves nothing to clean up here.
   const dotFor = (e) => (e.target instanceof Element ? e.target.closest('.help-dot') : null);
   document.addEventListener('pointerover', (e) => { const d = dotFor(e); if (d) positionTip(d); });
   document.addEventListener('focusin', (e) => { const d = dotFor(e); if (d) positionTip(d); });
@@ -133,10 +102,8 @@ function ensureHelpEvents() {
   });
   document.addEventListener('pointerout', (e) => {
     const d = dotFor(e);
-    // A focused dot keeps its coordinates after the pointer leaves, for keyboard users.
     if (d && !d.matches(':focus-visible')) tipOwner = null;
   });
-  // Keep a visible bubble attached to its dot during scroll/resize rather than letting it drift.
   document.addEventListener('scroll', () => { if (tipOwner) positionTip(tipOwner); }, true);
   window.addEventListener('resize', () => { if (tipOwner) positionTip(tipOwner); });
 }
@@ -156,15 +123,11 @@ function positionTip(dot) {
   const vh = document.documentElement.clientHeight;
   const gap = 6;
   const margin = 8;
-  // Below the dot unless that would push the bubble out of the viewport, then above it, then
-  // pinned inside the viewport — a dot in the last 40px of a phone screen still shows its text.
   let top = r.bottom + gap;
   if (top + hgt > vh - margin) {
     const above = r.top - gap - hgt;
     top = above >= margin ? above : Math.max(margin, vh - margin - hgt);
   }
-  // Grows with the reading direction, from the dot's inline start edge: in RTL the bubble's right
-  // edge lines up with the dot's right edge instead of starting at its left. Clamped either way.
   const rtl = getComputedStyle(dot).direction === 'rtl';
   let left = rtl ? r.right - w : r.left;
   if (left + w > vw - margin) left = vw - margin - w;
@@ -176,20 +139,11 @@ function positionTip(dot) {
   ensureHelpEvents();
 }
 
-/** Merge a description id into the control's aria-describedby, keeping any id already there. */
 function describeInput(input, helpId) {
   const prev = input.getAttribute('aria-describedby');
   input.setAttribute('aria-describedby', prev ? `${prev} ${helpId}` : helpId);
 }
 
-/**
- * The single place the "?" affordance is built — `field()` and `toggle()` both come through here,
- * so the tooltip, the id wiring and the screen-reader text can never drift apart between them.
- *
- * It returns the pieces rather than a finished box because the two callers place the dot
- * differently (beside a block label, beside a row label); whoever calls `describeInput()` owns
- * pointing the control at `desc`. Returns null when there is no help text.
- */
 function helpAffordance(labelText, help) {
   if (!help) return null;
   ensureHelpEvents();
@@ -205,15 +159,6 @@ function helpAffordance(labelText, help) {
   return { btn, desc, id };
 }
 
-/**
- * Labelled form field: <div class=field><label for>..</label><input>…</div>, plus the optional
- * "?" help dot (I2) and a hint under the control.
- *
- * The dot is a `<button>`, not a `<span title>`: a tooltip that only shows on mouse hover is
- * unreachable by keyboard, and the whole point of the text is that the setting was not
- * self-explanatory. It is a sibling of the `<label>` rather than a child: `<button>` is labelable
- * content, and a `<label>` may not contain labelable descendants other than its own control.
- */
 export function field(labelText, inputEl, { hint = null, id = null, help = null } = {}) {
   const inputId = id ?? `f-${++uid}`;
   inputEl.id = inputId;
@@ -228,17 +173,6 @@ export function field(labelText, inputEl, { hint = null, id = null, help = null 
   return box;
 }
 
-/**
- * Checkbox row whose visible text is a real `<label for>` — clicking the words ticks the box (I2).
- *
- * Returns `{ input, row }`: `input` is what the view reads/writes `.checked` on, `row` is the
- * element it appends (the row already owns the label, the help dot and the optional hint).
- * `onChange` is attached here so the caller keeps no second reference to the input just for it.
- *
- * The help dot sits beside the label, not inside it, for the same reason as in `field()`: the
- * label is a click target, and a `<button>` is both labelable content and a tap target of its own.
- * It keeps the same `data-tip` + `.sr-only` + aria-describedby wiring as `field()`.
- */
 export function toggle(labelText, {
   checked = false,
   id = null,
@@ -253,8 +187,7 @@ export function toggle(labelText, {
   if (disabled) input.disabled = true;
   if (onChange) input.addEventListener('change', onChange);
   const aff = helpAffordance(labelText, help);
-  const row = h('div', { class: 'check-row' }, input, h('label', { for: inputId }, labelText));
-  if (aff) row.className += ' has-help';
+  const row = h('div', { class: aff ? 'check-row has-help' : 'check-row' }, input, h('label', { for: inputId }, labelText));
   if (aff) {
     describeInput(input, aff.id);
     row.append(aff.btn, aff.desc);
@@ -263,14 +196,6 @@ export function toggle(labelText, {
   return { input, row };
 }
 
-/**
- * Copy `text` to the clipboard and report honestly whether it worked.
- *
- * The Clipboard API needs a secure context and can be refused by permission policy; when it is
- * unavailable the fallback is the old selection trick. Returning a boolean rather than throwing
- * is deliberate: every caller here is a UI affordance whose only job is to tell the operator
- * "copied" or "copy it yourself", and neither outcome is an error worth a dialog.
- */
 export async function copyText(text) {
   const value = String(text ?? '');
   if (!value) return false;
@@ -278,7 +203,6 @@ export async function copyText(text) {
     await navigator.clipboard.writeText(value);
     return true;
   } catch {
-    // Fallback: a hidden textarea, selected and copied with the legacy command.
     try {
       const ta = document.createElement('textarea');
       ta.value = value;
@@ -297,17 +221,10 @@ export async function copyText(text) {
   }
 }
 
-/**
- * A button that copies `text` when pressed, flashing "Copied" on success (I13/Quick Connect).
- *
- * `label` is the resting text; the button is `aria-live`-free on purpose — the toast or the
- * button's own text change is the feedback, and a live region that fires on every copy would be
- * noise for a screen-reader user.
- */
-export function copyButton(text, { label = 'Copy', title = null, className = 'btn btn-sm' } = {}) {
+export function copyFrom(read, { label = 'Copy', title = null, className = 'btn btn-sm' } = {}) {
   const btn = h('button', { class: className, type: 'button', title }, label);
   btn.addEventListener('click', async () => {
-    const ok = await copyText(text);
+    const ok = await copyText(read());
     btn.textContent = ok ? 'Copied' : 'Copy failed';
     btn.classList.toggle('copy-ok', ok);
     setTimeout(() => {
@@ -318,28 +235,37 @@ export function copyButton(text, { label = 'Copy', title = null, className = 'bt
   return btn;
 }
 
-/** Copy a value read at click time, for text that can change while the button is on screen. */
-export function copyFrom(read, { label = 'Copy', title = null, className = 'btn btn-sm' } = {}) {
-  const btn = h('button', { class: className, type: 'button', title }, label);
-  btn.addEventListener('click', async () => {
-    const ok = await copyText(read());
-    btn.textContent = ok ? 'Copied' : 'Copy failed';
-    btn.classList.toggle('copy-ok', ok);
-    setTimeout(() => { btn.textContent = label; btn.classList.remove('copy-ok'); }, 1600);
-  });
-  return btn;
+export function copyButton(text, opts = {}) {
+  return copyFrom(() => text, opts);
 }
 
-/**
- * Render an ApiError as a red block: the human message, then EVERY validation problem in
- * `details` as a list. The backend deliberately returns all problems at once — collapsing them
- * into one line would throw away the feature. All text lands via textContent.
- *
- * When the error names an account-holder verification (`oauth_verification_required`, carrying
- * a `verification_url` in its details), the block leads with a clickable link to that page and
- * the instruction — the one failure the operator can clear themselves in a browser, which used
- * to survive only as text inside the message.
- */
+export function downloadBlob(content, filename, type = 'application/octet-stream') {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = h('a', { href: url, download: filename });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function storedIdList(key) {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) ?? '[]');
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string' && id) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function storeIdList(key, ids) {
+  try {
+    localStorage.setItem(key, JSON.stringify(ids));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function errorBlock(err) {
   const box = h('div', { class: 'form-errors', role: 'alert' });
   const verification = verificationLink(err);
@@ -361,14 +287,6 @@ export function errorBlock(err) {
   return box;
 }
 
-/**
- * The verification page an OAuth error asks the human to open, if it names one.
- *
- * Reads the conductor's `oauth_verification_required` detail (`{ code, message,
- * verification_url }`). The URL is re-checked against http(s) here rather than trusted: the
- * href is bound to `target="_blank"` in the panel's own origin, and the same scheme guard
- * already protects every other server-supplied link this panel renders.
- */
 export function verificationLink(err) {
   for (const item of err?.details ?? []) {
     if (!item || typeof item !== 'object') continue;
@@ -380,8 +298,7 @@ export function verificationLink(err) {
   return null;
 }
 
-/** http(s) URLs only — see the module-head note on server-supplied links. */
-function httpUrl(value) {
+export function httpUrl(value) {
   try {
     const url = new URL(String(value));
     return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
@@ -390,7 +307,6 @@ function httpUrl(value) {
   }
 }
 
-/** <ul> of validation problems. Server-supplied strings go through text nodes only. */
 export function detailsList(items) {
   const ul = h('ul');
   for (const item of items) {
@@ -404,7 +320,6 @@ export function emptyState(title, hint = null) {
   return h('div', { class: 'empty-state' }, h('div', {}, title), hint ? h('p', {}, hint) : null);
 }
 
-/** Two-column definition list for read-only config facts. */
 export function kv(pairs) {
   const dl = h('dl', { class: 'kv' });
   for (const [k, v] of pairs) {
@@ -417,11 +332,6 @@ function looksMono(s) {
   return /^[A-Za-z0-9._:/-]{6,}$/.test(s);
 }
 
-// ---------------------------------------------------------------------------
-// Validation-problem → field mapping.
-// ---------------------------------------------------------------------------
-
-/** Normalise one detail entry (string or {field,message}-ish object) to {field, message}. */
 export function problemParts(item) {
   if (typeof item === 'string') return { field: null, message: item };
   if (item && typeof item === 'object') {
@@ -432,12 +342,6 @@ export function problemParts(item) {
   return { field: null, message: String(item) };
 }
 
-/**
- * True when a problem's field name refers to the input marked with data-field.
- * Exact match, or leaf match: the backend reports deep paths ("hedge.window_ms",
- * "steps[2].model") while forms mark leaf names, so the last path segment matches.
- * First match wins; a mis-mapped problem is still displayed (also in the full list), never lost.
- */
 export function fieldMatches(dataField, problemField) {
   if (!problemField) return false;
   if (dataField === problemField) return true;
@@ -445,12 +349,6 @@ export function fieldMatches(dataField, problemField) {
   return leaf != null && dataField === leaf;
 }
 
-/**
- * Pin validation problems next to their inputs and list everything in the form's error block.
- * WHY the full list is repeated even when problems were mapped to fields: completeness beats
- * cleverness — a wrong guess in fieldMatches must never hide a problem from the operator.
- * Returns the error block (also appended to `scope`) so callers can scroll to it.
- */
 export function applyFieldErrors(scope, err) {
   clearFieldErrors(scope);
   const box = errorBlock(err);
@@ -473,7 +371,6 @@ export function clearFieldErrors(scope) {
   scope.querySelectorAll('.form-errors').forEach((el) => el.remove());
 }
 
-/** Standard button row at the bottom of a form. */
 export function formActions(...buttons) {
   return h('div', { class: 'dialog-actions' }, ...buttons);
 }

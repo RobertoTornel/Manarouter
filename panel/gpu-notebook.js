@@ -1,6 +1,6 @@
 import { api } from './api.js';
 import { contentDialog } from './dialog.js';
-import { errorBlock, field, h } from './dom.js';
+import { downloadBlob, errorBlock, field, h } from './dom.js';
 import { cacheQuantField, contextField, modelFields, weightQuantField } from './gpu-model-fields.js';
 import { createSearchSelect } from './search-select.js';
 
@@ -107,13 +107,7 @@ export async function createNotebook(root, platform, catalog) {
         const notebook = await api.post('/api/gpu/notebooks', { kind: kind.value, ...workload, gpu: accelerator }, {
           signal: request.signal,
         });
-        const url = URL.createObjectURL(new Blob([JSON.stringify(notebook, null, 2) + '\n'],
-          { type: 'application/x-ipynb+json' }));
-        const link = h('a', { href: url, download: `manarouter-${platform.toLowerCase()}.ipynb` });
-        body.append(link);
-        link.click();
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        downloadBlob(JSON.stringify(notebook, null, 2) + '\n', `manarouter-${platform.toLowerCase()}.ipynb`, 'application/x-ipynb+json');
         status.textContent = 'Notebook downloaded.';
       } catch (error) {
         if (!request.signal.aborted) status.replaceChildren(errorBlock(error));

@@ -1,11 +1,3 @@
-//! `mr combo` — named model routes, and the ordered steps inside them.
-//!
-//! The operator's step order is authoritative ([`mr_core::model::Combo`'s own docs say so]):
-//! this module never sorts steps, and `combo step move` is the only way to reorder them.
-//! Bounds problems on step indices are usage errors (the operator is pointing at a place that
-//! does not exist in the command itself); removing the last step is refused as a validation
-//! problem, because a combo with no routable steps cannot compile into a snapshot.
-
 use clap::Subcommand;
 
 use mr_core::config::Config;
@@ -13,89 +5,107 @@ use mr_core::dialect::{ComboStrategy, MidstreamPolicy};
 use mr_core::model::{Combo, ComboStep};
 
 use crate::output::{
-    all_labels, parse_choice, print_json, require_combo, require_provider, say, warn, CliError,
-    Table,
+    all_labels, parse_choice, print_json, require_combo, require_provider, say, serde_label, warn,
+    CliError, Table,
 };
 use crate::Ctx;
 
 #[derive(Subcommand, Debug)]
 pub enum ComboCmd {
-    /// Add a combo (`combo create` is an alias; the name can be positional or --name).
-    #[command(alias = "create")]
+    #[command(
+        alias = "create",
+        about = "Add a combo (`combo create` is an alias; the name can be positional or --name)."
+    )]
     Add(AddArgs),
-    /// List combos: names, ids, strategies, step counts.
+    #[command(about = "List combos: names, ids, strategies, step counts.")]
     List,
-    /// Show one combo with its numbered steps.
+    #[command(about = "Show one combo with its numbered steps.")]
     Show {
-        /// Combo name or id.
+        #[arg(help = "Combo name or id.")]
         name: String,
     },
-    /// Remove a combo.
+    #[command(about = "Remove a combo.")]
     Remove {
-        /// Combo name or id.
+        #[arg(help = "Combo name or id.")]
         name: String,
-        /// Required when client keys or aliases reference this combo by name.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Required when client keys or aliases reference this combo by name."
+        )]
         force: bool,
     },
-    /// Re-enable a disabled combo.
+    #[command(about = "Re-enable a disabled combo.")]
     Enable {
-        /// Combo name or id.
+        #[arg(help = "Combo name or id.")]
         name: String,
     },
-    /// Disable a combo without deleting it.
+    #[command(about = "Disable a combo without deleting it.")]
     Disable {
-        /// Combo name or id.
+        #[arg(help = "Combo name or id.")]
         name: String,
     },
-    /// Edit a combo's steps: add, remove or move them.
-    #[command(subcommand)]
+    #[command(
+        subcommand,
+        about = "Edit a combo's steps: add, remove or move them."
+    )]
     Step(StepCmd),
 }
 
 #[derive(clap::Args, Debug)]
 pub struct AddArgs {
-    /// Combo name (positional). `--name` says the same thing.
-    #[arg(value_name = "NAME", required_unless_present = "name")]
+    #[arg(
+        value_name = "NAME",
+        required_unless_present = "name",
+        help = "Combo name (positional). `--name` says the same thing."
+    )]
     pub positional: Option<String>,
-    /// Combo name, when you prefer a flag to the positional.
-    #[arg(long)]
+    #[arg(long, help = "Combo name, when you prefer a flag to the positional.")]
     pub name: Option<String>,
-    /// Add a step, `provider/model` (repeat to build a chain).
-    #[arg(long = "step", value_name = "PROVIDER/MODEL")]
+    #[arg(
+        long = "step",
+        value_name = "PROVIDER/MODEL",
+        help = "Add a step, `provider/model` (repeat to build a chain)."
+    )]
     pub step: Vec<String>,
-    /// Selection strategy: priority, round-robin,
-    /// reset-aware-priority (default: priority).
-    #[arg(long = "strategy", value_name = "STRATEGY")]
+    #[arg(
+        long = "strategy",
+        value_name = "STRATEGY",
+        help = "Selection strategy: priority, round-robin, reset-aware-priority (default: priority)."
+    )]
     pub strategy: Option<String>,
-    /// What to do once bytes are on the wire: restart, resume,
-    /// terminate (default: restart).
-    #[arg(long = "midstream-policy", value_name = "POLICY")]
+    #[arg(
+        long = "midstream-policy",
+        value_name = "POLICY",
+        help = "What to do once bytes are on the wire: restart, resume, terminate (default: restart)."
+    )]
     pub midstream_policy: Option<String>,
-    /// Hide the combo from model listings.
-    #[arg(long)]
+    #[arg(long, help = "Hide the combo from model listings.")]
     pub hidden: bool,
-    /// Race the first steps and take the fastest good answer.
-    #[arg(long)]
+    #[arg(long, help = "Race the first steps and take the fastest good answer.")]
     pub hedge: bool,
-    /// Comma-separated step indices that race (with --hedge).
-    #[arg(long, value_name = "0,1,2")]
+    #[arg(
+        long,
+        value_name = "0,1,2",
+        help = "Comma-separated step indices that race (with --hedge)."
+    )]
     pub participants: Option<String>,
-    /// Hedging eligibility window in milliseconds (with --hedge).
-    #[arg(long, value_name = "MS")]
+    #[arg(
+        long,
+        value_name = "MS",
+        help = "Hedging eligibility window in milliseconds (with --hedge)."
+    )]
     pub window_ms: Option<u64>,
-    /// Which accounts the steps may use: an account id, or a tag (bare or `tag:<name>`).
-    ///
-    /// Applies to every step of the new combo, so it is only useful when the steps share a
-    /// provider. Omit it to let every account serve, which is the default. Use
-    /// `mr combo step accounts` to set one step's selection afterwards.
-    #[arg(long = "accounts", value_name = "SELECTOR", value_delimiter = ',')]
+    #[arg(
+        long = "accounts",
+        value_name = "SELECTOR",
+        value_delimiter = ',',
+        help = "Which accounts the steps may use: an account id, or a tag (bare or `tag:<name>`).",
+        long_help = "Which accounts the steps may use: an account id, or a tag (bare or `tag:<name>`).\n\nApplies to every step of the new combo, so it is only useful when the steps share a provider. Omit it to let every account serve, which is the default. Use `mr combo step accounts` to set one step's selection afterwards."
+    )]
     pub accounts: Vec<String>,
 }
 
 impl AddArgs {
-    /// The combo name from whichever spelling was used. clap guarantees at least one is present
-    /// (`positional` is `required_unless_present = "name"`).
     pub fn resolved_name(&self) -> Option<&str> {
         self.positional.as_deref().or(self.name.as_deref())
     }
@@ -103,55 +113,74 @@ impl AddArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum StepCmd {
-    /// Append (or insert with --at) one `provider/model` step.
+    #[command(about = "Append (or insert with --at) one `provider/model` step.")]
     Add {
-        /// Combo name or id.
+        #[arg(help = "Combo name or id.")]
         name: String,
-        /// The step, `provider/model`.
-        #[arg(long = "step", value_name = "PROVIDER/MODEL")]
+        #[arg(
+            long = "step",
+            value_name = "PROVIDER/MODEL",
+            help = "The step, `provider/model`."
+        )]
         step: String,
-        /// Insert position instead of appending (0-based).
-        #[arg(long, value_name = "INDEX")]
+        #[arg(
+            long,
+            value_name = "INDEX",
+            help = "Insert position instead of appending (0-based)."
+        )]
         at: Option<usize>,
-        /// Which accounts this step may use: an account id, or a tag (bare or `tag:<name>`).
-        #[arg(long = "accounts", value_name = "SELECTOR", value_delimiter = ',')]
+        #[arg(
+            long = "accounts",
+            value_name = "SELECTOR",
+            value_delimiter = ',',
+            help = "Which accounts this step may use: an account id, or a tag (bare or `tag:<name>`)."
+        )]
         accounts: Vec<String>,
     },
-    /// Choose which accounts one step may use (replaces the current selection).
+    #[command(
+        about = "Choose which accounts one step may use (replaces the current selection)."
+    )]
     Accounts {
-        /// Combo name or id.
+        #[arg(help = "Combo name or id.")]
         name: String,
-        /// Step index, as printed by `combo show`.
+        #[arg(help = "Step index, as printed by `combo show`.")]
         index: usize,
-        /// Account ids or tags. Omit with --all to let every account serve again.
-        #[arg(long = "accounts", value_name = "SELECTOR", value_delimiter = ',')]
+        #[arg(
+            long = "accounts",
+            value_name = "SELECTOR",
+            value_delimiter = ',',
+            help = "Account ids or tags. Omit with --all to let every account serve again."
+        )]
         accounts: Vec<String>,
-        /// Clear the selection, so every account of the step's provider may serve.
-        #[arg(long, conflicts_with = "accounts")]
+        #[arg(
+            long,
+            conflicts_with = "accounts",
+            help = "Clear the selection, so every account of the step's provider may serve."
+        )]
         all: bool,
     },
-    /// Delete one step by index.
+    #[command(about = "Delete one step by index.")]
     Remove {
-        /// Combo name or id.
+        #[arg(help = "Combo name or id.")]
         name: String,
-        /// Step index, as printed by `combo show`.
+        #[arg(help = "Step index, as printed by `combo show`.")]
         index: usize,
     },
-    /// Move one step from index `from` to index `to` (`combo step move <name> <from> <to>`).
+    #[command(
+        about = "Move one step from index `from` to index `to` (`combo step move <name> <from> <to>`)."
+    )]
     Move {
-        /// Combo name or id.
+        #[arg(help = "Combo name or id.")]
         name: String,
-        /// Step index to move.
+        #[arg(help = "Step index to move.")]
         from: usize,
-        /// Index to move it to.
+        #[arg(help = "Index to move it to.")]
         to: usize,
     },
 }
 
-/// `MidstreamPolicy` has no `ALL` const; held honest by `midstream_choices_match_serde`.
 const MIDSTREAM_CHOICES: [&str; 2] = ["restart", "terminate"];
 
-/// Run a combo subcommand.
 pub async fn run(cmd: ComboCmd, ctx: &Ctx) -> Result<(), CliError> {
     match cmd {
         ComboCmd::Add(a) => add(ctx, a),
@@ -164,12 +193,6 @@ pub async fn run(cmd: ComboCmd, ctx: &Ctx) -> Result<(), CliError> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// steps
-// ---------------------------------------------------------------------------
-
-/// Split `provider/model` on the first slash only: model ids legitimately contain slashes
-/// (`accounts/.../models/...` on Google-style endpoints).
 fn parse_step(spec: &str) -> Result<(String, String), CliError> {
     let (provider, model) = spec.split_once('/').ok_or_else(|| {
         CliError::usage(format!(
@@ -185,8 +208,6 @@ fn parse_step(spec: &str) -> Result<(String, String), CliError> {
     Ok((provider.to_owned(), model.to_owned()))
 }
 
-/// Parse a step against the current config: the provider must exist, or the combo would compile
-/// to a step that can never run (mr-core reports that as `unknown provider` much later).
 fn build_step(cfg: &Config, spec: &str) -> Result<ComboStep, CliError> {
     let (provider, model) = parse_step(spec)?;
     let p = require_provider(cfg, &provider)?;
@@ -198,7 +219,6 @@ fn build_step(cfg: &Config, spec: &str) -> Result<ComboStep, CliError> {
     Ok(ComboStep::new(&provider, &model))
 }
 
-/// `--participants 0,1,2` — explicit step indices, in priority order.
 fn parse_participants(raw: &str, steps: usize) -> Result<Vec<u16>, CliError> {
     let mut out: Vec<u16> = Vec::new();
     for piece in raw.split(',') {
@@ -233,7 +253,6 @@ fn parse_participants(raw: &str, steps: usize) -> Result<Vec<u16>, CliError> {
     Ok(out)
 }
 
-/// Position of a combo by name or id, with `require_combo`'s not-found error.
 fn combo_position(cfg: &Config, name: &str) -> Result<usize, CliError> {
     require_combo(cfg, name)?;
     cfg.combos
@@ -242,15 +261,22 @@ fn combo_position(cfg: &Config, name: &str) -> Result<usize, CliError> {
         .ok_or_else(|| CliError::not_found(format!("no combo named `{name}`")))
 }
 
-// ---------------------------------------------------------------------------
-// add / list / show / remove / enable / disable
-// ---------------------------------------------------------------------------
+fn check_step_index(combo: &Combo, index: usize, label: &str) -> Result<(), CliError> {
+    let len = combo.steps.len();
+    if index >= len {
+        return Err(CliError::usage(format!(
+            "{label} index {index} is out of range: combo `{}` has {len} step(s), so the valid \
+             indices are 0..{}",
+            combo.name,
+            len.saturating_sub(1)
+        )));
+    }
+    Ok(())
+}
 
 fn add(ctx: &Ctx, args: AddArgs) -> Result<(), CliError> {
     let mut cfg = ctx.load()?;
 
-    // Two spellings, one opinion: if both are given they must agree, then `resolved_name`
-    // (positional first, --name as fallback) is the name.
     let name: String = match (args.positional.as_deref(), args.name.as_deref()) {
         (Some(p), Some(n)) if p != n => {
             return Err(CliError::usage(format!(
@@ -280,7 +306,6 @@ fn add(ctx: &Ctx, args: AddArgs) -> Result<(), CliError> {
         .with_detail("for example: --step openai/gpt-5.5 --step anthropic/claude-sonnet-4-5"));
     }
 
-    // Build every step first: one unknown provider means nothing is written at all.
     let mut specs = Vec::with_capacity(args.step.len());
     for spec in &args.step {
         specs.push(build_step(&cfg, spec)?);
@@ -288,7 +313,7 @@ fn add(ctx: &Ctx, args: AddArgs) -> Result<(), CliError> {
 
     let first = specs.remove(0);
     let mut combo = Combo::new(&name, first);
-    combo.steps.extend(specs); // flag order, preserved exactly
+    combo.steps.extend(specs);
     if !args.accounts.is_empty() {
         for step in &mut combo.steps {
             step.accounts = args.accounts.clone();
@@ -319,7 +344,7 @@ fn add(ctx: &Ctx, args: AddArgs) -> Result<(), CliError> {
     }
     if let Some(raw) = &args.participants {
         combo.hedge.participants = parse_participants(raw, combo.steps.len())?;
-        combo.hedge.enabled = true; // naming participants is asking for the race
+        combo.hedge.enabled = true;
     }
     if let Some(ms) = args.window_ms {
         combo.hedge.window_ms = u16::try_from(ms).map_err(|_| {
@@ -360,7 +385,7 @@ fn list(ctx: &Ctx) -> Result<(), CliError> {
         t.row(vec![
             c.name.clone(),
             c.id.as_str().to_owned(),
-            serde_label_of(&c.strategy),
+            serde_label(&c.strategy),
             format!("{} ({enabled_steps} on)", c.steps.len()),
             if c.enabled { "yes" } else { "no" }.to_owned(),
             status.to_owned(),
@@ -373,11 +398,6 @@ fn list(ctx: &Ctx) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Serde label without importing `serde_label`'s whole vocabulary into this module's head.
-fn serde_label_of<T: serde::Serialize>(v: &T) -> String {
-    crate::output::serde_label(v)
-}
-
 fn show(ctx: &Ctx, name: &str) -> Result<(), CliError> {
     let cfg = ctx.load()?;
     let c = require_combo(&cfg, name)?;
@@ -387,10 +407,10 @@ fn show(ctx: &Ctx, name: &str) -> Result<(), CliError> {
     let mut t = Table::new(["FIELD", "VALUE"]);
     t.row(vec!["name".to_owned(), c.name.clone()]);
     t.row(vec!["id".to_owned(), c.id.as_str().to_owned()]);
-    t.row(vec!["strategy".to_owned(), serde_label_of(&c.strategy)]);
+    t.row(vec!["strategy".to_owned(), serde_label(&c.strategy)]);
     t.row(vec![
         "midstream".to_owned(),
-        serde_label_of(&c.midstream_policy),
+        serde_label(&c.midstream_policy),
     ]);
     t.row(vec![
         "enabled".to_owned(),
@@ -426,8 +446,6 @@ fn show(ctx: &Ctx, name: &str) -> Result<(), CliError> {
             step.model.clone(),
             step.weight.to_string(),
             if step.enabled { "yes" } else { "no" }.to_owned(),
-            // "all" is the default and the common case; spelling it out is what makes a
-            // restricted step visible at a glance.
             if step.accounts.is_empty() {
                 "all".to_owned()
             } else {
@@ -440,7 +458,6 @@ fn show(ctx: &Ctx, name: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Does an alias address this combo (`Brains` or `Brains/fast`)?
 fn alias_points_to(alias_to: &str, combo: &str) -> bool {
     alias_to == combo || alias_to.starts_with(&format!("{combo}/"))
 }
@@ -448,9 +465,6 @@ fn alias_points_to(alias_to: &str, combo: &str) -> bool {
 fn remove(ctx: &Ctx, name: &str, force: bool) -> Result<(), CliError> {
     let mut cfg = ctx.load()?;
     let resolved = require_combo(&cfg, name)?;
-    // Match references and delete by the resolved name: `name` may be the combo id,
-    // so scanning with the raw token would miss aliases/keys that use the name (and
-    // would let `remove <id>` bypass `--force`).
     let canonical_name: String = resolved.name.clone();
     let name: &str = canonical_name.as_str();
 
@@ -522,10 +536,6 @@ fn set_enabled(ctx: &Ctx, name: &str, enabled: bool) -> Result<(), CliError> {
     )
 }
 
-// ---------------------------------------------------------------------------
-// combo step add / remove / move
-// ---------------------------------------------------------------------------
-
 fn step_cmd(ctx: &Ctx, cmd: StepCmd) -> Result<(), CliError> {
     match cmd {
         StepCmd::Add {
@@ -553,7 +563,6 @@ fn step_add(
     accounts: &[String],
 ) -> Result<(), CliError> {
     let mut cfg = ctx.load()?;
-    // Validate the new step (provider must exist) before touching the combo.
     let mut step = build_step(&cfg, spec)?;
     step.accounts = accounts.to_vec();
     let idx = combo_position(&cfg, name)?;
@@ -589,11 +598,6 @@ fn step_add(
     )
 }
 
-/// Replace one step's account selection.
-///
-/// The selectors are checked against the step's own provider here, so a typo is reported against
-/// the flag that caused it rather than as a configuration problem from `save`. `Config::validate`
-/// checks the same thing again — this is the friendlier of the two messages, not a second rule.
 fn step_accounts(
     ctx: &Ctx,
     name: &str,
@@ -608,17 +612,8 @@ fn step_accounts(
     }
     let mut cfg = ctx.load()?;
     let idx = combo_position(&cfg, name)?;
-    let combo = &mut cfg.combos[idx];
-    let len = combo.steps.len();
-    if index >= len {
-        return Err(CliError::usage(format!(
-            "step index {index} is out of range: combo `{}` has {len} step(s), so the valid \
-             indices are 0..{}",
-            combo.name,
-            len.saturating_sub(1)
-        )));
-    }
-    let provider_id = combo.steps[index].provider.clone();
+    check_step_index(&cfg.combos[idx], index, "step")?;
+    let provider_id = cfg.combos[idx].steps[index].provider.clone();
     let provider = require_provider(&cfg, provider_id.as_str())?;
     let mut selected = Vec::new();
     for selector in accounts {
@@ -692,16 +687,8 @@ fn step_remove(ctx: &Ctx, name: &str, index: usize) -> Result<(), CliError> {
     let mut cfg = ctx.load()?;
     let idx = combo_position(&cfg, name)?;
     let combo = &mut cfg.combos[idx];
-    let len = combo.steps.len();
-    if index >= len {
-        return Err(CliError::usage(format!(
-            "step index {index} is out of range: combo `{}` has {len} step(s), so the valid \
-             indices are 0..{}",
-            combo.name,
-            len.saturating_sub(1)
-        )));
-    }
-    if len == 1 {
+    check_step_index(combo, index, "step")?;
+    if combo.steps.len() == 1 {
         return Err(CliError::validation(format!(
             "combo `{}` would be left without any steps",
             combo.name
@@ -729,17 +716,8 @@ fn step_move(ctx: &Ctx, name: &str, from: usize, to: usize) -> Result<(), CliErr
     let mut cfg = ctx.load()?;
     let idx = combo_position(&cfg, name)?;
     let combo = &mut cfg.combos[idx];
-    let len = combo.steps.len();
-    if from >= len || to >= len {
-        let valid = format!("0..{}", len.saturating_sub(1));
-        let which = if from >= len { from } else { to };
-        let flag = if from >= len { "from" } else { "to" };
-        return Err(CliError::usage(format!(
-            "{flag} index {which} is out of range: combo `{}` has {len} step(s), so the valid \
-             indices are {valid}",
-            combo.name
-        )));
-    }
+    check_step_index(combo, from, "from")?;
+    check_step_index(combo, to, "to")?;
     let step = combo.steps.remove(from);
     let moved_desc = format!("{}/{}", step.provider.as_str(), step.model);
     combo.steps.insert(to, step);

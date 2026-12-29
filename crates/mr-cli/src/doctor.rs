@@ -1,20 +1,12 @@
-//! `mr doctor` - checks for the local installation.
-//!
-//! Without flags this is read-only. `--live` is the documented exception: it writes a throwaway
-//! client key, sends at most one completion, and removes the key again (see [`crate::doctor_live`]).
-//!
-//! This command deliberately avoids opening `Vault`: `Vault::open` creates a directory and may
-//! create a key on first use. Doctor inspects only paths and metadata, and decodes existing routing
-//! snapshots without repairing them. It never contacts providers or prints credential material.
-
 use std::net::IpAddr;
 use std::path::Path;
 
-use crate::output::{print_json, say, CliError};
-use crate::Ctx;
 use mr_core::config::Config;
 use mr_core::snapshot::RoutingSnapshot;
 use serde::Serialize;
+
+use crate::output::{print_json, say, CliError};
+use crate::Ctx;
 
 #[derive(Debug, Serialize)]
 struct Check {
@@ -60,20 +52,11 @@ impl DoctorReport {
     }
 }
 
-/// Run `mr doctor`. Read-only: no bind probes, vault opening, provider calls, or file repairs.
-///
-/// The one exception is `--live`, described below.
-///
-/// `--live` is the one exception to "read-only", and it is deliberately explicit: it writes a
-/// throwaway client key, sends at most one completion, and removes the key again. Without the flag
-/// this function touches nothing.
 pub async fn run(ctx: &Ctx, cmd: crate::DoctorCmd) -> Result<(), CliError> {
     let config_dir = ctx.config_dir();
     let config_path = ctx.config_path();
     let state_dir = mr_core::config::state_dir();
     let snapshot_path = mr_core::config::snapshot_path();
-    // --config-dir intentionally does not imply a state directory. The conductor/runtime resolve
-    // these independently; expose both effective paths instead of guessing a parallel XDG layout.
     let report = inspect(&config_path, &config_dir, &snapshot_path, &state_dir);
     let failed = report.has_failures();
 
@@ -106,10 +89,9 @@ pub async fn run(ctx: &Ctx, cmd: crate::DoctorCmd) -> Result<(), CliError> {
     }
 
     let live = match cmd.live.as_deref() {
-        // An empty value means `--live` with no model: authentication only, no upstream cost.
         Some(model) => {
             let model = model.trim();
-            let model = if model.is_empty() { None } else { Some(model) };
+            let model = (!model.is_empty()).then_some(model);
             Some(crate::doctor_live::run(ctx, model, cmd.relay_url.as_deref()).await?)
         }
         None => None,
@@ -142,8 +124,6 @@ pub async fn run(ctx: &Ctx, cmd: crate::DoctorCmd) -> Result<(), CliError> {
         }
     }
 
-    // A failed live step is as much an installation problem as a broken path: the operator asked
-    // for a request to work and it did not, so the exit status must say so.
     let live_failed = live.as_ref().is_some_and(|live| live.has_failures());
     if failed || live_failed {
         Err(CliError::validation(
@@ -162,10 +142,6 @@ fn inspect(
 ) -> DoctorReport {
     let (config_check, config) = match Config::load(config_path) {
         Ok(config) => {
-            // A provider with no credential yet is a normal, survivable configuration state. The
-            // relay and the write path already distinguish those advisories from fatal problems;
-            // doctor must use the same classification instead of turning every advisory into a
-            // failed installation.
             let (advisories, problems): (Vec<String>, Vec<String>) = config
                 .validate()
                 .into_iter()
@@ -213,7 +189,7 @@ fn inspect(
                 )
             }
         }
-        Err(_error) => (
+        Err(_) => (
             Check::new("configuration", "fail", "configuration could not be loaded").detail(
                 format!(
                 "read or parse failed for {} (details omitted to avoid displaying config contents)",
@@ -352,8 +328,10 @@ fn inspect_vault(config_dir: &Path) -> Check {
 fn inspect_snapshot(snapshot_path: &Path, state_dir: &Path, config: Option<&Config>) -> Check {
     match RoutingSnapshot::load_from(snapshot_path) {
         Ok(snapshot) => match config {
-            Some(config) if snapshot.digest() == config.routing_digest() => Check::new("routing snapshot", "ok", "snapshot parses and matches current configuration digest")
-                .detail(snapshot_path.display().to_string()),
+            Some(config) if snapshot.digest() == config.routing_digest() => {
+                Check::new("routing snapshot", "ok", "snapshot parses and matches current configuration digest")
+                    .detail(snapshot_path.display().to_string())
+            }
             Some(config) => Check::new("routing snapshot", "warn", "snapshot parses but is stale relative to current configuration")
                 .detail(format!("snapshot digest {:#x}; config digest {:#x}; {}", snapshot.digest(), config.routing_digest(), snapshot_path.display())),
             None => Check::new("routing snapshot", "warn", "snapshot parses; freshness could not be checked because configuration did not load")
@@ -361,12 +339,11 @@ fn inspect_snapshot(snapshot_path: &Path, state_dir: &Path, config: Option<&Conf
         },
         Err(mr_core::Error::NotFound(_)) => Check::new("routing snapshot", "warn", "snapshot is absent; the conductor may not have compiled configuration yet")
             .detail(snapshot_path.display().to_string()),
-        Err(_error) => Check::new("routing snapshot", "fail", "snapshot is unreadable or invalid")
+        Err(_) => Check::new("routing snapshot", "fail", "snapshot is unreadable or invalid")
             .detail(format!(
                 "snapshot decode/read failed; state directory {}",
                 state_dir.display()
             )),
-
     }
 }
 

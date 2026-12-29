@@ -1,13 +1,5 @@
-// search-select.js — a text input with an in-page suggestion list.
-//
-// A native <datalist> is drawn by the browser, not by the page: its ordering differs between
-// browsers, it can wait for a pause before filtering, and its rows cannot carry a hint or a
-// distinct "this is a combo" marker. This is the same idea owned by the panel, so the list
-// filters on every keystroke, is alphabetical by default, and works from the keyboard.
-
 import { h } from './dom.js';
 
-/** Alphabetical by the visible label, then by value; never mutates the input. */
 export function sortOptions(options) {
   return [...(options ?? [])].sort((a, b) => {
     const byLabel = String(a?.label ?? a?.value ?? '').localeCompare(
@@ -20,11 +12,6 @@ export function sortOptions(options) {
   });
 }
 
-/**
- * The suggestions for a query. Filtering is a case-insensitive substring over the value, label
- * and hint; the result keeps the alphabetical order, because a list that reorders while you type
- * makes the next click a guess.
- */
 export function filterOptions(options, query, { limit = 200 } = {}) {
   const sorted = sortOptions(options);
   const needle = String(query ?? '').trim().toLowerCase();
@@ -37,18 +24,6 @@ export function filterOptions(options, query, { limit = 200 } = {}) {
 
 let uid = 0;
 
-/**
- * Build the combobox. Returns:
- *   el       the wrapper to place in the page
- *   input    the text input (focus/validation targets it)
- *   value()  the current text, trimmed
- *   setOptions(next)  replace the suggestions (the selected text is left alone)
- *   setValue(text)    set the text without firing onChoose
- *   close()
- *
- * onChoose(option) fires for a click or Enter on a suggestion, but typing remains allowed:
- * the model field is also how an operator names a model that the provider list does not contain.
- */
 export function createSearchSelect({
   ariaLabel,
   placeholder = '',
@@ -96,8 +71,6 @@ export function createSearchSelect({
           id: listId + '-opt-' + i,
           'aria-selected': i === active ? 'true' : 'false',
           title: option.title ?? null,
-          // mousedown would move focus out of the input before click lands; keeping focus makes
-          // the click behave exactly like Enter.
           onmousedown: (e) => e.preventDefault(),
           onclick: () => choose(option),
         },

@@ -8,7 +8,6 @@ from blocks import dense_ffn, rms_norm, route_moe, wide_read, wide_write
 from ops import causal_attention, causal_depthwise_conv, gdp_recurrence
 from weights import decode_mxfp4
 
-
 class Nano:
     """Reference forward with checkpoint matrices loaded and released one layer at a time."""
 
@@ -32,8 +31,6 @@ class Nano:
         return jnp.asarray(self.weights.get(name))
 
     def projection(self, x, name):
-        # The checkpoint's dense matrices are BF16 values. This reference
-        # evaluates them directly, without vLLM's additional MXFP8 rounding.
         return x.astype(jnp.float32) @ self.get(name + ".weight").astype(jnp.float32).T
 
     def read(self, streams, prefix, connection, norm):
@@ -84,8 +81,6 @@ class Nano:
         q = self.projection(x, prefix + "wq").reshape(count, self.config["n_heads"], head_dim)
         k = self.projection(x, prefix + "wk").reshape(count, 1, head_dim)
         v = self.projection(x, prefix + "wv").reshape(count, 1, value_dim)
-        # When the sequence fits inside the indexer's top-k, all causal keys
-        # are available. Longer sequences require the learned sparse indexer.
         return self.projection(causal_attention(q, k, v).reshape(count, -1), prefix + "wo")
 
     def dense(self, x, prefix):
@@ -120,7 +115,6 @@ class Nano:
             raise ValueError("Token count must fit inside the Nano sparse-attention top-k")
         if not np.issubdtype(ids.dtype, np.integer) or np.any(ids < 0) or np.any(ids >= self.config["vocab_size"]):
             raise ValueError("Invalid token IDs")
-        # Slice the host embedding table before sending it to the accelerator.
         embedding = jnp.asarray(self.weights.get("tok_embeddings.weight")[ids])
         streams = jnp.repeat(embedding[:, None, :], self.residual["num_residuals"], axis=1).astype(jnp.float32)
         for slot, mixer in enumerate(self.pattern):
@@ -130,8 +124,6 @@ class Nano:
                 raise ValueError(f"Unknown mixer {mixer!r}")
             prefix = f"layers.{slot}."
             ffn = self.pattern[slot + 1:slot + 2]
-            # Nano stores MoE weights with the preceding mixer and dense FFN
-            # weights at the separate dense sublayer's checkpoint index.
             shortcut = None
             if ffn == "E":
                 shortcut = self.read(streams, prefix, "shortcut_moe_reader.read_logit", "shortcut_moe_pre_norm.weight")

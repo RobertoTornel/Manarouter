@@ -1,39 +1,3 @@
-//! The connector that puts a request on the wire through a proxy.
-//!
-//! The tunnel code in [`crate::proxy`] knows how to speak HTTP `CONNECT`, SOCKS4 and SOCKS5 to a
-//! proxy and how to reach an origin through it. What was missing was the other half: a
-//! **connector** hyper can use, so that a proxied request is dialled, tunnelled and — where the
-//! origin is `https://` — encrypted to the *origin*, not to the proxy.
-//!
-//! # Why the connector is per proxy, and not per request
-//!
-//! A connection pool is keyed by origin. If one pool held both direct and proxied connections to
-//! the same provider, a request that was supposed to leave through a proxy could be handed a
-//! direct connection that was already open — and the request would leave from the machine
-//! instead of from the proxy, which is exactly the leak an egress policy exists to prevent.
-//!
-//! So each proxy gets **its own client, and therefore its own pool**. A direct request uses the
-//! direct client. A proxied request uses the client of its proxy, and there is no path by which a
-//! proxied request can end up on a direct connection.
-//!
-//! # Why the failure is loud
-//!
-//! When a tunnel fails, the request fails. There is no fallback to a direct connection: an
-//! operator who configured a proxy has said where the traffic should go, and a gateway that quietly
-//! routes around a broken proxy is not honouring that.
-//!
-//! # The two TLS hops
-//!
-//! An `https://` origin through a proxy is two TLS hops, and they are not the same handshake:
-//!
-//! * the **proxy hop** is TLS when the proxy's own URL is `https://`, and the certificate is
-//!   verified against the *proxy's* name;
-//! * the **origin hop** is TLS for an `https://` origin, and the certificate is verified against
-//!   the *origin's* name, with the provider's ALPN offer.
-//!
-//! Getting that order wrong is how a proxy ends up seeing the origin's plaintext, so the two are
-//! separate variants here rather than one flag.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -48,41 +12,22 @@ use tower::Service;
 
 use crate::proxy::{open_tunnel, ProxyEndpoint, ProxyError, ProxyTarget, Tunnel, TunnelLimits};
 
-/// A stream that reaches an origin, possibly through a proxy.
-///
-/// The variants are the four combinations of "is the proxy hop encrypted" and "is the origin hop
-/// encrypted". An enum rather than a boxed trait object because hyper's `TokioIo` needs the stream
-/// to be `Unpin` and sized, and because a reader of this type should be able to see which hops are
-/// encrypted without unwrapping a pointer.
 #[derive(Debug)]
 pub enum EgressStream {
-    /// A plaintext origin over a plaintext proxy hop.
     Plain(TcpStream),
-    /// A plaintext origin over an encrypted proxy hop.
     ProxyTls(Box<TlsStream<TcpStream>>),
-    /// An encrypted origin over a plaintext proxy hop.
     OriginTls(Box<TlsStream<TcpStream>>),
-    /// An encrypted origin over an encrypted proxy hop.
     OriginTlsOverProxyTls(Box<TlsStream<TlsStream<TcpStream>>>),
 }
 
 impl EgressStream {
-    /// Whether the hop to the origin is encrypted.
     pub const fn origin_is_encrypted(&self) -> bool {
         matches!(self, Self::OriginTls(_) | Self::OriginTlsOverProxyTls(_))
     }
 }
 
 impl hyper_util::client::legacy::connect::Connection for EgressStream {
-    /// The connection metadata: only whether the origin hop negotiated `h2`.
-    ///
-    /// `Connected::proxy` is not used because it exists to tell hyper that the *authority* on the
-    /// wire is a proxy's rather than the origin's, which is not the case here: the tunnel carries
-    /// the origin's own `CONNECT` target, and the request hyper writes is the origin's request.
     fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
-        // The origin hop offers `h2`; when the origin picks it, hyper must be told, or it would
-        // speak HTTP/1.1 into a connection that negotiated HTTP/2. The direct client gets this
-        // from `hyper_rustls`; the proxied path has to say it itself.
         let alpn = match self {
             Self::OriginTls(tls) => tls.get_ref().1.alpn_protocol(),
             Self::OriginTlsOverProxyTls(tls) => tls.get_ref().1.alpn_protocol(),
@@ -145,29 +90,16 @@ impl AsyncWrite for EgressStream {
     }
 }
 
-/// The connector hyper dials through a proxy with.
-///
-/// It is built per proxy and cloned into the pool, so the pool it serves never holds a connection
-/// that belongs to a different proxy.
 #[derive(Clone)]
 pub struct ProxyConnector {
-    /// The proxy to dial through.
     endpoint: Arc<ProxyEndpoint>,
-    /// How long the tunnel handshake may take.
     limits: TunnelLimits,
-    /// TLS to the origin, with the provider's ALPN offer.
     origin_tls: tokio_rustls::TlsConnector,
-    /// TLS to the proxy, for an `https://` proxy.
-    ///
-    /// It must not offer `h2`: `CONNECT` is HTTP/1.1, and offering `h2` to a proxy and then
-    /// speaking HTTP/1.1 over it is a protocol violation some proxies answer by hanging up.
     proxy_tls: Option<tokio_rustls::TlsConnector>,
 }
 
 impl std::fmt::Debug for ProxyConnector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The endpoint, but not the credential: a `Debug` that prints a password is a password in
-        // whatever log it is printed into.
         f.debug_struct("ProxyConnector")
             .field("endpoint", &self.endpoint.host)
             .field("port", &self.endpoint.port)
@@ -176,10 +108,6 @@ impl std::fmt::Debug for ProxyConnector {
 }
 
 impl ProxyConnector {
-    /// A connector that dials through `endpoint`.
-    ///
-    /// `origin_tls` is the connector used for the origin hop; it must carry the provider's ALPN
-    /// offer, because the origin — not the proxy — is what speaks HTTP/2.
     pub fn new(
         endpoint: ProxyEndpoint,
         limits: TunnelLimits,
@@ -194,7 +122,6 @@ impl ProxyConnector {
         }
     }
 
-    /// The proxy this connector dials.
     pub fn endpoint(&self) -> &ProxyEndpoint {
         &self.endpoint
     }
@@ -207,7 +134,6 @@ impl Service<Uri> for ProxyConnector {
         Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        // The tunnel is opened per connection, so there is nothing to reserve here.
         Poll::Ready(Ok(()))
     }
 
@@ -267,7 +193,6 @@ impl Service<Uri> for ProxyConnector {
     }
 }
 
-/// The TLS server name for an origin host.
 fn server_name(
     host: &str,
 ) -> Result<rustls::pki_types::ServerName<'static>, Box<dyn std::error::Error + Send + Sync>> {
@@ -278,10 +203,6 @@ fn server_name(
     )
 }
 
-/// The error a proxy failure becomes on the request path.
-///
-/// It is a distinct type so that the request path can tell "the proxy failed" from "the provider
-/// failed", and report the first without the second being guessed at.
 #[derive(Debug)]
 pub struct ProxyDialError(pub ProxyError);
 

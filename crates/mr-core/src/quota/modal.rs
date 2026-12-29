@@ -1,18 +1,3 @@
-//! Modal account quota through an operator-configured endpoint.
-//!
-//! Manarouter has no verified Modal account-quota API contract in this repository, so this
-//! fetcher deliberately does not call an assumed Modal URL or infer the shape of an assumed
-//! response. Instead, a Modal provider account can declare a quota endpoint in the account's
-//! non-secret `modalQuotaEndpoint` metadata.
-//!
-//! The endpoint must return JSON containing numeric `spend` and `remaining` values, either at
-//! the object root or under a root `data` object. `limit` is optional. An operator can also add
-//! `total` as an alias for `limit`, `reset_at` or `resetAt`, `currency`, and `display_name`.
-//! All amounts are validated as finite and non-negative. Auth is bearer by default; an operator
-//! can set `"auth": "x-api-key"` or `"auth": "none"` in the same metadata object.
-//!
-//! No Modal URL is fabricated here. The URL is entirely supplied by the operator.
-
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -25,7 +10,6 @@ use crate::quota::types::UsageQuota;
 const CONFIG_KEY: &str = "modalQuotaEndpoint";
 const DEFAULT_DISPLAY_NAME: &str = "Modal account spending";
 
-/// A Modal account spend/remaining fetcher backed by an operator-declared endpoint.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Modal;
 

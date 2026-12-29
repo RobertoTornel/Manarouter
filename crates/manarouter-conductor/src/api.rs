@@ -1,45 +1,6 @@
-//! # api.rs — the control plane's REST surface
-//!
-//! Every endpoint the panel (`panel/README.md`, `panel/api.js`) calls, and the contract they
-//! imply. Three rules govern this file:
-//!
-//! 1. **The panel's client is the contract.** `api.js` returns parsed payloads as-is and only
-//!    wraps *errors* in `{ "error": { code, message, details } }`. Success responses are therefore
-//!    bare documents (`{"providers": [...]}`, or the created object directly) — never a
-//!    success-envelope the client would have to unwrap.
-//! 2. **A credential never leaves this process.** Passwords arrive only to be verified against an
-//!    Argon2 hash; client-key plaintext exists only in the one response that creates it; provider
-//!    secrets live in the vault and reach a response only as a `secret_ref` or a fingerprint
-//!    (`••••…`). What *is* a redacted placeholder is healed back to its stored value on the way
-//!    in, so a GET→PUT round trip through the panel is loss-free.
-//! 3. **Validation before bytes, compile before save.** All mutation goes through
-//!    [`AppState::commit`] (or [`AppState::commit_with`] for the single waived condition in
-//!    [`create_provider`]), and the vault writes performed while assembling an edit are journaled
-//!    in a [`VaultTx`] so a rejected edit rolls the vault back — a 400 response must never leave
-//!    orphaned or overwritten secrets behind. An *advisory* problem
-//!    ([`mr_core::config::is_advisory`]: a provider with no accounts, an account with no credential)
-//!    does not refuse an edit — a handler whose edit can introduce one calls
-//!    [`AppState::commit_traced`] and returns the advisories in the success document under
-//!    `warnings`, which is present only when there is something to say.
-//!
-//! Traps this crate has already stepped on, recorded so nobody repeats them: axum 0.8 path
-//! patterns are `/{id}` and `/{*rest}`, not `/:id` and `/*rest`; `Path` percent-decodes captures,
-//! so `..%2f` arrives here as `../`; a `Secure` cookie attribute sent over plain HTTP makes the
-//! browser drop the cookie and bricks the panel, so `Secure` is conditional on the request's
-//! effective scheme; and a flat serde map would happily absorb a plaintext secret sent under
-//! `secret`, which is why every ingress path strips it before parsing.
-//!
-//! **A fourth job, which is not a control-plane endpoint at all.** The relay's own paths
-//! ([`RELAY_ROOT_PATH`] and its `/v1` surface) are registered here purely to answer a caller who
-//! reached the *wrong port* with the port to use instead ([`wrong_port`]). The panel and the relay
-//! are two processes on two ports, and pointing an OpenAI/Anthropic client at the panel is the
-//! single most common first-run mistake; without these routes it fell through to the panel shell,
-//! so the client reported a JSON parse error and told the operator nothing. These routes are
-//! deliberately outside both the session check and the origin check (see [`guard`]) — the caller
-//! has no control-plane authority to protect, and the message discloses only the two loopback
-//! ports.
-
+use std::net::SocketAddr;
 use std::path::Path as FsPath;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::extract::rejection::{JsonRejection, PathRejection};
@@ -71,7 +32,6 @@ use mr_core::{
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
 
 use crate::auth::{
     cookie_value, hash_password, host_is_acceptable, is_remote_exposed, origin_is_acceptable,
@@ -80,26 +40,12 @@ use crate::auth::{
 use crate::state::{AppState, CommitError, VaultTx};
 use crate::{activity_api, gpu_api, lane_kaggle, models_api, peers_api, quota_api, updates_api};
 
-/// The path prefix an OpenAI-compatible client is pointed at, and the one it should have used
-/// against the relay instead of the control plane. Recorded as a constant so the routes below, the
-/// guard's exemption and `serve.rs` all agree on one spelling.
 pub const RELAY_ROOT_PATH: &str = "/v1";
 
-/// Whether `path` is a relay path that happens to have arrived on the control port.
-///
-/// Both the routes below and [`guard`] ask this, so the "wrong port" answer stays reachable from a
-/// client that sends no `Origin` header and no session — an OpenAI client has neither to offer.
 fn is_relay_path(path: &str) -> bool {
     path == RELAY_ROOT_PATH || path.starts_with("/v1/")
 }
 
-/// Answer a client that reached the control port with the port it actually wants.
-///
-/// This is the single most common first-run mistake: the panel is `20901` and the relay is
-/// `20900`, and pointing an OpenAI/Anthropic client at the panel used to fall through to the panel
-/// shell, so the client reported a JSON parse error and told the operator nothing about the port.
-/// The message discloses only the two loopback ports, so there is nothing here to protect, and the
-/// route is deliberately outside both the session check and the origin check.
 async fn wrong_port(State(state): State<AppState>) -> Response {
     let config = state.current_config().await;
     let relay = format!("http://{}:{}", config.relay.host, config.relay.port);
@@ -111,30 +57,17 @@ async fn wrong_port(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-/// Build the control-plane router with its state attached.
-///
-/// Equivalent to `guarded_router(state).with_state(state)`; kept because it is what the tests
-/// drive directly.
 pub fn router(state: AppState) -> Router {
     guarded_router(state.clone()).with_state(state)
 }
 
-/// Routes + guard layer, state still open (`Router<AppState>`).
-///
-/// `serve.rs` composes this with the static-panel fallback *before* attaching state, because
-/// axum applies `layer` only to routes that already exist: registering the fallback after the
-/// layer leaves it unauthenticated (the panel's `index.html` must load before anyone has signed
-/// in), while the `/api/{*rest}` catch-all — registered here, inside the guarded set — keeps the
-/// JSON error envelope for unknown API paths instead of serving the panel shell.
 pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
     Router::new()
-        // --- sessions ---
         .route("/api/health", get(health))
         .route("/api/session", get(session))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/password", post(change_password))
-        // --- interactive OAuth ---
         .route("/api/oauth", get(oauth_platforms))
         .route("/api/oauth/{platform}/authorize", post(oauth_authorize))
         .route("/api/oauth/{platform}/device-code", post(oauth_device_code))
@@ -147,7 +80,6 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
             "/api/oauth/sessions/{id}/redirect",
             post(oauth_submit_redirect),
         )
-        // --- configuration ---
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/config/quota/display", put(put_quota_display))
         .route("/api/config/validate", get(config_validate))
@@ -156,7 +88,6 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         .route("/api/config/raw", get(get_config_raw).put(put_config_raw))
         .route("/api/ports", get(get_ports).put(put_ports))
         .route("/api/restart", post(request_restart))
-        // --- providers, accounts, models ---
         .route("/api/providers", get(list_providers).post(create_provider))
         .route(
             "/api/providers/{id}",
@@ -178,7 +109,6 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         .route("/api/providers/{id}/models/sync", post(sync_models))
         .route("/api/providers/{id}/models", post(upsert_model))
         .route("/api/providers/{id}/models/{model}", delete(delete_model))
-        // --- combos, aliases, keys ---
         .route("/api/combos", get(list_combos).post(create_combo))
         .route("/api/combos/{id}", put(update_combo).delete(delete_combo))
         .route("/api/aliases", get(list_aliases).post(create_alias))
@@ -187,13 +117,8 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         .route("/api/keys/{id}", put(update_key).delete(delete_key))
         .route("/api/keys/{id}/rotate", post(rotate_key))
         .route("/api/keys/{id}/regenerate", post(rotate_key))
-        // --- documentation ---
         .route("/api/docs", get(list_docs))
         .route("/api/docs/{*name}", get(get_doc))
-        // --- module-owned route groups ---
-        //
-        // Merged here, ahead of the catch-all, so each of these files owns its own routes and the
-        // shared table below does not have to be edited for every new endpoint.
         .merge(quota_api::routes())
         .merge(models_api::routes())
         .merge(activity_api::routes())
@@ -201,54 +126,28 @@ pub(crate) fn guarded_router(state: AppState) -> Router<AppState> {
         .merge(lane_kaggle::routes())
         .merge(peers_api::routes())
         .merge(updates_api::routes())
-        // The Colab lane reads its OAuth grant from the vault, so it needs the resolver wired to
-        // the running state's vault. Built with ColabState::new() it has no credential source and
-        // reports "needs_oauth" forever, no matter what the operator stores.
         .merge(crate::colab_api::routes(
             crate::colab_api::ColabState::with_vault_resolver(state.vault.clone()).with_login(
                 std::sync::Arc::new(state.oauth_sessions.clone()),
                 state.vault.clone(),
             ),
         ))
-        // --- a client pointed at the wrong port gets told which one to use ---
-        //
-        // Registered before the `/api/{*rest}` catch-all, and before the panel's static fallback
-        // in `serve.rs`, so the answer is JSON naming the port rather than an HTML shell.
         .route(RELAY_ROOT_PATH, any(wrong_port))
         .route("/v1/{*rest}", any(wrong_port))
-        // --- unknown API paths keep the JSON envelope ---
         .route("/api", any(api_not_found))
         .route("/api/", any(api_not_found))
         .route("/api/{*rest}", any(api_not_found))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
 }
 
-// ---------------------------------------------------------------------------
-// Request guard
-// ---------------------------------------------------------------------------
-
-/// Order matters: source first, origin second, authentication third.
-///
-/// Refusing an untrusted caller *before* anything else means an external probe learns nothing
-/// about the panel — not whether it exists, not whether a session cookie is valid, nothing — just
-/// a 403 with a constant body.
-/// Paths that stay writable while the panel is degraded.
-///
-/// The degraded lock exists to stop a save that would replace the operator's file with the
-/// defaults. These two are the ways *out* of that state, so locking them would trap the operator:
-/// `POST /api/config/fix` performs a text substitution on the file and re-reads it, and
-/// `POST /api/restart` is how a hand edit is picked up.
 fn exempt_from_degraded_lock(path: &str) -> bool {
-    path == "/api/config/fix"
-        || path == "/api/restart"
-        || path == "/api/login"
-        || path == "/api/logout"
+    matches!(
+        path,
+        "/api/config/fix" | "/api/restart" | "/api/login" | "/api/logout"
+    )
 }
 
 async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    // `ConnectInfo` is only present when the server wraps the service with
-    // `into_make_service_with_connect_info` (production). Tests drive the router directly, so
-    // it is absent there — treat that as local and skip the check.
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -265,6 +164,10 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
 
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
+    let is_mutation = matches!(
+        method,
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    );
 
     if path.starts_with("/api") && !is_relay_path(&path) {
         let request_host = req
@@ -281,23 +184,8 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
         }
     }
 
-    // --- the degraded-configuration lock. ---
-    //
-    // A panel that started with an unloadable configuration holds the *defaults* in memory, not
-    // the operator's document: the real file never parsed, so there is nothing to have loaded.
-    // Letting an ordinary save through in that state does not edit the configuration, it replaces
-    // it — a PUT of the panel's idea of the config wrote an empty provider list over a real one
-    // (measured: providers 60 to 0). Every wholesale writer is therefore refused while degraded,
-    // and the two recovery paths are exempt: the fix endpoint, which edits the file as text and
-    // re-reads it, and the restart endpoint, which is how the operator picks up a hand edit.
-    //
-    // Reads stay open, because the whole point of starting degraded is to let the panel show what
-    // is wrong.
     if state.startup_error().is_some()
-        && matches!(
-            method,
-            Method::POST | Method::PUT | Method::DELETE | Method::PATCH
-        )
+        && is_mutation
         && path.starts_with("/api")
         && !is_relay_path(&path)
         && !exempt_from_degraded_lock(&path)
@@ -313,11 +201,7 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
         .into_response();
     }
 
-    if matches!(
-        method,
-        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
-    ) && !is_relay_path(&path)
-    {
+    if is_mutation && !is_relay_path(&path) {
         let headers = req.headers();
         if let Some(fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
             if fetch_site.eq_ignore_ascii_case("cross-site") {
@@ -330,8 +214,6 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
         }
         let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
         let referer = headers.get(header::REFERER).and_then(|v| v.to_str().ok());
-        // The port the browser would have had to match: the one in this request's Host header,
-        // falling back to the port this process is actually bound to.
         let port = host_port(headers).unwrap_or_else(|| state.running_control_port());
         let request_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
         if !origin_is_acceptable(origin, referer, request_host, port) {
@@ -355,22 +237,6 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
         }
     }
 
-    // Adopt any configuration another process wrote, before the handler reads it.
-    //
-    // This is here, in the one place every routed API request passes through, rather than in each
-    // read handler: a handler that forgot the call would serve a stale view, and the whole content
-    // of this bug was a view that was stale without saying so. `mr migrate omniroute`, `mr account
-    // add` and `mr provider add` write the same file this process is serving from, so without this
-    // an imported provider is invisible in the panel until the process is restarted — the data was
-    // never missing, only the reader was.
-    //
-    // Scoped to read methods deliberately. A reload under a `POST`/`PUT` would put a disk read and
-    // a possible snapshot compile in front of every write, and a write already begins by taking the
-    // configuration it intends to modify — assembling a change on top of one made elsewhere is a
-    // merge, which is not something to do implicitly.
-    //
-    // Cost: one `stat` on the common path, and a parse only when the file actually changed. The
-    // method returns immediately when nothing moved, which is the overwhelming majority of reads.
     if method == Method::GET {
         state.reload_from_disk().await;
     }
@@ -378,9 +244,6 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
     next.run(req).await
 }
 
-/// The endpoints reachable without a session: the health probe (the panel shell polls it before
-/// anyone has signed in), the session lookup itself, and the two session lifecycle calls. Login
-/// still passes the origin check above — a cross-site login attempt is refused all the same.
 fn exempt_from_auth(method: &Method, path: &str) -> bool {
     (method == Method::GET && (path == "/api/health" || path == "/api/session"))
         || (method == Method::POST && (path == "/api/login" || path == "/api/logout"))
@@ -395,61 +258,34 @@ fn exempt_from_auth(method: &Method, path: &str) -> bool {
         || (method == Method::GET && path == "/api/peers/rpc/bundle")
 }
 
-/// The port from a `Host` header (`127.0.0.1:20901` → `20901`), `None` when absent or portless.
 fn host_port(headers: &HeaderMap) -> Option<u16> {
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let authority: axum::http::uri::Authority = host.parse().ok()?;
     authority.port_u16()
 }
 
-/// Whether a control-plane caller is allowed to reach the panel/API.
-///
-/// Binding `0.0.0.0` is what makes both `localhost` and the tailnet address reach the same
-/// listener, so the bind address alone can no longer be the trust boundary. This is:
-///
-/// * loopback — `127.0.0.0/8`, `::1`, and IPv4-mapped IPv6 loopback;
-/// * the Tailscale/CGNAT range `100.64.0.0/10` — `100.104.1.69` (`pc.nutria-ordinal.ts.net`)
-///   lives here, so the tailnet is trusted.
-///
-/// Everything else (a random host on the LAN, anything routed from the internet) is refused
-/// before the origin check ever runs.
 fn is_trusted_control_peer(peer: SocketAddr) -> bool {
-    // A dual-stack listener reports an IPv4 client as `::ffff:a.b.c.d`; judge the IPv4 address.
     let ip = peer.ip().to_canonical();
     if ip.is_loopback() {
         return true;
     }
     match ip {
         std::net::IpAddr::V4(v4) => {
-            // 100.64.0.0/10: 100.64.0.0–100.127.255.255
             let octets = v4.octets();
-            octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127
+            octets[0] == 100 && (64..=127).contains(&octets[1])
         }
         std::net::IpAddr::V6(_) => false,
     }
 }
 
-/// The JSON 404 for unknown API paths: the `/api/{*rest}` catch-all in [`guarded_router`] serves
-/// this, and `serve.rs`'s static fallback uses it as its belt — an API path must never fall
-/// through to the panel's `index.html`.
 pub fn api_not_found_response() -> Response {
     ApiError::not_found("no such control-plane endpoint").into_response()
 }
 
-/// The one handler behind the `/api/{*rest}` catch-all.
 async fn api_not_found() -> Response {
     api_not_found_response()
 }
 
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
-
-/// The response shape for every failure: `{"error": {"code", "message", "details": [...]}}`,
-/// exactly what `panel/api.js` parses. `details` carries the full list of validation problems —
-/// the panel renders every entry, so partial information would become a partial UI.
-/// Derived so `tracing::warn!(error = ?err, …)` and `std::error::Error` both work; the response
-/// body keeps its dedicated envelope ([`error_body`]).
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
@@ -460,8 +296,6 @@ pub struct ApiError {
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // One line, envelope-shaped, so a log of a refused background call reads like the
-        // response a client would have received.
         write!(
             f,
             "{} {}: {}",
@@ -476,15 +310,6 @@ impl std::error::Error for ApiError {}
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
-/// The conductor's one error envelope: `{"error": {"code", "message", "details"}}`.
-///
-/// `panel/api.js` reads `payload.error.code` and `payload.error.message`. When `error` is a bare
-/// string those reads yield `undefined`, the code degrades to `http-<status>`, and the operator is
-/// shown "Request failed (502)." with the reason discarded — a real fault rendered invisible.
-///
-/// Every error path in the conductor builds its body here rather than with an ad-hoc `json!({...})`,
-/// so the shape cannot drift one module at a time. `details` is a list of machine-readable entries;
-/// a caller with nothing structured to add passes `Vec::new()`.
 pub(crate) fn error_body(code: &str, message: impl Into<String>, details: Vec<Value>) -> Value {
     let message = message.into();
     json!({ "error": { "code": code, "message": message, "details": details } })
@@ -507,15 +332,11 @@ impl ApiError {
         }
     }
 
-    /// Attach a machine-readable list to an error. `pub(crate)` because `gpu_api` reports a
-    /// deployment's per-field problems this way rather than flattening them into one sentence.
     pub(crate) fn with_details(mut self, details: Vec<Value>) -> Self {
         self.details = details;
         self
     }
 
-    /// 400 for anything the *request* got wrong: unparseable JSON, a port that cannot work, a
-    /// configuration `validate()` refuses.
     pub(crate) fn bad(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, message)
     }
@@ -532,18 +353,14 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)
     }
 
-    /// 409 for a create whose id is already taken. `pub(crate)` because `gpu_api` creates rental
-    /// accounts and providers under ids the operator chooses.
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "already_exists", message)
     }
 
-    /// 500 for anything *we* failed at: the vault would not write, the config would not save.
     pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
     }
 
-    /// 502/504 for an upstream that refused or never answered during model discovery.
     pub(crate) fn bad_gateway(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_GATEWAY, "oauth_error", message)
     }
@@ -556,31 +373,18 @@ impl ApiError {
 impl From<CommitError> for ApiError {
     fn from(err: CommitError) -> Self {
         match &err {
-            // `Validation` covers both `Config::validate` problems and a snapshot that refused to
-            // compile — the operator fixes them the same way, and nothing was written either way.
             CommitError::Validation(_) => {
                 ApiError::bad("validation_failed", err.message()).with_details(err.details())
             }
-            // The message is already path-free; the operator-facing detail was logged by the
-            // commit path, where the path is useful and the response body is not.
-            CommitError::Save(_) => ApiError {
-                status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                code: "save_failed".to_owned(),
-                message:
-                    "the configuration could not be saved; the previous one is still in effect"
-                        .to_owned(),
-                details: Vec::new(),
-            },
-            CommitError::SnapshotWrite(_) => ApiError::internal(err.message()),
+            CommitError::Save(_) => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "save_failed",
+                "the configuration could not be saved; the previous one is still in effect",
+            ),
         }
     }
 }
 
-/// Body extractor producing the raw JSON value.
-///
-/// A custom type (rather than `Json<Value>` in every signature) exists to keep rejections inside
-/// the error envelope: axum's default JSON rejection would answer with its own plain-text 415/400
-/// shape, which the panel cannot parse.
 pub struct JsonBody(pub Value);
 
 impl<S> axum::extract::FromRequest<S> for JsonBody
@@ -598,16 +402,6 @@ where
     }
 }
 
-/// A typed JSON body whose rejections stay inside the error envelope.
-///
-/// `Json<T>` for a concrete `T` is the obvious way to read a body, and it is what axum makes easy
-/// — but its rejection is answered by axum itself, in its own plain-text shape. A caller that has
-/// been promised `{"error": {"code", "message", "details"}}` on every failure then gets a sentence
-/// it cannot parse, and a panel shows "unexpected token" instead of "missing field `account`".
-///
-/// This wrapper adds nothing to the successful path: the body is deserialised exactly as `Json<T>`
-/// would, and only the rejections are translated. It exists because `JsonBody` does the same for
-/// `Value` bodies and a typed route cannot use that one.
 pub struct TypedJson<T>(pub T);
 
 impl<S, T> axum::extract::FromRequest<S> for TypedJson<T>
@@ -621,18 +415,11 @@ where
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Json::<T>::from_request(req, state).await {
             Ok(Json(value)) => Ok(Self(value)),
-            // The rejection's own wording is already the most useful sentence available ("missing
-            // field `account` at line 1 column 2"), so it is passed through rather than replaced.
             Err(rejection) => Err(ApiError::bad("invalid_json", rejection.to_string())),
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Small shared helpers
-// ---------------------------------------------------------------------------
-
-/// The body must be a JSON object — every endpoint here takes one.
 pub(crate) fn object_body(body: Value, what: &str) -> ApiResult<Map<String, Value>> {
     match body {
         Value::Object(map) => Ok(map),
@@ -643,22 +430,23 @@ pub(crate) fn object_body(body: Value, what: &str) -> ApiResult<Map<String, Valu
     }
 }
 
-pub(crate) fn sha256_hex(text: &str) -> String {
-    let digest = Sha256::digest(text.as_bytes());
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The first seven characters of a client key, stored so the panel can tell two keys apart
-/// without holding either of them.
+pub(crate) fn sha256_hex(text: &str) -> String {
+    sha256_bytes(text.as_bytes())
+}
+
+pub(crate) fn relay_control_url(state: &AppState, path: &str) -> String {
+    format!("http://127.0.0.1:{}{path}", state.running_relay_port())
+}
+
 fn key_prefix(plaintext: &str) -> String {
     plaintext.chars().take(7).collect()
 }
 
-/// Mint a client key: `mr-` + 40 lowercase hex characters (25 random bytes).
-///
-/// The `mr-` prefix and the SHA-256 hash format are cross-crate assumptions: this repository has
-/// no relay-side verifier yet, so if the relay later standardises a different format, generation
-/// and `key_hash` derivation are the two places to change.
 fn generate_client_key() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 25];
@@ -667,7 +455,6 @@ fn generate_client_key() -> String {
     format!("mr-{hex}")
 }
 
-/// A header name that makes its value credential-shaped, regardless of the value itself.
 fn header_looks_secret(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
@@ -685,10 +472,6 @@ fn header_looks_secret(name: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Redact credential-shaped values from a provider's `headers` map, in place.
-///
-/// Round trips stay loss-free because [`heal_provider_headers`] restores any value that comes
-/// back byte-identical to a fingerprint of what is stored.
 fn redact_headers(headers: &mut Map<String, Value>) {
     for (name, value) in headers.iter_mut() {
         let Some(text) = value.as_str() else { continue };
@@ -698,9 +481,6 @@ fn redact_headers(headers: &mut Map<String, Value>) {
     }
 }
 
-/// The whole configuration as the panel may see it: password hash removed, client-key hashes
-/// removed, credential-shaped provider headers fingerprinted. Everything else is the stored
-/// document.
 fn redact_config(config: &Config) -> ApiResult<Value> {
     let mut value = serde_json::to_value(config).map_err(|e| {
         ApiError::internal(format!("the configuration could not be serialised: {e}"))
@@ -710,8 +490,6 @@ fn redact_config(config: &Config) -> ApiResult<Value> {
             "the configuration did not serialise as a JSON object",
         ));
     };
-    // An absent `password_hash` reads as "no password"; `heal_control` puts the stored value
-    // back on the way in so a panel save cannot silently delete it.
     if let Some(control) = obj.get_mut("control").and_then(Value::as_object_mut) {
         control.remove("password_hash");
     }
@@ -732,14 +510,6 @@ fn redact_config(config: &Config) -> ApiResult<Value> {
     Ok(value)
 }
 
-/// One provider as responses show it (its headers redacted the same way as in the config view).
-///
-/// The model entries carry two derived fields the panel's level pickers read:
-/// `dialect_reasoning_levels` (what this provider's dialect can send) and
-/// `effective_reasoning_levels` (what the compiler will actually offer for the model). Both come
-/// from `mr-core`, so the panel cannot offer a tier the validator would refuse or the compiler
-/// would lower. `ModelEntry` has no `flatten` catch-all, so a panel that echoes these fields back
-/// on a save has them ignored rather than persisted as configuration.
 fn provider_view(
     provider: &mr_core::Provider,
     default_reasoning_level: mr_core::dialect::ReasoningLevel,
@@ -765,8 +535,6 @@ fn provider_view(
             };
             let effective = provider.effective_reasoning_levels(model);
             let levels: Vec<&str> = effective.iter().map(|level| level.as_str()).collect();
-            // Same fallback the compiler applies: the configured default when the model offers it,
-            // otherwise its highest level, and `none` when it offers no levels at all.
             let configured = model.default_level(default_reasoning_level);
             let default = if effective.contains(&configured) {
                 configured.as_str()
@@ -786,7 +554,6 @@ fn provider_view(
     Ok(value)
 }
 
-/// One client key as responses show it: `key_hash` stripped, `prefix` kept.
 fn key_view(key: &ClientKey) -> ApiResult<Value> {
     let mut value = serde_json::to_value(key)
         .map_err(|e| ApiError::internal(format!("the client key could not be serialised: {e}")))?;
@@ -813,8 +580,6 @@ fn ports_view(
             "port": config.control.port,
             "running_port": control_running,
         },
-        // The panel banner reads this to say "applies on next restart" instead of pretending the
-        // listeners moved: the control plane could rebind itself, the relay is another process.
         "applies_on": "next_restart",
         "restart_pending": restart_pending,
     })
@@ -824,16 +589,6 @@ fn text_response(status: StatusCode, content_type: &'static str, body: String) -
     (status, [(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
-// ---------------------------------------------------------------------------
-// Cookies and session material
-// ---------------------------------------------------------------------------
-
-/// The session cookie.
-///
-/// `Secure` is added **only** when the request actually arrived over HTTPS (directly or via a
-/// terminating proxy's `X-Forwarded-Proto`). Setting `Secure` on plain HTTP — which is how a
-/// loopback panel is served — makes the browser discard the cookie, and the panel then 401-loops
-/// forever with a password that is perfectly correct.
 fn session_cookie(token: &str, secure: bool) -> String {
     let mut cookie = format!(
         "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
@@ -845,7 +600,6 @@ fn session_cookie(token: &str, secure: bool) -> String {
     cookie
 }
 
-/// The same cookie with `Max-Age=0`, which makes the browser delete it.
 fn clear_cookie(secure: bool) -> String {
     let mut cookie = format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
     if secure {
@@ -854,15 +608,10 @@ fn clear_cookie(secure: bool) -> String {
     cookie
 }
 
-/// Marker extension inserted by `serve_tls` so session cookies carry `Secure` on direct TLS.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DirectTls;
 
-/// Whether this request should be treated as HTTPS for cookie purposes.
-///
-/// Only trusts `X-Forwarded-Proto: https` when the connecting peer is loopback (a local reverse
-/// proxy). Direct TLS and `https://` request URIs are always trusted.
-fn request_is_https(
+pub(crate) fn request_is_https(
     headers: &HeaderMap,
     uri: &Uri,
     direct_tls: bool,
@@ -873,8 +622,7 @@ fn request_is_https(
         && headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
-            .map(|v| v.eq_ignore_ascii_case("https"))
-            .unwrap_or(false);
+            .is_some_and(|v| v.eq_ignore_ascii_case("https"));
     direct_tls || forwarded || uri.scheme_str() == Some("https")
 }
 
@@ -885,7 +633,6 @@ fn append_cookie(response: &mut Response, cookie: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// The session token from a request's `Cookie` header, if it carries one.
 fn session_token(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::COOKIE)
@@ -894,17 +641,6 @@ fn session_token(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-// ---------------------------------------------------------------------------
-// Ingress healing: keep round trips loss-free and secrets out of the config file
-// ----------------------------------------------------------------
-
-/// Restore the control password the GET view removed, and the format version a hand-edit may
-/// have dropped.
-///
-/// An *absent* `password_hash` means "the panel redacted it" — the stored value is reinstated. An
-/// explicit `null` means "the operator is clearing the password" and is honoured (subject to the
-/// remote-bind policy check after parsing). Without this distinction every panel save would
-/// delete the password it just used to authenticate with.
 fn heal_control(obj: &mut Map<String, Value>, current: &Config) {
     if let Some(control) = obj.get_mut("control").and_then(Value::as_object_mut) {
         if !control.contains_key("password_hash") {
@@ -926,11 +662,6 @@ fn heal_control(obj: &mut Map<String, Value>, current: &Config) {
     }
 }
 
-/// Restore a redacted provider-header placeholder (a fingerprint) to the value it stands for.
-///
-/// The GET view replaced credential-shaped header values with `fingerprint(stored)`; if the panel
-/// sends that placeholder back unchanged, we know it means "the stored value". A hand-edit that
-/// changes the placeholder is kept as written.
 fn heal_provider_headers(provider: &mut Value, current: &mr_core::Provider) {
     let Some(headers) = provider.get_mut("headers").and_then(Value::as_object_mut) else {
         return;
@@ -944,11 +675,6 @@ fn heal_provider_headers(provider: &mut Value, current: &mr_core::Provider) {
     }
 }
 
-/// Store a plaintext account secret arriving in a request body, replacing it with `secret_ref`.
-///
-/// `null`, absent and empty `secret` all mean "the stored secret stays as it is" — that is how
-/// the panel edits an account's label without re-sending its key. The write is journaled in `tx`,
-/// so a later validation failure restores the previous secret (or removes this one).
 async fn extract_account_secret(
     state: &AppState,
     tx: &mut VaultTx,
@@ -961,8 +687,6 @@ async fn extract_account_secret(
             "an account must be a JSON object",
         ));
     };
-    // Account ids are server-generated (the panel's add-account form sends none). A client may
-    // supply one, but an id is only filled in when absent — never overwritten.
     if account
         .get("id")
         .and_then(Value::as_str)
@@ -1001,12 +725,6 @@ async fn extract_account_secret(
     Ok(())
 }
 
-/// Heal + extract + parse for one client-key entry of a configuration body.
-///
-/// Never persists plaintext: a supplied `key` is hashed (or verified against the stored hash) and
-/// dropped; a `key_hash` the GET view redacted is restored from the current configuration. A key
-/// with neither hash nor plaintext is refused — creating a key is `POST /api/keys`, the only
-/// place plaintext is ever *returned*.
 async fn prepare_client_key(key: &mut Value, current: &[ClientKey]) -> ApiResult<()> {
     let Some(entry) = key.as_object_mut() else {
         return Err(ApiError::bad(
@@ -1045,7 +763,6 @@ async fn prepare_client_key(key: &mut Value, current: &[ClientKey]) -> ApiResult
         }
     }
 
-    // The plaintext, if any, is consumed here and never written to the config file.
     let provided = entry.remove("key").filter(|value| !value.is_null());
     match provided {
         Some(Value::String(plain)) => {
@@ -1066,7 +783,7 @@ async fn prepare_client_key(key: &mut Value, current: &[ClientKey]) -> ApiResult
                         ),
                     ));
                 }
-                Some(_) => {} // matches; the plaintext is discarded
+                Some(_) => {}
                 None => {
                     entry.insert("key_hash".to_owned(), Value::String(hash));
                     if !entry.contains_key("prefix") {
@@ -1097,34 +814,41 @@ async fn prepare_client_key(key: &mut Value, current: &[ClientKey]) -> ApiResult
     Ok(())
 }
 
-/// Heal one provider body (header placeholders, account secrets) and parse it.
-///
-/// `current` is the running configuration: header healing compares against the stored provider
-/// with the same id, or does nothing when there is none yet (provider creation).
+async fn prepare_provider_fields(
+    state: &AppState,
+    tx: &mut VaultTx,
+    provider: &mut Value,
+    current: &Config,
+) -> ApiResult<()> {
+    let Some(provider_id) = provider
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    if let Some(stored) = current
+        .providers
+        .iter()
+        .find(|p| p.id.as_str() == provider_id)
+    {
+        heal_provider_headers(provider, stored);
+    }
+    if let Some(accounts) = provider.get_mut("accounts").and_then(Value::as_array_mut) {
+        for account in accounts.iter_mut() {
+            extract_account_secret(state, tx, account, &provider_id).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn prepare_provider(
     state: &AppState,
     tx: &mut VaultTx,
     provider: &mut Value,
     current: &Config,
 ) -> ApiResult<mr_core::Provider> {
-    let provider_id = provider
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    if let Some(provider_id) = provider_id {
-        if let Some(stored) = current
-            .providers
-            .iter()
-            .find(|p| p.id.as_str() == provider_id)
-        {
-            heal_provider_headers(provider, stored);
-        }
-        if let Some(accounts) = provider.get_mut("accounts").and_then(Value::as_array_mut) {
-            for account in accounts.iter_mut() {
-                extract_account_secret(state, tx, account, &provider_id).await?;
-            }
-        }
-    }
+    prepare_provider_fields(state, tx, provider, current).await?;
     serde_json::from_value(provider.clone()).map_err(|e| {
         ApiError::bad(
             "config_parse",
@@ -1133,14 +857,6 @@ async fn prepare_provider(
     })
 }
 
-/// Refuse a provider whose OAuth login could never start.
-///
-/// `auth = oauth` is a promise that the panel's Connect button can open a login on some platform
-/// and store the credential that comes back. Naming no platform — or one no registered platform
-/// answers to — makes that promise empty in a way that reads as a broken router: the provider
-/// saves, the drawer offers Connect, and the login request goes to a platform id that does not
-/// exist. The panel fills the platform in from its presets now, but the rule belongs here, where
-/// every client meets it: a form that forgets, a curl body, a future UI.
 fn refuse_unusable_oauth(provider: &mr_core::Provider) -> ApiResult<()> {
     let AuthKind::OAuth { platform } = &provider.auth else {
         return Ok(());
@@ -1181,11 +897,6 @@ fn refuse_unusable_oauth(provider: &mr_core::Provider) -> ApiResult<()> {
     Ok(())
 }
 
-/// Heal a whole configuration body and parse it: control password, format version, provider
-/// header placeholders, account secrets, client keys — in that order.
-///
-/// The caller owns the vault journal: any `Err` here means `tx` holds writes that must be rolled
-/// back before the response is sent.
 async fn prepare_config(
     state: &AppState,
     tx: &mut VaultTx,
@@ -1199,9 +910,6 @@ async fn prepare_config(
         ));
     };
 
-    // An empty object describes no router at all. Rejecting it here (before any healing) means a
-    // stray `PUT {}` can never reach `commit` and rewrite the file — the request that sent
-    // nothing gets an error, and the bytes on disk stay exactly as they were.
     if obj.is_empty() {
         return Err(ApiError::bad(
             "invalid_body",
@@ -1209,13 +917,6 @@ async fn prepare_config(
         ));
     }
 
-    // Sections the body omits are inherited from the stored configuration rather than reset to
-    // defaults. mr-core marks `Config` struct-level `#[serde(default)]`, so a partial document
-    // would otherwise silently wipe every section it forgot to mention — a curl user adding one
-    // provider must not be able to erase the control password, the key list or the relay port.
-    // (A section that *is* present is taken exactly as written; clearing `client_keys` means
-    // sending `"client_keys": []`, and dropping `control.password_hash` from a present `control`
-    // object still means "remove the password".)
     let stored = serde_json::to_value(current).map_err(|e| {
         ApiError::internal(format!("the running configuration could not be read: {e}"))
     })?;
@@ -1231,25 +932,7 @@ async fn prepare_config(
 
     if let Some(providers) = obj.get_mut("providers").and_then(Value::as_array_mut) {
         for provider in providers.iter_mut() {
-            let provider_id = provider
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let Some(provider_id) = provider_id else {
-                continue;
-            };
-            if let Some(stored) = current
-                .providers
-                .iter()
-                .find(|p| p.id.as_str() == provider_id)
-            {
-                heal_provider_headers(provider, stored);
-            }
-            if let Some(accounts) = provider.get_mut("accounts").and_then(Value::as_array_mut) {
-                for account in accounts.iter_mut() {
-                    extract_account_secret(state, tx, account, &provider_id).await?;
-                }
-            }
+            prepare_provider_fields(state, tx, provider, current).await?;
         }
     }
 
@@ -1284,7 +967,6 @@ async fn prepare_config(
                     "enter a username for this proxy password",
                 ));
             }
-            // A new reference keeps this edit isolated from any existing proxy credentials.
             let reference = format!("proxy/{}", AccountId::generate());
             state
                 .tx_put(tx, &reference, password)
@@ -1307,9 +989,6 @@ async fn prepare_config(
         )
     })?;
 
-    // Mirrors `PanelAuth::resolve`, for a configuration edited into the state startup would
-    // refuse: a remotely bound control plane with no password is an unauthenticated
-    // administration interface, and the correct answer is still "no".
     if config.control.password_hash.is_none()
         && is_remote_exposed(&config.control.host)
         && !config.control.allow_remote_without_password
@@ -1324,10 +1003,6 @@ async fn prepare_config(
 
     Ok(config)
 }
-
-// ---------------------------------------------------------------------------
-// Sessions
-// ---------------------------------------------------------------------------
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
     if let Some(error) = state.startup_error() {
@@ -1373,7 +1048,7 @@ async fn login(
     headers: HeaderMap,
     uri: Uri,
     direct_tls: Option<axum::Extension<DirectTls>>,
-    peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Response> {
     let peer_ip = peer.as_ref().map(|p| p.0 .0.ip());
@@ -1381,7 +1056,6 @@ async fn login(
     let (stored, sessions) = {
         let auth = state.auth.read().await;
         let Some(stored) = auth.password_hash.clone() else {
-            // An open panel (loopback bind, no password): nothing to verify, nothing to issue.
             return Ok(Json(json!({"authenticated": true})).into_response());
         };
         (stored, auth.sessions.clone())
@@ -1432,7 +1106,6 @@ async fn verify_panel_password(
             })
         })
         .transpose()?;
-    // The blocking task owns the reservation until it finishes, even if the request is cancelled.
     Ok(tokio::task::spawn_blocking(move || {
         let verified = crate::auth::verify_password(&password, &stored);
         if let Some(attempt) = &mut attempt {
@@ -1449,7 +1122,7 @@ async fn logout(
     headers: HeaderMap,
     uri: Uri,
     direct_tls: Option<axum::Extension<DirectTls>>,
-    peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<Response> {
     let secure = request_is_https(
         &headers,
@@ -1465,11 +1138,6 @@ async fn logout(
     Ok(response)
 }
 
-/// Set (first time) or rotate the panel password.
-///
-/// The response carries a fresh session cookie: rebuilding `PanelAuth` revokes every existing
-/// session, and without a replacement cookie the panel would 401 on its very next request while
-/// the operator is still looking at the dialog that "succeeded".
 async fn change_password(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1546,30 +1214,14 @@ async fn change_password(
     Ok(response)
 }
 
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
-
 async fn get_config(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(Json(redact_config(&state.current_config().await)?))
 }
 
-/// The problems standing between this panel and a working configuration, with suggested fixes.
-///
-/// Two states produce this. When the panel started degraded there is a startup error and no parsed
-/// document at all, so the error text is turned into an actionable list by
-/// [`mr_core::config::Config::problems_from_error`]. When the panel is running normally, the loaded
-/// document is asked for its validation complaints.
-///
-/// This is a *read*: nothing here writes. Applying a fix is a separate call, so the panel can show
-/// the list, let the operator read it, and only then change the file.
 async fn config_problems(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let path = state.config_path.clone();
     let (problems, degraded) = match state.startup_error() {
         Some(error) => {
-            // The startup error is a rendered sentence, not an `Error`, so the parse-failure
-            // recogniser is fed the same text the operator sees. A shape it does not know is
-            // reported verbatim rather than dropped.
             let error = mr_core::Error::Config(error);
             (mr_core::config::Config::problems_from_error(&error), true)
         }
@@ -1582,16 +1234,6 @@ async fn config_problems(State(state): State<AppState>) -> ApiResult<Json<Value>
     })))
 }
 
-/// Apply one suggested fix to the configuration on disk.
-///
-/// The body names the problem by its `code` and, when it has one, the `find` literal and `value`
-/// it carries; the server re-derives nothing from the panel beyond those two strings, and
-/// [`mr_core::config::Config::apply_fix`] refuses anything ambiguous or that would not parse. A
-/// fix with no value is refused with the sentence telling the operator to edit by hand.
-///
-/// The repaired document is parsed, backed up and written by `apply_fix`; this handler then
-/// commits it through the ordinary config path so the running panel and the relay pick it up the
-/// same way any other save does, and clears the degraded flag once nothing is left to fix.
 async fn apply_config_fix(
     State(state): State<AppState>,
     JsonBody(body): JsonBody,
@@ -1626,38 +1268,21 @@ async fn apply_config_fix(
         find: Some(find),
     };
 
-    // Written to disk first: `apply_fix` is the component that knows how to substitute text and
-    // keep a backup, and a success there is what makes the reload below meaningful.
     mr_core::config::Config::apply_fix(&state.config_path, &problem)
         .map_err(|e| ApiError::bad("fix_failed", format!("{e}")))?;
 
-    // Re-read from the file so the fix takes effect through exactly the path an operator edit
-    // would: the same loader, the same validation, the same snapshot compile.
     let reloaded = mr_core::config::Config::load(&state.config_path)
         .map_err(|e| ApiError::bad("fix_reload_failed", format!("{e}")))?;
-    let auth_changed = {
-        let current_auth = state.auth.read().await;
-        current_auth.bind_host != reloaded.control.host
-            || current_auth.password_hash != reloaded.control.password_hash
-            || current_auth.allow_remote_without_password
-                != reloaded.control.allow_remote_without_password
-    };
-    let repaired_control = (
-        reloaded.control.password_hash.clone(),
-        reloaded.control.host.clone(),
-        reloaded.control.allow_remote_without_password,
-    );
-    state.commit_locked_traced(reloaded).await.map_err(|e| {
-        ApiError::internal(format!(
-            "the fixed configuration could not be committed: {}",
-            e.message()
-        ))
-    })?;
-    if auth_changed {
-        let _ = state
-            .replace_password_hash(repaired_control.0, &repaired_control.1, repaired_control.2)
-            .await;
-    }
+    state
+        .commit_locked(reloaded.clone())
+        .await
+        .map_err(|e| {
+            ApiError::internal(format!(
+                "the fixed configuration could not be committed: {}",
+                e.message()
+            ))
+        })?;
+    let _ = state.sync_auth_from_config(&reloaded).await;
 
     let remaining = state.current_config().await.problems();
     if remaining.is_empty() {
@@ -1720,16 +1345,6 @@ async fn put_config_raw(
     commit_config_body(state, body).await
 }
 
-/// Shared body of `PUT /api/config` and `PUT /api/config/raw`.
-///
-/// On success the redacted document comes back, so the panel's next GET agrees with what was
-/// just stored.
-///
-/// A `warnings` key joins that document when — and only when — the commit had to tolerate an
-/// advisory problem (`mr_core::config::is_advisory`): a provider left with no accounts, an account
-/// with no credential attached. The document itself is unchanged and the key is absent from the
-/// ordinary save, so a client that reads the body as the configuration still sees exactly the
-/// configuration; the warning is additional information rather than a field of the document.
 async fn commit_config_body(state: AppState, mut value: Value) -> ApiResult<Response> {
     let _mutation = state.mutation_lock.lock().await;
     let current = state.current_config().await;
@@ -1742,7 +1357,7 @@ async fn commit_config_body(state: AppState, mut value: Value) -> ApiResult<Resp
             return Err(err);
         }
     };
-    let outcome = match state.commit_locked_traced(prepared).await {
+    let outcome = match state.commit_locked(prepared).await {
         Ok(outcome) => outcome,
         Err(err) => {
             state.tx_rollback(tx).await;
@@ -1750,10 +1365,6 @@ async fn commit_config_body(state: AppState, mut value: Value) -> ApiResult<Resp
         }
     };
 
-    // The password may have been edited through this endpoint (the raw editor is a real editor).
-    // A changed hash rebuilds the auth policy — which revokes every session, including this one;
-    // the operator signs in again with the password they just wrote. An unchanged hash must not
-    // rebuild, or every panel save would log the operator out.
     let final_config = state.current_config().await;
     if final_config.control.password_hash != current.control.password_hash {
         state
@@ -1770,11 +1381,6 @@ async fn commit_config_body(state: AppState, mut value: Value) -> ApiResult<Resp
     Ok(Json(with_warnings(body, &outcome.warnings)).into_response())
 }
 
-/// Add the `warnings` key a successful commit may carry, and nothing else.
-///
-/// A success body that has no advisory to report is returned exactly as it was: the key is added
-/// only when `warnings` is non-empty, so a client asserting on the existing shape keeps working
-/// and an empty list never appears as an unexpected field.
 fn with_warnings(mut body: Value, warnings: &[String]) -> Value {
     if !warnings.is_empty() {
         if let Some(object) = body.as_object_mut() {
@@ -1786,10 +1392,6 @@ fn with_warnings(mut body: Value, warnings: &[String]) -> Value {
     }
     body
 }
-
-// ---------------------------------------------------------------------------
-// Ports and restart
-// ---------------------------------------------------------------------------
 
 async fn get_ports(State(state): State<AppState>) -> Json<Value> {
     let config = state.config.read().await;
@@ -1819,9 +1421,6 @@ async fn put_ports(
                 format!("{side} must be an object with optional host and port"),
             ));
         };
-        // `running_port` in the body is an echo of the live port; only host and port are
-        // settable — anything else in the object is ignored rather than rejected, so a panel
-        // that echoes the whole section back keeps working.
         if let Some(host) = side_body.get("host") {
             let host = host
                 .as_str()
@@ -1875,8 +1474,6 @@ async fn put_ports(
         }
     }
 
-    // Same port on overlapping hosts: one of the two binds would fail at the next restart, and
-    // finding out then — with the panel down — is the worst possible moment.
     if next.relay.port == next.control.port && hosts_overlap(&next.relay.host, &next.control.host) {
         return Err(ApiError::bad(
             "port_collision",
@@ -1887,8 +1484,6 @@ async fn put_ports(
         ));
     }
 
-    // Same policy as startup: a remotely reachable control plane without a password is refused
-    // now rather than at the restart that would apply it.
     if is_remote_exposed(&next.control.host)
         && next.control.password_hash.is_none()
         && !next.control.allow_remote_without_password
@@ -1900,19 +1495,16 @@ async fn put_ports(
         ));
     }
 
-    state.commit_locked(next).await?;
-
-    let config = state.current_config().await;
-    Ok(Json(ports_view(
-        &config,
+    let view = ports_view(
+        &next,
         state.running_relay_port(),
         state.running_control_port(),
         state.restart.is_pending(),
-    )))
+    );
+    state.commit_locked(next).await?;
+    Ok(Json(view))
 }
 
-/// Whether two bind addresses would collide: identical hosts, or either side a wildcard that
-/// accepts traffic for the other.
 fn hosts_overlap(a: &str, b: &str) -> bool {
     fn wildcard(host: &str) -> bool {
         matches!(host, "0.0.0.0" | "::" | "[::]" | "*")
@@ -1929,19 +1521,10 @@ async fn request_restart(State(state): State<AppState>) -> Json<Value> {
     Json(json!({"restart_pending": true}))
 }
 
-// ---------------------------------------------------------------------------
-// OAuth
-// ---------------------------------------------------------------------------
-
 async fn oauth_platforms() -> Json<Value> {
     let platforms: Vec<Value> = mr_core::oauth::platforms()
         .iter()
         .map(|p| {
-            // `flow` remains the *default* the panel offers first, so an existing client keeps
-            // working unchanged. `flows` lists everything the platform can do: Codex is
-            // `["browser", "device"]`, because a headless server or a browser on another host
-            // cannot complete a loopback redirect and should be offered the alternative rather
-            // than a dead end.
             let mut flows: Vec<&str> = Vec::new();
             if p.begins_with_loopback() {
                 flows.push("browser");
@@ -1950,26 +1533,11 @@ async fn oauth_platforms() -> Json<Value> {
                 flows.push("device");
             }
             if p.begins_with_screen_login() {
-                // No redirect reaches this router and there is no code to retype: the provider's
-                // own page finishes the login and this router polls to learn of it.
                 flows.push("screen");
             }
             if p.paste_redirect_uri().is_some() {
-                // The redirect leaves this machine and cannot come back, so the human copies the
-                // code the provider's page shows. Listed *after* loopback and device because a
-                // platform that offers either of those has a shape the panel can automate.
                 flows.push("paste");
             }
-            // The Vibe platform is the one place where the two flows mint *different*
-            // credentials, and the screen login is the default. What each returns, measured live
-            // (2026-12-08, `rtornel` EDU): the screen flow returns a platform API key that the
-            // relay presents on every request and that works the moment the body carries the
-            // CLI's billing metadata (see `inject_vibe_metadata` in the relay) — the OIDC
-            // loopback flow returns an ID token that Mistral's chat surface answered `401
-            // "Invalid API Key"` in every probe, and whose refresh grant dies the moment the
-            // operator signs out of the console session. No probe of the ID token has ever
-            // recorded a live `200`, so the loopback flow is offered but not preferred.
-            // (docs/providers/mistral-vibe-api.md has the full matrix.)
             let flow = if p.begins_with_screen_login() {
                 "screen"
             } else if p.begins_with_loopback() {
@@ -1991,20 +1559,31 @@ async fn oauth_platforms() -> Json<Value> {
     Json(json!({ "platforms": platforms }))
 }
 
-async fn oauth_authorize(
-    State(state): State<AppState>,
-    Path(platform): Path<String>,
-    JsonBody(body): JsonBody,
-) -> ApiResult<Json<Value>> {
-    let body = object_body(body, "OAuth start")?;
+async fn prepare_oauth_start(
+    state: &AppState,
+    platform_id: &str,
+    body: Value,
+    label: &str,
+) -> ApiResult<(String, &'static dyn mr_core::oauth::OAuthPlatform)> {
+    let body = object_body(body, label)?;
     let provider_id = body
         .get("provider_id")
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::bad("missing_provider", "provider_id is required"))?
         .to_owned();
-    validate_oauth_provider(&state, &provider_id, &platform).await?;
-    let platform = oauth_platform(&platform)
+    validate_oauth_provider(state, &provider_id, platform_id).await?;
+    let platform = oauth_platform(platform_id)
         .ok_or_else(|| ApiError::not_found("unknown or unavailable OAuth platform"))?;
+    Ok((provider_id, platform))
+}
+
+async fn oauth_authorize(
+    State(state): State<AppState>,
+    Path(platform): Path<String>,
+    JsonBody(body): JsonBody,
+) -> ApiResult<Json<Value>> {
+    let (provider_id, platform) =
+        prepare_oauth_start(&state, &platform, body, "OAuth start").await?;
     let (id, authorization_url) = state
         .oauth_sessions
         .start_browser(platform, provider_id)
@@ -2020,45 +1599,30 @@ async fn oauth_device_code(
     Path(platform): Path<String>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Json<Value>> {
-    let body = object_body(body, "OAuth device start")?;
-    let provider_id = body
-        .get("provider_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::bad("missing_provider", "provider_id is required"))?
-        .to_owned();
-    validate_oauth_provider(&state, &provider_id, &platform).await?;
-    let platform = oauth_platform(&platform)
-        .ok_or_else(|| ApiError::not_found("unknown or unavailable OAuth platform"))?;
+    let (provider_id, platform) =
+        prepare_oauth_start(&state, &platform, body, "OAuth device start").await?;
     let (id, authorization) = state
         .oauth_sessions
         .start_device(platform, provider_id)
         .await
         .map_err(ApiError::bad_gateway)?;
-    Ok(Json(
-        json!({"session_id": id, "user_code": authorization.user_code, "verification_uri": authorization.verification_uri,
-        "verification_uri_complete": authorization.verification_uri_complete, "expires_in_seconds": authorization.expires_in.as_secs(), "interval_seconds": authorization.interval.as_secs()}),
-    ))
+    Ok(Json(json!({
+        "session_id": id,
+        "user_code": authorization.user_code,
+        "verification_uri": authorization.verification_uri,
+        "verification_uri_complete": authorization.verification_uri_complete,
+        "expires_in_seconds": authorization.expires_in.as_secs(),
+        "interval_seconds": authorization.interval.as_secs(),
+    })))
 }
 
-/// Start a login that finishes on the provider's own page.
-///
-/// Returns the page to open and the session id the panel then polls. This is deliberately not an
-/// alias for `/authorize`: that one blocks on a loopback callback, which for this flow never
-/// arrives, so reporting it as a redirect would leave the drawer waiting forever.
 async fn oauth_screen_start(
     State(state): State<AppState>,
     Path(platform): Path<String>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Json<Value>> {
-    let body = object_body(body, "OAuth screen start")?;
-    let provider_id = body
-        .get("provider_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::bad("missing_provider", "provider_id is required"))?
-        .to_owned();
-    validate_oauth_provider(&state, &provider_id, &platform).await?;
-    let platform = oauth_platform(&platform)
-        .ok_or_else(|| ApiError::not_found("unknown or unavailable OAuth platform"))?;
+    let (provider_id, platform) =
+        prepare_oauth_start(&state, &platform, body, "OAuth screen start").await?;
     let (id, login_url) = state
         .oauth_sessions
         .start_screen(platform, provider_id)
@@ -2067,27 +1631,13 @@ async fn oauth_screen_start(
     Ok(Json(json!({"session_id": id, "login_url": login_url})))
 }
 
-/// Start a login whose redirect lands on the provider's own page.
-///
-/// The URL is returned but nothing is bound and nothing is awaited here: the human opens it
-/// wherever their browser is (this machine, a phone, another host), reads the code the provider
-/// displays, and the panel submits it to `/sessions/{id}/redirect` before calling `/complete`,
-/// which is where the blocking exchange happens. That split is what makes the flow usable on a
-/// headless server without a tunnel, which is the whole reason it exists.
 async fn oauth_paste_start(
     State(state): State<AppState>,
     Path(platform): Path<String>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Json<Value>> {
-    let body = object_body(body, "OAuth paste start")?;
-    let provider_id = body
-        .get("provider_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::bad("missing_provider", "provider_id is required"))?
-        .to_owned();
-    validate_oauth_provider(&state, &provider_id, &platform).await?;
-    let platform = oauth_platform(&platform)
-        .ok_or_else(|| ApiError::not_found("unknown or unavailable OAuth platform"))?;
+    let (provider_id, platform) =
+        prepare_oauth_start(&state, &platform, body, "OAuth paste start").await?;
     let (id, authorization_url) = state
         .oauth_sessions
         .start_paste(platform, provider_id)
@@ -2098,17 +1648,6 @@ async fn oauth_paste_start(
     ))
 }
 
-/// Answer a session-binding failure with the status the panel behaves correctly on: a session that
-/// is gone is final, one that is busy is retried, and a mismatched binding is a request that can
-/// never succeed but is not the caller's fault to fix.
-/// Map a failed OAuth session step onto the API error envelope.
-///
-/// The message is the flattened `safe_error` text of the underlying `mr_core` error, so any
-/// structure it carried has to be recovered from that text. When it names an account-holder
-/// verification (`oauth[verification-required;…]`, stamped by the antigravity tier refusal),
-/// the response gains a dedicated code and the verification page URL in `details` — the panel
-/// turns that into a clickable link instead of a dead-end toast. Everything else keeps the
-/// plain `oauth_error` gateway shape.
 fn oauth_flow_error(message: String) -> ApiError {
     match login_verification_url_from_text(&message) {
         Some(url) => ApiError::new(
@@ -2161,6 +1700,31 @@ async fn validate_oauth_provider(
     Ok(())
 }
 
+async fn resolve_oauth_provider(
+    state: &AppState,
+    provider_id: &str,
+) -> ApiResult<(
+    mr_core::Provider,
+    String,
+    &'static dyn mr_core::oauth::OAuthPlatform,
+)> {
+    let config = state.current_config().await;
+    let configured = config
+        .providers
+        .iter()
+        .find(|p| p.id.as_str() == provider_id)
+        .ok_or_else(|| ApiError::not_found("OAuth provider not found"))?;
+    let AuthKind::OAuth { platform } = &configured.auth else {
+        return Err(ApiError::bad(
+            "not_oauth_provider",
+            "provider does not have an available OAuth platform",
+        ));
+    };
+    let impl_platform = oauth_platform(platform)
+        .ok_or_else(|| ApiError::bad("oauth_unavailable", "provider OAuth platform is unavailable"))?;
+    Ok((configured.clone(), platform.clone(), impl_platform))
+}
+
 #[derive(serde::Deserialize)]
 struct OAuthFinish {
     provider_id: String,
@@ -2169,15 +1733,9 @@ struct OAuthFinish {
 #[derive(serde::Deserialize)]
 struct OAuthRedirect {
     provider_id: String,
-    /// The redirect URL (or bare code) the operator pasted when the browser did not come back.
     url: String,
 }
 
-/// Accept a pasted redirect for a sign-in that is already waiting for its browser callback.
-///
-/// This deliberately does **not** complete the login. `/complete` is already blocked waiting, and
-/// it does the exchange; this endpoint only hands it the code. Answering `202` says "accepted and
-/// being redeemed", which is the truth — the result arrives through the request that is waiting.
 async fn oauth_submit_redirect(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2189,25 +1747,7 @@ async fn oauth_submit_redirect(
             format!("invalid OAuth redirect submission: {e}"),
         )
     })?;
-    let config = state.current_config().await;
-    let configured = config
-        .providers
-        .iter()
-        .find(|p| p.id.as_str() == body.provider_id)
-        .ok_or_else(|| ApiError::not_found("OAuth provider not found"))?;
-    let AuthKind::OAuth { platform } = &configured.auth else {
-        return Err(ApiError::bad(
-            "not_oauth_provider",
-            "provider does not have an available OAuth platform",
-        ));
-    };
-    if oauth_platform(platform).is_none() {
-        return Err(ApiError::bad(
-            "oauth_unavailable",
-            "provider OAuth platform is unavailable",
-        ));
-    }
-    drop(config);
+    let _ = resolve_oauth_provider(&state, &body.provider_id).await?;
     state
         .oauth_sessions
         .submit_redirect(&id, &body.provider_id, &body.url)
@@ -2242,27 +1782,10 @@ async fn oauth_complete(
             format!("invalid OAuth completion request: {e}"),
         )
     })?;
-    let config = state.current_config().await;
-    let configured = config
-        .providers
-        .iter()
-        .find(|p| p.id.as_str() == body.provider_id)
-        .ok_or_else(|| ApiError::not_found("OAuth provider not found"))?;
-    let AuthKind::OAuth { platform } = &configured.auth else {
-        return Err(ApiError::bad(
-            "not_oauth_provider",
-            "provider does not have an available OAuth platform",
-        ));
-    };
-    if oauth_platform(platform).is_none() {
-        return Err(ApiError::bad(
-            "oauth_unavailable",
-            "provider OAuth platform is unavailable",
-        ));
-    }
+    let (provider, platform, _) = resolve_oauth_provider(&state, &body.provider_id).await?;
     state
         .oauth_sessions
-        .validate_binding(&id, &body.provider_id, platform)
+        .validate_binding(&id, &body.provider_id, &platform)
         .await
         .map_err(binding_error)?;
     let (tokens, identity) = state
@@ -2270,9 +1793,6 @@ async fn oauth_complete(
         .finish_browser(&id, &body.provider_id)
         .await
         .map_err(|message| {
-            // The panel shows this in a toast and nothing else records it, so a failed sign-in
-            // used to leave no trace anywhere. The message carries the upstream error code, never
-            // a token.
             if message != "OAuth sign-in was cancelled" {
                 tracing::warn!(
                     platform = %platform,
@@ -2283,8 +1803,6 @@ async fn oauth_complete(
             }
             oauth_flow_error(message)
         })?;
-    let provider = configured.clone();
-    drop(config);
     let account = save_oauth_attempt(&state, &id, provider, tokens, identity).await?;
     Ok(Json(json!({"account": account})))
 }
@@ -2300,44 +1818,23 @@ async fn oauth_poll(
             format!("invalid OAuth poll request: {e}"),
         )
     })?;
-    let config = state.current_config().await;
-    let configured = config
-        .providers
-        .iter()
-        .find(|p| p.id.as_str() == body.provider_id)
-        .ok_or_else(|| ApiError::not_found("OAuth provider not found"))?;
-    let AuthKind::OAuth { platform } = &configured.auth else {
-        return Err(ApiError::bad(
-            "not_oauth_provider",
-            "provider does not have an available OAuth platform",
-        ));
-    };
-    if oauth_platform(platform).is_none() {
-        return Err(ApiError::bad(
-            "oauth_unavailable",
-            "provider OAuth platform is unavailable",
-        ));
-    }
+    let (provider, platform, impl_platform) =
+        resolve_oauth_provider(&state, &body.provider_id).await?;
     state
         .oauth_sessions
-        .validate_binding(&id, &body.provider_id, platform)
+        .validate_binding(&id, &body.provider_id, &platform)
         .await
         .map_err(binding_error)?;
-    // Which poll to run is decided by the platform, not by the caller: a session belongs to the
-    // platform its provider is configured with, so the two cannot disagree.
-    let polled = match oauth_platform(platform) {
-        Some(p) if p.begins_with_screen_login() => {
-            state
-                .oauth_sessions
-                .poll_screen(&id, &body.provider_id)
-                .await
-        }
-        _ => {
-            state
-                .oauth_sessions
-                .poll_device(&id, &body.provider_id)
-                .await
-        }
+    let polled = if impl_platform.begins_with_screen_login() {
+        state
+            .oauth_sessions
+            .poll_screen(&id, &body.provider_id)
+            .await
+    } else {
+        state
+            .oauth_sessions
+            .poll_device(&id, &body.provider_id)
+            .await
     };
     match polled.map_err(oauth_flow_error)? {
         PollResult::Pending {
@@ -2350,8 +1847,6 @@ async fn oauth_poll(
         )),
         PollResult::Failed { message } => Ok(Json(json!({"status":"failed", "message": message}))),
         PollResult::Complete { tokens, identity } => {
-            let provider = configured.clone();
-            drop(config);
             let account = save_oauth_attempt(&state, &id, provider, tokens, identity).await?;
             Ok(Json(json!({"status":"complete", "account": account})))
         }
@@ -2409,15 +1904,14 @@ async fn persist_oauth_account(
             "provider OAuth platform is not implemented",
         ));
     }
+    let serialized = serde_json::to_string(&tokens)
+        .map_err(|e| ApiError::internal(format!("OAuth tokens could not be encoded: {e}")))?;
     if let Some(existing) = provider.accounts.iter().find(|account| {
         account.identity.as_deref() == identity.email.as_deref() && identity.email.is_some()
     }) {
         if let Some(existing_ref) = existing.oauth_ref.as_ref() {
             if let Ok(Some(existing_record)) = state.store.get_oauth_credential(existing_ref) {
                 let mut tx = VaultTx::default();
-                let serialized = serde_json::to_string(&tokens).map_err(|e| {
-                    ApiError::internal(format!("OAuth tokens could not be encoded: {e}"))
-                })?;
                 state
                     .tx_put(&mut tx, &existing_record.vault_ref, &serialized)
                     .await
@@ -2441,13 +1935,11 @@ async fn persist_oauth_account(
     let oauth_ref = mr_core::OAuthCredentialId::generate();
     let vault_ref = format!("provider/{provider_id}/oauth/{}", oauth_ref.as_str());
     let mut tx = VaultTx::default();
-    let serialized = serde_json::to_string(&tokens)
-        .map_err(|e| ApiError::internal(format!("OAuth tokens could not be encoded: {e}")))?;
     state
         .tx_put(&mut tx, &vault_ref, &serialized)
         .await
         .map_err(ApiError::internal)?;
-    let mut record = OAuthCredentialRecord::new(platform, vault_ref.clone())
+    let mut record = OAuthCredentialRecord::new(platform, vault_ref)
         .with_label(identity.label.clone())
         .with_scopes(tokens.scopes.clone());
     record.id = oauth_ref.clone();
@@ -2460,9 +1952,8 @@ async fn persist_oauth_account(
             "OAuth credential metadata could not be saved: {error}"
         )));
     }
-    let account_id = AccountId::generate();
     let account = Account {
-        id: account_id.clone(),
+        id: AccountId::generate(),
         label: Some(identity.label.clone()),
         identity: identity.email.clone(),
         owner: None,
@@ -2497,10 +1988,6 @@ async fn persist_oauth_account(
     )
 }
 
-// ---------------------------------------------------------------------------
-// Providers
-// ---------------------------------------------------------------------------
-
 async fn list_providers(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let config = state.current_config().await;
     let providers: Vec<Value> = config
@@ -2511,18 +1998,6 @@ async fn list_providers(State(state): State<AppState>) -> ApiResult<Json<Value>>
     Ok(Json(json!({"providers": providers})))
 }
 
-/// `POST /api/providers`.
-///
-/// One deliberate waiver lives here, and only here. `Provider::validate` (via `Config::validate`)
-/// unconditionally refuses a provider with no accounts, but `panel/README.md` documents the
-/// panel's flow as *create first, add accounts in the drawer afterwards* — strict validation
-/// would make the panel's primary creation dialog a permanent 400. The waiver is computed, not
-/// hardcoded: the candidate configuration is validated twice, once as-is and once with a
-/// syntactically perfect placeholder account appended to the new provider, and exactly the
-/// problems that vanish under the placeholder (by construction, only "this provider has no
-/// accounts") are dropped. No message text is matched — mr-core may reword its complaints and
-/// this still waives the right thing. Every other problem is returned to the operator as usual,
-/// and every other endpoint uses plain [`AppState::commit`].
 async fn create_provider(
     State(state): State<AppState>,
     JsonBody(body): JsonBody,
@@ -2542,8 +2017,6 @@ async fn create_provider(
         .unwrap_or_default()
         .to_owned();
 
-    // Serialize the read-modify-write. Without this, two concurrent creates both read the same
-    // configuration and the second commit silently drops the first provider (and its vault entry).
     let _mutation = state.mutation_lock.lock().await;
     let current = state.current_config().await;
     if current.providers.iter().any(|p| p.id.as_str() == id) {
@@ -2568,8 +2041,6 @@ async fn create_provider(
         return Err(err);
     }
 
-    // Keep the pre-edit configuration: the validator tolerates problems that were already there,
-    // so a second provider can be created while the first still has no account.
     for model in &mut prepared.models {
         mr_core::pricing::apply_reference_price(prepared.id.as_str(), model);
     }
@@ -2577,15 +2048,13 @@ async fn create_provider(
     let mut next = current;
     next.providers.push(prepared.clone());
     if let Err(err) = state
-        .commit_with_locked(next, |cfg| validate_new_provider(&previous, cfg, &id))
+        .commit_locked_with(next, |cfg| validate_new_provider(&previous, cfg, &id))
         .await
     {
         state.tx_rollback(tx).await;
         return Err(err.into());
     }
 
-    // Answer from the value just committed; a re-read can race another mutation and turn a
-    // successful create into a 500 (which invites a retry that duplicates the provider).
     Ok((
         StatusCode::CREATED,
         Json(provider_view(
@@ -2596,13 +2065,6 @@ async fn create_provider(
         .into_response())
 }
 
-/// See [`create_provider`]: the computed waiver for a provider that is *born* empty.
-///
-/// Two families of problem are tolerated. The first is removed by appending a syntactically
-/// perfect probe account to the provider being created, which by construction can only waive
-/// "this provider has no accounts". The second is every problem the configuration already had
-/// before this edit: creating a second provider must not be refused because the first one is
-/// still waiting for its account.
 fn validate_new_provider(previous: &Config, config: &Config, new_id: &str) -> Vec<String> {
     let as_is = config.validate();
     let mut probe_config = config.clone();
@@ -2613,16 +2075,11 @@ fn validate_new_provider(previous: &Config, config: &Config, new_id: &str) -> Ve
     {
         let mut probe = Account::new("create-probe");
         probe.enabled = true;
-        // The `secret_ref` satisfies the "has a credential" rule for every non-Bearer auth kind
-        // as well, so the only problem this probe can remove is the empty-accounts one.
         probe.secret_ref = Some("create-probe".to_owned());
         provider.accounts.push(probe);
     }
     let with_probe = probe_config.validate();
     let tolerated = previous.validate();
-    // Report a problem only when it survives the probe account *and* was not already true of the
-    // configuration before this edit. Filtering on the probe's absence would do the opposite:
-    // report exactly the problems the probe fixed, and hide every real one.
     as_is
         .into_iter()
         .filter(|problem| !tolerated.contains(problem))
@@ -2637,25 +2094,16 @@ async fn update_provider(
 ) -> ApiResult<Json<Value>> {
     let _mutation = state.mutation_lock.lock().await;
     let mut provider_body = object_body(body, "provider")?;
-    // The path says which provider this is; a body id (GET views carry one) must agree with it
-    // rather than silently retarget the edit.
     provider_body.insert("id".to_owned(), Value::String(id.clone()));
 
     let current = state.current_config().await;
-    let stored = current
+    let position = current
         .providers
         .iter()
-        .find(|p| p.id.as_str() == id)
+        .position(|p| p.id.as_str() == id)
         .ok_or_else(|| ApiError::not_found(format!("no provider with id {id}")))?;
+    let stored = &current.providers[position];
 
-    // The body is a partial edit of the provider the path names, not a re-serialization of it:
-    // a rename-only PUT used to die on the first required field absent from the body
-    // ("missing field `dialect`"), because the body alone was deserialized. Overlaying the body
-    // on the stored provider gives PATCH semantics — a stated field wins, an unstated one keeps
-    // its stored value, an explicit `null` clears an optional one — while a full body (the
-    // provider's own GET view) overlays onto itself and is unchanged. Field-level heals stay
-    // downstream: `heal_provider_headers` un-redacts a clobbered header map, and the account
-    // cascade below diffs the merged account list against the stored one.
     let mut stored_value = serde_json::to_value(stored)
         .map_err(|e| ApiError::internal(format!("the stored provider could not be read: {e}")))?;
     if let Value::Object(stored_map) = &mut stored_value {
@@ -2663,10 +2111,9 @@ async fn update_provider(
             stored_map.insert(key, value);
         }
     }
-    let mut provider_value = stored_value;
 
     let mut tx = VaultTx::default();
-    let prepared = match prepare_provider(&state, &mut tx, &mut provider_value, &current).await {
+    let prepared = match prepare_provider(&state, &mut tx, &mut stored_value, &current).await {
         Ok(provider) => provider,
         Err(err) => {
             state.tx_rollback(tx).await;
@@ -2679,23 +2126,12 @@ async fn update_provider(
         return Err(err);
     }
 
-    // Any account the edit dropped takes its vault secret with it — but only once the new
-    // configuration is safely committed; a rejected edit must not have deleted anything.
-    let old_accounts: Vec<Account> = current
-        .providers
-        .iter()
-        .find(|p| p.id.as_str() == id)
-        .map(|p| p.accounts.clone())
-        .unwrap_or_default();
+    let old_accounts = current.providers[position].accounts.clone();
+    let default_reasoning_level = current.routing.default_reasoning_level;
+    let new_account_ids: Vec<String> = prepared.accounts.iter().map(|a| a.id.to_string()).collect();
 
     let mut next = current;
-    let position = next
-        .providers
-        .iter()
-        .position(|p| p.id.as_str() == id)
-        .ok_or_else(|| ApiError::not_found(format!("no provider with id {id}")))?;
-    let new_account_ids: Vec<String> = prepared.accounts.iter().map(|a| a.id.to_string()).collect();
-    next.providers[position] = prepared;
+    next.providers[position] = prepared.clone();
 
     if let Err(err) = state.commit_locked(next).await {
         state.tx_rollback(tx).await;
@@ -2713,16 +2149,7 @@ async fn update_provider(
         }
     }
 
-    let config = state.current_config().await;
-    let updated = config
-        .providers
-        .iter()
-        .find(|p| p.id.as_str() == id)
-        .ok_or_else(|| ApiError::internal("the saved provider could not be read back"))?;
-    Ok(Json(provider_view(
-        updated,
-        config.routing.default_reasoning_level,
-    )?))
+    Ok(Json(provider_view(&prepared, default_reasoning_level)?))
 }
 
 async fn delete_provider(
@@ -2739,19 +2166,12 @@ async fn delete_provider(
     config.providers.remove(position);
     state.commit_locked(config).await?;
 
-    // Cascade after the commit: the prefix covers account secrets, any provider-wide secret and
-    // OAuth material, without this crate knowing the OAuth module's id scheme. Doing this before
-    // the commit could leave a surviving config pointing at secrets that no longer exist.
     let removed = state
         .delete_secrets_with_prefix(&format!("provider/{id}/"))
         .await;
     tracing::debug!(provider = %id, secrets = removed, "provider deleted; vault cleaned");
     Ok(Json(json!({"deleted": id})))
 }
-
-// ---------------------------------------------------------------------------
-// Accounts
-// ---------------------------------------------------------------------------
 
 async fn account_profiles(State(state): State<AppState>) -> Json<Value> {
     let config = state.current_config().await;
@@ -2760,21 +2180,25 @@ async fn account_profiles(State(state): State<AppState>) -> Json<Value> {
         .iter()
         .map(|proxy| json!({"id": proxy.id, "label": proxy.label, "enabled": proxy.enabled}))
         .collect();
-    let credentials: Vec<_> = config.providers.iter().flat_map(|provider| {
-        provider.accounts.iter().map(|account| {
-            let profile = config.person_for_account(account);
-            json!({
-                "provider": provider.id,
-                "id": account.id,
-                "label": account.label.as_ref().or(account.identity.as_ref()),
-                "owner": account.owner,
-                "effective_owner": profile.map(|p| &p.tag),
-                "proxy": account.proxy,
-                "assigned_proxy": config.assigned_proxy(provider, Some(account)),
-                "effective_proxy": config.effective_proxy(provider, Some(account)).map(|proxy| &proxy.id)
+    let credentials: Vec<_> = config
+        .providers
+        .iter()
+        .flat_map(|provider| {
+            provider.accounts.iter().map(|account| {
+                let profile = config.person_for_account(account);
+                json!({
+                    "provider": provider.id,
+                    "id": account.id,
+                    "label": account.label.as_ref().or(account.identity.as_ref()),
+                    "owner": account.owner,
+                    "effective_owner": profile.map(|p| &p.tag),
+                    "proxy": account.proxy,
+                    "assigned_proxy": config.assigned_proxy(provider, Some(account)),
+                    "effective_proxy": config.effective_proxy(provider, Some(account)).map(|proxy| &proxy.id)
+                })
             })
         })
-    }).collect();
+        .collect();
     Json(json!({"profiles": config.people, "proxies": proxies, "credentials": credentials}))
 }
 
@@ -2850,23 +2274,17 @@ async fn create_account(
     JsonBody(body): JsonBody,
 ) -> ApiResult<Response> {
     let mut account_body = object_body(body, "account")?;
-    // `secret_ref`/`oauth_ref` are server-owned and are silently dropped rather than rejected:
-    // GET views include them, so the panel echoes them back on an unrelated edit (toggle, label).
-    // A client cannot choose where this account reads its credential from.
     account_body.remove("secret_ref");
     account_body.remove("oauth_ref");
-    // Server-generated, always: the panel sends `{label, identity, secret}` and a client-chosen
-    // id could collide with an existing account of the same provider.
     account_body.insert("id".to_owned(), json!(AccountId::generate().to_string()));
 
-    // Serialize the read-modify-write so two concurrent account creates cannot lose one another.
     let _mutation = state.mutation_lock.lock().await;
     let mut next = state.current_config().await;
-    // Resolve the provider before touching the vault: a 404 must not churn (or orphan) a secret.
-    let position = match next.providers.iter().position(|p| p.id.as_str() == id) {
-        Some(position) => position,
-        None => return Err(ApiError::not_found(format!("no provider with id {id}"))),
-    };
+    let position = next
+        .providers
+        .iter()
+        .position(|p| p.id.as_str() == id)
+        .ok_or_else(|| ApiError::not_found(format!("no provider with id {id}")))?;
 
     let mut tx = VaultTx::default();
     let mut account_value = Value::Object(account_body);
@@ -2891,13 +2309,8 @@ async fn create_account(
         return Err(err.into());
     }
 
-    // Probe the new account's quota now, so the row exists without waiting for the automatic
-    // sweep or a manual refresh. Fire-and-forget: the 201 is already committed, and a slow or
-    // failing probe must not turn a successful write into a timeout.
-    spawn_account_quota_refresh(state.clone(), id.clone(), parsed.id.to_string());
+    spawn_account_quota_refresh(state.clone(), id, parsed.id.to_string());
 
-    // Answer from the value just committed, never from a re-read: a concurrent mutation could have
-    // removed it, and turning a successful write into a 500 invites a retry that duplicates it.
     let view = serde_json::to_value(&parsed)
         .map_err(|e| ApiError::internal(format!("the account could not be serialised: {e}")))?;
     Ok((StatusCode::CREATED, Json(view)).into_response())
@@ -2909,9 +2322,6 @@ async fn update_account(
     JsonBody(body): JsonBody,
 ) -> ApiResult<Json<Value>> {
     let mut account_body = object_body(body, "account")?;
-    // Server-owned credential references are dropped, never taken from the client: the panel
-    // echoes the GET view back on an unrelated edit (toggle, label), so rejecting them would
-    // break every account edit, and honouring them would let a caller repoint the credential.
     account_body.remove("secret_ref");
     account_body.remove("oauth_ref");
     let replacing_secret = account_body
@@ -2920,7 +2330,6 @@ async fn update_account(
         .is_some_and(|secret| !secret.trim().is_empty());
     account_body.insert("id".to_owned(), Value::String(account_id.clone()));
 
-    // Serialize the read-modify-write against every other configuration mutation.
     let _mutation = state.mutation_lock.lock().await;
 
     let mut tx = VaultTx::default();
@@ -2941,32 +2350,27 @@ async fn update_account(
     };
 
     let mut next = state.current_config().await;
-    if let Err(err) = replace_account(&mut next, &id, &account_id, parsed.clone()) {
-        state.tx_rollback(tx).await;
-        return Err(err);
-    }
+    let stored = match replace_account(&mut next, &id, &account_id, parsed) {
+        Ok(account) => account,
+        Err(err) => {
+            state.tx_rollback(tx).await;
+            return Err(err);
+        }
+    };
     if let Err(err) = state.commit_locked(next).await {
         state.tx_rollback(tx).await;
         return Err(err.into());
     }
 
-    // An edit that re-points the credential (a new secret) is a new account as far as quota is
-    // concerned, so re-probe it rather than leaving the old row in place.
     if replacing_secret {
-        spawn_account_quota_refresh(state.clone(), id.clone(), account_id.clone());
+        spawn_account_quota_refresh(state.clone(), id, account_id);
     }
 
-    // Answer from the committed value; a re-read can race another mutation and 500 a success.
-    Ok(Json(serde_json::to_value(&parsed).map_err(|e| {
+    Ok(Json(serde_json::to_value(&stored).map_err(|e| {
         ApiError::internal(format!("the account could not be serialised: {e}"))
     })?))
 }
 
-/// Spawn a one-shot quota refresh for a single account (fire-and-forget).
-///
-/// Called after an account is created or its credential re-pointed, so the quota row exists
-/// immediately rather than at the next automatic sweep. Detached: the request that created the
-/// account has already committed, and a slow probe must not block it.
 fn spawn_account_quota_refresh(state: AppState, provider_id: String, account_id: String) {
     tokio::spawn(async move {
         let config = state.current_config().await;
@@ -2990,10 +2394,7 @@ fn spawn_account_quota_refresh(state: AppState, provider_id: String, account_id:
         if !crate::quota_api::reports_quota(provider, account, &config.quota_probe) {
             return;
         }
-        let state = state.clone();
-        let provider = provider.clone();
-        let account = account.clone();
-        let _ = crate::quota_api::refresh_account(&state, &provider, &account).await;
+        let _ = crate::quota_api::refresh_account(&state, provider, account).await;
     });
 }
 
@@ -3002,7 +2403,7 @@ fn replace_account(
     provider_id: &str,
     account_id: &str,
     mut account: Account,
-) -> ApiResult<()> {
+) -> ApiResult<Account> {
     let provider = config
         .providers
         .iter_mut()
@@ -3013,26 +2414,20 @@ fn replace_account(
         .iter_mut()
         .find(|a| a.id.as_str() == account_id)
         .ok_or_else(|| ApiError::not_found(format!("no account with id {account_id}")))?;
-    // Replacement is wholesale, but the credential references are not client input: a form edit
-    // that carries no new secret must keep the stored one, and the OAuth reference is only ever
-    // written by the authorization flow. Without this a label-only edit would silently detach the
-    // account from its credential (for OAuth, with no fallback at all).
     if account.secret_ref.is_none() {
         account.secret_ref = slot.secret_ref.clone();
     }
     if account.oauth_ref.is_none() {
         account.oauth_ref = slot.oauth_ref.clone();
     }
-    *slot = account;
-    Ok(())
+    *slot = account.clone();
+    Ok(account)
 }
 
 async fn delete_account(
     State(state): State<AppState>,
     Path((id, account_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    // Read the OAuth platform and credential before the commit so a remote sign-out can run
-    // after the mutation lock is released (a slow provider must not stall other edits).
     let (removed, oauth_platform_id, outcome) = {
         let _mutation = state.mutation_lock.lock().await;
         let mut config = state.current_config().await;
@@ -3051,21 +2446,15 @@ async fn delete_account(
             _ => None,
         };
         let removed = provider.accounts.remove(position);
-        // Deleting the *last* account is the operation that leaves an advisory behind ("provider <id>:
-        // provider has no accounts, so it can never serve a request"). That is a warning, not an
-        // error: the delete is what the operator asked for, and the panel's own provider-creation flow
-        // produces exactly this state. The commit succeeds and the advisory comes back in the body.
-        let outcome = state.commit_locked_traced(config).await?;
+        let outcome = state.commit_locked(config).await?;
         (removed, platform, outcome)
     };
 
-    // After the commit, so a rejected edit can never have destroyed the credential.
     if let Some(vault_id) = removed.secret_ref {
         state.delete_secret(&vault_id).await;
     }
     if let Some(oauth_id) = removed.oauth_ref {
         if let Ok(Some(record)) = state.store.get_oauth_credential(&oauth_id) {
-            // Remote sign-out (`Ec` for Freecode): best-effort, never blocks the local delete.
             if let Some(platform_id) = oauth_platform_id.as_deref() {
                 if let Some(platform) = oauth_platform(platform_id) {
                     let tokens = {
@@ -3094,10 +2483,6 @@ async fn delete_account(
         &outcome.warnings,
     )))
 }
-
-// ---------------------------------------------------------------------------
-// Models
-// ---------------------------------------------------------------------------
 
 async fn upsert_model(
     State(state): State<AppState>,
@@ -3146,6 +2531,7 @@ async fn upsert_model(
         entry.output_price_per_mtok = None;
     }
     mr_core::pricing::apply_reference_price(&id, &mut entry);
+    let saved = entry.clone();
     let status = match existed {
         Some(position) => {
             provider.models[position] = entry;
@@ -3158,17 +2544,10 @@ async fn upsert_model(
     };
     state.commit_locked(config).await?;
 
-    let config = state.current_config().await;
-    let view = config
-        .providers
-        .iter()
-        .find(|p| p.id.as_str() == id)
-        .and_then(|p| p.models.iter().find(|m| m.id.as_str() == model_id))
-        .ok_or_else(|| ApiError::internal("the saved model could not be read back"))?;
     Ok((
         status,
         Json(
-            serde_json::to_value(view).map_err(|e| {
+            serde_json::to_value(&saved).map_err(|e| {
                 ApiError::internal(format!("the model could not be serialised: {e}"))
             })?,
         ),
@@ -3197,10 +2576,6 @@ async fn delete_model(
     Ok(Json(json!({"deleted": model_id})))
 }
 
-/// End-to-end model discovery against `GET {base_url}/models`.
-///
-/// No request body is expected — the panel's sync button sends none — so this handler takes no
-/// body extractor; a required `Json` extractor would answer 415 to the panel's own call.
 async fn sync_models(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -3225,9 +2600,6 @@ async fn sync_models(
         None
     };
 
-    // Pick the credential the way routing would: an enabled account's secret first, then any
-    // account's. The vault lock is taken for the read and released before the network call —
-    // holding it across a slow upstream would stall every other mutation.
     let secret_ref = provider
         .accounts
         .iter()
@@ -3253,8 +2625,6 @@ async fn sync_models(
             if let Some(secret) = &secret {
                 headers.push(("authorization".to_owned(), format!("Bearer {secret}")));
             }
-            // No secret: some providers serve `/models` without a credential. If the upstream
-            // disagrees, the honest upstream error below says so.
         }
         AuthKind::ApiKeyHeader { header } => {
             let Some(secret) = &secret else {
@@ -3286,8 +2656,6 @@ async fn sync_models(
             };
             url = format!("{url}?{param}={}", urlencoding::encode(secret));
         }
-        // OAuth credentials are minted per request by the relay; the conductor has no refresh
-        // path for them yet. Try unauthenticated and report honestly if the upstream objects.
         AuthKind::OAuth { platform } if platform == "freecode" => {
             let reference = freecode_oauth_ref.ok_or_else(|| {
                 ApiError::bad(
@@ -3339,12 +2707,6 @@ async fn sync_models(
 
     let discovered = fetch_model_list(&url, &headers).await?;
 
-    // Merge. `Manual` entries are the operator's own words and are never overwritten. `Synced`
-    // and `Inferred` entries are replaced by what upstream says.
-    //
-    // The lock is taken here, *after* the network call: the discovery round trip can take
-    // seconds, and holding the mutation lock across it would block every other edit. The config
-    // is re-read under the lock, so an edit that landed while we were waiting is preserved.
     let _mutation = state.mutation_lock.lock().await;
     let mut config = state.current_config().await;
     let provider = config
@@ -3398,7 +2760,7 @@ async fn sync_models(
             }
             None => {
                 let mut entry = ModelEntry {
-                    id: model_id.clone(),
+                    id: model_id,
                     source: ModelSource::Synced,
                     label: None,
                     context_length,
@@ -3428,8 +2790,6 @@ async fn sync_models(
     }
     let total = provider.models.len();
     provider.models_synced_at = Some(now);
-    // `provider` is a borrow of `config`; it simply goes out of scope here (an explicit
-    // `drop` on the reference would be a no-op — and clippy says so).
 
     state.commit_locked(config).await?;
 
@@ -3443,50 +2803,38 @@ async fn sync_models(
     })))
 }
 
-/// How long model discovery may take per phase (connect+request, then body).
 const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 
-type SyncClient = LegacyClient<HttpsConnector<HttpConnector>, Full<Bytes>>;
+pub(crate) type SyncClient = LegacyClient<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-/// The HTTP client for discovery: webpki roots (no system-store dependency), ALPN `h2` then
-/// `http/1.1`. Construction mirrors `mr-core/src/oauth/flow.rs` and
-/// `manarouter-relay/src/upstream.rs` — the same shape everywhere this repo speaks HTTPS.
-pub(crate) fn sync_client() -> Result<SyncClient, String> {
-    // rustls 0.23 needs its process-wide provider installed once; `ring` matches the features
-    // this crate already compiles. `install_default` is idempotent — a later failure means a
-    // different provider already won, which is acceptable as long as TLS works process-wide.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let mut tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let mut http = HttpConnector::new();
-    http.set_nodelay(true);
-    http.enforce_http(false);
-    let https = HttpsConnector::from((http, std::sync::Arc::new(tls)));
-    Ok(LegacyClient::builder(TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(2)
-        .http2_only(false)
-        .build(https))
+pub(crate) fn sync_client() -> &'static SyncClient {
+    static CLIENT: OnceLock<SyncClient> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let mut http = HttpConnector::new();
+        http.set_nodelay(true);
+        http.enforce_http(false);
+        let https = HttpsConnector::from((http, std::sync::Arc::new(tls)));
+        LegacyClient::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
+            .http2_only(false)
+            .build(https)
+    })
 }
 
-/// `GET {base_url}`, then parse the model list out of the answer.
-///
-/// Recognised shapes: OpenAI/Anthropic `{"data": [{"id": …}]}` and Google's
-/// `{"models": [{"name": "models/…", "inputTokenLimit": …}]}`. Anything else is an upstream
-/// error surfaced with its status and a truncated body — never an invented model list.
 async fn fetch_model_list(
     url: &str,
     request_headers: &[(String, String)],
 ) -> ApiResult<Vec<ModelSummary>> {
-    // A query-string credential lives in `url`. Anything echoed back to the operator must not,
-    // so messages use the scheme+host+path only — the panel shows these strings in a toast.
     let shown_url = url.split('?').next().unwrap_or(url).to_owned();
-    let client = sync_client().map_err(ApiError::internal)?;
     let mut builder = hyper::Request::builder()
         .method(Method::GET)
         .uri(url)
@@ -3498,7 +2846,7 @@ async fn fetch_model_list(
         .body(Full::new(Bytes::new()))
         .map_err(|e| ApiError::internal(format!("could not build the discovery request: {e}")))?;
 
-    let response = match tokio::time::timeout(SYNC_TIMEOUT, client.request(request)).await {
+    let response = match tokio::time::timeout(SYNC_TIMEOUT, sync_client().request(request)).await {
         Ok(Ok(response)) => response,
         Ok(Err(e)) => {
             return Err(ApiError::upstream(
@@ -3545,8 +2893,6 @@ async fn fetch_model_list(
     let bytes = collected.to_bytes();
 
     if !status.is_success() {
-        // An upstream body is untrusted: decode a bounded prefix instead of the whole payload
-        // just to print a 512-character excerpt of it.
         let head = &bytes[..bytes.len().min(2048)];
         let snippet: String = String::from_utf8_lossy(head).chars().take(512).collect();
         return Err(ApiError::upstream(
@@ -3573,7 +2919,6 @@ struct ModelSummary {
     pricing: Option<mr_core::model::PricingPlan>,
 }
 
-/// One `ModelSummary` per discoverable model.
 fn parse_model_list(bytes: &[u8]) -> Option<Vec<ModelSummary>> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
     let as_u32 = |value: Option<&Value>| -> Option<u32> {
@@ -3607,7 +2952,6 @@ fn parse_model_list(bytes: &[u8]) -> Option<Vec<ModelSummary>> {
             else {
                 continue;
             };
-            // Google returns `models/gemini-…`; the router's model ids carry no prefix.
             let id = raw.strip_prefix("models/").unwrap_or(raw);
             out.push(ModelSummary {
                 id: id.to_owned(),
@@ -3620,10 +2964,6 @@ fn parse_model_list(bytes: &[u8]) -> Option<Vec<ModelSummary>> {
     }
     None
 }
-
-// ---------------------------------------------------------------------------
-// Combos
-// ---------------------------------------------------------------------------
 
 async fn list_combos(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let config = state.current_config().await;
@@ -3659,19 +2999,14 @@ async fn create_combo(
         )));
     }
     check_unique_combo_name(&next, &combo.name, None)?;
+    let saved = combo.clone();
     next.combos.push(combo);
     state.commit_locked(next).await?;
 
-    let config = state.current_config().await;
-    let created = config
-        .combos
-        .iter()
-        .find(|c| c.id.as_str() == id)
-        .ok_or_else(|| ApiError::internal("the saved combo could not be read back"))?;
     Ok((
         StatusCode::CREATED,
         Json(
-            serde_json::to_value(created).map_err(|e| {
+            serde_json::to_value(&saved).map_err(|e| {
                 ApiError::internal(format!("the combo could not be serialised: {e}"))
             })?,
         ),
@@ -3697,28 +3032,20 @@ async fn update_combo(
         .position(|c| c.id.as_str() == id)
         .ok_or_else(|| ApiError::not_found(format!("no combo with id {id}")))?;
     check_unique_combo_name(&next, &combo.name, Some(&id))?;
+    let saved = combo.clone();
     next.combos[position] = combo;
     state.commit_locked(next).await?;
 
-    let config = state.current_config().await;
-    let updated = config
-        .combos
-        .iter()
-        .find(|c| c.id.as_str() == id)
-        .ok_or_else(|| ApiError::internal("the saved combo could not be read back"))?;
-    Ok(Json(serde_json::to_value(updated).map_err(|e| {
+    Ok(Json(serde_json::to_value(&saved).map_err(|e| {
         ApiError::internal(format!("the combo could not be serialised: {e}"))
     })?))
 }
 
-/// The callable name *is* the model name clients will pass — two combos answering to one name
-/// would resolve silently to whichever the router picked, so uniqueness is enforced here rather
-/// than left to a runtime coin flip.
 fn check_unique_combo_name(config: &Config, name: &str, skip_id: Option<&str>) -> ApiResult<()> {
     let duplicate = config
         .combos
         .iter()
-        .any(|c| c.name == name && skip_id.map(|skip| c.id.as_str() != skip).unwrap_or(true));
+        .any(|c| c.name == name && skip_id.is_none_or(|skip| c.id.as_str() != skip));
     if duplicate {
         Err(ApiError::conflict(format!(
             "another combo is already callable as {name:?}"
@@ -3744,10 +3071,6 @@ async fn delete_combo(
     Ok(Json(json!({"deleted": id})))
 }
 
-// ---------------------------------------------------------------------------
-// Aliases
-// ---------------------------------------------------------------------------
-
 async fn list_aliases(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let config = state.current_config().await;
     Ok(Json(json!({"aliases": config.aliases})))
@@ -3758,8 +3081,6 @@ async fn create_alias(
     JsonBody(body): JsonBody,
 ) -> ApiResult<Response> {
     let mut alias_body = object_body(body, "alias")?;
-    // `generated` is reserved for aliases the router mints itself; an operator-created alias is
-    // always manual, whatever the body claimed.
     alias_body.insert("generated".to_owned(), Value::Bool(false));
     let from = alias_body
         .get("from")
@@ -3777,19 +3098,14 @@ async fn create_alias(
             "an alias named {from:?} already exists"
         )));
     }
+    let saved = alias.clone();
     next.aliases.push(alias);
     state.commit_locked(next).await?;
 
-    let config = state.current_config().await;
-    let created = config
-        .aliases
-        .iter()
-        .find(|a| a.from == from)
-        .ok_or_else(|| ApiError::internal("the saved alias could not be read back"))?;
     Ok((
         StatusCode::CREATED,
         Json(
-            serde_json::to_value(created).map_err(|e| {
+            serde_json::to_value(&saved).map_err(|e| {
                 ApiError::internal(format!("the alias could not be serialised: {e}"))
             })?,
         ),
@@ -3813,10 +3129,6 @@ async fn delete_alias(
     Ok(Json(json!({"deleted": name})))
 }
 
-// ---------------------------------------------------------------------------
-// Client keys
-// ---------------------------------------------------------------------------
-
 async fn list_keys(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let config = state.current_config().await;
     let keys: Vec<Value> = config
@@ -3824,9 +3136,14 @@ async fn list_keys(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         .iter()
         .map(key_view)
         .collect::<ApiResult<Vec<Value>>>()?;
-    Ok(Json(json!({"keys": keys, "profiles": config.people.iter()
-        .map(|profile| json!({"tag": profile.tag, "label": profile.label}))
-        .collect::<Vec<_>>()})))
+    Ok(Json(json!({
+        "keys": keys,
+        "profiles": config
+            .people
+            .iter()
+            .map(|profile| json!({"tag": profile.tag, "label": profile.label}))
+            .collect::<Vec<_>>()
+    })))
 }
 
 async fn create_key(
@@ -3835,8 +3152,6 @@ async fn create_key(
 ) -> ApiResult<Response> {
     let _mutation = state.mutation_lock.lock().await;
     let mut key_body = object_body(body, "key")?;
-    // Minting happens here, in one place: the plaintext exists only in this response, the config
-    // receives only its hash and prefix. Any `key`/`key_hash` the body carried is discarded.
     key_body.remove("key");
     key_body.remove("key_hash");
     key_body.remove("prefix");
@@ -3871,18 +3186,12 @@ async fn create_key(
             "a client key with id {id} already exists"
         )));
     }
+    let saved = key.clone();
     next.client_keys.push(key);
     state.commit_locked(next).await?;
 
-    let config = state.current_config().await;
-    let created = config
-        .client_keys
-        .iter()
-        .find(|k| k.id.as_str() == id)
-        .ok_or_else(|| ApiError::internal("the saved client key could not be read back"))?;
-    let mut view = key_view(created)?;
+    let mut view = key_view(&saved)?;
     if let Some(obj) = view.as_object_mut() {
-        // The one and only time the plaintext is ever emitted.
         obj.insert("key".to_owned(), Value::String(plaintext));
     }
     Ok((StatusCode::CREATED, Json(view)).into_response())
@@ -3908,7 +3217,6 @@ async fn update_key(
         .as_object()
         .cloned()
         .ok_or_else(|| ApiError::internal("the client key is not an object"))?;
-    // Immutable identity and credential material always come from the stored record, never input.
     for protected in ["id", "key_hash", "prefix"] {
         merged.remove(protected);
     }
@@ -3929,20 +3237,13 @@ async fn update_key(
             format!("the client key could not be read: {err}"),
         )
     })?;
+    let saved = key.clone();
     next.client_keys[position] = key;
     state.commit_locked(next).await?;
 
-    let config = state.current_config().await;
-    let updated = config
-        .client_keys
-        .iter()
-        .find(|k| k.id.as_str() == id)
-        .ok_or_else(|| ApiError::internal("the saved client key could not be read back"))?;
-    Ok(Json(key_view(updated)?))
+    Ok(Json(key_view(&saved)?))
 }
 
-/// Rotate one client key in place. Its stable id and policy remain; the prior plaintext stops
-/// authenticating as soon as the committed hash replaces it. The new plaintext is returned once.
 async fn rotate_key(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -3981,15 +3282,9 @@ async fn delete_key(
     config.client_keys.remove(position);
     state.commit_locked(config).await?;
 
-    // After the commit, as everywhere: the config no longer references the id, so the vault
-    // entry can only be an orphan now.
     state.delete_secret(&client_key_secret_id(&id)).await;
     Ok(Json(json!({"deleted": id})))
 }
-
-// ---------------------------------------------------------------------------
-// Documentation
-// ---------------------------------------------------------------------------
 
 async fn list_docs(State(state): State<AppState>) -> Json<Value> {
     let dir = state.dirs.docs.as_deref();
@@ -4040,7 +3335,6 @@ async fn get_doc(
     ))
 }
 
-/// Serve only Markdown in the manual root and its guides directory.
 fn resolve_doc(dir: Option<&FsPath>, name: &str) -> ApiResult<std::path::PathBuf> {
     let missing = || ApiError::not_found("no such document");
     let (parent, name) = name
@@ -4062,8 +3356,6 @@ fn resolve_doc(dir: Option<&FsPath>, name: &str) -> ApiResult<std::path::PathBuf
     }
     Ok(resolved)
 }
-
-// ---8<--- tests appended below ---
 
 #[cfg(test)]
 mod guard_tests {

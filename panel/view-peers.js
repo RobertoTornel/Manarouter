@@ -1,12 +1,17 @@
-// view-peers.js — P2P network sharing, pairing codes, conflict resolution, and lead failover.
-//
-// Lets multiple Manarouter instances (typically on a Tailscale network) elect a lead peer,
-// sync providers/credentials/combos/settings from it, propagate changes from any member back to
-// the lead, and surface divergent edits as explicit conflicts for the operator to resolve.
-
 import { api } from './api.js';
-import { h, clear, chip, emptyState, errorBlock, field, formActions, toggle } from './dom.js';
-import { confirmDialog, contentDialog } from './dialog.js';
+import { h, clear, chip, copyButton, emptyState, errorBlock, field, formActions, kv, toggle } from './dom.js';
+import { contentDialog } from './dialog.js';
+import { formatLocalTime } from './format.js';
+
+function formatPayload(raw, entityType) {
+  if (!raw) return '(deleted / absent)';
+  if (entityType === 'secret') return '(secret value hidden)';
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return String(raw);
+  }
+}
 
 export async function renderPeers(mount, ctx) {
   let status = null;
@@ -20,25 +25,7 @@ export async function renderPeers(mount, ctx) {
     } catch (err) {
       loadError = err?.message || 'Could not load peer sync status.';
     }
-    paint();
-  }
-
-  function formatTime(ms) {
-    if (!ms) return '—';
-    const d = new Date(Number(ms));
-    return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
-  }
-
-  function formatPayload(raw, entityType) {
-    if (!raw) return '(deleted / absent)';
-    // Vault secrets travel in the conflict payload as plaintext ({"value": "..."}). Never draw
-    // them: the operator picks a side by entity, and a provider key on screen is a leak.
-    if (entityType === 'secret') return '(secret value hidden)';
-    try {
-      return JSON.stringify(JSON.parse(raw), null, 2);
-    } catch {
-      return String(raw);
-    }
+    if (mount.isConnected) paint();
   }
 
   async function runAction(label, fn) {
@@ -52,37 +39,22 @@ export async function renderPeers(mount, ctx) {
       ctx.toast.error(`${label} failed`, err);
     } finally {
       busy = false;
-      paint();
+      if (mount.isConnected) paint();
     }
   }
 
   async function openPairingDialog() {
     try {
       const res = await api.post('/api/peers/pairing-code', {});
-      const codeEl = h('code', { class: 'mono', style: 'font-size:1.35rem;letter-spacing:0.08em;' }, res.code);
-      const copyBtn = h('button', {
-        class: 'btn btn-primary',
-        type: 'button',
-        onclick: async () => {
-          try {
-            await navigator.clipboard.writeText(res.code);
-            ctx.toast.success('Pairing code copied.');
-          } catch {
-            ctx.toast.info('Select and copy the code manually.');
-          }
-        },
-      }, 'Copy code');
       await contentDialog(document.getElementById('dialog-root'), 'Peer pairing code', (body, close) => {
         body.append(
           h('p', {}, 'Enter this one-time pairing code on the joining peer along with the lead URL below.'),
-          h('div', { class: 'card', style: 'display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;' },
-            codeEl,
-            copyBtn,
-          ),
+          h('div', { class: 'card peers-code-box' },
+            h('code', { class: 'mono peers-code' }, res.code),
+            copyButton(res.code, { label: 'Copy code', className: 'btn btn-primary' })),
           h('p', { class: 'hint' }, `Lead URL: ${res.lead_url}`),
-          h('p', { class: 'hint' }, `Expires: ${formatTime(res.expires_at)} (single use).`),
-          h('div', { class: 'dialog-actions' },
-            h('button', { class: 'btn btn-primary', type: 'button', onclick: () => close(true) }, 'Done')),
+          h('p', { class: 'hint' }, `Expires: ${formatLocalTime(res.expires_at)} (single use).`),
+          formActions(h('button', { class: 'btn btn-primary', type: 'button', onclick: () => close(true) }, 'Done')),
         );
       });
     } catch (err) {
@@ -93,11 +65,11 @@ export async function renderPeers(mount, ctx) {
   function renderStatusCard() {
     const isLead = status.role === 'lead';
     const roleChip = status.enabled
-      ? chip(isLead ? 'Lead' : 'Member', isLead ? 'ok' : 'info')
-      : chip('Disabled', 'muted');
+      ? chip(isLead ? 'Lead' : 'Member', isLead ? 'chip-green' : 'chip-neutral')
+      : chip('Disabled', 'chip-neutral');
     const conflictChip = status.conflict_count > 0
-      ? chip(`${status.conflict_count} conflict${status.conflict_count === 1 ? '' : 's'}`, 'warn')
-      : chip('In sync', 'ok');
+      ? chip(`${status.conflict_count} conflict${status.conflict_count === 1 ? '' : 's'}`, 'chip-amber')
+      : chip('In sync', 'chip-green');
 
     const actions = h('div', { class: 'toolbar' });
     if (!status.enabled || !isLead) {
@@ -106,7 +78,7 @@ export async function renderPeers(mount, ctx) {
         type: 'button',
         disabled: busy,
         onclick: async () => {
-          const ok = await confirmDialog(document.getElementById('dialog-root'), {
+          const ok = await ctx.confirm({
             title: 'Promote this peer to lead?',
             message: 'This instance will become the cluster lead (bumping the election epoch) and generate pairing codes for joining peers.',
             confirmLabel: 'Make lead',
@@ -140,45 +112,38 @@ export async function renderPeers(mount, ctx) {
       }, 'Sync now'));
     }
 
-    const summary = h('dl', { class: 'kv-grid' },
-      h('dt', {}, 'Peer name'), h('dd', {}, status.label || '—'),
-      h('dt', {}, 'Peer ID'), h('dd', { class: 'mono' }, status.instance_id || '—'),
-      h('dt', {}, 'Advertise URL'), h('dd', { class: 'mono' }, status.advertise_url || '—'),
-      h('dt', {}, 'Lead URL'), h('dd', { class: 'mono' }, status.lead_url || '—'),
-      h('dt', {}, 'Epoch / Rev'), h('dd', { class: 'mono' }, `epoch ${status.lead_epoch ?? 0} · rev ${status.config_rev ?? 0}`),
-      h('dt', {}, 'Last sync'), h('dd', {}, formatTime(status.last_sync_at)),
-    );
+    const summary = kv([
+      ['Peer name', status.label || '—'],
+      ['Peer ID', status.instance_id || '—'],
+      ['Advertise URL', status.advertise_url || '—'],
+      ['Lead URL', status.lead_url || '—'],
+      ['Epoch / Rev', `epoch ${status.lead_epoch ?? 0} · rev ${status.config_rev ?? 0}`],
+      ['Last sync', formatLocalTime(status.last_sync_at)],
+    ]);
 
-    const card = h('section', { class: 'card' },
-      h('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;' },
-        h('h2', { style: 'margin:0;' }, 'Network status'),
-        h('div', { style: 'display:flex;gap:8px;align-items:center;' }, roleChip, conflictChip),
-      ),
+    return h('section', { class: 'card' },
+      h('div', { class: 'peers-head' },
+        h('h2', {}, 'Network status'),
+        h('div', { class: 'peers-badges' }, roleChip, conflictChip)),
       actions,
       status.last_error ? errorBlock({ message: status.last_error }) : null,
-      summary,
-    );
-    return card;
+      summary);
   }
 
   function renderConflictsCard() {
     const conflicts = status.conflicts || [];
     if (!conflicts.length) return null;
-    const list = conflicts.map((c) => h('article', { class: 'card', style: 'border-color:var(--warn, #e0a040);margin-top:12px;' },
-      h('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' },
+    const list = conflicts.map((c) => h('article', { class: 'card peers-conflict' },
+      h('div', { class: 'peers-head' },
         h('strong', {}, `${c.entity_type}: ${c.entity_id}`),
-        h('span', { class: 'hint' }, `Detected ${formatTime(c.created_at)}`),
-      ),
-      h('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:12px 0;' },
+        h('span', { class: 'hint' }, `Detected ${formatLocalTime(c.created_at)}`)),
+      h('div', { class: 'peers-diff' },
         h('div', {},
-          h('div', { class: 'hint', style: 'margin-bottom:4px;' }, 'Local version'),
-          h('pre', { class: 'mono', style: 'max-height:180px;overflow:auto;padding:8px;background:var(--bg-subtle, rgba(255,255,255,0.04));border-radius:6px;font-size:0.8rem;' }, formatPayload(c.local_payload, c.entity_type)),
-        ),
+          h('div', { class: 'hint' }, 'Local version'),
+          h('pre', { class: 'mono peers-pre' }, formatPayload(c.local_payload, c.entity_type))),
         h('div', {},
-          h('div', { class: 'hint', style: 'margin-bottom:4px;' }, 'Remote version'),
-          h('pre', { class: 'mono', style: 'max-height:180px;overflow:auto;padding:8px;background:var(--bg-subtle, rgba(255,255,255,0.04));border-radius:6px;font-size:0.8rem;' }, formatPayload(c.remote_payload, c.entity_type)),
-        ),
-      ),
+          h('div', { class: 'hint' }, 'Remote version'),
+          h('pre', { class: 'mono peers-pre' }, formatPayload(c.remote_payload, c.entity_type)))),
       h('div', { class: 'toolbar' },
         h('button', {
           class: 'btn',
@@ -197,22 +162,19 @@ export async function renderPeers(mount, ctx) {
             await api.post(`/api/peers/conflicts/${encodeURIComponent(c.id)}/resolve`, { choice: 'use_remote' });
             ctx.toast.success(`Applied remote version of ${c.entity_type}:${c.entity_id}.`);
           }),
-        }, 'Use remote'),
-      ),
-    ));
+        }, 'Use remote'))));
 
     return h('section', { class: 'card' },
       h('h2', {}, `Conflicts (${conflicts.length})`),
       h('p', { class: 'hint' }, 'Both this peer and the lead edited these items since the last sync. Choose which version to keep.'),
-      ...list,
-    );
+      ...list);
   }
 
   function renderJoinCard() {
-    const leadUrlInput = h('input', { type: 'url', placeholder: 'http://100.88.142.8:20901', required: true });
-    const codeInput = h('input', { type: 'text', placeholder: 'MR-XXXX-XXXX', required: true, class: 'mono' });
-    const nameInput = h('input', { type: 'text', placeholder: status.label || 'my-peer' });
-    const advInput = h('input', { type: 'url', placeholder: status.advertise_url || 'http://100.x.y.z:20901' });
+    const leadUrlInput = h('input', { class: 'input mono', type: 'url', placeholder: 'http://100.88.142.8:20901', required: true });
+    const codeInput = h('input', { class: 'input mono', type: 'text', placeholder: 'MR-XXXX-XXXX', required: true });
+    const nameInput = h('input', { class: 'input', type: 'text', placeholder: status.label || 'my-peer' });
+    const advInput = h('input', { class: 'input mono', type: 'url', placeholder: status.advertise_url || 'http://100.x.y.z:20901' });
 
     const form = h('form', {
       class: 'stack',
@@ -233,13 +195,9 @@ export async function renderPeers(mount, ctx) {
       field('Pairing code', codeInput, { hint: 'Generated on the lead peer under Peers → Create pairing code.' }),
       field('This peer name', nameInput, { hint: 'Optional friendly name shown to other peers.' }),
       field('Advertise URL', advInput, { hint: 'Optional URL other peers use to reach this conductor.' }),
-      formActions(h('button', { class: 'btn btn-primary', type: 'submit', disabled: busy }, 'Join network')),
-    );
+      formActions(h('button', { class: 'btn btn-primary', type: 'submit', disabled: busy }, 'Join network')));
 
-    return h('section', { class: 'card' },
-      h('h2', {}, 'Join an existing network'),
-      form,
-    );
+    return h('section', { class: 'card' }, h('h2', {}, 'Join an existing network'), form);
   }
 
   function renderMembersCard() {
@@ -247,24 +205,23 @@ export async function renderPeers(mount, ctx) {
     if (!members.length) {
       return h('section', { class: 'card' },
         h('h2', {}, 'Peers'),
-        emptyState('No peers registered yet.', 'Start as lead and create a pairing code, or join an existing lead peer.'),
-      );
+        emptyState('No peers registered yet.', 'Start as lead and create a pairing code, or join an existing lead peer.'));
     }
     const rows = members.map((m) => {
       const isLead = m.id === status.lead_peer_id;
       return h('tr', {},
-        h('td', {}, h('strong', {}, m.name || m.id), isLead ? [' ', chip('Lead', 'ok')] : null),
+        h('td', {}, h('strong', {}, m.name || m.id), isLead ? [' ', chip('Lead', 'chip-green')] : null),
         h('td', { class: 'mono' }, m.url || '—'),
         h('td', { class: 'mono' }, m.version || '—'),
         h('td', { class: 'mono' }, String(m.config_rev ?? 0)),
-        h('td', {}, formatTime(m.last_seen_at)),
-        h('td', {}, m.id !== status.instance_id
+        h('td', {}, formatLocalTime(m.last_seen_at)),
+        h('td', { class: 'actions' }, m.id !== status.instance_id
           ? h('button', {
-              class: 'btn',
+              class: 'btn btn-sm btn-danger',
               type: 'button',
               disabled: busy,
               onclick: async () => {
-                const ok = await confirmDialog(document.getElementById('dialog-root'), {
+                const ok = await ctx.confirm({
                   title: `Remove peer ${m.name || m.id}?`,
                   message: 'The peer will be removed from this cluster list.',
                   confirmLabel: 'Remove',
@@ -274,8 +231,7 @@ export async function renderPeers(mount, ctx) {
                 await runAction('Remove peer', () => api.del(`/api/peers/${encodeURIComponent(m.id)}`));
               },
             }, 'Remove')
-          : h('span', { class: 'hint' }, 'This peer')),
-      );
+          : h('span', { class: 'hint' }, 'This peer')));
     });
 
     return h('section', { class: 'card' },
@@ -283,28 +239,20 @@ export async function renderPeers(mount, ctx) {
       h('div', { class: 'table-scroll' },
         h('table', { class: 'tbl' },
           h('thead', {}, h('tr', {},
-            h('th', {}, 'Name'),
-            h('th', {}, 'URL'),
-            h('th', {}, 'Version'),
-            h('th', {}, 'Rev'),
-            h('th', {}, 'Last seen'),
-            h('th', {}, 'Actions'),
-          )),
-          h('tbody', {}, ...rows),
-        ),
-      ),
-    );
+            ...['Name', 'URL', 'Version', 'Rev', 'Last seen', 'Actions']
+              .map((label) => h('th', { scope: 'col' }, label)))),
+          h('tbody', {}, ...rows))));
   }
 
   function renderSettingsDisclosure() {
     const enabledToggle = toggle('Enable peer sync', { checked: Boolean(status.enabled) });
-    const labelInput = h('input', { type: 'text', value: status.label || '' });
-    const advInput = h('input', { type: 'url', value: status.advertise_url || '' });
-    const intervalInput = h('input', { type: 'number', min: '5', value: String(status.sync_interval_secs ?? 30) });
-    const failoverInput = h('input', { type: 'number', min: '15', value: String(status.failover_timeout_secs ?? 90) });
+    const labelInput = h('input', { class: 'input', type: 'text', value: status.label || '' });
+    const advInput = h('input', { class: 'input mono', type: 'url', value: status.advertise_url || '' });
+    const intervalInput = h('input', { class: 'input mono', type: 'number', min: '5', value: String(status.sync_interval_secs ?? 30) });
+    const failoverInput = h('input', { class: 'input mono', type: 'number', min: '15', value: String(status.failover_timeout_secs ?? 90) });
 
     const form = h('form', {
-      class: 'stack',
+      class: 'stack disclosure-body',
       onsubmit: async (e) => {
         e.preventDefault();
         await runAction('Save peer settings', async () => {
@@ -324,13 +272,9 @@ export async function renderPeers(mount, ctx) {
       field('Advertise URL', advInput, { hint: 'Tailscale or LAN URL reachable by other peers.' }),
       field('Sync interval (seconds)', intervalInput),
       field('Lead failover timeout (seconds)', failoverInput, { hint: 'How long the lead may be unreachable before election promotes another peer.' }),
-      formActions(h('button', { class: 'btn btn-primary', type: 'submit', disabled: busy }, 'Save settings')),
-    );
+      formActions(h('button', { class: 'btn btn-primary', type: 'submit', disabled: busy }, 'Save settings')));
 
-    return h('details', { class: 'card disclosure' },
-      h('summary', {}, 'Sync settings'),
-      form,
-    );
+    return h('details', { class: 'card disclosure' }, h('summary', {}, 'Sync settings'), form);
   }
 
   function paint() {
@@ -347,9 +291,7 @@ export async function renderPeers(mount, ctx) {
     mount.append(renderStatusCard());
     if (conflictsCard) mount.append(conflictsCard);
     mount.append(renderMembersCard());
-    if (!status.enabled || status.role !== 'lead') {
-      mount.append(renderJoinCard());
-    }
+    if (!status.enabled || status.role !== 'lead') mount.append(renderJoinCard());
     mount.append(renderSettingsDisclosure());
   }
 

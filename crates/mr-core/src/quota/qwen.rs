@@ -1,23 +1,3 @@
-//! Qwen Cloud / Alibaba Model Studio personal Token Plan usage.
-//!
-//! Ported from OmniRoute's `open-sse/services/usage/qwen-token-plan.ts` and
-//! `open-sse/services/qwenTokenPlanQuotaFetcher.ts` (MIT, © 2026 diegosouzapw).
-//!
-//! # The credential is a console cookie, not an inference key
-//!
-//! The personal Token Plan has no usage API authenticated by an inference API key. Its quota is
-//! read from the console's gateway with the browser session cookie, optionally accompanied by
-//! `sec_token`; this fetcher reads those values from provider-specific account metadata and never
-//! sends the account's regular API credential. If no cookie is configured it fails closed before
-//! making a request.
-//!
-//! # Gateway envelope and windows
-//!
-//! `POST /data/api.json` wraps its result as `{code: 200, data: {DataV2: {data: {code: "SUCCESS",
-//! success: true, data: ...}}}}`. The usage data contains optional `per5HourPercentage` and
-//! `per1WeekPercentage` fractions plus epoch-millisecond reset times. A console can temporarily
-//! omit one of those fields, so only present windows are returned and no missing window is invented.
-
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -27,26 +7,18 @@ use crate::quota::http::{to_number, QuotaRequest, QuotaResponse};
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::{QuotaDetail, UsageQuota};
 
-/// QwenCloud host used by personal Token Plan accounts.
 pub const QWENCLOUD_GATEWAY: &str = "https://cs-data.qwencloud.com";
-/// Alibaba Model Studio's international console gateway.
 pub const ALIYUN_GATEWAY: &str = "https://bailian-singapore-cs.alibabacloud.com";
-/// The console gateway action from OmniRoute's token-plan fetcher.
 pub const GATEWAY_ACTION: &str = "IntlBroadScopeAspnGateway";
-/// Fetcher/source id and provider id for personal Qwen Token Plan accounts.
 pub const ID: &str = "qwen-cloud-token-plan";
 
-/// Cookie and optional CSRF token are intentionally provider-specific, not the inference API key.
 pub const COOKIE_FIELDS: [&str; 3] = ["qwenCloudCookie", "alibabaConsoleCookie", "cookie"];
-/// Explicit sec-token fields accepted from the console account metadata.
 pub const SEC_TOKEN_FIELDS: [&str; 2] = ["qwenCloudSecToken", "alibabaConsoleSecToken"];
 
-/// The personal Qwen Token Plan console quota reader.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Qwen;
 
 impl Qwen {
-    /// A stateless fetcher; credentials and console selection live on each account.
     pub fn new() -> Self {
         Self
     }
@@ -96,8 +68,6 @@ impl QuotaFetcher for Qwen {
             .header("Accept", "application/json")
             .header("Origin", origin)
             .header("Referer", format!("{origin}/"));
-        // The gateway body is form encoded, not JSON; replace the convenience constructor's media
-        // type rather than send a misleading duplicate Content-Type field.
         request
             .headers
             .retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
@@ -119,9 +89,6 @@ impl QuotaFetcher for Qwen {
                 "qwen token-plan response contained no usage windows".into(),
             ));
         }
-        // OmniRoute reports the maximum (most constrained) used percentage across available
-        // windows. Preserve both source percentages as detail rows because the normalized shape
-        // itself can only carry one primary fraction.
         windows.sort_by(|a, b| b.1.used.total_cmp(&a.1.used));
         let (primary_name, primary) = windows.first().expect("non-empty usage windows");
         let primary_name = primary_name.clone();
@@ -152,7 +119,6 @@ fn first_account_string(account: &QuotaAccount, keys: &[&str]) -> Option<String>
     })
 }
 
-/// Build the encoded URL, with each endpoint represented by the upstream's `api` query parameter.
 pub fn gateway_url(gateway: &str, endpoint: &str) -> String {
     let api = format!("zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/{endpoint}");
     format!(
@@ -161,8 +127,6 @@ pub fn gateway_url(gateway: &str, endpoint: &str) -> String {
     )
 }
 
-/// Build the POST form payload used by the console gateway. Values are percent-encoded as
-/// `URLSearchParams` would encode them, keeping the captured request derivable without live access.
 pub fn gateway_form(endpoint: &str, sec_token: &str, site: &str, domain: &str) -> String {
     let api = format!("zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/{endpoint}");
     let params = json!({
@@ -209,7 +173,6 @@ fn percent_encode(value: &str) -> String {
     encoded
 }
 
-/// Unwrap the nested console `DataV2` success response without treating failures as empty quotas.
 pub fn parse_gateway_response(response: &QuotaResponse) -> Result<Value> {
     if !(200..300).contains(&response.status) {
         return Err(Error::InvalidState(format!(
@@ -224,7 +187,6 @@ pub fn parse_gateway_response(response: &QuotaResponse) -> Result<Value> {
     })
 }
 
-/// Extract `{code: 200, data: {DataV2: {data: {code: SUCCESS, success: true, data}}}}`.
 pub fn parse_gateway_envelope(body: &Value) -> Option<&Value> {
     let code_ok = body
         .get("code")
@@ -239,7 +201,6 @@ pub fn parse_gateway_envelope(body: &Value) -> Option<&Value> {
     inner.get("data")
 }
 
-/// Parse the optional 5-hour and weekly usage fractions into independent quota windows.
 pub fn parse_usage_windows(payload: &Value) -> Vec<(String, UsageQuota)> {
     [
         ("per5HourPercentage", "per5HourResetTime", "5h"),

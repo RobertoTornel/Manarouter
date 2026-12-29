@@ -1,50 +1,4 @@
-# Manarouter provider catalogue — SEED DATA, not runtime configuration.
-# This file is compiled into `mr-core` with include_str! and read through
-# `mr_core::catalog::catalog()`. It is the list of upstream providers this build knows how to talk
-# to, and it exists so that `mr provider add <id>` (and the panel's "add provider" screen) can
-# create a correctly-configured provider in one step. Nothing here is read on the request path, and
-# nothing here is ever written by the panel. The operator-owned file is
-# `~/.config/manarouter/config.json`; once a template is instantiated it becomes an ordinary
-# `Provider` there and this file is not consulted again.
-# Every entry was sourced from `.research/omniroute.md`, `.research/9router.md`,
-# `.research/oauth.md`, `.research/omniroute-protocol-layer.md` and
-# `.research/commandcode-bridge.md`. Where the research marks an endpoint or a protocol as
-# uncertain, the entry is still shipped and says so in `note`.
-# Conventions:
-#   * `dialect` is the kebab-case serde spelling: open-ai, anthropic, google, codex, copilot,
-#     antigravity, command-code-go.
-#   * `auth` is AuthKind's internally-tagged serde shape, so it is always an inline table:
-#     { type = "bearer" }, { type = "api-key-header", header = "x-api-key" },
-#     { type = "query-param", param = "key" } or { type = "oauth", platform = "openai-codex" }.
-#     The `platform` id is the one the OAuth registry produces; use the same spelling here and in config.json.
-#   * `base_url` is the prefix the dialect appends its route path to. Where a provider deviates
-#     from the dialect default, the deviation is named in `route_overrides`, keyed by the
-#     kebab-case RouteKind (chat-completions, responses, embeddings, messages, ...) — that is, the
-#     route the client called, not the upstream path. The value is the path appended to `base_url`.
-#   * A `{...}` placeholder in a `base_url` is a literal the operator replaces before use; the
-#     relay substitutes nothing into it.
-#   * A header value written as `${name}` is a template the OAuth layer fills from the credential
-#     at request time; it is recorded because a missing header is a hard upstream 400.
-#   * Unrecognised keys on an entry are preserved verbatim in the entry's `extra` map: that is
-#     where OAuth constants, alternate hosts and path quirks live. An unrecognised key is a
-#     RECORDED FACT, not a directive: the relay sends what the template's own fields say and
-#     nothing else, so a key the relay does not read (`glm_url_suffix`, `upstream_path`,
-#     `bridge_default_port`, `user_agent_template`) is documentation of a fact the research
-#     recorded, not something the relay acts on.
-#   * `api_key_url` and `docs_url` are omitted unless the research recorded one. Inventing a URL
-#     would be worse than leaving the panel to say "consult the provider".
-# Binding project decision: no provider that authenticates by browser cookie or by scraping a web
-# session is listed here, however many connections the migration source has for it. Cookie/web-
-# session entries in the research (claude-web, deepseek-web, gemini-web, zai-web, duckduckgo-web,
-# lmarena, veoaifree-web) and the excluded no-auth proxies (aihorde, pollinations) are deliberately
-# absent. `ProviderTemplate::validate()` enforces this for anything added later.
-# `version` is the data-file format version, so a future migration can tell revisions apart.
-
 version = 1
-
-# ---------------------------------------------------------------------------------------------
-# OAuth platforms this project implements itself (verified header fingerprints, `.research/oauth.md`)
-# ---------------------------------------------------------------------------------------------
 
 [[providers]]
 id = "openai-codex"
@@ -87,8 +41,6 @@ copilot_token_url = "https://api.github.com/copilot_internal/v2/token"
 copilot_integration_id = "vscode-chat"
 
 [providers.headers]
-# Pin the VS Code major the fingerprint was recorded against: a literal template here reached the
-# wire unsubstituted and read as a missing header.
 "Editor-Version" = "vscode/1.105.0"
 "Copilot-Integration-Id" = "vscode-chat"
 "editor-plugin-version" = "copilot-chat/0.26.7"
@@ -104,11 +56,6 @@ dialect = "cursor"
 base_url = "https://api2.cursor.sh"
 auth = { type = "oauth", platform = "cursor" }
 oauth_platform = "cursor"
-# Chat and tool calling: the client's tools are declared on the agent frame and the calls the
-# server makes are surfaced as ordinary OpenAI `tool_calls`, with the caller's result carried back
-# on the next turn. No reasoning level above `none` is claimed because the agent stream carries no
-# effort field, and the transport declines the server's own tool-execution request rather than
-# running a tool the caller owns.
 capabilities = ["chat", "tool-calling"]
 key_strategy = "round-robin"
 note = "OAuth only, and not a redirect flow: the operator opens cursor.com/loginDeepControl with a PKCE challenge bound to a session id, finishes the sign-in there, and this router polls /auth/poll until the page reports it done. Chat is not REST — it is a bidirectional Connect stream of protobuf frames to agent{,.n}.api5.cursor.sh, whose host is discovered hourly from aiserver.v1.ServerConfigService/GetServerConfig. UNCERTAIN: the client version and the agent host discovery are reverse-engineered from a working CLI and may lag it; a 4xx on every request usually means the client version needs bumping. No vision capability is claimed because image parts travel through the blob store, which this build does not implement."
@@ -135,10 +82,6 @@ capabilities = ["chat", "models", "tool-calling", "reasoning"]
 key_strategy = "round-robin"
 note = "OAuth-only upstream (authModes=[oauth]). This build does not implement the cline OAuth platform, so the entry records the migration target rather than offering a working login."
 
-# ---------------------------------------------------------------------------------------------
-# Command Code — its own CLI envelope, not OpenAI (`.research/commandcode-bridge.md`)
-# ---------------------------------------------------------------------------------------------
-
 [[providers]]
 id = "command-code"
 label = "Command Code"
@@ -155,10 +98,6 @@ bridge_default_port = 3050
 "x-command-code-version" = "1.82.1"
 "x-cli-environment" = "production"
 "accept" = "text/event-stream"
-
-# ---------------------------------------------------------------------------------------------
-# Major key-based providers a user is most likely to want
-# ---------------------------------------------------------------------------------------------
 
 [[providers]]
 id = "openai"
@@ -208,8 +147,6 @@ headers = { "user-agent" = "mistral-client-python/Mistral-Vibe/3.2.1" }
 id = "claude-code"
 label = "Claude Code (Claude subscription)"
 dialect = "claude-cli"
-# The public Messages API. The trailing `/v1` is the version the base URL carries; the dialect's own
-# path adds another, and exactly one survives the join, so the wire path is /v1/messages.
 base_url = "https://api.anthropic.com/v1"
 auth = { type = "oauth", platform = "claude" }
 oauth_platform = "claude"
@@ -361,10 +298,6 @@ auth = { type = "bearer" }
 capabilities = ["embeddings"]
 note = "Embeddings only (the Foundation API). Reader and rerank endpoints are not modelled."
 
-# ---------------------------------------------------------------------------------------------
-# Single-endpoint media providers — one capability each, never chat
-# ---------------------------------------------------------------------------------------------
-
 [[providers]]
 id = "fish-audio"
 label = "Fish Audio"
@@ -410,10 +343,6 @@ note = "Image generation only, at POST /v1/stable-image/generate/core. The route
 [providers.route_overrides]
 images-generations = "v1/stable-image/generate/core"
 
-# ---------------------------------------------------------------------------------------------
-# Local / self-hosted runtimes — loopback defaults, no credential required
-# ---------------------------------------------------------------------------------------------
-
 [[providers]]
 id = "ollama"
 label = "Ollama (local)"
@@ -440,10 +369,6 @@ base_url = "http://127.0.0.1:8000/v1"
 auth = { type = "bearer" }
 capabilities = ["chat", "responses", "embeddings", "models", "tool-calling", "reasoning", "vision"]
 note = "Loopback default for vLLM's OpenAI-compatible server. Which routes exist depends on the served model and on --task flags."
-
-# ---------------------------------------------------------------------------------------------
-# Providers OmniRoute's database actually holds credentials for (migration targets)
-# ---------------------------------------------------------------------------------------------
 
 [[providers]]
 id = "openadapter"
@@ -632,10 +557,6 @@ auth = { type = "bearer" }
 capabilities = ["chat", "responses", "embeddings", "models", "tool-calling", "reasoning", "vision"]
 note = "One key routes to many upstreams. Spend caps are the generic money window in `limit_usd_cents` (US cents, 0 = unlimited); Vercel reports spend in each generation's usage frame, so a per-account cap is just an account quota window, e.g. [[providers.accounts.quota]] name = \"monthly-usd-5\" seconds = 2592000 limit_usd_cents = 500. See docs/08-quota-tracking.md."
 
-# ---------------------------------------------------------------------------------------------
-# Additional sourced, key-based providers from the same registries
-# ---------------------------------------------------------------------------------------------
-
 [[providers]]
 id = "glm"
 label = "Z.ai GLM Coding"
@@ -745,12 +666,6 @@ base_url = "https://opencode.ai/zen/go/v1"
 auth = { type = "bearer" }
 capabilities = ["chat", "responses", "models", "tool-calling", "reasoning"]
 note = "Go-plan tier; the host also serves /messages and /responses, which a single-dialect provider cannot express."
-
-# ---------------------------------------------------------------------------------------------
-# Imported from the reference router registry (OmniRoute)
-# ---------------------------------------------------------------------------------------------
-# These templates use the base URL and auth shape from that registry. Their capability sets
-# describe what the selected dialect can serve. Verify individual upstream support separately.
 
 [[providers]]
 id = "agentrouter"
@@ -1947,9 +1862,6 @@ note = "UNCERTAIN: recorded from the reference router's registry, not confirmed 
 id = "zcode"
 label = "Z Code (Z.ai plan)"
 dialect = "zcode"
-# The ZCode desktop app's own plan surface. The trailing `/v1` is the version the URL carries; the
-# dialect's own Messages path gives up its duplicate, so the joined URL is
-# https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1/messages — the exact URL the app sends.
 base_url = "https://zcode.z.ai/api/v1/zcode-plan/anthropic/v1"
 auth = { type = "oauth", platform = "zcode" }
 oauth_platform = "zcode"
@@ -1985,14 +1897,3 @@ base_url = "https://api.zyloai.net/v1"
 auth = { type = "bearer" }
 capabilities = ["chat", "models", "tool-calling"]
 note = "UNCERTAIN: recorded from the reference router's registry, not confirmed against the vendor's own documentation; capabilities are declared conservatively because the reference does not record per-provider reasoning or vision support."
-
-# ---------------------------------------------------------------------------------------------
-# Not shipped, deliberately
-# ---------------------------------------------------------------------------------------------
-# kiro               — AWS CodeWhisperer event-stream protocol; no Dialect can express it.
-# auggie             — non-HTTP (CLI/stdio) transport.
-# cloudflare-playground — cf_agent RPC over WebSocket, no key.
-# codex-app-server, devin-cli-agentic — local app servers, not upstream providers.
-# aihorde, pollinations — excluded by the project's no-web-session decision.
-# claude-web, deepseek-web, gemini-web, zai-web, duckduckgo-web, lmarena, veoaifree-web — cookie /
-#                        browser-session auth, excluded by the same decision.

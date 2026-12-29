@@ -39,7 +39,6 @@ import urllib.request
 
 LANES = ("kaggle",)
 
-
 def request(base: str, path: str, body: dict | None, timeout: float) -> tuple[int, object]:
     """One HTTP call, returning the status code and the decoded body (or the raw text)."""
     data = None if body is None else json.dumps(body).encode()
@@ -60,7 +59,6 @@ def request(base: str, path: str, body: dict | None, timeout: float) -> tuple[in
     except json.JSONDecodeError:
         return status, raw
 
-
 def readiness(lane: str, status: dict) -> tuple[bool, str]:
     """Whether a lane can run, and the lane's own sentence about why not.
 
@@ -68,9 +66,6 @@ def readiness(lane: str, status: dict) -> tuple[bool, str]:
     on their own terms. Nothing is inferred.
     """
     if lane == "kaggle":
-        # The MCP-era lane publishes `ready` itself, computed from a configured credential and at
-        # least one attached rental account. Read it on the lane's own terms; fall back to the
-        # two fields only for a conductor predating that flag.
         if "ready" in status:
             if status.get("ready"):
                 return True, "a Kaggle credential is configured and an account is attached"
@@ -86,7 +81,6 @@ def readiness(lane: str, status: dict) -> tuple[bool, str]:
         return False, "no Kaggle credential is configured"
     return False, f"unknown lane {lane}"
 
-
 def accounts_of(status: dict) -> list[str]:
     """The account ids a lane is holding, from whichever key it uses."""
     names = []
@@ -96,7 +90,6 @@ def accounts_of(status: dict) -> list[str]:
             if name:
                 names.append(str(name))
     return names
-
 
 def lane_words(lane: str, status: dict) -> list[str]:
     """The lane's own explanatory sentences, so the report quotes rather than paraphrases."""
@@ -111,7 +104,6 @@ def lane_words(lane: str, status: dict) -> list[str]:
             if isinstance(item, str) and item.strip() and item not in words:
                 words.append(item.strip())
     return words
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -189,7 +181,6 @@ def main() -> int:
         print("verdict:", "the lane is ready" if summary["ok"] else f"{failures} failure(s)")
 
     return 0 if summary["ok"] else 1
-
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -3,6 +3,7 @@
 Start at the [manual index](docs/index.md) and read the chapter for the code you are changing. Follow **“Simplify, then add lightness”** and the [design philosophy](docs/design-philosophy.md). Verify the implementation and its tests before claiming behavior.
 
 - The relay is the inference service. The conductor owns the web panel and administrative API. Preserve independent startup, shutdown, and recovery.
+- Comments are not allowed in code, styles, or markup. Make the code clear enough to stand on its own; if a comment feels necessary, refactor the code instead. Consolidate decisions behind one source of truth and pass the result as a simple flag or value rather than repeating the same choice in multiple places.
 - Preserve unrelated working-tree changes. Characterize behavior at normal entry points before simplifying the path. Run focused tests and broader checks appropriate to the edit.
 - For panel UI changes, use the [UI design guide](docs/guides/ui-design.md) to plan the workflow, reuse components, and review accessibility and interaction states.
 - Use the [test guide](docs/guides/writing-tests.md) to decide when to add a test and choose the narrowest boundary that can catch the regression.

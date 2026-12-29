@@ -1,41 +1,3 @@
-//! Mistral Vibe API: the Vibe CLI browser sign-in, in the connector's own terms.
-//!
-//! api.mistral.ai does not accept Mistral's Ory access or ID tokens: the earlier
-//! loopback-PKCE implementation always minted a login that the API rejected with
-//! "Invalid API Key". The installed Vibe CLI signs in differently. Its
-//! BrowserSignInService generates an S256 PKCE verifier, creates a browser sign-in
-//! process at https://console.mistral.ai/api/vibe/sign-in, lets the human sign in
-//! on Mistral's own page, polls that process, and exchanges a single-use
-//! exchange_token plus the verifier for a real {"api_key": "..."} payload. The
-//! resulting API key is then used as the ordinary Mistral API credential. There is
-//! no Ory token to send and no refresh-token grant: a stored extracted API key is
-//! presented directly as a bearer credential, and a revoked key simply needs a new
-//! browser sign-in.
-//!
-//! The sign-in URLs are validated against the CLI's published browser/API base
-//! URLs, following its gateway. The private API key is never logged.
-//!
-//! # Two credential shapes, one platform
-//!
-//! The CLI 3.2.0 also supports a plain OIDC login (its auth_oidc module) whose
-//! credential is a signed ID token rather than an extracted API key. Both flows
-//! live under this platform id because they are the same provider and the same
-//! login page; the difference is which credential the exchange yields. The OIDC
-//! half is [super::mistral_oidc], which this type delegates to whenever a flow
-//! reaches its loopback redirect. An account is one or the other, decided by what
-//! its stored token set carries, and nothing about the API-key path changes.
-//!
-//! Which billing bucket a request spends is decided by the request **body's**
-//! `metadata` block, not by which of the two credentials is presented: the API key
-//! with the CLI's metadata draws `vibe_budget` (measured live 2026-12-08 — a
-//! `200` that moved `vibe_budget` while `api_budget` stayed untouched), and
-//! without that metadata any credential answers `402
-//! billing_api_budget_exhausted` once the org's API credits are spent. The ID
-//! token, meanwhile, has never been recorded completing a request on the REST
-//! surface (`401 "Invalid API Key"` in every probe), which is why the conductor
-//! defaults this platform's sign-in to the screen flow and the relay adds the
-//! metadata itself (`inject_vibe_metadata` in the relay).
-
 use async_trait::async_trait;
 use http::{HeaderName, HeaderValue};
 use serde_json::{json, Value};
@@ -51,18 +13,14 @@ use crate::error::Result;
 use crate::ids::Millis;
 use crate::published::mistral;
 
-/// The Mistral Vibe API OAuth platform: browser sign-in plus API-key exchange.
 pub struct MistralApi;
 
 impl MistralApi {
-    /// Registry id, matching oauth_platform on the mistral-vibe-api catalogue entry.
     pub const ID: &'static str = "mistral-vibe-api";
 }
 
 const CREATE_PROCESS_PATH: &str = "/vibe/sign-in";
 
-/// Path of Mistral's whoami endpoint relative to the console API base. The CLI joins
-/// console root plus "/api/vibe/whoami" — one /api, not two: base "/api" plus this path.
 const WHOAMI_PATH: &str = "/vibe/whoami";
 
 fn parse_json_object(body: &str, context: &str) -> Result<Value> {
@@ -80,9 +38,6 @@ fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str).map(str::trim)
 }
 
-/// Validate a URL returned by the sign-in start reply against the origin the CLI
-/// itself trusts. A malicious or misconfigured console answer must not be able to
-/// point the panel at an arbitrary page or exfiltrate the verifier.
 fn validated_url(raw: &str, base: &str, context: &str) -> Result<String> {
     let value = raw.trim();
     if value.is_empty() || value.chars().any(char::is_whitespace) {
@@ -98,11 +53,6 @@ fn validated_url(raw: &str, base: &str, context: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
-/// Convert the exchange reply's {"api_key": "..."} payload into a stored credential.
-/// A platform API key is not an expiring OAuth token: the expiry stays at the
-/// zero sentinel (unknown), so the refresher never tries to renew it, and there is
-/// no refresh token. The key rides both in access_token and, mirrored, in
-/// extra["api_key"] for tooling that inspects the credential shape.
 fn api_key_token_set(api_key: &str) -> Result<TokenSet> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
@@ -111,9 +61,6 @@ fn api_key_token_set(api_key: &str) -> Result<TokenSet> {
         ));
     }
     let mut tokens = TokenSet::new(api_key);
-    // The extracted key does not expire: pin expiry far in the future so the refresher
-    // classifies it as fresh (a zero sentinel reads as always-due and would fail every
-    // request with no refresh token to renew it).
     tokens.expires_at = Millis(i64::MAX / 4);
     tokens.token_type = "Bearer".to_owned();
     tokens
@@ -133,8 +80,6 @@ fn api_key_from_exchange_body(body: &str) -> Result<String> {
     Ok(api_key.to_owned())
 }
 
-/// The CLI maps a 403 with error_code 9004 to a workspace-eligibility message.
-/// Mirror that so the panel says something the operator can act on.
 fn exchange_failure_message(status: u16, body: &str) -> String {
     if status == 403 {
         if let Ok(value) = serde_json::from_str::<Value>(body) {
@@ -146,9 +91,6 @@ fn exchange_failure_message(status: u16, body: &str) -> String {
     "Mistral browser sign-in exchange failed.".to_owned()
 }
 
-/// Map Mistral's whoami reply to our account identity. The endpoint is plan and
-/// tenant data, not OIDC userinfo: the customer id is the stable account key and
-/// the plan name is the label. The email is not exposed by this endpoint.
 fn identity_from_whoami(body: &str) -> Result<AccountIdentity> {
     let value = parse_json_object(body, "whoami")?;
     let id = string_field(&value, "customer_id")
@@ -259,12 +201,6 @@ impl OAuthPlatform for MistralApi {
         "Mistral Vibe CLI browser sign-in, exchanging the completed sign-in for the platform API key."
     }
 
-    /// Both flows start at a browser, but only one comes home: the *screen* login finishes on
-    /// Mistral's own page and is polled, while the *OIDC* login redirects to the fixed 8766
-    /// loopback port. Declaring loopback true is what lets the panel offer the OIDC flow at all
-    /// (the session layer refuses every platform that does not bind a loopback redirect). The
-    /// default stays `screen` - the conductor prefers a screen flow when a platform has both -
-    /// so existing operators see no change.
     fn begins_with_loopback(&self) -> bool {
         true
     }
@@ -274,9 +210,6 @@ impl OAuthPlatform for MistralApi {
     }
 
     fn redirect_ports(&self) -> RedirectPorts {
-        // The OIDC half binds the CLI's registered 8766. There is no fallback: the issuer
-        // compares the redirect URI byte for byte, so a second port would be a flow that
-        // cannot complete. The screen login ignores these values entirely.
         RedirectPorts {
             host: "127.0.0.1",
             primary: 8766,
@@ -286,9 +219,6 @@ impl OAuthPlatform for MistralApi {
     }
 
     fn requires_pkce(&self) -> bool {
-        // Both flows use S256: the screen login mints its own verifier in
-        // `screen_login_start`, and the OIDC half requires the one the session layer
-        // generates here.
         true
     }
 
@@ -306,9 +236,6 @@ impl OAuthPlatform for MistralApi {
         _pkce: Option<&Pkce>,
         _port: u16,
     ) -> Result<TokenSet> {
-        // The OIDC exchange needs the `state` (the nonce is bound to it), so it is reached
-        // through `exchange_code_with_state` only. Reaching this method means a caller dropped
-        // the state, which would make the nonce check meaningless.
         Err(oauth_error(
             "Mistral Vibe API OIDC exchange requires the redirect state",
         ))
@@ -328,9 +255,6 @@ impl OAuthPlatform for MistralApi {
     async fn screen_login_start(&self) -> Result<ScreenLogin> {
         let pkce = Pkce::generate();
         let (process_id, sign_in_url, poll_url) = create_browser_sign_in(&pkce).await?;
-        // The registry stores only the halves a screen login really needs; the poll
-        // endpoint is server-minted, so it rides inside the private ticket half,
-        // split from the verifier by a control separator.
         let ticket = format!("{}\u{1E}{poll_url}", pkce.verifier());
         Ok(ScreenLogin::new(sign_in_url, process_id, ticket))
     }
@@ -381,11 +305,6 @@ impl OAuthPlatform for MistralApi {
         }
     }
     async fn refresh(&self, refresh_token: &str) -> Result<TokenSet> {
-        // `refresh_with_context` is the only refresh entry the session layer calls for this
-        // platform; this bare form exists for the trait's tests. An OIDC credential must be
-        // refreshed with its stored context (the previous token set carries the subject and
-        // nonce the new ID token is checked against), and an API key cannot be refreshed at
-        // all, so both shapes refuse here with the reason spelled out.
         let _ = refresh_token;
         Err(oauth_failure(
             crate::oauth::refresh::FailureClass::Permanent,
@@ -400,9 +319,6 @@ impl OAuthPlatform for MistralApi {
         previous: &TokenSet,
     ) -> Result<TokenSet> {
         if super::mistral_oidc::is_oidc_credential(previous) {
-            // The OIDC grant refreshes normally: a new access token, a rotated ID token,
-            // validated against the stored subject and nonce. The tenant headers ride along
-            // unchanged from the previous token set.
             return super::mistral_oidc::OidcFlow
                 .refresh(refresh_token, previous)
                 .await;
@@ -415,18 +331,10 @@ impl OAuthPlatform for MistralApi {
     }
 
     fn refresh_lead(&self) -> Duration {
-        // The OIDC access token lives 3600 s and its refresh token rotates on every use, so a
-        // lead equal to the whole lifetime would rotate on the first call after every sign-in —
-        // one network hiccup away from an invalid_grant loop. Refresh five minutes out instead:
-        // a proactive rotation then still lands well before expiry.
         Duration::from_secs(300)
     }
 
     fn credential_expiry(&self, tokens: &TokenSet) -> Millis {
-        // Requests present the ID token, which lives only ~15 minutes — far shorter than the
-        // 3600 s access token `expires_at` tracks. Refresh scheduling must chase the shorter
-        // clock, or every request between the access-token refreshes carries an ID token the
-        // upstream has already expired.
         match tokens
             .extra
             .get(super::mistral_oidc::KEY_ID_TOKEN_EXPIRES_AT)
@@ -439,9 +347,6 @@ impl OAuthPlatform for MistralApi {
     }
 
     async fn account_identity(&self, tokens: &TokenSet) -> Result<AccountIdentity> {
-        // An OIDC credential's identity is already inside the ID token, whose signature the
-        // exchange verified. The console endpoints below only accept API keys: sending a user
-        // token there answers 401 "Unauthorized" and used to fail every OIDC sign-in.
         if super::mistral_oidc::is_oidc_credential(tokens) {
             let tenant = super::mistral_oidc::tenant_of(tokens).ok_or_else(|| {
                 oauth_error("OIDC credential is missing its workspace; sign in again")
@@ -467,8 +372,6 @@ impl OAuthPlatform for MistralApi {
 
     fn apply_credential(&self, tokens: &TokenSet) -> Vec<(HeaderName, HeaderValue)> {
         if super::mistral_oidc::is_oidc_credential(tokens) {
-            // The OIDC credential speaks with the ID token plus the tenant headers the
-            // workspace walk pinned at sign-in; the API key is never sent.
             return super::mistral_oidc::oidc_credential_headers(tokens);
         }
         header("authorization", &format!("Bearer {}", tokens.access_token))
@@ -477,8 +380,6 @@ impl OAuthPlatform for MistralApi {
     }
 
     fn fingerprint_headers(&self) -> &'static [(&'static str, &'static str)] {
-        // The exact identity `vibe.utils.http.get_user_agent("mistral")` sends for Mistral
-        // completions in the official package.
         &[("user-agent", mistral::USER_AGENT)]
     }
 }

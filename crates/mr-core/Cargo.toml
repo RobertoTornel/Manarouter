@@ -11,9 +11,6 @@ authors.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-# Browser-impersonated TLS for the Mistral Vibe API token calls: auth.mistral.ai is fronted by
-# Cloudflare, which challenges the plain rustls client (HTTP 403 error 1010). The desktop app's
-# Chrome fingerprint passes; refresh/exchange for this platform use it.
 rquest = { path = "../vendor/rquest-5.2.0", features = ["stream"] }
 rquest-util = { path = "../vendor/rquest-util-2.2.1", default-features = false, features = ["emulation"] }
 toml = { workspace = true }
@@ -32,19 +29,12 @@ base64 = { workspace = true }
 rand = { workspace = true }
 zeroize = { workspace = true }
 aes-gcm = { workspace = true }
-# Only `oauth/reference.rs` uses this (entered through `oauth/migrate.rs`): the reference OmniRoute
-# database derives its field-encryption key with scrypt, so reading those tokens requires it. The
-# runtime never calls into that module.
 scrypt = { workspace = true }
 password-hash = { workspace = true }
 tracing = { workspace = true }
 http = { workspace = true }
 httpdate = { workspace = true }
 url = { workspace = true }
-# OAuth (crates/mr-core/src/oauth) and quota probing (crates/mr-core/src/quota/http.rs) are the
-# only parts of this crate that reach the network: the authorization-code exchange, refresh,
-# device-code polls and quota reads all speak HTTPS. These are workspace dependencies, so nothing
-# new enters the tree — the relay already builds on the HTTP/TLS ones.
 async-trait = { workspace = true }
 tokio = { workspace = true }
 hyper = { workspace = true }
@@ -54,9 +44,6 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 webpki-roots = { workspace = true }
 http-body-util = { workspace = true }
-# JWT signature verification for the Mistral Vibe CLI OIDC flow (crates/mr-core/src/oauth/
-# mistral_oidc.rs): the webpki ring algorithms below wrap `ring::signature` verifiers, so the
-# RSA/ECDSA JWS checks reuse the crypto backend rustls already builds against.
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring", "alloc"] }
 rustls-pki-types = "1.12"
 

@@ -14,7 +14,6 @@ try {
   page.setDefaultTimeout(10000);
   const failures = [];
   page.on('pageerror', (error) => failures.push(error.message));
-  // The runner's panel and health probe use fixture listeners. Refuse all other destinations.
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url());
     const relayOrigin = process.argv[3];
@@ -26,7 +25,6 @@ try {
   await page.getByRole('button', { name: 'Add profile' }).click();
   await page.getByLabel('Profile ID').fill('operator');
   await page.getByLabel('Matching identities').fill('Fixture operator');
-  // Profiles are collapsed by default; collapsing the open editor is the auto-save gesture.
   await page.locator('details.disclosure[open] > summary').first().click();
   await page.getByText('Account profiles saved.', { exact: true }).waitFor();
   await page.getByText('operator', { exact: true }).first().waitFor();
@@ -341,8 +339,6 @@ try {
   assert.deepEqual((await redirect).postDataJSON(), { session_id: 'colab-2', url: callbackUrl });
   await account.getByText('signed in', { exact: true }).waitFor();
   assert.equal(await account.locator('[data-field="account_id"]').inputValue(), 'fixture-colab');
-  // The fake OAuth completion does not write to the conductor vault. Provide a synthetic
-  // token through the real account form so the edit below can reuse a stored grant.
   await account.getByLabel('Access token', { exact: true }).fill('fixture-access');
   await account.getByRole('button', { name: 'Save account' }).click();
   await account.waitFor({ state: 'hidden' });
@@ -408,8 +404,6 @@ try {
     await page.keyboard.press('Escape');
   }
 
-  // Run the mounted provider form once per declared flow. Only the fake OAuth endpoints
-  // answer these calls; the browser may never contact a provider.
   const flows = { browser: 'authorize', paste: 'paste', device: 'device-code', screen: 'screen' };
   await page.route('**/api/oauth', (route) => route.fulfill({
     json: { platforms: Object.keys(flows).map((flow) => ({ id: flow, flow })) },
@@ -422,7 +416,7 @@ try {
     } });
   });
   await page.route('**/api/oauth/sessions/*', (route) => route.fulfill({ json: { cancelled: true } }));
-  await page.route('**/api/oauth/sessions/*/complete', () => { /* Wait for cancellation. */ });
+  await page.route('**/api/oauth/sessions/*/complete', () => {});
   for (const [flow, action] of Object.entries(flows)) {
     await page.evaluate(async (platform) => {
       const { buildOAuthAccountForm } = await import('/view-providers.js');

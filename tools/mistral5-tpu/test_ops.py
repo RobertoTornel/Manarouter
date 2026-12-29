@@ -8,9 +8,7 @@ import numpy as np
 
 from ops import causal_attention, causal_depthwise_conv, gdp_recurrence
 
-
 def reference_gdp(q, k, v, a, b, A_log, dt_bias, initial_state):
-    # Scalar token/Householder ordering from the official GDP _step reference.
     state = np.array(initial_state, dtype=np.float32, copy=True)
     output = []
 
@@ -27,7 +25,6 @@ def reference_gdp(q, k, v, a, b, A_log, dt_bias, initial_state):
             state += (beta[:, None] * residual)[:, :, None] * key[:, None, :]
         output.append(np.sum(state * norm(q[t])[:, None, :], axis=-1) / q.shape[-1] ** 0.5)
     return np.array(output), state
-
 
 class OperatorTests(unittest.TestCase):
     def test_gdp_reference_and_chunked_state(self):
@@ -91,7 +88,6 @@ class OperatorTests(unittest.TestCase):
             np.testing.assert_allclose(actual, expected, atol=1e-6)
         with self.assertRaises(ValueError):
             causal_depthwise_conv(x, np.ones((3, 2, 3)))
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,28 +1,6 @@
-//! Panel authentication.
-//!
-//! Three things protect the control plane, and they are deliberately layered so that no single
-//! mistake exposes it:
-//!
-//! 1. **Loopback by default.** `control.host` defaults to `127.0.0.1`. Most panels are never
-//!    exposed at all, so most of them cannot be attacked.
-//! 2. **A password, if one is set**, stored as an Argon2id PHC string — never plaintext, never a
-//!    fast hash.
-//! 3. **An origin check** on every state-changing request, so a page the operator happens to visit
-//!    cannot drive the API through their browser.
-//!
-//! # Why there is no default password
-//!
-//! One of the routers this project learned from ships with a literal default password of `123456`.
-//! That is worse than having no password, because it is a password that looks configured.
-//!
-//! Manarouter defaults to being *unreachable* instead. An unreachable panel cannot be brute-forced,
-//! and a panel that must be reached from another machine requires the operator to have chosen a
-//! secret first. `allow_remote_without_password` exists so that the operator can explicitly, and
-//! visibly, opt out — it is not a quiet fallback.
-
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use argon2::password_hash::{
@@ -32,28 +10,16 @@ use argon2::Argon2;
 use rand::RngCore;
 use subtle::ConstantTimeEq;
 
-/// A session lifetime.
-///
-/// Sixteen hours: long enough that an operator working an extended day is not repeatedly logged
-/// out, short enough that a forgotten browser session on a shared machine does not stay valid
-/// indefinitely.
 pub const SESSION_TTL: Duration = Duration::from_secs(16 * 60 * 60);
-
-/// The cookie name. Namespaced so it does not collide with anything else on the loopback host.
 pub const SESSION_COOKIE: &str = "manarouter_session";
-
-/// How long a failed login waits asynchronously before answering, so online guessing is slow
-/// without blocking a Tokio worker thread.
 pub const LOGIN_FAILURE_DELAY_MS: u64 = 200;
 
-/// Maximum failed login attempts allowed per source IP within one window.
 const LOGIN_MAX_FAILURES: usize = 10;
 const LOGIN_WINDOW_SECS: u64 = 60;
 
-/// In-memory per-IP sliding-window limiter shared by panel password checks.
 #[derive(Debug, Default)]
 pub struct LoginRateLimiter {
-    inner: std::sync::Mutex<HashMap<IpAddr, LoginAttempts>>,
+    inner: Mutex<HashMap<IpAddr, LoginAttempts>>,
 }
 
 #[derive(Debug, Default)]
@@ -63,7 +29,6 @@ struct LoginAttempts {
 }
 
 impl LoginRateLimiter {
-    /// Reserve space for a verification before starting any password work.
     pub(crate) fn admit(&self, ip: IpAddr) -> Option<LoginAttempt<'_>> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -85,7 +50,6 @@ impl LoginRateLimiter {
         })
     }
 
-    /// Clear completed failures after a successful login, preserving in-flight reservations.
     pub(crate) fn clear(&self, ip: IpAddr) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(attempts) = guard.get_mut(&ip) {
@@ -111,17 +75,11 @@ impl Drop for LoginAttempt<'_> {
     }
 }
 
-/// Process-wide login failure limiter shared by `/api/login` and `/api/password`.
 pub fn login_limiter() -> &'static LoginRateLimiter {
     static LIMITER: std::sync::OnceLock<LoginRateLimiter> = std::sync::OnceLock::new();
     LIMITER.get_or_init(LoginRateLimiter::default)
 }
 
-/// Hash a password for storage.
-///
-/// Argon2id is used with the crate's defaults, which are the OWASP-recommended parameters. The
-/// output is the full PHC string, so the parameters travel with the hash and can be raised later
-/// without invalidating existing passwords.
 pub fn hash_password(plain: &str) -> Result<String, AuthError> {
     if plain.is_empty() {
         return Err(AuthError::EmptyPassword);
@@ -133,11 +91,6 @@ pub fn hash_password(plain: &str) -> Result<String, AuthError> {
         .map_err(|_| AuthError::HashFailed)
 }
 
-/// Verify a password against a stored PHC string.
-///
-/// Returns `false` rather than an error for a malformed stored hash: a corrupt hash must not be
-/// distinguishable from a wrong password by an attacker probing the endpoint, and the operator sees
-/// the difference in the log instead.
 pub fn verify_password(plain: &str, stored_phc: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(stored_phc) else {
         tracing::error!("stored password hash is malformed; no password can match it");
@@ -148,60 +101,29 @@ pub fn verify_password(plain: &str, stored_phc: &str) -> bool {
         .is_ok()
 }
 
-/// Whether a host names the loopback interface.
-///
-/// Accepts the three spellings a person might write, plus the `localhost` name. Parsing is attempted
-/// first so that `[::1]`, `::1` and `127.0.0.1` are all handled by the IP parser rather than by
-/// string comparison, which would get IPv6 wrong.
 pub fn is_loopback(host: &str) -> bool {
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     if trimmed.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    match trimmed.parse::<IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
-        Err(_) => false,
-    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Whether the control plane is reachable from anywhere other than this machine.
-///
-/// This is the condition that requires a password. It is computed from the configured bind host
-/// rather than from the address a request arrived on, because the bind host is what the operator
-/// chose and therefore what they must have thought about.
-///
-/// `0.0.0.0` and `::` are not loopback, so they need no special case: a wildcard bind is the most
-/// exposed choice there is, not an exemption from the rule.
 pub fn is_remote_exposed(bind_host: &str) -> bool {
     !is_loopback(bind_host)
 }
 
-/// Errors from the password machinery.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
-    /// An empty password was supplied.
     #[error("password must not be empty")]
     EmptyPassword,
-    /// The hasher failed, which in practice means a system RNG failure.
     #[error("could not hash the password")]
     HashFailed,
 }
 
-/// An in-memory set of issued sessions.
-///
-/// Deliberately in memory: a restart invalidating every session is a feature, not a limitation. It
-/// means "restart the conductor" is a complete remedy for a suspected session compromise, with no
-/// revocation list to maintain.
-///
-/// # Why the token is compared in constant time
-///
-/// Sessions are keyed by a lookup that an attacker can drive at high speed on a loopback socket. A
-/// byte-by-byte early-exit comparison leaks the token one byte at a time, which turns an
-/// infeasible 2^256 search into 256 guesses of one byte each. `subtle::ConstantTimeEq` removes
-/// that, and costs nothing measurable at panel request rates.
 #[derive(Debug, Default)]
 pub struct Sessions {
-    inner: parking_lot_shim::Mutex<std::collections::HashMap<[u8; 32], Session>>,
+    inner: Mutex<HashMap<[u8; 32], Session>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -209,31 +131,17 @@ struct Session {
     expires_at: u64,
 }
 
-/// A minimal mutex wrapper so this module does not need to choose between `std` and `tokio` locks
-/// at the call site; it is always used from a sync context.
-mod parking_lot_shim {
-    pub use std::sync::Mutex;
-}
-
 impl Sessions {
-    /// An empty session set.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Issue a new session, returning its token.
-    ///
-    /// 32 bytes from the OS CSPRNG, rendered as lowercase hex. This is a bearer credential, so it
-    /// must be unguessable; a counter or a timestamp-derived value would be neither.
     pub fn issue(&self) -> String {
         let mut raw = [0u8; 32];
         OsRng.fill_bytes(&mut raw);
         let token = hex_encode(&raw);
         let now = unix_now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Opportunistically drop expired sessions so a long-running process does not accumulate
-        // them. Doing it here rather than on a timer means there is no background task to leak and
-        // no lock held while a timer fires.
         guard.retain(|_, s| s.expires_at > now);
         guard.insert(
             raw,
@@ -244,7 +152,6 @@ impl Sessions {
         token
     }
 
-    /// Check a token, refreshing its expiry on success.
     pub fn verify(&self, token: &str) -> bool {
         let Some(raw) = hex_decode_32(token) else {
             return false;
@@ -252,9 +159,6 @@ impl Sessions {
         let now = unix_now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, s| s.expires_at > now);
-        // Linear scan with a constant-time comparison per candidate. The map is small (one entry per
-        // live browser session), so this is faster than hashing the token to look it up, and it
-        // avoids timing differences between a hit and a miss.
         let mut found = false;
         for (k, v) in guard.iter_mut() {
             if bool::from(k.ct_eq(&raw)) {
@@ -265,7 +169,6 @@ impl Sessions {
         found
     }
 
-    /// Drop a single session.
     pub fn revoke(&self, token: &str) {
         let Some(raw) = hex_decode_32(token) else {
             return;
@@ -274,12 +177,10 @@ impl Sessions {
         guard.retain(|k, _| !bool::from(k.ct_eq(&raw)));
     }
 
-    /// Drop every session.
     pub fn revoke_all(&self) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
-    /// How many sessions are live. For the panel's status view.
     pub fn len(&self) -> usize {
         let now = unix_now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,31 +188,20 @@ impl Sessions {
         guard.len()
     }
 
-    /// Whether no sessions are live.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 }
 
-/// The panel's authentication policy, resolved from configuration.
 #[derive(Debug, Clone)]
 pub struct PanelAuth {
-    /// The configured bind host.
     pub bind_host: String,
-    /// The Argon2id hash, if a password is set.
     pub password_hash: Option<String>,
-    /// Whether the operator has explicitly allowed remote access with no password.
     pub allow_remote_without_password: bool,
-    /// The issued sessions.
     pub sessions: Arc<Sessions>,
 }
 
 impl PanelAuth {
-    /// Build the policy and refuse a configuration that would expose the panel unprotected.
-    ///
-    /// The refusal is the point. A warning in a log is not enough: an operator who binds the panel
-    /// to `0.0.0.0` without a password has created an unauthenticated remote administration
-    /// interface, and the correct response is to not start.
     pub fn resolve(
         bind_host: &str,
         password_hash: Option<String>,
@@ -337,91 +227,44 @@ impl PanelAuth {
         })
     }
 
-    /// Whether a password is required to use the panel at all.
     pub fn password_required(&self) -> bool {
         self.password_hash.is_some()
     }
 
-    /// Verify a login attempt and issue a session if it succeeds.
-    ///
-    /// Callers in async handlers should run password verification on a blocking thread pool and
-    /// apply `LOGIN_FAILURE_DELAY_MS` with `tokio::time::sleep` after releasing any locks.
     pub fn login(&self, password: &str) -> Option<String> {
         let stored = self.password_hash.as_deref()?;
-        if verify_password(password, stored) {
-            Some(self.sessions.issue())
-        } else {
-            None
-        }
+        verify_password(password, stored).then(|| self.sessions.issue())
     }
 
-    /// Whether a request carrying `token` may proceed.
-    ///
-    /// With no password configured, the panel is open — but only because the operator is either
-    /// unreachable-by-construction (a loopback bind) or has explicitly accepted the risk
-    /// (`allow_remote_without_password`). Those are the only two ways to reach an unauthenticated
-    /// panel, and both are deliberate choices rather than defaults that leaked.
-    ///
-    /// With a password configured, a valid session is required even on loopback. An operator who set
-    /// a password meant it; bypassing it on loopback would mean a local process — or a page in the
-    /// operator's browser — could drive the API without it.
     pub fn permits(&self, token: Option<&str>) -> bool {
         if !self.password_required()
             && (is_loopback(&self.bind_host) || self.allow_remote_without_password)
         {
             return true;
         }
-        match token {
-            Some(t) => self.sessions.verify(t),
-            None => false,
-        }
+        token.is_some_and(|t| self.sessions.verify(t))
     }
 }
 
-/// Extract a named cookie from a `Cookie` header.
-///
-/// Hand-written rather than pulled from a crate because the header grammar that matters here is
-/// three lines long, and a dependency on the request path of an admin panel is not free.
 pub fn cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
-    for part in header.split(';') {
-        let part = part.trim();
-        let Some((k, v)) = part.split_once('=') else {
-            continue;
-        };
-        if k == name {
-            return Some(v);
-        }
-    }
-    None
+    header.split(';').find_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        (k == name).then_some(v)
+    })
 }
 
-/// Whether an `Origin` or `Referer` header is acceptable for a state-changing request.
-///
-/// A request is accepted when its origin is loopback, or when it is genuinely same-origin: the
-/// origin's host is the host the request was addressed to (the `Host` header). Anything else is
-/// refused. This is what stops a page the operator visits from using their authenticated session
-/// against the API, while still allowing the panel to be used from a tailnet address or hostname
-/// rather than only from loopback.
 pub fn origin_is_acceptable(
     origin: Option<&str>,
     referer: Option<&str>,
     request_host: Option<&str>,
     port: u16,
 ) -> bool {
-    let value = origin.or(referer);
-    let Some(value) = value else {
-        // No origin header at all: a same-origin `fetch` from a modern browser always sends one, so
-        // its absence means a non-browser client such as the CLI or `curl`. Those carry a session
-        // token explicitly and are not subject to a confused-deputy attack.
+    let Some(value) = origin.or(referer) else {
         return true;
     };
-    let (scheme, rest) = match value.split_once("://") {
-        Some((scheme, rest)) => (scheme, rest),
-        None => return false,
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
     };
-    // An origin that omits its port is on its scheme's default port. Resolve that before
-    // comparing, or `http://127.0.0.1` (port 80) would be accepted for a panel on any port,
-    // which is a different origin.
     let default_port = if scheme.eq_ignore_ascii_case("http") {
         80
     } else if scheme.eq_ignore_ascii_case("https") {
@@ -432,17 +275,11 @@ pub fn origin_is_acceptable(
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let (host, port_part) = split_host_port(authority);
     if is_loopback(host) {
-        // A loopback origin is trusted regardless of where the request arrived: the page is on
-        // this machine. The port must still match, or `http://127.0.0.1` (port 80) would be
-        // accepted for a panel on any port, which is a different origin.
         return match port_part {
             None => default_port == port,
-            Some(p) => p.parse::<u16>().map(|p| p == port).unwrap_or(false),
+            Some(p) => p.parse::<u16>().is_ok_and(|p| p == port),
         };
     }
-    // Not loopback: accept it only if the browser was served from exactly the address it used.
-    // A browser always sends the page's own origin here, so a foreign page cannot match the
-    // `Host` header the request was actually addressed to.
     let Some(request_host) = request_host else {
         return false;
     };
@@ -454,21 +291,11 @@ pub fn origin_is_acceptable(
         (Some(a), Some(b)) => {
             a.parse::<u16>().ok() == b.parse::<u16>().ok() && a.parse::<u16>().is_ok()
         }
-        // Both omitted: the origin is on its scheme default and the browser addressed the host
-        // without a port, which is what a reverse proxy on 443 looks like.
         (None, None) => true,
-        // One names a port and the other does not: the page was not served from the address it is
-        // calling.
         _ => false,
     }
 }
 
-/// Whether a `Host` header names an expected control-plane address (DNS-rebinding defence).
-///
-/// Accepts loopback hosts (`127.0.0.1`, `localhost`, `[::1]`), Tailscale CGNAT IPs (`100.64.0.0/10`)
-/// and MagicDNS `*.ts.net` names (used by `tailscale serve`), and — when the panel is explicitly
-/// bound non-loopback — the configured `bind_host` itself. When `peer_present` is true (real TCP
-/// listeners), an omitted `Host` header is rejected.
 pub fn host_is_acceptable(request_host: Option<&str>, bind_host: &str, peer_present: bool) -> bool {
     let Some(raw) = request_host else {
         return !peer_present;
@@ -487,8 +314,7 @@ pub fn host_is_acceptable(request_host: Option<&str>, bind_host: &str, peer_pres
             return true;
         }
     }
-    let lower = normalized.to_ascii_lowercase();
-    if lower.ends_with(".ts.net") {
+    if normalized.to_ascii_lowercase().ends_with(".ts.net") {
         return true;
     }
     if !is_loopback(bind_host) {
@@ -503,22 +329,12 @@ pub fn host_is_acceptable(request_host: Option<&str>, bind_host: &str, peer_pres
     false
 }
 
-/// Split `host[:port]`, keeping a bracketed IPv6 literal intact.
-///
-/// A bracketed literal is one unit and must be read whole. Splitting `[::1]` on its last colon
-/// yields host `[:` and port `1]`, which is not a host at all — the caller then rejects a
-/// perfectly valid loopback `Host`/`Origin` and the panel refuses to answer on
-/// `http://[::1]`. The port, if any, is whatever follows the closing bracket.
 fn split_host_port(authority: &str) -> (&str, Option<&str>) {
-    // A userinfo component must never influence the decision.
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     if let Some(close) = authority.find(']') {
         let host = &authority[..=close];
         let rest = &authority[close + 1..];
-        return match rest.strip_prefix(':') {
-            Some(port) => (host, Some(port)),
-            None => (host, None),
-        };
+        return (host, rest.strip_prefix(':'));
     }
     match authority.rsplit_once(':') {
         Some((h, p)) if !h.contains(':') => (h, Some(p)),
@@ -579,14 +395,12 @@ mod tests {
             .collect();
         assert!(limiter.admit(ip).is_none());
 
-        // A failed check still occupies a slot. A verified check releases only its own slot.
         drop(pending.pop());
         assert!(limiter.admit(ip).is_none());
         pending.pop().unwrap().verified = true;
         pending.push(limiter.admit(ip).unwrap());
         assert!(limiter.admit(ip).is_none());
 
-        // A successful login clears failures while retaining the other in-flight work.
         limiter.clear(ip);
         pending.push(limiter.admit(ip).unwrap());
         assert!(limiter.admit(ip).is_none());

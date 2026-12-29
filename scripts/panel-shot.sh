@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Screenshot a panel route. Usage: ./scripts/panel-shot.sh <route> <out.png> [height]
 set -euo pipefail
 ROUTE="${1:?route, e.g. gpu-jobs}"
 OUT="${2:?output png}"

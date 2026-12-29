@@ -1,35 +1,4 @@
-// markdown.js — a small, pure, dependency-free Markdown → HTML renderer for the docs viewer.
-//
-// THE ONE RULE: escape the whole input first, format second.
-//
-//   renderMarkdown() HTML-escapes every character of its argument (`& < > " '`) before a single
-//   formatting rule runs. Everything below therefore operates on text that is *already escaped*:
-//   the only `<` left in the working string is the one inside `&lt;`, and the only tags in the
-//   output are the ones this file writes itself. Raw HTML in a document can never become markup —
-//   it shows up as visible text. That is also the entire reason `content.innerHTML =
-//   renderMarkdown(text)` in view-docs.js is safe: it is the one sanctioned innerHTML in the
-//   panel, and it is only ever fed this function's output.
-//
-// PIPELINE (ordered; each stage small, pure and separately testable):
-//   1. escapeHtml       & < > " ' → entities, once, at the door
-//   2. normaliseLines   CRLF / CR → LF, then split
-//   3. parseBlocks      line-based block scanner: fenced code, headings, hr, pipe tables,
-//                       blockquotes, lists, paragraphs. Blocks keep their *escaped* text.
-//   4. renderBlocks     each block → HTML, recursing into nested block lists (quotes, lists)
-//   5. renderInline     one left-to-right scanner for code spans, links, autolinks, emphasis
-//   6. sanitizeUrl      scheme allow-list; anything else is rendered as plain text
-//   7. slugify/uniqueSlug  deterministic, collision-free heading ids (`-2`, `-3`, …)
-//
-// DELIBERATELY OUT OF SCOPE (keeping the file small and honest): images, setext headings,
-// reference links, footnotes, raw HTML blocks, syntax highlighting, indented (4-space) code
-// blocks, link titles, and emphasis nested more than one level. Each one degrades to literal
-// escaped text rather than to a guess.
-
 'use strict';
-
-// ---------------------------------------------------------------------------
-// 1. Escaping — done once, before anything else looks at the input
-// ---------------------------------------------------------------------------
 
 const ENTITY = {
   '&amp;': '&',
@@ -39,7 +8,6 @@ const ENTITY = {
   '&#39;': "'",
 };
 
-/** Escape every HTML-significant character. `&` first, or the entities double-escape. */
 export function escapeHtml(text) {
   return String(text ?? '')
     .replace(/&/g, '&amp;')
@@ -49,14 +17,9 @@ export function escapeHtml(text) {
     .replace(/'/g, '&#39;');
 }
 
-/** One-pass reverse of escapeHtml, for slug text and tests. `&amp;lt;` decodes to `&lt;`. */
 export function decodeEntities(text) {
   return String(text ?? '').replace(/&(?:amp|lt|gt|quot|#39);/g, (m) => ENTITY[m]);
 }
-
-// ---------------------------------------------------------------------------
-// 2. Line normalisation
-// ---------------------------------------------------------------------------
 
 function normaliseLines(markdown) {
   return String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
@@ -78,11 +41,6 @@ function nextNonBlank(lines, from) {
   return -1;
 }
 
-// ---------------------------------------------------------------------------
-// 3. Block scanning
-// ---------------------------------------------------------------------------
-
-// Hard cap on structural nesting: document text is untrusted and parseBlocks recurses.
 const MAX_BLOCK_DEPTH = 16;
 
 const RE = {
@@ -90,7 +48,6 @@ const RE = {
   fenceOpen: /^ {0,3}(`{3,}|~{3,})[ \t]*([^\s]*)[ \t]*$/,
   fenceClose: /^ {0,3}(`{3,}|~{3,})[ \t]*$/,
   hr: /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/,
-  // The block scanner runs on escaped text, so a blockquote marker reads `&gt;`, never `>`.
   blockquote: /^ {0,3}&gt;[ \t]?(.*)$/,
   listItem: /^( *)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/,
   tableDelim: /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/,
@@ -144,7 +101,6 @@ function isTableStart(lines, i) {
     && RE.tableDelim.test(delim);
 }
 
-/** True when `lines[i]` begins a block other than a paragraph. */
 function startsBlock(lines, i) {
   const line = lines[i];
   if (line === undefined || isBlank(line)) return true;
@@ -157,10 +113,6 @@ function startsBlock(lines, i) {
   return false;
 }
 
-/**
- * Scan escaped lines into block objects. Pure; nested structures (quotes, list items) recurse
- * through here, which is what makes one level of nesting (and more) fall out for free.
- */
 function parseBlocks(lines, depth = 0) {
   if (depth > MAX_BLOCK_DEPTH) return [{ type: 'paragraph', lines }];
   const blocks = [];
@@ -181,7 +133,7 @@ function parseBlocks(lines, depth = 0) {
         body.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length) i += 1; // closing fence
+      if (i < lines.length) i += 1;
       blocks.push({ type: 'code', lang: fence.lang, text: body.join('\n') });
       continue;
     }
@@ -225,7 +177,6 @@ function parseBlocks(lines, depth = 0) {
           i += 1;
           continue;
         }
-        // Lazy continuation: a plain line directly under a quote belongs to the quote.
         if (!isBlank(lines[i]) && !startsBlock(lines, i)) {
           quoted.push(lines[i]);
           i += 1;
@@ -251,7 +202,6 @@ function parseBlocks(lines, depth = 0) {
   return blocks;
 }
 
-/** Split a table row on unescaped `|`, trimming the outer pipes and each cell. */
 function splitRow(line) {
   let s = line.trim();
   if (s.startsWith('|')) s = s.slice(1);
@@ -274,10 +224,6 @@ function alignOf(cell) {
   return '';
 }
 
-/**
- * One list level. Items may hold continuation lines (indented ≥ 2 spaces, or lazy unindented
- * lines) which are dedented and re-parsed recursively — that is how nested lists work.
- */
 function collectList(lines, start) {
   const first = matchListItem(lines[start]);
   const base = first.indent;
@@ -324,7 +270,7 @@ function collectList(lines, start) {
         continue;
       }
       if (startsBlock(lines, i)) break;
-      itemLines.push(line); // lazy continuation
+      itemLines.push(line);
       i += 1;
     }
 
@@ -338,14 +284,6 @@ function collectList(lines, start) {
   return { block: { type: 'list', ordered, start: startNumber, items }, next: i };
 }
 
-// ---------------------------------------------------------------------------
-// 4. Block rendering
-// ---------------------------------------------------------------------------
-
-/**
- * Render escaped markdown to HTML. Pure: no `document`, no `window`, no I/O — importable from
- * plain `node --test`. The output is safe to assign to `innerHTML` (see the header).
- */
 export function renderMarkdown(markdown) {
   const lines = normaliseLines(markdown);
   const blocks = parseBlocks(lines.map(escapeHtml));
@@ -418,28 +356,16 @@ function renderTable(block) {
   return `<table class="tbl">\n<thead>\n<tr>${head}</tr>\n</thead>\n<tbody>\n${rows}\n</tbody>\n</table>`;
 }
 
-// ---------------------------------------------------------------------------
-// 5. Inline scanning
-// ---------------------------------------------------------------------------
-
-// Characters a backslash may escape (see the escaped-first rule: `<` arrives as `&lt;`).
 const ESCAPABLE = '\\`*_{}[]()#+-.!|~<>';
 
-// Characters that can begin an inline construct (or an entity this module produced).
 const INLINE_SPECIAL = new Set(['\\', '`', '[', '&', '*', '_', '~']);
 
-/**
- * Render inline markdown from *escaped* text. A left-to-right scanner, intentionally not a
- * regex tower: at each position it tries the constructs in priority order and otherwise copies
- * an already-escaped run of plain characters through.
- */
 export function renderInline(text) {
   let out = '';
   let i = 0;
   while (i < text.length) {
     const ch = text[i];
 
-    // Fast path: copy a run of ordinary text in one go (keeps the scan linear).
     if (!INLINE_SPECIAL.has(ch)) {
       let j = i + 1;
       while (j < text.length && !INLINE_SPECIAL.has(text[j])) j += 1;
@@ -450,8 +376,6 @@ export function renderInline(text) {
 
     const rest = text.slice(i);
 
-    // Backslash escape: `\*` stays a literal `*`. `>` and `<` arrive here as `&gt;`/`&lt;`,
-    // so a backslash in front of an entity is honoured too (`\>` → `&gt;`).
     if (ch === '\\' && i + 1 < text.length) {
       if (ESCAPABLE.includes(text[i + 1])) {
         out += text[i + 1];
@@ -466,7 +390,6 @@ export function renderInline(text) {
       }
     }
 
-    // Inline code span (backtick run, matched by an equal-length run).
     if (ch === '`') {
       const code = matchCodeSpan(rest);
       if (code) {
@@ -476,7 +399,6 @@ export function renderInline(text) {
       }
     }
 
-    // Autolink: `<https://…>` — in escaped text, `&lt;…&gt;`.
     if (text.startsWith('&lt;', i)) {
       const m = /^&lt;([^\s]{1,2048}?)&gt;/.exec(rest);
       if (m) {
@@ -489,7 +411,6 @@ export function renderInline(text) {
       }
     }
 
-    // Inline link: `[text](url)`. Refused URLs fall through as literal text.
     if (ch === '[') {
       const m = /^\[([^\]]{0,512})\]\(([^)\s]{0,2048})\)/.exec(rest);
       if (m) {
@@ -499,13 +420,12 @@ export function renderInline(text) {
           i += m[0].length;
           continue;
         }
-        out += m[0]; // already escaped: plain text, never a link
+        out += m[0];
         i += m[0].length;
         continue;
       }
     }
 
-    // Emphasis: strong / strike / em, longest marker first.
     if (ch === '*' || ch === '_' || ch === '~') {
       const em = matchEmphasis(rest, (i > 0 ? text[i - 1] : ''));
       if (em) {
@@ -528,8 +448,6 @@ function matchCodeSpan(src) {
   const close = src.indexOf(marker, n);
   if (close === -1) return null;
   let inner = src.slice(n, close);
-  // A single leading+trailing space is the CommonMark way to write a code span starting/ending
-  // with a backtick; it is trimmed.
   if (inner.length > 1 && inner.startsWith(' ') && inner.endsWith(' ') && inner.trim() !== '') {
     inner = inner.slice(1, -1);
   }
@@ -547,7 +465,6 @@ const EMPHASIS = [
 function matchEmphasis(src, prevChar) {
   for (const { marker, tag } of EMPHASIS) {
     if (!src.startsWith(marker)) continue;
-    // `snake_case_names` must not italicise: `_` is only a marker at a word boundary.
     if (marker[0] === '_' && /[A-Za-z0-9]/.test(prevChar || '')) continue;
     const body = src.slice(marker.length);
     const end = body.indexOf(marker);
@@ -566,33 +483,18 @@ function anchor(href, label) {
   return `<a href="${href}" rel="noreferrer noopener"${external ? ' target="_blank"' : ''}>${label}</a>`;
 }
 
-// ---------------------------------------------------------------------------
-// 6. URL policy
-// ---------------------------------------------------------------------------
-
 const ALLOWED_SCHEMES = new Set(['http', 'https', 'mailto']);
 
-/**
- * Allow only `http:`, `https:`, `mailto:` and relative/anchor hrefs. Everything else — notably
- * `javascript:`, `data:` and `vbscript:` — returns null so the caller renders plain text.
- * The argument is already escaped, so every `&` here is `&amp;` and no entity can smuggle a
- * colon past the scheme test.
- */
 export function sanitizeUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return null;
   let url = rawUrl.trim().replace(/[\u0000-\u001F\u007F]/g, '');
   if (!url) return null;
-  if (url.startsWith('//')) return null; // protocol-relative → a host we cannot vouch for
+  if (url.startsWith('//')) return null;
   const m = /^([A-Za-z][A-Za-z0-9+.\-]*):/.exec(url);
-  if (!m) return url; // relative path or #anchor
+  if (!m) return url;
   return ALLOWED_SCHEMES.has(m[1].toLowerCase()) ? url : null;
 }
 
-// ---------------------------------------------------------------------------
-// 7. Heading ids
-// ---------------------------------------------------------------------------
-
-/** `"## Install & Run"` → `"install-run"`; deterministic, never empty. */
 export function slugify(text) {
   const plain = decodeEntities(String(text ?? ''))
     .replace(/<[^>]*>/g, '')
@@ -607,7 +509,6 @@ export function slugify(text) {
   return plain || 'section';
 }
 
-/** First use keeps the base; later clashes get `-2`, `-3`, … — never a duplicate id. */
 function uniqueSlug(base, used) {
   let id = base;
   let n = 2;

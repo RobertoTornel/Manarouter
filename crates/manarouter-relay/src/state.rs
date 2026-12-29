@@ -1,20 +1,6 @@
-//! The relay's shared state: the compiled routing table, the upstream client, and client keys.
-//!
-//! # What is here, and what is deliberately not
-//!
-//! Mutable request-path state is limited to relaxed atomics: an `AtomicU64` per rotating pool — a
-//! combo's steps, a step's accounts — plus a global counter and per-proxy in-flight counts for
-//! proxy choice.
-//! Everything else — the routing table, the providers, the accounts — is loaded once, behind an
-//! `ArcSwap`, and read without a lock.
-//!
-//! That is not an optimisation for its own sake. A mutex on this path is a queue, and a queue is
-//! latency that grows with load precisely when latency matters most. The compiled snapshot exists so
-//! that a request needs no coordination at all: it loads an `Arc`, walks a slice, and sends bytes.
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
@@ -27,141 +13,14 @@ use subtle::ConstantTimeEq;
 
 use crate::upstream::Upstream;
 
-/// Mutable proxy-selection counters, separate from the hot-swapped routing table.
-///
-/// The counters are keyed by proxy **id**, not by position in a list. A position has to be resolved
-/// against one particular generation of the proxy list, and the request path reads the *compiled*
-/// snapshot: a proxy added or removed between two requests would make a position refer to a
-/// different proxy, which is exactly the kind of near-miss that becomes a wrong egress decision.
-/// An id names one proxy and cannot be reused for another, so a counter that outlives a
-/// configuration change still counts the proxy it was counting.
-///
-/// The round-robin ticket is global and survives every change, because fairness is a property of
-/// the sequence of requests, not of the list they are chosen from.
-///
-/// Selection itself remains independent of `RelayState`; the caller holds this beside the routing
-/// table and passes it to `proxy::choose`.
-pub struct ProxySelectionState {
-    round_robin: AtomicU64,
-    inflight: Mutex<HashMap<String, Arc<AtomicUsize>>>,
-}
-
-impl ProxySelectionState {
-    /// Construct counters for a config's proxy list.
-    ///
-    /// The list is only used to pre-register the ids, so that the first request for a proxy does
-    /// not have to grow the map. A proxy that is not in the list is still counted correctly when it
-    /// is used: an id that is unknown simply starts at zero.
-    pub fn new(proxies: &[mr_core::config::ProxyConfig]) -> Self {
-        let state = Self::empty();
-        {
-            let mut inflight = state.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            for proxy in proxies {
-                inflight
-                    .entry(proxy.id.clone())
-                    .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
-            }
-        }
-        state
-    }
-
-    /// Construct counters for no proxies at all.
-    pub fn empty() -> Self {
-        Self {
-            round_robin: AtomicU64::new(0),
-            inflight: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Increment the shared round-robin ticket and return the previous value.
-    pub fn next_round_robin(&self) -> u64 {
-        self.round_robin.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// Current number of leases for the proxy with this id.
-    ///
-    /// An id nobody has leased yet has zero leases. That is not a stale generation being mistaken
-    /// for an idle proxy: the counters are keyed by id, so a counter that exists is always the
-    /// counter of the proxy it names.
-    pub fn inflight(&self, id: &str) -> usize {
-        self.counter(id).load(Ordering::Relaxed)
-    }
-
-    /// Mark the proxy with this id in flight until the returned lease is dropped.
-    ///
-    /// The call site should create the lease immediately after selection, then keep it alive until
-    /// the upstream request ends (including TLS setup and response streaming). If connect fails, the
-    /// same drop releases the count; no hand-written decrement path can be forgotten.
-    pub fn lease(&self, id: &str) -> ProxyLease {
-        let counter = self.counter(id);
-        counter.fetch_add(1, Ordering::Relaxed);
-        ProxyLease { counter }
-    }
-
-    /// The counter for a proxy id, creating it the first time it is used.
-    fn counter(&self, id: &str) -> Arc<AtomicUsize> {
-        let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            inflight
-                .entry(id.to_owned())
-                .or_insert_with(|| Arc::new(AtomicUsize::new(0))),
-        )
-    }
-}
-
-/// An RAII count of one request using a proxy.
-///
-/// The counter is atomic and relaxed because it chooses a tie-breaker, not a synchronization
-/// boundary. A stale count can only change which equally eligible proxy the next request uses; it
-/// cannot affect the request currently holding this lease.
-pub struct ProxyLease {
-    counter: Arc<AtomicUsize>,
-}
-
-impl Drop for ProxyLease {
-    fn drop(&mut self) {
-        let previous = self.counter.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(previous > 0, "proxy lease counter underflowed");
-    }
-}
-
-/// The routing table, with the one piece of mutable routing state attached.
-///
-/// The counters live inside the same swapped value as the snapshot rather than beside it, so a
-/// request that loads the table sees a combo list and its counters from the same generation. Two
-/// separate swaps would allow a request to read a new combo list with old counters, which is
-/// survivable — a round-robin counter starting over is not a correctness problem — but it is the
-/// kind of near-miss that makes an eventual real bug unreadable.
 pub struct RouteTable {
-    /// The compiled snapshot. Immutable for the life of this table.
     pub snapshot: RoutingSnapshot,
-    /// One relaxed counter per rotating pool, indexed by position in `counter_pos`.
-    ///
-    /// Relaxed ordering is correct here and not a shortcut. The counter orders *nothing*: no thread
-    /// synchronises with another through it, and a lost update means one request goes to the next
-    /// step instead of this one. Paying for `SeqCst` to order a decision that nothing observes would
-    /// be buying a fence with no buyer.
     rr: Vec<AtomicU64>,
-    /// Every key a counter is held under, to its position in `rr`.
-    ///
-    /// Two kinds of pool share the vector, because both are the same thing: a rotation that has to
-    /// remember where it got to. A combo takes its steps in turn, and a step takes its accounts in
-    /// turn. Both are allocated in [`new`](Self::new), from the snapshot itself.
     counter_pos: HashMap<ComboId, usize>,
 }
 
 impl RouteTable {
-    /// Build a table around a snapshot, allocating one counter per rotating pool.
     pub fn new(snapshot: RoutingSnapshot) -> Self {
-        // Every pool a request can advance, in a fixed order so that two tables built from one
-        // snapshot hand out the same slots: each combo's step rotation first, then each step's
-        // account rotation.
-        //
-        // The step keys are the half that matters. A step's accounts are taken in turn however the
-        // step was reached — a direct `provider/model` request never sees a combo — so every
-        // compiled step is allocated here. Leaving one out does not fail loudly: a lookup that misses
-        // answers `0`, which is a perfectly good counter, so the rotation would never advance and
-        // the provider would serve from its first account for as long as the process lived.
         let mut keys: Vec<ComboId> = snapshot.combos().iter().map(|c| c.id.clone()).collect();
         for provider in snapshot.providers() {
             keys.extend(provider.steps.iter().map(step_counter_key));
@@ -171,9 +30,6 @@ impl RouteTable {
         }
         let mut counter_pos = HashMap::with_capacity(keys.len());
         for key in keys {
-            // The length is the next free slot while the keys arrive in order. A step named twice —
-            // by two combos, or by a combo and its provider's own model list — is one pool, so it
-            // keeps the slot it already has and both callers advance the same counter.
             let next = counter_pos.len();
             counter_pos.entry(key).or_insert(next);
         }
@@ -185,25 +41,14 @@ impl RouteTable {
         }
     }
 
-    /// Advance and read the round-robin counter that orders a combo's steps.
     pub fn advance_combo_rr(&self, combo: &ComboId) -> u64 {
         self.advance(combo)
     }
 
-    /// Advance and read the round-robin counter that rotates one step's accounts.
-    ///
-    /// Keyed by the step rather than by the combo that names it: two combos sharing a step are
-    /// choosing from the same account pool, and so is a direct `provider/model` request, so all
-    /// three must advance one counter between them.
     pub fn advance_account_rr(&self, step: &StepPlan) -> u64 {
         self.advance(&step_counter_key(step))
     }
 
-    /// Advance one counter, or answer `0` for a key this table never allocated.
-    ///
-    /// Unreachable by construction — the two callers above only build keys [`new`](Self::new)
-    /// allocated — and it answers `0` rather than panicking, because one request must not take the
-    /// process down.
     fn advance(&self, key: &ComboId) -> u64 {
         match self.counter_pos.get(key) {
             Some(&i) => match self.rr.get(i) {
@@ -214,42 +59,25 @@ impl RouteTable {
         }
     }
 
-    /// The number of combos in this table.
     pub fn combo_count(&self) -> usize {
         self.snapshot.combos().len()
     }
 }
 
-/// The counter key for one step's account rotation.
-///
-/// Provider and model rather than the combo: the accounts a step draws from are a property of the
-/// step, not of the route that named it. `#` is punctuation no provider id is likely to contain; a
-/// model string that did contain it could collide with another step's key, and the cost of a
-/// collision is two steps sharing one rotation counter — faster rotation, never a wrong route.
 fn step_counter_key(step: &StepPlan) -> ComboId {
     ComboId::from_raw(format!("{}#{}", step.provider_id, step.model))
 }
 
-/// Per-account in-flight request counts, for spreading concurrent load across a provider's accounts.
-///
-/// A provider that rate-limits under concurrency is usually throttling *one key*, not the whole
-/// account pool: if every concurrent request lands on the same account, that account absorbs the
-/// whole burst and 429s while its siblings sit idle. Account selection reads these counts and
-/// prefers the least-busy account, so N concurrent requests across an N-account provider spread one
-/// per account.
 #[derive(Debug, Default)]
 pub struct AccountInflight {
     counts: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl AccountInflight {
-    /// A consistent snapshot of in-flight counts, keyed by account id.
     pub fn snapshot(&self) -> std::collections::HashMap<String, u64> {
         self.counts.lock().expect("not poisoned").clone()
     }
 
-    /// Mark one more request as in flight on `account_id`; the returned lease releases it when it
-    /// drops.
     pub fn begin(&self, account_id: &str) -> InflightLease<'_> {
         let mut counts = self.counts.lock().expect("not poisoned");
         *counts.entry(account_id.to_owned()).or_insert(0) += 1;
@@ -270,7 +98,6 @@ impl AccountInflight {
     }
 }
 
-/// Releases an in-flight count when the request it belongs to finishes.
 #[derive(Debug)]
 pub struct InflightLease<'a> {
     inflight: &'a AccountInflight,
@@ -283,46 +110,19 @@ impl Drop for InflightLease<'_> {
     }
 }
 
-/// A client key, reduced to what authentication actually needs.
-///
-/// The plaintext is not stored, in memory or on disk. A key is verified by hashing what the client
-/// presented and comparing that against the stored hash in constant time. Keeping the plaintext
-/// would let the relay compare strings, which is faster and leaks the key through timing.
 #[derive(Debug, Clone)]
 pub struct KeyEntry {
-    /// The key's id, for logs. Never the key.
     pub id: String,
-    /// Display label.
     pub label: String,
-    /// Lowercase hex SHA-256 of the key.
     pub hash: [u8; 32],
-    /// Models this key may address. Empty means any.
     pub allow_models: Vec<String>,
-    /// Routes this key may use. Empty means any.
     pub allow_routes: Vec<String>,
-    /// Combos this key may use, by id or name. Empty means any.
     pub allow_combos: Vec<String>,
-    /// The flat, non-rolling request budget. Zero means unlimited.
-    ///
-    /// It travels with the key because the relay has to be able to answer "may this key make this
-    /// request?" without reading the configuration file on the request path.
     pub limit_requests: u64,
-    /// The rolling token and request caps, by window.
-    ///
-    /// Behind an `Arc` because the entry is copied on every authenticated request, and the three
-    /// windows are 72 bytes that would otherwise be copied with it. The `Arc` is cloned instead,
-    /// which is a single atomic increment rather than a memcpy — and it keeps
-    /// [`AuthOutcome`] small enough that the enum is not dominated by one variant.
     pub limits: Arc<mr_core::model::KeyLimits>,
 }
 
 impl KeyEntry {
-    /// Parse the stored hex hash into bytes.
-    ///
-    /// A stored hash that is not 64 hex characters is **skipped with a warning** rather than treated
-    /// as a match or as a fatal error. A malformed row is a configuration problem, and the safe
-    /// direction is to refuse the key it belongs to; a fatal error would take the whole relay down
-    /// for one bad row, which is a worse outcome for the operator.
     pub fn from_config(key: &mr_core::model::ClientKey) -> Option<Self> {
         if !key.enabled {
             return None;
@@ -352,13 +152,6 @@ impl KeyEntry {
         })
     }
 
-    /// Whether this key is metered at all.
-    ///
-    /// A key with no caps pays nothing on the request path: no ledger read, no row written. That
-    /// is what keeps quota enforcement free for the keys that never asked for it.
-    /// Whether this key may call `model` on `route` — the relay-side copy of
-    /// `mr_core::model::ClientKey::permits`, kept here so the enforcement path and the config model
-    /// cannot drift about *which check exists*, only about the struct it lives on.
     pub fn permits(&self, model: &str, route: mr_core::dialect::RouteKind) -> bool {
         let model_ok = self.allow_models.is_empty()
             || self
@@ -379,35 +172,17 @@ impl KeyEntry {
         crate::quota::QuotaManager::is_metered(&self.limits, self.limit_requests)
     }
 
-    /// Whether a presented key matches, in constant time.
-    ///
-    /// Constant time matters here even though the input is a hash. A byte-by-byte comparison returns
-    /// early on the first difference, and the timing of that early return tells an attacker how many
-    /// leading bytes of a *candidate hash* are correct. That does not directly reveal the key, but it
-    /// turns a 256-bit search into a byte-at-a-time one, and there is no reason to accept that when
-    /// the fix is one comparison.
     pub fn matches(&self, presented_hash: &[u8; 32]) -> bool {
-        // Slices, because `ConstantTimeEq` is implemented for `[u8]` and using the array
-        // form would need an explicit length check that the slice version already has.
         self.hash.as_slice().ct_eq(presented_hash.as_slice()).into()
     }
 }
 
-/// Modalities that demonstrably failed on a model, learned at runtime from upstream refusals.
-///
-/// A modality starts *on* for every model (the snapshot compiles undeclared models to all-on,
-/// because most providers never report modalities at all). When the upstream refuses a request
-/// carrying one — a 400-class answer to bytes that included an image — the modality is failed
-/// for this model: later requests treat it exactly like an operator restriction (skip, fall back,
-/// or fail cleanly) instead of re-asking a question already answered. Keyed by provider id and
-/// upstream model id, because a combo step's identity is the pair the upstream saw.
 #[derive(Debug, Default)]
 pub struct ModalityFailures {
     failed: Mutex<HashMap<(String, String), u32>>,
 }
 
 impl ModalityFailures {
-    /// Record `modality` as failed for this provider/model.
     pub fn learn(&self, provider: &str, model: &str, modality: InputModality) {
         let bit = 1u32 << modality.as_u8();
         *self
@@ -418,12 +193,10 @@ impl ModalityFailures {
             .or_default() |= bit;
     }
 
-    /// Whether this provider/model is known to have failed `modality`.
     pub fn failed(&self, provider: &str, model: &str, modality: InputModality) -> bool {
         self.mask(provider, model) & (1 << modality.as_u8()) != 0
     }
 
-    /// The learned-failure bitmask for this provider/model.
     pub fn mask(&self, provider: &str, model: &str) -> u32 {
         self.failed
             .lock()
@@ -434,146 +207,61 @@ impl ModalityFailures {
     }
 }
 
-/// Everything a request needs, loaded once.
 pub struct RelayState {
-    /// The routing table and counters, hot-swappable.
     table: ArcSwap<RouteTable>,
-    /// The pooled upstream client, shared by every worker so the connection pool is not siloed.
     upstream: Upstream,
-    /// Configured client keys, or empty when the instance is open.
     keys: ArcSwap<KeyRing>,
-    /// The configuration directory, so a reload knows where to look.
-    config_dir: std::path::PathBuf,
-    /// Proxy-selection counters: the round-robin ticket and the per-proxy in-flight counts.
-    ///
-    /// They live here rather than in the routing table because they are *not* a property of a
-    /// snapshot: a ticket that restarted on every reload would make the round-robin strategy
-    /// unfair, and an in-flight count that restarted would make `least-used` send a burst of
-    /// requests through one proxy.
-    proxy_selection: ProxySelectionState,
-    /// Quota cooldown configuration, from config.json.
-    ///
-    /// `default_cooldown_secs`, `auth_failure_cooldown_secs` and `live_signals_win` are read here
-    /// so that an operator's configured values actually take effect on the request path, instead
-    /// of the hard-coded defaults.
-    ///
-    /// Swapped whole on reload. A plain field would be captured once at startup, so an operator
-    /// who hand-edits `quota` in config.json and sees "routing table reloaded" would reasonably
-    /// expect the new cooldown to apply — and would silently keep the old one until a restart.
     quota_config: ArcSwap<mr_core::config::QuotaConfig>,
-    /// Silent rate-limit retry configuration, from config.json (`rateLimitRetry`).
-    ///
-    /// Swapped whole on reload for the same reason as `quota_config`: a hand edit must take
-    /// effect without a restart.
     rate_limit_retry: ArcSwap<mr_core::config::RateLimitRetryConfig>,
-    /// Debug logging of admitted request payloads (`debugLogMessages`).
-    ///
-    /// Swapped whole on reload so a hand edit applies without a restart.
-    debug_log_messages: ArcSwap<bool>,
-    /// Modalities that demonstrably failed on a model, learned from upstream rejections.
-    ///
-    /// Runtime evidence, not configuration: every modality starts on, and the first upstream
-    /// refusal of a request carrying one marks it failed for that model until the relay
-    /// restarts. Kept here rather than in the compiled snapshot because it is per-process and
-    /// changes without a reload.
+    debug_log_messages: std::sync::atomic::AtomicBool,
     modality_failures: ModalityFailures,
-    /// The address this relay bound, captured at construction.
-    ///
-    /// A reload compiles a *new* configuration, so the keyless-bind rule startup enforced must be
-    /// re-checked against the incoming config before it is installed: a relay legitimately started
-    /// with keys on a remote address must not be reopened by a config that removed every key. The
-    /// address is fixed for the life of the listener, so a plain field is enough.
-    ///
-    /// `None` for in-memory states (tests): the gate treats an unknown bind as loopback-safe and
-    /// refuses nothing, because startup always knows the address it passed to this field and only
-    /// tests build a `RelayState` without one.
     bind_addr: Option<SocketAddr>,
 }
 
 impl RelayState {
-    /// Build the state from a configuration and its compiled snapshot.
     pub fn new(config: &Config, snapshot: RoutingSnapshot, upstream: Upstream) -> Self {
         let keys = key_ring(config);
         Self {
             table: ArcSwap::from_pointee(RouteTable::new(snapshot)),
             upstream,
             keys: ArcSwap::from_pointee(keys),
-            config_dir: mr_core::config::config_dir(),
-            proxy_selection: ProxySelectionState::new(&config.proxies),
             quota_config: ArcSwap::from_pointee(config.quota.clone()),
             rate_limit_retry: ArcSwap::from_pointee(config.rate_limit_retry.clone()),
-            debug_log_messages: ArcSwap::from_pointee(config.debug_log_messages),
+            debug_log_messages: std::sync::atomic::AtomicBool::new(config.debug_log_messages),
             modality_failures: ModalityFailures::default(),
             bind_addr: None,
         }
     }
 
-    /// Attach the address this relay is bound to.
-    ///
-    /// Called by startup right after construction, so a reload can re-run the keyless-bind rule
-    /// against the same address startup checked. Builder-style so `build_state` keeps its shape.
     pub fn with_bind_addr(mut self, addr: SocketAddr) -> Self {
         self.bind_addr = Some(addr);
         self
     }
 
-    /// The configured quota cooldown settings.
-    ///
-    /// Read once per request, so a reload that lands mid-request cannot make one step cool an
-    /// account down for a different length than another.
     pub fn quota_config(&self) -> std::sync::Arc<mr_core::config::QuotaConfig> {
         self.quota_config.load_full()
     }
 
-    /// The configured silent rate-limit retry settings.
-    ///
-    /// Read once per request so one request does not observe two different settings.
     pub fn rate_limit_retry_config(&self) -> std::sync::Arc<mr_core::config::RateLimitRetryConfig> {
         self.rate_limit_retry.load_full()
     }
 
-    /// Whether debug logging of admitted request payloads is enabled (`debugLogMessages`).
     pub fn debug_log_messages(&self) -> bool {
-        *self.debug_log_messages.load_full()
+        self.debug_log_messages.load(Ordering::Relaxed)
     }
 
-    /// Record that `modality` demonstrably failed on this provider/model.
     pub fn learn_modality_failure(&self, provider: &str, model: &str, modality: InputModality) {
         self.modality_failures.learn(provider, model, modality);
     }
 
-    /// Whether this provider/model is known to have failed `modality` upstream.
     pub fn modality_failed(&self, provider: &str, model: &str, modality: InputModality) -> bool {
         self.modality_failures.failed(provider, model, modality)
-    }
-
-    /// The learned-failure bitmask for this provider/model, over [`InputModality`]'s discriminant.
-    pub fn learned_modality_mask(&self, provider: &str, model: &str) -> u32 {
-        self.modality_failures.mask(provider, model)
-    }
-
-    /// Load the snapshot and configuration from disk.
-    ///
-    /// If the snapshot is **missing or stale** it is recompiled from the configuration rather than
-    /// treated as an error. A stale snapshot is the normal state after a hand edit to `config.json`,
-    /// and refusing to start would mean an operator has to run a second command before the relay
-    /// works — which is a footgun, not a safety feature. Recompiling is cheap and idempotent.
-    pub fn load() -> mr_core::error::Result<Self> {
-        Self::from_disk_snapshot(&Config::load_default()?)
     }
 
     pub(crate) fn from_disk_snapshot(config: &Config) -> mr_core::error::Result<Self> {
         let path = mr_core::config::snapshot_path();
         let want = config.routing_digest();
 
-        // The snapshot is a **derived cache**: every byte of it comes from the configuration, so any
-        // problem reading it is answered by compiling a fresh one. That is deliberate and it is why
-        // this does not have an error arm for a corrupt or truncated file.
-        //
-        // An earlier version returned the error for anything that was not `NotFound`, which meant a
-        // relay could not start on a fresh install at all: `load_from` wrapped every read failure in
-        // one variant, so the "compile me a fresh one" arm was unreachable and the process exited
-        // instead. A cache that can be rebuilt must never be able to stop the program.
         let snapshot = match RoutingSnapshot::load_from(&path) {
             Ok(s) if s.digest() == want => s,
             Ok(stale) => {
@@ -595,19 +283,11 @@ impl RelayState {
         };
 
         let upstream = Upstream::from_latency(&config.latency).map_err(|e| {
-            // The client is built from a static root store and ALPN list, so this cannot fail for
-            // anything the operator did. Surfacing it as a configuration error would send them
-            // looking in `config.json` for a problem that is not there.
             mr_core::error::Error::InvalidState(format!("could not build the upstream client: {e}"))
         })?;
         Ok(Self::new(config, snapshot, upstream))
     }
 
-    /// Compile the configuration into a snapshot and cache it, without making the cache load-bearing.
-    ///
-    /// A failure to write is logged and ignored. The relay can serve correctly from the value it holds
-    /// in memory, and refusing to start because a cache file could not be written would be the tail
-    /// wagging the dog — particularly since the next start would simply recompile again.
     fn recompile(
         config: &Config,
         path: &std::path::Path,
@@ -619,26 +299,16 @@ impl RelayState {
         Ok(fresh)
     }
 
-    /// The current routing table.
-    ///
-    /// The guard must be held for the duration of a request. Dropping it early and re-loading would
-    /// allow a `reload` to swap the table mid-request, so a request could pick a step from one
-    /// snapshot and resolve its provider from another.
     pub fn table(&self) -> arc_swap::Guard<Arc<RouteTable>> {
         self.table.load()
     }
 
-    /// Install a freshly compiled snapshot, keeping the process serving throughout.
     pub fn install(&self, snapshot: RoutingSnapshot) {
         self.table.store(Arc::new(RouteTable::new(snapshot)));
     }
 
-    /// Re-read the configuration and recompile.
     pub fn reload(&self) -> mr_core::error::Result<u64> {
         let config = Config::load_default()?;
-        // A reload must not install what startup would refuse, or the same file would work until
-        // the next restart and then brick the gateway. Advisories are logged and tolerated, exactly
-        // as at startup.
         for advisory in config
             .validate()
             .into_iter()
@@ -663,18 +333,8 @@ impl RelayState {
         Ok(digest)
     }
 
-    /// Whether a freshly loaded configuration may be installed, and why not when it may not.
-    ///
-    /// Startup refuses to bind an address without client keys unless the configuration explicitly
-    /// opted in; a reload must not be able to do what startup would have refused. The check runs
-    /// against the *incoming* configuration — `config.client_keys`, not the installed ring —
-    /// because that is what would be installed. Split from [`reload`](Self::reload) only so a test
-    /// can drive it with a configuration it built itself: `reload` reads the real config
-    /// directory, which a unit test must not write.
     fn reload_guard(&self, config: &Config) -> mr_core::error::Result<()> {
         let Some(addr) = self.bind_addr else {
-            // In-memory states (tests) have no listener behind them; startup always knows and
-            // records the address it bound.
             return Ok(());
         };
         let keys_configured = !config.client_keys.is_empty();
@@ -698,69 +358,31 @@ impl RelayState {
         self.rate_limit_retry
             .store(std::sync::Arc::new(config.rate_limit_retry.clone()));
         self.debug_log_messages
-            .store(std::sync::Arc::new(config.debug_log_messages));
+            .store(config.debug_log_messages, Ordering::Relaxed);
         self.install(snapshot);
     }
 
-    /// The shared upstream client.
     pub fn upstream(&self) -> &Upstream {
         &self.upstream
     }
 
-    /// The proxy-selection counters, shared by every worker.
-    pub fn proxy_selection(&self) -> &ProxySelectionState {
-        &self.proxy_selection
-    }
-
-    /// The configuration directory this instance was started against.
-    pub fn config_dir(&self) -> &std::path::Path {
-        &self.config_dir
-    }
-
-    /// Whether any client keys are configured.
     pub fn keys_are_configured(&self) -> bool {
         !self.keys.load().entries.is_empty()
     }
 
-    /// The number of configured keys.
     pub fn key_count(&self) -> usize {
         self.keys.load().entries.len()
     }
 
-    /// Hash a presented key for comparison.
-    ///
-    /// Hex, lowercase, matching what `mr key create` stores. One encoding for both sides: a mismatch
-    /// between the two would present as every key being rejected, which is at least loud, but there
-    /// is no reason to have two.
     pub fn hash_presented(key: &str) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(key.as_bytes());
         h.finalize().into()
     }
 
-    /// Authenticate a request.
-    ///
-    /// Returns the matching key, or `None` when the request must be refused:
-    ///
-    /// * No keys configured and no credential presented — **allowed**. An unconfigured router on
-    ///   loopback is a development setup, and demanding a key before it can be used at all would be
-    ///   hostile to the first five minutes of use.
-    /// * No keys configured but a credential presented — allowed, and ignored. The client believes
-    ///   it is authenticating; refusing would break a working setup for no security gain, since
-    ///   there is nothing to authenticate against.
-    /// * Keys configured and none presented — refused.
-    /// * Keys configured and a wrong one presented — refused.
-    /// * Client keys configured but none of them loadable (every `key_hash` malformed) — refused
-    ///   as well, rather than reopened: a broken configuration must not remove authentication.
-    ///
-    /// Hashes are checked in configuration order, returning immediately at the first match. This
-    /// makes successful authentication cost proportional to the match position; it does not conceal
-    /// the matching key's position from an observer able to measure the relay.
     pub fn authenticate(&self, presented: Option<&str>) -> AuthOutcome {
         let keys = self.keys.load();
         if keys.entries.is_empty() {
-            // Keys are declared but not one of them could be loaded. Refusing is the safe
-            // direction: returning `Open` would publish a relay the operator believes is protected.
             if keys.declared {
                 return match presented {
                     Some(_) => AuthOutcome::Rejected,
@@ -773,8 +395,6 @@ impl RelayState {
             return AuthOutcome::Missing;
         };
         let hash = Self::hash_presented(key);
-        // Key hashes are compared in configured order. Stop at the first match to keep the common
-        // path proportional to the matching key's position rather than scanning all configured keys.
         for entry in &keys.entries {
             if entry.matches(&hash) {
                 return AuthOutcome::Ok(entry.clone());
@@ -784,26 +404,19 @@ impl RelayState {
     }
 }
 
-/// The result of authenticating a request.
 #[derive(Debug, Clone)]
 pub enum AuthOutcome {
-    /// A configured key matched.
     Ok(KeyEntry),
-    /// No keys are configured, so the instance is open.
     Open,
-    /// Keys are configured and none was presented.
     Missing,
-    /// A key was presented and did not match.
     Rejected,
 }
 
 impl AuthOutcome {
-    /// Whether the request may proceed.
     pub fn is_allowed(&self) -> bool {
         matches!(self, AuthOutcome::Ok(_) | AuthOutcome::Open)
     }
 
-    /// The key id, when a key matched. For logs.
     pub fn key_id(&self) -> Option<&str> {
         match self {
             AuthOutcome::Ok(k) => Some(&k.id),
@@ -812,7 +425,6 @@ impl AuthOutcome {
     }
 }
 
-/// Swapped as one value so readers never combine entries and policy from different reloads.
 struct KeyRing {
     declared: bool,
     entries: Vec<KeyEntry>,

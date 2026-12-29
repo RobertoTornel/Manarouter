@@ -1,45 +1,39 @@
-//! `mr models` — a provider's model catalogue: read it from config, refresh it from upstream.
-//!
-//! `models sync` is one bounded `GET /models` per provider, merged with the rule mr-core itself
-//! establishes: `manual` entries are authoritative and a sync never overwrites them.
-
-use clap::Subcommand;
 use std::collections::{HashMap, HashSet};
 
+use clap::Subcommand;
 use mr_core::dialect::{AuthKind, ReasoningLevel};
 use mr_core::ids::Millis;
 use mr_core::model::{ModelEntry, ModelSource, Provider};
 
 use crate::output::{all_labels, parse_choice, print_json, require_provider, say, CliError, Table};
-use crate::provider::net;
-use crate::provider::{auth_headers, credential};
+use crate::provider::{auth_headers, credential, net};
 use crate::Ctx;
 
 #[derive(Subcommand, Debug)]
 pub enum ModelsCmd {
-    /// List models (`models list` alone lists every provider's, as qualified ids).
+    #[command(about = "List models (models list alone lists every provider's, as qualified ids).")]
     List {
-        /// Provider id (positional).
+        #[arg(help = "Provider id (positional).")]
         provider: Option<String>,
-        /// Provider id (`--provider`, the same value as the positional).
-        #[arg(long = "provider")]
+        #[arg(long = "provider", help = "Provider id (--provider, same value as positional).")]
         provider_flag: Option<String>,
-        /// Only entries with this source: synced, manual, inferred.
-        #[arg(long, value_name = "SOURCE")]
+        #[arg(
+            long,
+            value_name = "SOURCE",
+            help = "Only entries with this source: synced, manual, inferred."
+        )]
         source: Option<String>,
     },
-    /// Fetch the provider's model list over the network and store it.
+    #[command(about = "Fetch the provider's model list over the network and store it.")]
     Sync {
-        /// Provider id (positional).
+        #[arg(help = "Provider id (positional).")]
         provider: Option<String>,
-        /// Sync every configured provider.
-        #[arg(long)]
+        #[arg(long, help = "Sync every configured provider.")]
         all: bool,
     },
 }
 
 impl ModelsCmd {
-    /// The provider a `List` invocation should operate on, from either spelling.
     pub fn list_provider<'a>(
         provider: &'a Option<String>,
         provider_flag: &'a Option<String>,
@@ -48,7 +42,6 @@ impl ModelsCmd {
     }
 }
 
-/// Run a models subcommand.
 pub async fn run(cmd: ModelsCmd, ctx: &Ctx) -> Result<(), CliError> {
     match cmd {
         ModelsCmd::List {
@@ -64,11 +57,6 @@ pub async fn run(cmd: ModelsCmd, ctx: &Ctx) -> Result<(), CliError> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// list
-// ---------------------------------------------------------------------------
-
-/// `--source` accepts the serde spelling and the obvious colloquial aliases.
 fn parse_source(raw: &str) -> Result<ModelSource, CliError> {
     let choices = all_labels(&[
         ModelSource::Synced,
@@ -128,7 +116,6 @@ fn list(ctx: &Ctx, provider: Option<&str>, source: &Option<String>) -> Result<()
         return Ok(());
     }
 
-    // No provider: every stored model, qualified with its provider so the id is unambiguous.
     if ctx.json {
         let rows: Vec<serde_json::Value> = cfg
             .providers
@@ -155,16 +142,10 @@ fn list(ctx: &Ctx, provider: Option<&str>, source: &Option<String>) -> Result<()
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// sync
-// ---------------------------------------------------------------------------
-
-/// One model as the upstream described it.
 #[derive(Debug)]
 struct Fetched {
     id: String,
     pricing: Option<mr_core::model::PricingPlan>,
-    /// Canonical `-<level>` suffixes folded from separate provider ids, when present.
     reasoning_levels: Vec<ReasoningLevel>,
     label: Option<String>,
     context_length: Option<u32>,
@@ -172,17 +153,6 @@ struct Fetched {
     capabilities: Vec<mr_core::dialect::Capability>,
 }
 
-/// Parse a `/models` reply: OpenAI's `{"data":[{"id":...}]}`, Google's
-/// `{"models":[{"name":"models/...",...}]}`, or a bare array. The Google `models/` prefix is
-/// stripped — the relay's `model` field carries the bare id and the endpoint re-adds it. Canonical
-/// reasoning-level suffixes are folded into the base model only when that base is also reported
-/// **and** the provider's dialect can send the level; otherwise an id such as `foo-max` remains a
-/// real model in its own right.
-///
-/// The dialect check is what stops a sync from writing a level the validator would refuse. An
-/// OpenAI-shaped provider that lists `foo` and `foo-max` is telling us it has two model ids, not
-/// that it can send `reasoning_effort: "max"`; folding the suffix would invent a tier the dialect
-/// lowers to `xhigh`.
 fn parse_models(body: &str, dialect: mr_core::dialect::Dialect) -> Result<Vec<Fetched>, CliError> {
     let v: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| CliError::failure(format!("the /models response is not JSON: {e}")))?;
@@ -190,9 +160,6 @@ fn parse_models(body: &str, dialect: mr_core::dialect::Dialect) -> Result<Vec<Fe
         a
     } else {
         v.get("data")
-            // Cloudflare serves its model list from the platform search endpoint, whose
-            // array sits under `result`; accepting it keeps one reader for every list shape
-            // the shipped providers actually serve.
             .or_else(|| v.get("models"))
             .or_else(|| v.get("result"))
             .and_then(serde_json::Value::as_array)
@@ -272,9 +239,6 @@ fn parse_models(body: &str, dialect: mr_core::dialect::Dialect) -> Result<Vec<Fe
         out.push(Fetched { id, ..f });
     }
 
-    // Decide against the complete id set, not only ids seen so far, so suffix-first provider lists
-    // fold identically to base-first lists. A base that is absent keeps the suffixed id intact, and
-    // so does a level this provider's dialect cannot put on the wire.
     let mut levels_by_base: HashMap<String, Vec<ReasoningLevel>> = HashMap::new();
     let mut retained = Vec::with_capacity(out.len());
     for fetched in out {
@@ -301,11 +265,6 @@ fn parse_models(body: &str, dialect: mr_core::dialect::Dialect) -> Result<Vec<Fe
     Ok(retained)
 }
 
-/// Split an id only when it ends in one of the canonical level spellings and has a non-empty base.
-///
-/// `ReasoningLevel::parse` accepts human-friendly aliases (`x-high`, `extra-high`) that are useful
-/// in config but are not canonical provider id tokens; this helper deliberately uses the canonical
-/// eight-token vocabulary — the same list as `LEVEL_SUFFIXES` in `mr-core` — instead.
 fn canonical_level_suffix(id: &str) -> Option<(&str, ReasoningLevel)> {
     let (base, suffix) = id.rsplit_once('-')?;
     if base.is_empty() {
@@ -325,10 +284,6 @@ fn canonical_level_suffix(id: &str) -> Option<(&str, ReasoningLevel)> {
     Some((base, level))
 }
 
-/// Merge a fetch into a provider's catalogue. Returns `(added, refreshed)`.
-///
-/// The rule mirrors [`mr_core::model::ModelSource::is_overwritable_by_sync`]: a `manual` entry
-/// keeps every field the operator typed; only `synced_at` moves.
 fn merge(p: &mut Provider, fetched: Vec<Fetched>, now: Millis) -> (usize, usize) {
     let mut added = 0usize;
     let mut refreshed = 0usize;
@@ -408,8 +363,6 @@ async fn sync_one(
     index: usize,
 ) -> Result<Summary, CliError> {
     let now = Millis::now();
-    // Credential is optional here: plenty of local providers (`ollama`, `vllm`) expose /models
-    // without auth. If one exists we attach it; if not we still ask.
     let freecode = matches!(&cfg.providers[index].auth, AuthKind::OAuth { platform } if platform == "freecode");
     let freecode_tokens = if freecode {
         let account = cfg.providers[index]
@@ -449,21 +402,6 @@ async fn sync_one(
     };
     let p = &mut cfg.providers[index];
     let mut headers = Vec::new();
-    let mut query = String::new();
-    if let Some(secret) = &secret {
-        match &p.auth {
-            AuthKind::QueryParam { param } => {
-                query = format!("?{}={}", net::url_encode(param), net::url_encode(secret));
-            }
-            _ => headers = auth_headers(p, secret)?,
-        }
-    }
-    // A base URL may name a per-account placeholder (cloudflare-ai addresses
-    // .../accounts/{account_id}/...), and the account supplies the value. Filling it here
-    // mirrors the relay's request-path substitution: a sync that dials the raw template
-    // would ask Cloudflare to route to the literal path %7Baccount_id%7D and report the
-    // provider as broken when only the sync was. The first enabled account's values fill
-    // the template, which is the same account a one-account provider syncs as.
     let base = {
         let account = p
             .accounts
@@ -472,32 +410,30 @@ async fn sync_one(
             .or_else(|| p.accounts.first());
         let template = p.base_url.trim_end_matches('/');
         match account {
-            Some(a) => match mr_core::placeholders::substitute(template, &a.placeholders) {
-                Ok(filled) => filled,
-                Err(problem) => {
-                    return Err(CliError::failure(problem.message()));
-                }
-            },
+            Some(a) => mr_core::placeholders::substitute(template, &a.placeholders)
+                .map_err(|problem| CliError::failure(problem.message()))?,
             None => template.to_owned(),
         }
     };
-    // An operator override for the models route wins, exactly as it does on the relay's
-    // request path: a provider whose list endpoint is not /models under the base URL
-    // (Cloudflare lists at /ai/models/search) says so in route_overrides, and a sync that
-    // ignored it would report the provider broken when only the path was wrong.
     let models_path = p
         .route_overrides
         .get(mr_core::dialect::RouteKind::Models.as_config_key())
         .map(|path| path.trim_end_matches('/').to_owned())
         .unwrap_or_else(|| "models".to_owned());
-    let url = if let Some(tokens) = freecode_tokens {
+    let mut url = if let Some(tokens) = freecode_tokens {
         let (url, signed_headers) = mr_core::oauth::freecode::models_request(&tokens)
             .map_err(|_| CliError::failure("Freecode request signing failed"))?;
         headers = signed_headers;
         url
     } else {
-        format!("{base}/{models_path}{query}")
+        format!("{base}/{models_path}")
     };
+    if let Some(secret) = &secret {
+        match &p.auth {
+            AuthKind::QueryParam { .. } => crate::provider::apply_query_credential(&mut url, p, secret),
+            _ => headers = auth_headers(p, secret)?,
+        }
+    }
     let pid = p.id.as_str().to_owned();
 
     let reply = net::request_bounded(
@@ -507,9 +443,6 @@ async fn sync_one(
         &headers,
         None,
         std::time::Duration::from_secs(20),
-        // A catalogue is data, not a probe: infron answers with 513 models, and the probe-sized cap
-        // cut that reply at 16 KiB mid-string, which surfaced as "the /models response is not JSON"
-        // — a parse error naming the symptom and hiding the truncation.
         net::CATALOGUE_MAX_BODY,
     )
     .await?;
@@ -586,11 +519,10 @@ async fn sync(ctx: &Ctx, provider: Option<&str>, all: bool) -> Result<(), CliErr
     let mut failures: Vec<String> = Vec::new();
     for i in targets {
         let pid = cfg.providers[i].id.as_str().to_owned();
-        match sync_one(ctx, &client, &mut cfg, i).await {
+        match sync_one(ctx, client, &mut cfg, i).await {
             Ok(s) => summaries.push(s),
             Err(e) => {
                 if !all {
-                    // Single target: its failure is the command's failure, and nothing changed.
                     return Err(e);
                 }
                 failures.push(format!("{pid}: {}", e.message));

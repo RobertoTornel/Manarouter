@@ -144,8 +144,8 @@ export function contextField(draft, catalog, onChange, limits = {}) {
     draft.maxModelLen = input.value;
     onChange?.();
   });
-  function refresh() {
-    const derived = maxConcurrency(draft, catalog, draft.probe);
+  function refresh(precomputed = null) {
+    const derived = precomputed ?? maxConcurrency(draft, catalog, draft.probe);
     value.textContent = derived.known ? String(derived.value) : '—';
     value.classList.toggle('is-unknown', !derived.known);
     basis.textContent = derived.known ? derived.basis : derived.missing.join('; ');

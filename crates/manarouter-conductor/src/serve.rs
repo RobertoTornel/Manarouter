@@ -1,24 +1,7 @@
-//! # serve.rs — bind the control listener and serve the panel
-//!
-//! Two jobs, deliberately kept out of `api.rs`: choosing the socket (with an error an operator
-//! can act on — never a panic), and serving the panel's static shell.
-//!
-//! The spec preferred embedding `panel/` at compile time (`include_dir`), but this crate's
-//! `Cargo.toml` is owned elsewhere and adding a dependency is off limits — so the panel is
-//! **served from disk**: `ServeDirs::discover()` looks for `panel/` once, at startup, relative to
-//! the working directory and the executable, and a missing directory degrades to a placeholder
-//! page explaining where to put the files rather than to a crash. The search is resolved once so
-//! a later `cd` cannot silently change which `panel/` is served.
-//!
-//! The static fallback is registered **after** the guard layer has been applied to the API
-//! routes. axum applies `layer` only to routes that already exist, which is precisely why the
-//! panel's `index.html` stays reachable without a session while every `/api` route (including the
-//! `/api/{*rest}` JSON 404 catch-all registered inside the router) is guarded.
-
 use std::net::SocketAddr;
 use std::path::Path as FsPath;
 
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
@@ -26,12 +9,6 @@ use axum::Router;
 use crate::api;
 use crate::state::AppState;
 
-/// Bind the configured control address, serve until a restart is requested, then shut down
-/// gracefully so `main` can exit and a supervisor restart the process.
-///
-/// A bind failure is the one error this process must never panic on: it names the host, the port
-/// and the operating system's reason, and asks the question the operator actually has to answer
-/// (is something else already on this port?).
 pub async fn serve(state: AppState) -> Result<(), String> {
     let (host, port, tls) = {
         let config = state.current_config().await;
@@ -56,8 +33,6 @@ pub async fn serve(state: AppState) -> Result<(), String> {
         .map_err(|e| format!("the control listener has no local address: {e}"))?
         .port();
 
-    // Record the real bound port (it differs from `port` when the config says 0) before serving,
-    // so even the first `GET /api/ports` and the origin check see the truth.
     state
         .running_ports
         .control
@@ -71,8 +46,6 @@ pub async fn serve(state: AppState) -> Result<(), String> {
         );
     }
 
-    // The URL an operator can actually use: a wildcard bind is not a hostname anybody can type,
-    // and a bare IPv6 literal needs brackets to look like a URL.
     let display_host = match host.as_str() {
         "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_owned(),
         other if other.contains(':') && !other.starts_with('[') => format!("[{other}]"),
@@ -84,10 +57,6 @@ pub async fn serve(state: AppState) -> Result<(), String> {
         "control plane listening on {origin} (panel: {origin}/, API: {origin}/api/health)"
     );
 
-    // Automatic quota probing: sweep every keyed account once now (backfilling accounts that
-    // never got a row — e.g. ones added by the CLI after the last manual refresh), then every
-    // half hour. Spawned here, once the listener exists, so a quota-disabled config never probes
-    // against an unbound panel. Failure-isolated: a failed sweep is logged, not fatal.
     crate::quota_api::spawn_quota_refresher(state.clone());
     crate::updates_api::spawn_update_checker(state.clone());
     crate::peers_api::spawn_peer_sync(state.clone());
@@ -117,8 +86,6 @@ pub async fn serve(state: AppState) -> Result<(), String> {
     Ok(())
 }
 
-/// Serve the control plane over TLS: wrap each accepted connection, then serve the application on
-/// it. Same accept-loop shape as the relay's TLS listener.
 async fn serve_tls(
     listener: tokio::net::TcpListener,
     app: axum::Router,
@@ -143,7 +110,7 @@ async fn serve_tls(
         let acceptor = acceptor.clone();
         let app = app
             .clone()
-            .layer(axum::Extension(axum::extract::ConnectInfo(peer)))
+            .layer(axum::Extension(ConnectInfo(peer)))
             .layer(axum::Extension(crate::api::DirectTls));
         tasks.spawn(async move {
             match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream))
@@ -170,46 +137,31 @@ async fn serve_tls(
     Ok(())
 }
 
-/// The full application: the guarded API, then the unguarded static-panel fallback.
-///
-/// The composition order is load-bearing — see the module docs.
 pub fn app(state: AppState) -> Router {
     api::guarded_router(state.clone())
         .fallback(panel_assets)
         .with_state(state)
 }
 
-/// Await the restart signal; returning is what tells `axum::serve` to drain and close the
-/// listener, after which `serve` returns and `main` exits for the supervisor to restart.
 async fn shutdown_signal(state: AppState) {
     state.restart.wait().await;
     tracing::info!("restart signal received; finishing in-flight requests before exiting");
 }
 
-// ---------------------------------------------------------------------------
-// Static panel assets
-// ---------------------------------------------------------------------------
-
 async fn panel_assets(State(state): State<AppState>, request: Request) -> Response {
-    let is_https = request
-        .extensions()
-        .get::<crate::api::DirectTls>()
-        .is_some()
-        || (request
+    let is_https = api::request_is_https(
+        request.headers(),
+        request.uri(),
+        request
             .extensions()
-            .get::<axum::extract::ConnectInfo<SocketAddr>>()
-            .is_some_and(|c| c.0.ip().is_loopback())
-            && request
-                .headers()
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.eq_ignore_ascii_case("https")));
-    // Belt for the guard: `/api/{*rest}` inside `api::guarded_router` normally answers these,
-    // but an API path must never fall through to `index.html` — the panel's 401-bounce logic
-    // parses that body as JSON and would loop on it.
+            .get::<crate::api::DirectTls>()
+            .is_some(),
+        request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip()),
+    );
     let path = request.uri().path();
-    // Compare the first non-empty segment, not the literal prefix: `//api/...` matches no route
-    // (the router does not fold empty segments), so a literal test would let it reach index.html.
     if path.split('/').find(|segment| !segment.is_empty()) == Some("api") {
         return api::api_not_found_response();
     }
@@ -239,15 +191,7 @@ async fn panel_assets(State(state): State<AppState>, request: Request) -> Respon
     }
 }
 
-/// Tell the browser to re-read a panel asset instead of reusing its copy.
-///
-/// The panel is served from disk on every request, so an edit — or a git pull — has to reach the
-/// tab on an ordinary reload. Without this header a browser may reuse a heuristically cached copy
-/// for a while, and the operator is left looking at a live-looking page that no longer matches the
-/// files. There are no validators to revalidate against, so no-cache costs one real read; the
-/// files are local and the shell is small.
-fn revalidatable(response: Response, is_https: bool) -> Response {
-    let mut response = response;
+fn revalidatable(mut response: Response, is_https: bool) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
@@ -280,8 +224,6 @@ fn revalidatable(response: Response, is_https: bool) -> Response {
     response
 }
 
-/// Serve `index.html` for extensionless paths (so a hand-typed deep link lands on the shell and
-/// the hash router takes over) and a bare 404 for missing files that were clearly files.
 fn index_or_404(dir: &FsPath, path: &str, is_https: bool) -> Response {
     if !path.contains('.') {
         if let Ok(bytes) = std::fs::read(dir.join("index.html")) {
@@ -304,11 +246,6 @@ fn index_or_404(dir: &FsPath, path: &str, is_https: bool) -> Response {
         .into_response()
 }
 
-/// Map a URL path to a file under `dir`, or `None`.
-///
-/// The path is **not** percent-decoded — filenames in `panel/` are plain ASCII, so an encoded
-/// path failing to match is correct behaviour — and any `.`/`..` component is refused outright,
-/// so no traversal component ever reaches `join`.
 fn panel_file(dir: &FsPath, path: &str) -> Option<(std::path::PathBuf, &'static str)> {
     let relative = path.strip_prefix('/').unwrap_or(path);
     let relative = if relative.is_empty() || relative.ends_with('/') {
@@ -356,8 +293,6 @@ fn text_response(status: StatusCode, content_type: &'static str, body: String) -
     (status, [(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
-/// Shown when `panel/` could not be found — an explanation beats a blank 404 for the operator
-/// who just installed the binary somewhere new.
 const MISSING_PANEL_PAGE: &str = "<!doctype html>\
 <html lang=\"en\"><meta charset=\"utf-8\">\
 <title>Manarouter — panel not found</title>\

@@ -1,31 +1,8 @@
-// config-fixes.js — the degraded-configuration banner and its one-click repairs.
-//
-// WHY this is a module of its own: the panel can start against a configuration that does not
-// parse, and that is the one moment the operator cannot use any other view to recover. The
-// control plane deliberately serves the panel anyway (see `degraded_serve` in the conductor),
-// so this block is the whole recovery surface: it names the problem, offers the fix the server
-// already computed, and offers the way out for anything the server will not touch.
-//
-// Three rules the rendering follows:
-//
-//   * The banner is shown only when something is actually wrong. A healthy panel renders
-//     nothing here, so the view does not grow a permanent "monitoring" box.
-//   * A problem with a `fix` gets a button; a problem without one says so plainly and points
-//     at the file. The server refuses to guess, and the panel must not imply otherwise.
-//   * "I'll fix it myself" is always available. An automatic repair is a convenience, never a
-//     gate: the operator can always open the raw editor and do it by hand.
-
 import { api } from './api.js';
 import { h, chip } from './dom.js';
 
-/** What the fix buttons say while a repair is in flight, so the label cannot drift. */
 const APPLYING = 'Applying…';
 
-/**
- * Ask the control plane what is wrong and what would fix it.
- *
- * Returns the server's report or a separate error if it could not be fetched.
- */
 export async function loadConfigProblems() {
   try {
     const payload = await api.get('/api/config/problems');
@@ -40,13 +17,6 @@ export async function loadConfigProblems() {
   }
 }
 
-/**
- * Apply one suggested fix.
- *
- * The body carries the `find`/`value` pair verbatim from the problem the server produced; this
- * does not re-derive them. The server refuses an ambiguous or unparseable repair, and that
- * refusal is surfaced as-is rather than softened.
- */
 export async function applyConfigFix(problem) {
   return api.post('/api/config/fix', {
     code: problem.code,
@@ -56,12 +26,6 @@ export async function applyConfigFix(problem) {
   });
 }
 
-/**
- * The degraded-configuration block, or `null` when there is nothing to report.
- *
- * `ctx` supplies `reload` (called after a successful repair so the page re-reads its data) and
- * `onEditRaw` (opens the raw editor for the "I'll fix it myself" path).
- */
 export function buildConfigFixes(state, ctx) {
   if (state?.error) {
     return h('section', { class: 'card config-fixes', role: 'status' },
@@ -72,7 +36,6 @@ export function buildConfigFixes(state, ctx) {
   const problems = state?.problems ?? [];
   if (problems.length === 0) return null;
 
-  const fixable = problems.filter((p) => p.fix && p.find != null && p.value != null);
   const box = h('section', {
     class: 'card config-fixes',
     role: 'alert',
@@ -112,8 +75,6 @@ export function buildConfigFixes(state, ctx) {
           await applyConfigFix(problem);
           status.textContent = 'Applied.';
           status.className = 'config-fixes-status kv-ok';
-          // Re-read rather than patching this list locally: the server re-parses the file, so
-          // what remains is whatever the file actually still has, not what the panel assumed.
           await ctx?.reload?.();
         } catch (err) {
           status.textContent = err?.message ?? String(err);

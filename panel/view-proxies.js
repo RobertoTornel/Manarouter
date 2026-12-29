@@ -1,7 +1,13 @@
 import { api } from './api.js';
-import { proxySelect } from './view-accounts.js';
+import { proxySelect, saveAccountAssignment } from './view-accounts.js';
 import { readConfig, renderValidation } from './config-editor.js';
-import { errorBlock, field, h, toggle } from './dom.js';
+import { errorBlock, field, formActions, h, toggle } from './dom.js';
+
+function describeEgress(account) {
+  const egress = account.effective_proxy
+    || (account.assigned_proxy ? `${account.assigned_proxy} (unavailable)` : 'Direct');
+  return `${account.provider} / ${account.label || account.id} · ${egress}`;
+}
 
 export async function renderProxies(mount, ctx) {
   let config, assignments;
@@ -37,15 +43,17 @@ export async function renderProxies(mount, ctx) {
         help: 'Accounts assigned to a disabled proxy cannot connect until it is enabled or reassigned.',
       });
       const username = h('input', { class: 'input', type: 'text', value: proxy.username ?? '', autocomplete: 'off' });
-      const password = h('input', { class: 'input', type: 'password', autocomplete: 'new-password',
-        value: proxy.password ?? '', placeholder: proxy.secret_ref ? 'Saved in vault' : 'Optional' });
+      const password = h('input', {
+        class: 'input', type: 'password', autocomplete: 'new-password',
+        value: proxy.password ?? '', placeholder: proxy.secret_ref ? 'Saved in vault' : 'Optional',
+      });
       const remove = h('button', { class: 'btn btn-sm', type: 'button' }, 'Remove proxy');
       remove.addEventListener('click', () => {
         syncProxyControls();
         proxies.splice(index, 1);
         drawProxies();
       });
-      const row = h('div', { class: 'editor-row settings-proxy' },
+      list.append(h('div', { class: 'editor-row settings-proxy' },
         h('div', { class: 'grid-2' },
           field('Proxy ID', id, { hint: 'Stable id used by provider/account proxy references.' }),
           field('Proxy URL', url)),
@@ -53,9 +61,7 @@ export async function renderProxies(mount, ctx) {
           field('Username', username),
           field('Password', password, { hint: proxy.secret_ref ? 'Leave blank to keep the saved password.' : null })),
         enabled.row,
-        remove,
-      );
-      list.append(row);
+        remove));
       controlsByProxy.set(proxy, { id, url, username, password, enabled: enabled.input });
     }
   }
@@ -67,17 +73,16 @@ export async function renderProxies(mount, ctx) {
     proxies.push({ id: '', url: '', enabled: true });
     drawProxies();
   });
+
   const save = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save proxies');
   save.addEventListener('click', async () => {
     syncProxyControls();
     const nextProxies = proxies.map((proxy) => ({ ...proxy }));
-    const invalid = nextProxies.find((proxy) => !proxy.id || !proxy.url);
-    if (invalid) {
+    if (nextProxies.some((proxy) => !proxy.id || !proxy.url)) {
       status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' }, 'Enter an ID and URL for each proxy.'));
       return;
     }
-    const missingPassword = nextProxies.some((proxy) => proxy.username && !proxy.password && !proxy.secret_ref && !proxy.url.startsWith('socks4://'));
-    if (missingPassword) {
+    if (nextProxies.some((proxy) => proxy.username && !proxy.password && !proxy.secret_ref && !proxy.url.startsWith('socks4://'))) {
       status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' }, 'Enter a password for the proxy username.'));
       return;
     }
@@ -91,45 +96,44 @@ export async function renderProxies(mount, ctx) {
       status.replaceChildren(errorBlock(err));
     } finally { save.disabled = false; }
   });
+
   const accounts = h('section', { class: 'card stack' }, h('h2', {}, 'Account egress'));
   for (const credential of assignments.credentials ?? []) {
     const selector = proxySelect(assignments.proxies, credential.proxy, 'Inherit profile or provider');
     const apply = h('button', { type: 'submit', class: 'btn btn-sm' }, 'Save assignment');
     const result = h('div', { role: 'status' });
-    const describe = (account) => `${account.provider} / ${account.label || account.id} · ${account.effective_proxy || (account.assigned_proxy ? `${account.assigned_proxy} (unavailable)` : 'Direct')}`;
-    const summary = h('summary', {}, describe(credential));
+    const summary = h('summary', {}, describeEgress(credential));
     const form = h('form', { class: 'stack disclosure-body' },
       field('Proxy', selector),
-      apply, result);
+      h('div', { class: 'form-actions' }, apply),
+      result);
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       apply.disabled = true;
       try {
-        try {
-          await api.put(`/api/providers/${encodeURIComponent(credential.provider)}/accounts/${encodeURIComponent(credential.id)}/assignment`, {
-            proxy: selector.value || null,
-          });
-        } catch (error) {
-          result.replaceChildren(errorBlock(error));
-          return;
-        }
+        await saveAccountAssignment(credential.provider, credential.id, { proxy: selector.value || null });
         result.textContent = 'Assignment saved.';
         try {
           const { credentials } = await api.get('/api/account-profiles');
           const updated = credentials.find((account) => account.provider === credential.provider && account.id === credential.id);
-          if (updated) summary.textContent = describe(updated);
+          if (updated) summary.textContent = describeEgress(updated);
         } catch {
           result.textContent = 'Assignment saved. Refresh to see the active proxy.';
         }
+      } catch (error) {
+        result.replaceChildren(errorBlock(error));
       } finally { apply.disabled = false; }
     });
     accounts.append(h('details', { class: 'disclosure' }, summary, form));
   }
   if (!assignments.credentials?.length) accounts.append(h('a', { href: '#/providers' }, 'Add a provider account'));
-  mount.replaceChildren(h('div', { class: 'stack' }, h('section', { class: 'card stack' },
-    h('h2', {}, 'Proxy endpoints'),
-    h('p', { class: 'hint' }, 'Save an endpoint, then assign it under Account egress. Add a username and password if the proxy requires authentication.'),
-    list,
-    h('div', { class: 'dialog-actions' }, add, save), status,
-  ), accounts));
+
+  mount.replaceChildren(h('div', { class: 'stack' },
+    h('section', { class: 'card stack' },
+      h('h2', {}, 'Proxy endpoints'),
+      h('p', { class: 'hint' }, 'Save an endpoint, then assign it under Account egress. Add a username and password if the proxy requires authentication.'),
+      list,
+      formActions(add, save),
+      status),
+    accounts));
 }

@@ -1,58 +1,3 @@
-//! Per-key quota enforcement: admission, reservation and settlement.
-//!
-//! A client key can carry caps ([`mr_core::model::KeyLimits`]) on the requests it makes and on the
-//! tokens it spends, per rolling window, plus a flat, non-rolling request budget
-//! ([`mr_core::model::ClientKey::limit_requests`]). This module turns those caps into two
-//! decisions the request path can act on:
-//!
-//! * **admission** — before any upstream side effect, may this key make this request?
-//! * **settlement** — after the response has ended, what did it actually cost?
-//!
-//! # Why a reservation, and not just a counter
-//!
-//! The caps are on *requests* and on *tokens*, and a token count is only known once the model has
-//! answered. A plain "count what has been spent, then compare" check is wrong twice over: it lets
-//! two concurrent requests both pass a check that only one of them may pass, and it cannot reserve
-//! a token count that does not exist yet.
-//!
-//! So every admitted request holds a **reservation** until it settles. The reservation is what the
-//! next admission sees, which makes the check atomic against concurrent requests: the ledger read
-//! and the reservation write happen under one lock, so no two admissions can interleave between
-//! them.
-//!
-//! # What is reserved, and what is not
-//!
-//! A reservation counts **one request** and an **estimate of the prompt's tokens** — the request
-//! body divided by [`CHARS_PER_TOKEN`], which is the usual English approximation. The
-//! *completion* is not reserved, because its size is unknown until the model has produced it and
-//! guessing it would be inventing a number the operator never asked for. The consequence is
-//! stated plainly rather than hidden: **a token cap can be overshot by the request that crosses
-//! it**, and the request after it is refused. What the reservation does guarantee is that two
-//! concurrent requests cannot both slip past a cap that only one of them may pass.
-//!
-//! # The cost, and who pays it
-//!
-//! Admission reads the ledger, which is one small SQLite read, and settlement writes one row. Both
-//! happen **only for keys that actually carry caps** — a key with no limits is not metered at all
-//! and pays nothing. That is the whole reason a limit is opt-in: the overwhelming majority of keys
-//! have none, and a gateway that wrote to its database on every request would spend its latency
-//! budget on accounting.
-//!
-//! # What the ledger is
-//!
-//! The settled usage is written to `key_usage` in the store — the same append-only ledger the
-//! quota panel already reads. One row per admitted request, written when the request settles, with
-//! the token counts the upstream reported (or none, when the upstream reported none).
-//!
-//! A request that is admitted and then fails still writes its row: it was admitted, and it is the
-//! number of *admissions* the request caps count. A request that is **refused** writes nothing.
-//!
-//! # What is not counted
-//!
-//! * A request the relay never admits (no key, a wrong key) is not metered.
-//! * A request that is in flight when the relay process dies leaves no row, and its reservation
-//!   dies with the process. Both are undercounts of one request, never overcounts.
-
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,51 +7,28 @@ use mr_core::ids::Millis;
 use mr_core::model::KeyLimits;
 use mr_core::store::{KeyUsageRecord, Store};
 
-use crate::usage_tap::{GenerationUsage, ObservedBody, UsageSink};
+use crate::usage_tap::{GenerationUsage, UsageSink};
 
-/// The rolling one-second window, in milliseconds.
 const RATE_1S_MS: i64 = 1_000;
-/// The rolling one-minute window, in milliseconds.
 const RATE_1M_MS: i64 = 60 * 1_000;
-/// The rolling 24-hour window, in milliseconds.
 const RATE_1D_MS: i64 = 24 * 60 * 60 * 1_000;
-/// The rolling five-hour window, in milliseconds.
 const SESSION_5H_MS: i64 = 5 * 60 * 60 * 1000;
-/// The rolling seven-day window, in milliseconds.
 const WEEKLY_1W_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-/// The rolling thirty-day window, in milliseconds.
 const MONTHLY_30D_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
-/// Upper bound on tracked sliding-window buckets (e.g. distinct client IPs) so an abusive flood
-/// of unique IPs cannot grow memory unboundedly.
 const MAX_RATE_BUCKETS: usize = 16_384;
 
-/// Characters per token, used to estimate a prompt's size.
-///
-/// Four is the usual approximation for English text. It is an estimate and is treated as one: it
-/// sizes a reservation, and it is replaced by the upstream's own count when the request settles.
-///
-/// The number itself lives in [`mr_core::usage::CHARS_PER_TOKEN`], so the panel process — which is
-/// where observed byte counts become an estimate — cannot drift from the number the router
-/// reserved against.
 pub const CHARS_PER_TOKEN: u64 = mr_core::usage::CHARS_PER_TOKEN;
 
-/// One request's place in the in-flight ledger.
 #[derive(Debug, Clone)]
 struct Reservation {
-    /// The request's id, so the reservation can be released when it settles.
     request_id: String,
-    /// The prompt tokens reserved for it, estimated from the request body.
     reserved_prompt_tokens: u64,
 }
 
-/// The reservations that are currently in flight, per client key, plus rolling sliding-window
-/// rate-limit timestamps for `rps`/`rpm`/`rpd`/`rpw` (optionally partitioned per client IP).
 #[derive(Debug, Default)]
 struct InFlight {
-    /// Client key id → its in-flight reservations.
     by_key: HashMap<String, Vec<Reservation>>,
-    /// Rate bucket (`key_id` or `key_id\0ip`) → admitted timestamps in ascending order.
     rate_windows: HashMap<String, VecDeque<i64>>,
 }
 
@@ -144,7 +66,6 @@ impl InFlight {
                     continue;
                 }
                 let window_start = now_ms.saturating_sub(span_ms);
-                // Find the oldest timestamp inside `(window_start, now_ms]`.
                 let mut count = 0u64;
                 let mut oldest_in_window: Option<i64> = None;
                 for &ts in stamps.iter().rev() {
@@ -183,7 +104,6 @@ impl InFlight {
         if !self.rate_windows.contains_key(bucket_key)
             && self.rate_windows.len() >= MAX_RATE_BUCKETS
         {
-            // Evict expired buckets first; if still full, drop the least-recently-active bucket.
             let stale_cutoff = now_ms.saturating_sub(WEEKLY_1W_MS);
             self.rate_windows
                 .retain(|_, v| v.back().is_some_and(|&ts| ts > stale_cutoff));
@@ -203,19 +123,12 @@ impl InFlight {
             .or_default()
             .push_back(now_ms);
     }
-    /// Drop a reservation, whatever key it belongs to.
-    ///
-    /// The lookup is by request id because the settlement path knows the request, not necessarily
-    /// the key it was admitted under — the two are the same in practice, and searching by request
-    /// id keeps the release correct even if that ever changes.
     fn release(&mut self, request_id: &str) {
         let mut emptied = None;
         for (key, reservations) in self.by_key.iter_mut() {
             if let Some(at) = reservations.iter().position(|r| r.request_id == request_id) {
                 reservations.remove(at);
                 if reservations.is_empty() {
-                    // An entry with no reservations holds no budget, and leaving it behind would
-                    // retain (and re-scan) every key the process has ever admitted.
                     emptied = Some(key.clone());
                 }
                 break;
@@ -227,60 +140,35 @@ impl InFlight {
     }
 }
 
-/// Why a request was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenialReason {
-    /// The key has used up its request budget.
     Requests,
-    /// The key has used up its token budget.
     Tokens,
-    /// The ledger could not be read, so no honest decision was possible.
-    ///
-    /// This is deliberately **not** the same as "allowed". A cap that cannot be checked is not a cap
-    /// that has been satisfied, and a gateway that quietly stops enforcing a budget the moment its
-    /// database hiccups is not enforcing it.
     LedgerUnavailable,
-    /// A self-hosted provider cannot fit the request in its KV-token pool.
     KvBudgetExceeded,
 }
 
-/// A refused request, with what the client should be told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Denial {
-    /// Why the request was refused.
     pub reason: DenialReason,
-    /// A message for the client, in the dialect it asked in.
     pub message: String,
-    /// When the client may try again, if that is known.
     pub retry_after_ms: Option<u64>,
 }
 
-/// The outcome of an admission check.
 #[derive(Debug)]
 pub enum Admission {
-    /// The key carries no caps, so the request is not metered at all.
     Unmetered,
-    /// The request may proceed. The ticket settles it when it ends.
     Allowed(Arc<QuotaTicket>),
-    /// The request may not proceed.
     Denied(Denial),
 }
 
-/// The ledger of settled usage, plus the reservations that are in flight.
 #[derive(Debug)]
 pub struct QuotaManager {
-    /// Where settled usage is written and read from.
     store: Arc<Store>,
-    /// The in-flight reservations.
-    ///
-    /// A plain mutex rather than a lock-free structure: the critical section is a SQLite read and a
-    /// vector push, and a lock is easier to reason about than a lock-free one when the thing being
-    /// protected is a budget.
     in_flight: Mutex<InFlight>,
 }
 
 impl QuotaManager {
-    /// A manager over a store.
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             store,
@@ -288,32 +176,10 @@ impl QuotaManager {
         }
     }
 
-    /// Whether a key with these limits is metered at all.
-    ///
-    /// A key with no caps and no flat budget is not tracked: it costs nothing on the request path,
-    /// which is what keeps the feature free for the keys that do not ask for it.
     pub fn is_metered(limits: &KeyLimits, flat_requests: u64) -> bool {
         flat_requests > 0 || !limits.is_empty()
     }
 
-    /// Decide whether a request may proceed, and reserve what it will cost.
-    ///
-    /// The whole decision happens under one lock: the ledger is read, the caps are compared and the
-    /// reservation is written before any other admission can look at the same key. That is what
-    /// makes the check atomic against concurrent requests.
-    ///
-    /// `prompt` carries the size of the request: a bare token count when only that is known, or
-    /// the measured body size as well. The byte count is not used for the decision — it is carried
-    /// on the ticket so the usage row can record what was actually sent.
-    /// A ticket that records a request without reserving anything.
-    ///
-    /// Usage is a fact about a request, not a consequence of having a cap. A key with no caps still
-    /// spends real tokens, and an operator asking "what is this key costing me, and how fast" needs
-    /// that answer whether or not they set a budget. Reserving is what a cap buys; *recording* is
-    /// always worth doing, and it is the only thing this ticket does.
-    ///
-    /// It deliberately registers no reservation: nothing is held against a budget that does not
-    /// exist, and [`QuotaTicket`]'s release is a no-op for a request the in-flight map never held.
     pub fn observe(
         self: &Arc<Self>,
         key_id: &str,
@@ -364,9 +230,6 @@ impl QuotaManager {
 
         let mut in_flight = match self.in_flight.lock() {
             Ok(guard) => guard,
-            // A poisoned lock means a previous holder panicked. The ledger is still readable and the
-            // reservations are still there, so the budget can still be enforced; refusing every
-            // request because of an unrelated panic would be a worse failure than carrying on.
             Err(poisoned) => poisoned.into_inner(),
         };
 
@@ -382,8 +245,6 @@ impl QuotaManager {
             return Admission::Denied(denial);
         }
 
-        // Read the counts without materializing an entry: a refusal must not leave an empty
-        // vector behind for a key that may never be admitted.
         let (reserved_requests, reserved_tokens): (u64, u64) = match in_flight.by_key.get(key_id) {
             Some(reservations) => (
                 reservations.len() as u64,
@@ -392,8 +253,6 @@ impl QuotaManager {
             None => (0, 0),
         };
 
-        // The flat budget counts every request the key has ever been admitted for, so it reads the
-        // whole ledger rather than a window.
         if flat_requests > 0 {
             let total = match self.store.key_window_usage(key_id, Millis(0)) {
                 Ok(total) => total,
@@ -424,8 +283,6 @@ impl QuotaManager {
                 Ok(used) => used,
                 Err(e) => return ledger_unavailable(e),
             };
-            // Saturating: the counts come from the upstream's own usage report, and a wrapped
-            // sum would read as a small spend and let a cap be bypassed.
             let requests = used.requests.saturating_add(reserved_requests);
             let tokens = used
                 .prompt_tokens
@@ -479,11 +336,6 @@ impl QuotaManager {
         }))
     }
 
-    /// Write a request's actual spend and release its reservation.
-    ///
-    /// The byte counts ride along with the token counts. They are measurements, not estimates: the
-    /// ledger says what was sent and received, and the *panel* is what turns them into a token
-    /// count when the provider reported none.
     fn settle(
         &self,
         key_id: &str,
@@ -493,17 +345,11 @@ impl QuotaManager {
         request_bytes: Option<u64>,
         response_bytes: Option<u64>,
     ) {
-        // The row is written **before** the reservation is released. The other order would open a
-        // window in which the request is neither in flight nor in the ledger, and a request that
-        // fell into that window would be counted by neither.
         let mut record = KeyUsageRecord::new(key_id, occurred_at);
         if let Some(observed) = usage {
             let usage = observed.usage;
             record.prompt_tokens = usage.input_tokens;
             record.completion_tokens = usage.output_tokens;
-            // The cache split and the generation window are recorded as reported. They are what
-            // make a row say "this answer cost this much, at this rate" instead of only "this many
-            // tokens went past".
             record.cached_tokens = usage.cache_read_tokens;
             record.cache_write_tokens = usage.cache_write_tokens;
             record.generation_ms = observed.generation_ms;
@@ -511,9 +357,6 @@ impl QuotaManager {
         record.request_bytes = request_bytes;
         record.response_bytes = response_bytes;
         if let Err(e) = self.store.record_key_usage(&record) {
-            // The usage is lost, and the count is one short. There is nothing better to do here:
-            // the request has already been answered, and refusing to answer it now would be
-            // worse than losing one row.
             tracing::warn!(
                 key_id,
                 request_id,
@@ -529,7 +372,6 @@ impl QuotaManager {
     }
 }
 
-/// The refusal used when the ledger cannot be read.
 fn ledger_unavailable(error: impl std::fmt::Display) -> Admission {
     tracing::warn!(error = %error, "the key usage ledger could not be read");
     Admission::Denied(Denial {
@@ -539,59 +381,22 @@ fn ledger_unavailable(error: impl std::fmt::Display) -> Admission {
     })
 }
 
-/// A request's reservation, released when it settles.
-///
-/// The ticket settles itself when it is dropped, which is what makes the accounting work without a
-/// second code path: every way out of a request — a normal answer, an upstream error, a client
-/// that hung up — drops the ticket.
 #[derive(Debug)]
 pub struct QuotaTicket {
-    /// The manager that holds the store and the reservations.
     manager: Arc<QuotaManager>,
-    /// The key the request was admitted for.
     key_id: String,
-    /// The request's id.
     request_id: String,
-    /// When the request was admitted, in milliseconds since the epoch.
     occurred_at: Millis,
     token_budgeted: bool,
-    /// The usage observed on the wire, filled in by the tap as the response arrives.
-    ///
-    /// This carries the generation window as well as the counts: tokens-per-second needs both, and
-    /// a count without its window can only state a rate by guessing one.
     usage: Arc<Mutex<Option<GenerationUsage>>>,
-    /// How many bytes the request body was, when the caller measured it.
-    ///
-    /// Known at admission and never changed: it is a fact about the request, not a measurement that
-    /// happens later.
     request_bytes: Option<u64>,
-    /// How many bytes the response was, filled in by the tap as the bytes go past.
-    ///
-    /// `None` until the body has been seen at all, so "the response was empty" and "there was no
-    /// response" stay different facts.
     response_bytes: Mutex<Option<u64>>,
-    /// Whether the ticket has already settled.
     settled: AtomicBool,
 }
 
 impl QuotaTicket {
     pub(crate) fn is_token_budgeted(&self) -> bool {
         self.token_budgeted
-    }
-
-    /// The slot the tap writes the observed usage into.
-    pub fn usage_slot(&self) -> Arc<Mutex<Option<GenerationUsage>>> {
-        Arc::clone(&self.usage)
-    }
-
-    /// How many bytes the request body was, when the caller measured it.
-    pub fn request_bytes(&self) -> Option<u64> {
-        self.request_bytes
-    }
-
-    /// How many bytes the response was, when the body has been seen.
-    pub fn response_bytes(&self) -> Option<u64> {
-        self.response_bytes.lock().ok().and_then(|slot| *slot)
     }
 }
 
@@ -613,9 +418,6 @@ impl Drop for QuotaTicket {
     }
 }
 
-/// A response body that reports observed usage and byte counts to its client-key ticket.
-pub type TapBody<B> = ObservedBody<B, Arc<QuotaTicket>>;
-
 impl UsageSink for Arc<QuotaTicket> {
     fn publish(&self, bytes: u64, usage: GenerationUsage) {
         if let Ok(mut slot) = self.response_bytes.lock() {
@@ -629,15 +431,6 @@ impl UsageSink for Arc<QuotaTicket> {
     }
 }
 
-/// Estimate a prompt's token count from the size of the request body.
-///
-/// Four characters per token is the usual approximation for English text. It sizes a reservation,
-/// and the upstream's own count replaces it when the request settles.
-///
-/// The estimate and the measurement it came from travel together: the byte count is what the
-/// panel process later turns into an estimate of its own, and the rule both sides use is
-/// [`mr_core::usage::estimate_tokens_from_bytes`]. **No token arithmetic happens here** — the
-/// relay counts bytes, and the division is a presentation the panel computes.
 pub fn estimate_prompt_tokens(body_bytes: usize) -> PromptEstimate {
     PromptEstimate {
         tokens: mr_core::usage::estimate_tokens_from_bytes(body_bytes as u64),
@@ -645,20 +438,12 @@ pub fn estimate_prompt_tokens(body_bytes: usize) -> PromptEstimate {
     }
 }
 
-/// What the relay knows about the size of a request's prompt when it admits the request.
-///
-/// Two facts, kept apart on purpose: the *measurement* (how many bytes the body was) and the
-/// *estimate* the measurement implies. The reservation is sized with the estimate; the byte count
-/// is recorded with the usage row and is what the panel process turns into a number of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptEstimate {
-    /// The estimated token count, from [`CHARS_PER_TOKEN`].
     pub tokens: u64,
-    /// The request body's size in bytes — the measurement the estimate came from.
     pub bytes: u64,
 }
 
-/// The estimate serializes as the token count it is, the way the plain number it replaced did.
 impl serde::Serialize for PromptEstimate {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_u64(self.tokens)
@@ -671,8 +456,6 @@ impl From<PromptEstimate> for u64 {
     }
 }
 
-/// The estimate compares as the token count it is, so a caller that only wants the number does not
-/// have to know that the measurement travels with it.
 impl PartialEq<u64> for PromptEstimate {
     fn eq(&self, other: &u64) -> bool {
         self.tokens == *other
@@ -685,16 +468,9 @@ impl PartialEq<PromptEstimate> for u64 {
     }
 }
 
-/// The prompt size an admission was told about.
-///
-/// A caller that knows only a token count (a test, or a path that never saw the body) passes a
-/// bare `u64`; a caller that measured the body passes the [`PromptEstimate`] and the byte count
-/// comes along with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptSize {
-    /// The token estimate the reservation is sized with.
     pub tokens: u64,
-    /// The request body's size in bytes, when it was measured.
     pub bytes: Option<u64>,
 }
 

@@ -1,31 +1,3 @@
-//! The GPU-job lane: agents submit custom containerized jobs to rented GPUs.
-//!
-//! The request path is for one interactive call: chat, embeddings, images. A custom job is a different
-//! shape — a container, a command, a GPU budget, and an artifact to hand back. This lane is the relay's
-//! answer to that shape: `POST /v1/jobs` accepts a job, the lane drives it on a backend, and
-//! `GET /v1/jobs/{id}` reports progress, logs and artifacts. It is deliberately a *lane* like the batch
-//! lane, not a pass-through: the job is executed by a backend the lane owns, and nothing here claims a
-//! platform did something the backend did not do.
-//!
-//! # Backends
-//!
-//! A backend implements [`JobBackend`]. Two ship with the relay:
-//!
-//! - `demo` — a deterministic local simulator. It costs nothing, needs no credential, and exercises the
-//!   whole API: queued → running → succeeded with an artifact, or failed when the command contains
-//!   `fail`. This is the backend the live verification below uses.
-//! - `vast` — a rental backend against the Vast.ai REST API (`console.vast.ai/api/v0`). It creates an
-//!   instance from the job's image/command, polls the instance status, and terminates it on cancel. It
-//!   needs the operator's `VAST_API_KEY` environment variable, and its API contract is implemented from
-//!   Vast's published endpoints; it has not been verified against a live rental (no key in this
-//!   environment). See `docs/27-gpu-jobs.md`.
-//!
-//! # Where the money goes
-//!
-//! A job may carry `max_seconds`; the lane enforces it as a wall-clock deadline and fails the job when
-//! it is exceeded. Per-second rental pricing is a provider fact this lane does not know, so no cost is
-//! invented: the job view reports `max_seconds` and lets the operator's billing ledger do the rest.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,30 +12,24 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::batch::Refusal;
+use crate::local_api::Refusal;
 use crate::local_api::Authorized;
 use crate::server::AppState;
 
-/// The most bytes an accepted job body may occupy.
 pub const MAX_JOB_BODY_BYTES: usize = 1 << 20;
 
-/// The largest readable artifact, in bytes.
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
-/// The ceiling for `max_seconds` (six hours).
 pub const MAX_MAX_SECONDS: u64 = 6 * 3600;
 
-/// The default GPU count for a job that does not name one.
 fn default_gpu_count() -> u32 {
     1
 }
 
-/// The default wall-clock deadline for a job that does not name one.
 fn default_max_seconds() -> u64 {
     3600
 }
 
-/// Milliseconds since the Unix epoch.
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -71,7 +37,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Truncate a string for an error message.
 fn truncate(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
     if s.chars().count() > max {
@@ -80,50 +45,34 @@ fn truncate(s: &str, max: usize) -> String {
     out
 }
 
-/// Lifecycle of a job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobStatus {
-    /// Accepted but not yet launched by the backend.
     Queued,
-    /// Launched; the backend is working on it.
     Running,
-    /// Finished successfully; artifacts are readable.
     Succeeded,
-    /// Finished unsuccessfully; `error` explains why.
     Failed,
-    /// Cancelled by the operator before reaching a terminal state.
     Cancelled,
 }
 
-/// What `POST /v1/jobs` accepts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSpec {
-    /// Backend name: `demo` or `vast`.
     pub backend: String,
-    /// Container image to run (e.g. `python:3.12-slim`).
     pub image: String,
-    /// Command line inside the container. Empty means the image's default command.
     #[serde(default)]
     pub command: Vec<String>,
-    /// Environment variables to pass to the container.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Preferred GPU model name (backend-dependent).
     #[serde(default)]
     pub gpu: Option<String>,
-    /// Number of GPUs to request.
     #[serde(default = "default_gpu_count")]
     pub gpu_count: u32,
-    /// Container disk size in gigabytes.
     #[serde(default)]
     pub disk_gb: Option<u32>,
-    /// Wall-clock deadline in seconds; the lane fails the job when exceeded.
     #[serde(default = "default_max_seconds")]
     pub max_seconds: u64,
 }
 
-/// The persisted state of one job, under `state_dir()/jobs/<id>/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRecord {
     pub id: String,
@@ -132,12 +81,9 @@ pub struct JobRecord {
     pub created_at_ms: u64,
     pub started_at_ms: Option<u64>,
     pub finished_at_ms: Option<u64>,
-    /// Append-only log lines, capped by the driver.
     pub logs: Vec<String>,
     pub error: Option<String>,
-    /// File names under the job directory that are downloadable.
     pub artifacts: Vec<String>,
-    /// Backend-specific detail (e.g. the Vast instance id).
     #[serde(default)]
     pub backend_detail: Option<Value>,
     #[serde(default)]
@@ -147,7 +93,6 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
-    /// The JSON shape returned to API callers.
     fn view(&self) -> Value {
         json!({
           "id": self.id,
@@ -162,9 +107,6 @@ impl JobRecord {
           "backend_detail": self.backend_detail,
           "image": self.spec.image,
           "command": self.spec.command,
-          // Env values can carry secrets (HF tokens, API keys) and this view is handed to any
-          // authenticated caller with the job id. `env` is write-only: the names are returned so
-          // a caller can see *what* it set, never the values.
           "env": self.spec.env.keys().map(|k| k.as_str()).collect::<Vec<_>>(),
           "gpu": self.spec.gpu,
           "gpu_count": self.spec.gpu_count,
@@ -173,14 +115,12 @@ impl JobRecord {
     }
 }
 
-/// The job lane: a directory of job records plus the driver that advances them.
 pub struct JobLane {
     root: PathBuf,
     transitions: Mutex<()>,
 }
 
 impl JobLane {
-    /// Open a lane rooted at `root` (normally `state_dir()/jobs`).
     pub fn open(root: PathBuf) -> Self {
         Self {
             root,
@@ -188,7 +128,6 @@ impl JobLane {
         }
     }
 
-    /// A lane that can never read or write anything, for tests and inert state.
     pub fn inert() -> Self {
         Self::open(PathBuf::from("/nonexistent-manarouter-jobs"))
     }
@@ -201,12 +140,6 @@ impl JobLane {
         self.job_dir(id).join("job.json")
     }
 
-    /// Whether an id taken from a URL may name a job directory.
-    ///
-    /// This is the same positive-list check [`crate::local_api::valid_id`] makes, minus the `.`:
-    /// job ids are minted without one and name a directory, so a lone `.` or `..` must be refused.
-    /// A bad id is answered with the same 404 as an unknown one, because distinguishing them would
-    /// describe the lane's disk layout to a caller who has no business knowing it.
     fn validate_id(id: &str) -> Result<(), Refusal> {
         if id.is_empty()
             || id == "."
@@ -234,13 +167,10 @@ impl JobLane {
             .map_err(|e| Refusal::internal(format!("could not create job directory: {e}")))?;
         let bytes = serde_json::to_vec_pretty(rec)
             .map_err(|e| Refusal::internal(format!("could not encode job record: {e}")))?;
-        // Atomic: the driver and `cancel` write the same record from different tasks, and a reader
-        // must never see half of one.
         crate::local_api::write_atomic(&self.record_path(&rec.id), &bytes)
             .map_err(|e| Refusal::internal(format!("could not write job record: {e}")))
     }
 
-    /// Accept a job: persist it, launch the driver, and return the view.
     pub(crate) async fn submit(self: &Arc<Self>, spec: JobSpec) -> Result<Value, Refusal> {
         validate_submission(&spec)?;
         let id = mr_core::ids::new_id();
@@ -266,12 +196,10 @@ impl JobLane {
         Ok(rec.view())
     }
 
-    /// The view of one job.
     pub(crate) fn view(&self, id: &str) -> Result<Value, Refusal> {
         Ok(self.load(id)?.view())
     }
 
-    /// Persist the operator's decision before attempting to terminate the backend.
     pub(crate) async fn cancel(self: &Arc<Self>, id: &str) -> Result<Value, Refusal> {
         let rec = {
             let _transition = self.transitions.lock().unwrap();
@@ -298,14 +226,11 @@ impl JobLane {
         if rec.cleanup_pending {
             let lane = Arc::clone(self);
             let cleanup = rec.clone();
-            // The request can disconnect while termination is in flight.
             let _ = tokio::spawn(async move { lane.cleanup(&cleanup).await }).await;
         }
         Ok(rec.view())
     }
 
-    /// Commit a driver update, preserving a concurrent cancellation. If launch returned after
-    /// cancellation, save its new handle on the cancelled record so cleanup can survive a restart.
     fn commit_driver(&self, rec: &mut JobRecord, launched: bool) -> Result<bool, Refusal> {
         let _transition = self.transitions.lock().unwrap();
         let mut current = self.load(&rec.id)?;
@@ -341,7 +266,6 @@ impl JobLane {
         }
     }
 
-    /// List job views, newest first, with `after` paging by id.
     pub fn list(&self, limit: usize, after: Option<&str>) -> Vec<Value> {
         let mut ids: Vec<String> = match std::fs::read_dir(&self.root) {
             Ok(entries) => entries
@@ -368,7 +292,6 @@ impl JobLane {
             .collect()
     }
 
-    /// Mark interrupted jobs failed and resume cleanup for recorded backend instances.
     pub fn reap_orphans(self: &Arc<Self>) -> usize {
         let mut reaped = 0;
         let Ok(entries) = std::fs::read_dir(&self.root) else {
@@ -411,7 +334,6 @@ impl JobLane {
         reaped
     }
 
-    /// Read one artifact file. Names must be plain file names; traversal is refused.
     pub(crate) fn artifact_bytes(
         &self,
         id: &str,
@@ -432,7 +354,6 @@ impl JobLane {
             return Err(Refusal::not_found("artifact", name));
         }
         let path = self.job_dir(id).join(name);
-        // Size first: reading an oversized artifact into memory only to refuse it would defeat the cap.
         if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_ARTIFACT_BYTES as u64) {
             return Err(Refusal::with_status(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -457,7 +378,6 @@ impl JobLane {
     }
 }
 
-/// Reject a submission that cannot possibly run, with the reason.
 fn validate_submission(spec: &JobSpec) -> Result<(), Refusal> {
     if backend_for(&spec.backend).is_err() {
         return Err(Refusal::bad_request(
@@ -495,12 +415,10 @@ fn validate_submission(spec: &JobSpec) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// What a backend reports after launching a job.
 pub struct LaunchOutcome {
     pub backend_detail: Value,
 }
 
-/// What a backend reports on each poll.
 pub struct PollOutcome {
     pub status: JobStatus,
     pub logs: Vec<String>,
@@ -509,9 +427,6 @@ pub struct PollOutcome {
     pub backend_detail: Value,
 }
 
-/// A backend executes jobs for the lane. Implementations must be honest: a backend that cannot
-/// know a result must say so instead of guessing (e.g. the Vast backend maps instance states to
-/// job states and documents the mapping).
 #[async_trait]
 pub trait JobBackend: Send + Sync {
     fn id(&self) -> &'static str;
@@ -530,7 +445,6 @@ fn backend_for(name: &str) -> Result<Box<dyn JobBackend>, String> {
     }
 }
 
-/// Drive one job on its backend until a terminal state, persisting after each change.
 async fn driver(lane: Arc<JobLane>, id: String) {
     let Ok(mut rec) = lane.load(&id) else { return };
     if rec.cancelled {
@@ -617,7 +531,7 @@ async fn finish_driver(lane: &JobLane, rec: &mut JobRecord, error: Option<String
     rec.finished_at_ms = Some(now_ms());
     rec.cleanup_pending = rec.status == JobStatus::Failed && rec.backend_detail.is_some();
     match lane.commit_driver(rec, false) {
-        Ok(false) => return, // Cancellation owns cleanup for a job with a persisted handle.
+        Ok(false) => return,
         Ok(true) => {}
         Err(error) => tracing::warn!(job = %rec.id, ?error, "could not persist the finished job"),
     }
@@ -626,8 +540,6 @@ async fn finish_driver(lane: &JobLane, rec: &mut JobRecord, error: Option<String
     }
 }
 
-/// The deterministic local simulator. No network, no credential; used for tests and for
-/// exercising the whole API without a rental account.
 struct DemoBackend;
 
 #[async_trait]
@@ -702,7 +614,6 @@ simulated render artifact
     }
 }
 
-/// The shared HTTP client for rental-backend calls.
 type JobClient = hyper_util::client::legacy::Client<
     hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
     http_body_util::Full<Bytes>,
@@ -727,8 +638,6 @@ fn build_job_client() -> Result<JobClient, String> {
     )
 }
 
-/// The same client for callers outside this module - the Kaggle waker POSTs to the conductor's
-/// loopback control plane and must not build a second connection pool to do it.
 pub(crate) fn rental_client() -> Result<&'static JobClient, String> {
     job_client()
 }
@@ -741,11 +650,8 @@ fn job_client() -> Result<&'static JobClient, String> {
     }
 }
 
-/// Per-request timeout for rental backend calls. A hung backend must not hold a worker task
-/// indefinitely; the job machinery depends on these calls returning.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// One HTTP round-trip to a rental backend.
 async fn job_http(
     method: &'static str,
     url: &str,
@@ -773,9 +679,6 @@ async fn job_http(
         .map_err(|_| "job backend request timed out after 120s".to_owned())?
         .map_err(|e| format!("job backend request failed: {e}"))?;
     let status = resp.status().as_u16();
-    // Cap the response: a backend that streams without end would otherwise be buffered
-    // whole into memory. Rental listings are small; the limit only trips on a misbehaving
-    // backend.
     const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
     let body = resp.into_body();
     let collected = tokio::time::timeout(
@@ -789,16 +692,12 @@ async fn job_http(
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-/// The Vast.ai REST API root.
 const VAST_API_BASE: &str = "https://console.vast.ai/api/v0";
 
-/// The Vast instance list URL. The operator key is an `Authorization` header, never a query
-/// parameter: a URL is logged, proxied and copied around, and a querystring key would leak.
 fn vast_list_url() -> String {
     format!("{VAST_API_BASE}/instances/")
 }
 
-/// The Vast URL for one instance, same policy as [`vast_list_url`].
 fn vast_instance_url(instance_id: &str) -> String {
     format!("{VAST_API_BASE}/instances/{instance_id}/")
 }
@@ -810,8 +709,6 @@ fn vast_api_key() -> Result<String, String> {
     })
 }
 
-/// The `onstart` script Vast runs when the instance boots. It logs the boundaries of the job so
-/// an operator can see in the Vast console that the container ran the requested command.
 fn onstart_script(job: &JobRecord) -> String {
     let cmd = if job.spec.command.is_empty() {
         "echo started".to_owned()
@@ -824,7 +721,6 @@ fn onstart_script(job: &JobRecord) -> String {
     )
 }
 
-/// Parse the Vast instance list into `(id, actual_status)` pairs.
 fn parse_instances(body: &str) -> Result<Vec<(String, String)>, String> {
     let value: Value = serde_json::from_str(body)
         .map_err(|e| format!("Vast instances response is not JSON: {e}"))?;
@@ -849,8 +745,6 @@ fn parse_instances(body: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// Rental backend against Vast.ai. Implemented against the published `console.vast.ai/api/v0`
-/// contract; not yet verified against a live rental.
 struct VastBackend;
 
 fn vast_instance_id(job: &JobRecord) -> Result<String, String> {
@@ -964,14 +858,12 @@ impl JobBackend for VastBackend {
     }
 }
 
-/// Query parameters for job listing.
 #[derive(Debug, Deserialize)]
 pub struct JobListParams {
     limit: Option<usize>,
     after: Option<String>,
 }
 
-/// `POST /v1/jobs`.
 pub async fn create_job(State(app): State<AppState>, _: Authorized, body: AxumBody) -> Response {
     let bytes = match crate::server::read_body(body, MAX_JOB_BODY_BYTES).await {
         Ok(bytes) => bytes,
@@ -988,13 +880,11 @@ pub async fn create_job(State(app): State<AppState>, _: Authorized, body: AxumBo
         }
     };
     match app.jobs.submit(spec).await {
-        // 202, not 200: the body names a job that merely got queued; nothing has run yet.
         Ok(view) => crate::server::json_response(StatusCode::ACCEPTED, view),
         Err(refusal) => refusal.into_response(),
     }
 }
 
-/// `GET /v1/jobs`.
 pub async fn list_jobs(
     State(app): State<AppState>,
     Query(params): Query<JobListParams>,
@@ -1005,7 +895,6 @@ pub async fn list_jobs(
     crate::server::json_response(StatusCode::OK, json!({"jobs": jobs}))
 }
 
-/// `GET /v1/jobs/{id}`.
 pub async fn retrieve_job(
     State(app): State<AppState>,
     RoutePath(id): RoutePath<String>,
@@ -1014,7 +903,6 @@ pub async fn retrieve_job(
     crate::local_api::json_result(app.jobs.view(&id))
 }
 
-/// `POST /v1/jobs/{id}/cancel`.
 pub async fn cancel_job(
     State(app): State<AppState>,
     RoutePath(id): RoutePath<String>,
@@ -1023,7 +911,6 @@ pub async fn cancel_job(
     crate::local_api::json_result(app.jobs.cancel(&id).await)
 }
 
-/// `GET /v1/jobs/{id}/artifacts/{name}`.
 pub async fn artifact_download(
     State(app): State<AppState>,
     RoutePath((id, name)): RoutePath<(String, String)>,

@@ -295,42 +295,6 @@ fn a_malformed_vault_key_is_preserved_for_repair() {
 }
 
 #[test]
-fn antigravity_quota_distinguishes_unmeasured_exhausted_and_unlimited_buckets() {
-    use mr_core::quota::antigravity::parse;
-    let reset = "2026-01-02T03:04:05Z";
-    let catalog = |quota| json!({"models":{"gemini-3-pro":{"quotaInfo":quota}}});
-    let live = |quota| json!({"buckets":[quota]});
-    let empty = json!({});
-    let unknown = live(json!({"modelId":"gemini-3-pro"}));
-    assert!(parse(&empty, Some(&unknown), None).is_none());
-    let unlimited = parse(&catalog(json!({"remainingFraction":1})), None, None).unwrap();
-    assert!(unlimited.unlimited);
-    assert!(!unlimited.is_exhausted());
-
-    let spent_catalog = catalog(json!({"resetTime":reset}));
-    let spent_live =
-        live(json!({"modelId":"gemini-3-pro","remainingFraction":0,"resetTime":reset}));
-    for quota in [
-        parse(&spent_catalog, None, None),
-        parse(&empty, Some(&spent_live), None),
-    ] {
-        let spent = quota.unwrap();
-        assert_eq!(spent.reported_percentage(), Some(0.0));
-        assert!(spent.is_exhausted());
-        assert_eq!(
-            spent.reset_at,
-            parse(&spent_catalog, None, None).unwrap().reset_at
-        );
-        assert!(spent.reset_at.is_some());
-    }
-
-    let stale = catalog(json!({"remainingFraction":0.75,"resetTime":reset}));
-    let measured = parse(&stale, Some(&spent_live), None).unwrap();
-    assert!(measured.is_exhausted());
-    assert_eq!(measured.source.as_deref(), Some("retrieveUserQuota"));
-}
-
-#[test]
 fn llama_notebook_emits_the_supported_single_turn_flag_and_validates_gguf_paths() {
     use mr_core::notebook::{LlamaNotebook, NotebookRequest, NotebookWorkload};
 
@@ -691,9 +655,6 @@ fn retired_providers_are_not_shipped_and_enabled_ones_are_rejected() {
 fn freecode_quota_uses_verified_fields_only() {
     use mr_core::quota::freecode::{parse_funded_models, parse_quota, parse_usage};
 
-    // `/api/workspace/usage?view=today` and `/api/workspace/funded-models?launches=1` carry
-    // separate pools. `usedRatio` is consumed, not remaining: 0.0173485 means 1.73% used and
-    // ~98.27% left; the Gemini promotion's 0.3189362 means ~31.89% used and ~68.11% left.
     let usage = json!({
         "usage": {
             "today": {"usedRatio": 0.0173485, "resetsAt": "2026-12-21T19:39:01.368Z"},
@@ -736,7 +697,6 @@ fn freecode_quota_uses_verified_fields_only() {
     assert_eq!(daily.used, 40.0);
     assert_eq!(daily.remaining_percentage, 60.0);
 
-    // `astraPromotion` was absent in the captured response; it is optional and never invented.
     let pools = parse_funded_models(&funded);
     assert!(pools.promotion.is_some());
     assert!(pools.astra_promotion.is_none());
@@ -793,9 +753,7 @@ fn oauth_fingerprint_headers_are_valid_http_and_present_in_the_catalog() {
 
     for platform in platforms() {
         let pairs = platform.fingerprint_headers();
-        if platform.id() != "antigravity"
-            && !mr_core::oauth::LANE_PLATFORMS.contains(&platform.id())
-        {
+        if !mr_core::oauth::LANE_PLATFORMS.contains(&platform.id()) {
             assert!(
                 !pairs.is_empty(),
                 "{}: no fingerprint headers",
@@ -837,7 +795,6 @@ fn oauth_fingerprint_headers_are_valid_http_and_present_in_the_catalog() {
 fn cache_usage_extraction_and_monotonic_stream_merge() {
     use mr_core::usage::TokenUsage;
 
-    // Sea-Lion / DeepSeek OpenAI-compat spelling: prompt_cache_hit_tokens.
     let sea_lion = json!({
         "prompt_tokens": 1200,
         "completion_tokens": 80,
@@ -850,7 +807,6 @@ fn cache_usage_extraction_and_monotonic_stream_merge() {
     assert_eq!(parsed.cache_read_tokens, Some(900));
     assert_eq!(parsed.cache_write_tokens, Some(120));
 
-    // Anthropic / Freecode exclusive input_tokens folds cache read + write into inclusive input_tokens.
     let anthropic_start = json!({
         "input_tokens": 50,
         "output_tokens": 0,
@@ -862,7 +818,6 @@ fn cache_usage_extraction_and_monotonic_stream_merge() {
     assert_eq!(start_usage.cache_read_tokens, Some(1400));
     assert_eq!(start_usage.cache_write_tokens, Some(200));
 
-    // Trailing message_delta reporting 0 cache tokens must NOT clobber message_start counts.
     let anthropic_delta = json!({
         "input_tokens": 0,
         "output_tokens": 95,

@@ -1,72 +1,6 @@
-//! Kaggle fine-tuning lane over Kaggle's hosted MCP server.
-//!
-//! ## Architecture note
-//!
-//! Kaggle Notebooks is a **batch-only** lane — there is no inbound socket. The conductor creates
-//! or updates a notebook and starts its session through Kaggle's hosted MCP server (one JSON-RPC
-//! tools/call POST per operation, reply as an SSE data line), polls the session status, cancels
-//! sessions, reads accelerator quota, and lists the output files the kernel left behind. This lane
-//! lives entirely on the conductor's **admin plane**; the relay never touches it.
-//!
-//! ## What this lane is for
-//!
-//! **Fine-tuning only.** A Kaggle notebook session is a training container, not a serving
-//! endpoint: no public URL, a hard session cap, and files in /kaggle/working as its only product.
-//! The job contract is therefore a training script plus its dataset references
-//! (see KaggleJobSpec); there is no prompt-in/completion-out path here, and the panel must not
-//! present one. Checkpoints land in /kaggle/working and are collected as output files.
-//!
-//! ## Caps and quotas
-//!
-//! * **12 h session ceiling** — Kaggle caps every CPU/GPU session at 12 hours; deadline_secs
-//!   above 43200 is refused, never clamped. <https://www.kaggle.com/docs/efficient-gpu-usage>
-//! * **30 GPU-hours per week** — the binding constraint for free-tier users.
-//! * **TPU sessions are 9 h.** <https://www.kaggle.com/docs/tpu>
-//! * **idle timeout** — Kaggle's docs contradict each other (20 min vs 60 min); we do not
-//!   enforce a cap of our own beyond the session ceiling.
-//!
-//! ## Account policy
-//!
-//! Kaggle's Terms §3 states: "You also may not have, control, or operate under more than one
-//! active Kaggle account or Kaggle User ID." <https://www.kaggle.com/terms> This is a warning to
-//! the operator, never a hard block: each configured rental account belongs to a different
-//! person, and the router does not rotate or pool identities.
-//!
-//! ## Credential safety
-//!
-//! The account KGAT bearer token lives in the encrypted vault, referenced by the Kaggle rental
-//! account secret_ref (defaulting to the conventional rental:{account-id} vault id). It is read
-//! per request, sent only as the Authorization header, never logged, never placed in a URL, and
-//! never written into any rendered artefact. Kaggle reports auth failures as HTTP 200 with an
-//! Unauthenticated content text; those surface as 401 kaggle_unauthenticated, never as a stored
-//! run.
-//!
-//! ## Identity
-//!
-//! The owner username is a **required** field on every job spec (or arrives as the owner half of
-//! an explicit full slug). It is never invented, never guessed from the credential, and never
-//! fetched: get_user_profile answers an empty request with "You must provide a username or user
-//! id", so it cannot be a source of identity.
-//!
-//! ## Freeing a stuck kernel
-//!
-//! Kaggle's hosted MCP server has **no tool that deletes a kernel**, and the one tool that stops a
-//! session, `cancel_notebook_session`, is refused for this credential ("Permission
-//! 'kernelSessions.cancel' was denied"), as is `kernels.get`. A queued accelerator kernel holds
-//! one of the account's two batch GPU session slots, so two of them that never start are not just
-//! wasted: every later accelerator submission is refused with "Maximum batch GPU session count of
-//! 2 reached" and the lane cannot recover on its own. The only operation that frees a slot is a
-//! delete, and the only client that can perform one is the `kaggle` CLI
-//! (`kernels delete <owner/kernel> -y`, which calls
-//! `kernels.KernelsApiService/DeleteKernel`). That is the one place this lane leaves MCP, and it
-//! is deliberate: a conductor that can fill a capped lane but never drain it has to be bailed out
-//! by hand.
-//!
-//! The CLI authenticates from `KAGGLE_API_TOKEN` in the child environment, so an account's KGAT
-//! token is read from the vault exactly as the MCP calls do — never an argument, never a log line.
-//! `HOME` is pointed at a scratch directory and `KAGGLE_CONFIG_DIR` at the config directory,
-//! because the CLI otherwise prefers an on-disk `~/.kaggle/access_token` and would delete under
-//! whichever identity happens to be logged in there instead of the account's.
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
 
 use axum::{
     extract::{Path, Query, State},
@@ -78,16 +12,6 @@ use axum::{
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{header, Request};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use tokio::sync::Mutex;
-use tokio::time::{Duration, Instant};
-use uuid::Uuid;
-
-use crate::api::{error_body, sync_client, ApiError, TypedJson};
-use crate::state::AppState;
 use mr_core::lane::kaggle::{
     accelerator_quota_request, cancel_session_request, classify_tool_result,
     create_session_request, first_text_content, map_session_status, mcp_tool_call,
@@ -97,32 +21,31 @@ use mr_core::lane::kaggle::{
     TOOL_SAVE_NOTEBOOK, TOOL_SESSION_STATUS, TOOL_USER_PROFILE, UNAUTHENTICATED_TEXT,
 };
 use mr_core::rental::RentalPlatform;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+use tokio::time::{Duration, Instant};
+use uuid::Uuid;
 
-/// Maximum allowed deadline_secs. Matches Kaggle's 12 h session cap.
+use crate::api::{error_body, relay_control_url, sync_client, ApiError, TypedJson};
+use crate::gpu_api::rental_credential_id;
+use crate::state::AppState;
+
 const MAX_DEADLINE_SECS: u64 = 43_200;
-
-/// The browser User-Agent Kaggle's MCP server requires. A plain client answer is refused.
 const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
-
-/// The Accept header the streamable-HTTP transport expects: JSON or an SSE stream.
 const MCP_ACCEPT: &str = "application/json, text/event-stream";
-
-/// Per-request budget for one MCP call. A notebook save takes seconds, not minutes; the run
-/// deadline below governs the training job itself.
 const MCP_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Cap on an MCP response body: status and quota answers are small; an output listing is a page.
-/// A broken or hostile endpoint must not exhaust the control plane memory.
 const MAX_MCP_RESPONSE_BYTES: usize = 8 << 20;
-
-/// The subcommand the CLI needs to delete a kernel. Kept as a constant because the route's whole
-/// purpose is to run exactly this, and a test asserts the argument list it produces.
 const KAGGLE_CLI_DELETE_ARGS: [&str; 2] = ["kernels", "delete"];
+const KAGGLE_LOG_STREAM_BASE: &str = "https://www.kaggle.com/api/v1/kernels/logs/stream";
+const LOG_STREAM_TIMEOUT: Duration = Duration::from_secs(75);
+const LOG_STREAM_IDLE: Duration = Duration::from_secs(8);
+const WAKE_DEDUPE_WINDOW: Duration = Duration::from_secs(15 * 60);
+const LOG_WAIT_SECS: u64 = 45;
+const MAX_LOG_BYTES: usize = 4 << 20;
+const SERVE_SUPERVISOR_INTERVAL: Duration = Duration::from_secs(15);
 
-// ── Run state ───────────────────────────────────────────────────────────────────────────
-
-/// The state a run is in, in the vocabulary the API reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStateEnum {
@@ -145,10 +68,6 @@ impl RunStateEnum {
     }
 }
 
-/// Per-run metadata that persists across poll requests.
-///
-/// submitted_at is a u64 epoch-seconds value (serialisable). submitted_instant is a monotonic
-/// clock used for deadline checks and is not serialised.
 #[derive(Debug, Clone)]
 struct RunState {
     run_id: String,
@@ -159,14 +78,11 @@ struct RunState {
     deadline_secs: u64,
     submitted_at: u64,
     submitted_instant: Instant,
-    /// Full username/kernel-slug of the notebook this run drives.
     slug: String,
-    /// Integer session id the status tool reported; required to cancel.
     kernel_session_id: Option<i64>,
     state: RunStateEnum,
 }
 
-/// Shared registry of Kaggle runs.
 #[derive(Debug, Default, Clone)]
 struct RunRegistry {
     runs: Arc<Mutex<Vec<RunState>>>,
@@ -176,6 +92,7 @@ impl RunRegistry {
     async fn insert(&self, run: RunState) {
         self.runs.lock().await.push(run);
     }
+
     async fn get(&self, run_id: &str) -> Option<RunState> {
         self.runs
             .lock()
@@ -184,6 +101,7 @@ impl RunRegistry {
             .find(|r| r.run_id == run_id)
             .cloned()
     }
+
     async fn update(&self, run_id: &str, updated: RunState) {
         let mut runs = self.runs.lock().await;
         if let Some(pos) = runs.iter().position(|r| r.run_id == run_id) {
@@ -192,41 +110,21 @@ impl RunRegistry {
     }
 }
 
-/// Per-lane state for the Kaggle lane, owned by AppState.
-///
-/// The credential is not configured here: it comes from the config Kaggle rental account and the
-/// vault, per request, so there is no key-file path to carry and nothing secret in memory between
-/// calls.
 #[derive(Debug, Clone, Default)]
 pub struct KaggleState {
     registry: RunRegistry,
-    /// Serve runs: kernels that publish a tunnel URL on their log stream instead of leaving
-    /// checkpoint files. Kept beside the fine-tune registry because they share the credential,
-    /// the MCP transport and the slug rules, and differ only in what the kernel is asked to do.
     serves: ServeRegistry,
     serve_transitions: Arc<Mutex<()>>,
-    /// Where a live serve is written down, so restarting the conductor does not orphan a kernel
-    /// that is still running and still billing. See `mr_core::rental_journal`.
     journal: Arc<Mutex<Option<mr_core::rental_journal::RentalJournal>>>,
-    /// Serialises wakes: the "is a serve already live" check and the submit that follows it must
-    /// not interleave, or a burst of client requests starts one billable kernel each.
     wake_lock: Arc<Mutex<()>>,
 }
 
 impl KaggleState {
-    /// Create a new lane state with an empty run registry.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Create lane state backed by the on-disk rental journal.
-    ///
-    /// Failures are reported rather than fatal: a conductor that cannot write its journal is worse
-    /// than one that forgets a session, but it is still better than one that will not start, so the
-    /// journal is left absent and every write becomes a no-op that logs.
     pub fn with_journal() -> Self {
-        // Built into the struct directly rather than assigned through the lock: this runs from an
-        // async context, where `blocking_lock` panics, and nothing else can hold the lock yet.
         let journal = match mr_core::rental_journal::RentalJournal::open_default() {
             Ok(journal) => {
                 let recovered = journal.live().len();
@@ -250,7 +148,6 @@ impl KaggleState {
         }
     }
 
-    /// Rebuild live sessions with their original routing deadline and cancellation handle.
     pub async fn recover_serves(&self) {
         let recovered = {
             let guard = self.journal.lock().await;
@@ -261,11 +158,10 @@ impl KaggleState {
         };
         let mut reinstated = 0usize;
         for record in recovered {
-            if let Some(run) = ServeRunState::recover(record, epoch_seconds()) {
-                self.serves.insert(run).await;
-            } else {
+            let Some(run) = ServeRunState::recover(record, epoch_seconds()) else {
                 continue;
-            }
+            };
+            self.serves.insert(run).await;
             reinstated += 1;
         }
         if reinstated > 0 {
@@ -276,7 +172,6 @@ impl KaggleState {
         }
     }
 
-    /// Record a serve, so a restart can find it again.
     async fn remember_serve(&self, session: mr_core::rental_journal::RentalSession) {
         let mut guard = self.journal.lock().await;
         let Some(journal) = guard.as_mut() else {
@@ -287,40 +182,25 @@ impl KaggleState {
         }
     }
 
-    /// Record that a serve has ended, dropping its endpoint.
     async fn forget_serve(&self, run_id: &str, state: &str) {
         let mut guard = self.journal.lock().await;
         let Some(journal) = guard.as_mut() else {
             return;
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Err(error) = journal.mark_ended(run_id, state, now) {
+        if let Err(error) = journal.mark_ended(run_id, state, epoch_seconds()) {
             tracing::warn!(%error, "a serve session could not be marked ended in the rental journal");
         }
     }
 }
 
-// ── Errors ──────────────────────────────────────────────────────────────────────────────
-
-/// The lane errors. Every variant renders through the shared error envelope.
 #[derive(Debug)]
 enum KaggleError {
-    /// A rejection from the shared extractor plumbing, passed through untouched.
     Api(ApiError),
-    /// The run passed its deadline; reported as 504.
     DeadlineExceeded,
-    /// A run id this process does not know about: 404, not a 502.
     NotFound(String),
-    /// Kaggle answered (in-band, HTTP 200) that the credential is not accepted: 401.
     Unauthenticated,
-    /// A cancel arrived before any poll reported a session id: 409.
     CancelWithoutSession,
-    /// Kaggle answered, but not with success: 502.
     KaggleApi(String),
-    /// Something we did was wrong: 500.
     Internal(String),
 }
 
@@ -372,45 +252,23 @@ impl IntoResponse for KaggleError {
                 (status, body).into_response()
             }
         }
-        .into_response()
     }
 }
 
-// ── Request / response types ────────────────────────────────────────────────────────────
-
-/// A Kaggle fine-tune job.
-///
-/// Every field is a training input; there is deliberately no prompt/completion surface. The
-/// script is the operator training contract: it is uploaded verbatim, must mount the named Kaggle
-/// datasets, and must write checkpoints under /kaggle/working — the only directory Kaggle turns
-/// into downloadable output files.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct KaggleJobSpec {
-    /// The Kaggle rental account this job bills (a config rental_accounts id).
     pub account: String,
-    /// The Kaggle username that owns the notebook. **Required**: identity is never invented, and
-    /// get_user_profile cannot supply it (it refuses an empty request).
     pub username: String,
-    /// The model being fine-tuned, as the training script loads it.
     pub model: String,
-    /// The training script, verbatim.
     pub script: String,
-    /// Kaggle dataset slugs (owner/dataset) the script trains against. A fine-tune without data
-    /// is not a fine-tune, so an empty list is refused.
     #[serde(default)]
     pub dataset_sources: Vec<String>,
-    /// python or r. Defaults to python.
     #[serde(default = "default_language")]
     pub language: String,
-    /// Whether the kernel may reach the internet (weight downloads usually need it).
     #[serde(default = "default_true")]
     pub enable_internet: bool,
-    /// GPU shape as Kaggle names it, for example NVIDIA_TESLA_T4; empty means CPU.
     #[serde(default)]
     pub accelerator: String,
-    /// Optional full username/kernel-slug override. Without it the kernel slug is derived from
-    /// the model name under the required username. An owner-less slug is refused, never completed
-    /// with an invented username.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slug: Option<String>,
     #[serde(default)]
@@ -420,20 +278,9 @@ pub struct KaggleJobSpec {
 fn default_language() -> String {
     "python".to_owned()
 }
+
 fn default_true() -> bool {
     true
-}
-
-/// The run response. The slug is always the full username/kernel-slug: every later call needs it.
-#[derive(Debug, Serialize)]
-pub struct RunResponse {
-    pub run_id: String,
-    pub state: String,
-    pub slug: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub results: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -450,33 +297,12 @@ pub struct RunListItem {
     pub submitted_at: String,
 }
 
-/// A request to delete one notebook, addressed by its full `owner/kernel-slug` ref.
-///
-/// The account is the one whose *credential* performs the delete, and it is required for the same
-/// reason it is required on a job spec: the token that holds the kernel is the token that must
-/// delete it. The two are almost always the same person, but the ref's owner is what Kaggle calls
-/// the notebook, not what authenticates the call — and a conductor that guessed would delete under
-/// whichever identity happened to be logged in on the host.
 #[derive(Debug, Deserialize)]
 pub struct DeleteKernelSpec {
-    /// The rental account whose vault token performs the delete.
     pub account: String,
-    /// Full `owner/kernel-slug`, exactly as Kaggle names the notebook.
     pub r#ref: String,
 }
 
-// ── Credentials ─────────────────────────────────────────────────────────────────────────
-
-/// The vault id where an account KGAT token is stored, unless the account names another.
-///
-/// Same convention as the GPU-rental accounts: the conductor derives the ref from the id rather
-/// than accepting one, so the panel, the CLI and the conductor cannot disagree about where a
-/// credential lives.
-fn rental_credential_id(account_id: &str) -> String {
-    format!("rental:{account_id}")
-}
-
-/// The configured Kaggle rental account ids, for error messages that help the operator pick one.
 fn configured_kaggle_accounts(config: &mr_core::config::Config) -> Vec<String> {
     config
         .rental_accounts
@@ -486,11 +312,6 @@ fn configured_kaggle_accounts(config: &mr_core::config::Config) -> Vec<String> {
         .collect()
 }
 
-/// Resolve the account bearer token from config + vault.
-///
-/// The account must exist and be a Kaggle rental account, and its vault entry must hold a
-/// non-empty token. Every failure is a structured error; the token itself never appears in any
-/// message, log, or URL.
 async fn kaggle_credential(state: &AppState, account_name: &str) -> Result<String, KaggleError> {
     let config = state.current_config().await;
     let Some(account) = config.rental_accounts.iter().find(|a| a.id == account_name) else {
@@ -516,7 +337,7 @@ async fn kaggle_credential(state: &AppState, account_name: &str) -> Result<Strin
         .clone()
         .unwrap_or_else(|| rental_credential_id(account_name));
     let vault = state.vault.lock().await;
-    let token = vault
+    vault
         .get(&secret_ref)
         .map_err(|e| {
             KaggleError::Internal(format!(
@@ -531,74 +352,36 @@ async fn kaggle_credential(state: &AppState, account_name: &str) -> Result<Strin
                     "rental account {account_name} has no KGAT token at {secret_ref} in the vault"
                 ),
             ))
-        })?;
-    Ok(token)
+        })
 }
 
-// ── The CLI, for the one operation MCP does not expose ──────────────────────────────────
-
-/// How to find the `kaggle` CLI on the control-plane host.
-///
-/// PATH is tried first, because that is how every other external tool this crate runs is found and
-/// it is what an operator's own shell resolves. `~/.local/bin` is tried second as a fallback: the
-/// supported install puts the binary there, while the systemd unit that runs the conductor in
-/// production sets a PATH that may not include it, and a conductor that cannot drain a capped lane
-/// because of a unit file is a failure with no useful error.
-///
-/// Returns `None` when neither location holds a `kaggle` that runs. The caller turns that into the
-/// same kind of loud, actionable refusal `gpu_api` gives for a missing `modal`.
-/// Find an executable named `name` on this process's PATH, or `None`.
-///
-/// The child that runs the CLI gets `env_clear`, so it cannot resolve a name itself; the lookup
-/// has to happen in the parent and hand down an absolute path.
-fn search_path_for(name: &str) -> Option<std::path::PathBuf> {
+fn search_path_for(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
 }
-fn resolve_kaggle_cli() -> Option<std::path::PathBuf> {
-    // Resolved to an absolute path, never left as a bare name. The child is spawned with
-    // `env_clear` so it inherits no ambient token or proxy, and clearing the environment also
-    // clears PATH — a bare `kaggle` would then fail with ENOENT even though the probe that found
-    // it succeeded in *this* process's environment. Lookup and execution have to agree about the
-    // environment, so the search happens here explicitly and the answer is a path.
+
+fn resolve_kaggle_cli() -> Option<PathBuf> {
     if let Some(found) = search_path_for("kaggle") {
         return Some(found);
     }
-
     let home = std::env::var_os("HOME")?;
-    let candidate = std::path::PathBuf::from(home).join(".local/bin/kaggle");
+    let candidate = PathBuf::from(home).join(".local/bin/kaggle");
     candidate.is_file().then_some(candidate).filter(|path| {
         std::process::Command::new(path)
             .arg("--version")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+            .is_ok_and(|status| status.success())
     })
 }
 
-/// The child environment one CLI call runs under.
-///
-/// `KAGGLE_API_TOKEN` is the account's own credential: the CLI sends it as the bearer and derives
-/// the username from it, so the delete is performed by the account that owns the kernel and never
-/// by whoever is logged in on the host. There is no `kaggle.json` to write and no `--username`
-/// argument to get wrong.
-///
-/// `HOME` is redirected to a scratch directory and `KAGGLE_CONFIG_DIR` to the conductor's config
-/// directory — the one durable, writable location this process is guaranteed to own. Both are set
-/// for the same reason: without them the CLI reads `~/.kaggle/access_token` first and would act as
-/// whatever identity is stored there, which on this host is a *different* account from the one
-/// whose token is in the environment.
-///
-/// The map is built from scratch rather than inherited, so nothing else in the conductor's
-/// environment (`KAGGLE_USERNAME`, a proxy, another token) can steer the call.
 fn kaggle_cli_env(
     token: &str,
-    scratch_home: &std::path::Path,
-    config_dir: &std::path::Path,
+    scratch_home: &FsPath,
+    config_dir: &FsPath,
 ) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("KAGGLE_API_TOKEN".to_owned(), token.to_owned()),
@@ -610,12 +393,19 @@ fn kaggle_cli_env(
     ])
 }
 
-/// Reject a ref that is not the `owner/kernel-slug` Kaggle itself uses.
-///
-/// The CLI would eventually refuse a malformed ref, but with a 403 that reads like a permissions
-/// problem; the real fault is the request. Validated here so the answer says which character is
-/// wrong instead of sending a doomed call. A leading dot is refused because `kaggle kernels delete`
-/// resolves `.` and `..` against the filesystem when the ref is also a path.
+fn validated_deadline(deadline_secs: Option<u64>) -> Result<u64, KaggleError> {
+    let deadline_secs = deadline_secs.unwrap_or(MAX_DEADLINE_SECS);
+    if deadline_secs > MAX_DEADLINE_SECS {
+        return Err(KaggleError::Api(ApiError::bad(
+            "deadline_exceeds_cap",
+            format!(
+                "deadline_secs ({deadline_secs}) exceeds Kaggle's 12 h session cap (43200 s); we refuse to submit rather than silently clamp"
+            ),
+        )));
+    }
+    Ok(deadline_secs)
+}
+
 fn validated_kernel_ref(slug: &str) -> Result<String, KaggleError> {
     let trimmed = slug.trim();
     let valid_part = |part: &str| {
@@ -641,11 +431,6 @@ fn validated_kernel_ref(slug: &str) -> Result<String, KaggleError> {
     Ok(trimmed.to_owned())
 }
 
-/// A trailing window of a CLI stream, for the per-account row.
-///
-/// Long enough to carry a Python traceback or an HTTP error body, short enough that a wedged
-/// command cannot put its whole output in the response. The leading ellipsis marks that something
-/// was dropped, so a reader does not mistake the tail for the whole message.
 fn cli_output_tail(bytes: &[u8]) -> String {
     const LIMIT: usize = 1_500;
     let text = String::from_utf8_lossy(bytes);
@@ -658,23 +443,6 @@ fn cli_output_tail(bytes: &[u8]) -> String {
     format!("…{tail}")
 }
 
-// ── MCP transport ───────────────────────────────────────────────────────────────────────
-
-/// One MCP call: POST the tools/call body, read the SSE/JSON reply, classify the result.
-///
-/// Returns the raw tool result object on success. Auth failures (HTTP 200 + Unauthenticated),
-/// tool failures, JSON-RPC errors, transport faults and oversized bodies all become structured
-/// errors. The token is only ever a header value and is never logged.
-/// Save a notebook and then actually start it.
-///
-/// `save_notebook` is not a submit: it writes the notebook and its version, answers success, and
-/// leaves it sitting there. A caller that stops at that call gets a notebook that exists and never
-/// runs - which is exactly the state every serve run was stuck in, with `hasLog: true`, an empty
-/// log, and `get_notebook_session_status` answering `{}` because no session had ever been created.
-/// `create_notebook_session` is the call that starts one, so a submit is the pair.
-///
-/// The session id is returned because it is what `cancel_notebook_session` needs, and it is the
-/// only handle that survives the notebook being edited underneath a running session.
 async fn save_and_start_session(
     token: &str,
     save_request: Value,
@@ -686,10 +454,6 @@ async fn save_and_start_session(
     if save_notebook_refusal(&saved).is_some() {
         return Ok((saved, None));
     }
-    // The machine shape is what decides whether Kaggle will schedule the kernel at all; the
-    // SCREAMING_SNAKE spelling is the API's, not the picker's display form. It is the caller's
-    // shape, not a fixed one: a CPU job (empty shape) must not be started on a GPU, and a job
-    // that saved one accelerator must not run on another.
     let request = create_session_request(
         slug,
         "python",
@@ -699,8 +463,6 @@ async fn save_and_start_session(
     );
     match mcp_call(token, TOOL_CREATE_SESSION, request).await {
         Ok(started) => Ok((saved, session_id_of(&started))),
-        // A save that succeeded and a start that failed is still a notebook that exists, so the
-        // caller keeps the save result rather than losing the identity it just created.
         Err(error) => {
             tracing::warn!(?error, %slug, "the notebook was saved but its session could not be started");
             Ok((saved, None))
@@ -708,7 +470,6 @@ async fn save_and_start_session(
     }
 }
 
-/// Read `kernelSessionId` out of a `create_notebook_session` answer.
 fn session_id_of(started: &Value) -> Option<i64> {
     let payload = session_payload(started);
     payload
@@ -721,8 +482,6 @@ fn session_id_of(started: &Value) -> Option<i64> {
 async fn mcp_call(token: &str, tool: &str, request: Value) -> Result<Value, KaggleError> {
     let payload = serde_json::to_vec(&mcp_tool_call(tool, request))
         .map_err(|e| KaggleError::Internal(format!("could not encode the MCP request: {e}")))?;
-    let client = sync_client()
-        .map_err(|e| KaggleError::Internal(format!("could not build the HTTPS client: {e}")))?;
     let http_request = Request::builder()
         .method(hyper::Method::POST)
         .uri(MCP_ENDPOINT)
@@ -733,7 +492,8 @@ async fn mcp_call(token: &str, tool: &str, request: Value) -> Result<Value, Kagg
         .body(Full::new(Bytes::from(payload)))
         .map_err(|e| KaggleError::Internal(format!("could not build the MCP request: {e}")))?;
 
-    let response = match tokio::time::timeout(MCP_TIMEOUT, client.request(http_request)).await {
+    let response = match tokio::time::timeout(MCP_TIMEOUT, sync_client().request(http_request)).await
+    {
         Ok(Ok(response)) => response,
         Ok(Err(e)) => {
             return Err(KaggleError::KaggleApi(format!(
@@ -791,7 +551,6 @@ async fn mcp_call(token: &str, tool: &str, request: Value) -> Result<Value, Kagg
     }
 }
 
-/// The start of a body, for an error message. Never the whole thing: it may be large.
 fn body_snippet(body: &[u8]) -> String {
     const LIMIT: usize = 512;
     let text = String::from_utf8_lossy(body);
@@ -803,10 +562,6 @@ fn body_snippet(body: &[u8]) -> String {
     format!("{head}...")
 }
 
-// ── Slug and job helpers ────────────────────────────────────────────────────────────────
-
-/// Derive the kernel slug from the model name: last path segment, lower-cased, gaps collapsed,
-/// ft- prefixed, at most 63 characters and never empty.
 fn kernel_slug_from_model(model: &str) -> String {
     let base = model.rsplit('/').next().unwrap_or(model);
     let mut slug: String = base
@@ -834,35 +589,24 @@ fn kernel_slug_from_model(model: &str) -> String {
     }
 }
 
-/// The full slug a job drives: the explicit override when it names an owner, otherwise the
-/// required username plus a model-derived kernel slug. A bare slug is refused, never completed
-/// with an invented username.
-fn full_slug(job: &KaggleJobSpec) -> Result<String, KaggleError> {
-    // The slug is spliced into Kaggle URLs and tool arguments, so whatever produced it is held to
-    // the same `owner/kernel-slug` character rules as a delete ref.
-    let slug = match &job.slug {
+fn resolve_slug(
+    explicit: Option<&str>,
+    username: &str,
+    default_kernel: impl FnOnce() -> String,
+) -> Result<String, KaggleError> {
+    let slug = match explicit {
+        Some(slug) if slug.contains('/') && !slug.split('/').any(str::is_empty) => slug.to_owned(),
         Some(slug) => {
-            if slug.contains('/') && !slug.split('/').any(str::is_empty) {
-                Ok(slug.clone())
-            } else {
-                Err(KaggleError::Api(ApiError::bad(
-                    "slug_without_owner",
-                    format!(
-                        "{slug} is not a full Kaggle notebook slug; it needs the                          username/kernel-slug form, and the username must come from the request,                          never be invented"
-                    ),
-                )))
-            }
+            return Err(KaggleError::Api(ApiError::bad(
+                "slug_without_owner",
+                format!("{slug} is not a full Kaggle notebook slug; it needs username/kernel-slug"),
+            )));
         }
-        None => Ok(format!(
-            "{}/{}",
-            job.username,
-            kernel_slug_from_model(&job.model)
-        )),
-    }?;
+        None => format!("{username}/{}", default_kernel()),
+    };
     validated_kernel_ref(&slug)
 }
 
-/// The job fine-tune payload, validated. Err is a 400 naming the missing contract field.
 fn fine_tune_request(
     job: &KaggleJobSpec,
     slug: &str,
@@ -874,17 +618,12 @@ fn fine_tune_request(
         script: job.script.clone(),
         language: job.language.clone(),
         enable_internet: job.enable_internet,
-        accelerator: if job.accelerator.is_empty() {
-            None
-        } else {
-            Some(job.accelerator.clone())
-        },
+        accelerator: (!job.accelerator.is_empty()).then(|| job.accelerator.clone()),
     };
     save_notebook_request_with_timeout(&fine_tune, slug, deadline_secs)
         .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))
 }
 
-/// Split a full slug into (owner, kernel). The slug is always full by construction.
 fn split_slug(slug: &str) -> (String, String) {
     match slug.split_once('/') {
         Some((owner, kernel)) => (owner.to_owned(), kernel.to_owned()),
@@ -892,27 +631,10 @@ fn split_slug(slug: &str) -> (String, String) {
     }
 }
 
-/// The session payload a status answer carries.
-///
-/// The status tool sometimes wraps its payload as a JSON text content item and sometimes returns
-/// it as the result object itself; read both spellings rather than guessing one.
-/// The reason Kaggle refused a submission, when it refused in the one place we must not miss.
-///
-/// `save_notebook` answers a refused submission with a perfectly ordinary JSON body carrying an
-/// `error` member — no `isError` flag, no HTTP failure. That passes every "did the call succeed"
-/// check while no kernel exists, so a caller that only looks at the envelope records a session
-/// Kaggle never started: the journal then holds a billing record for a kernel that cannot be
-/// stopped, and the run sits in `submitted` forever because there is nothing to poll.
-///
-/// The quota refusal ("Maximum batch GPU session count of 2 reached.") is the one we hit; a
-/// stale-title collision and a bad slug arrive the same way, so all of them are handled here.
 fn save_notebook_refusal(result: &Value) -> Option<String> {
     let payload = session_payload(result);
     let message = payload.get("error").and_then(Value::as_str)?.trim();
-    if message.is_empty() {
-        return None;
-    }
-    Some(message.to_owned())
+    (!message.is_empty()).then(|| message.to_owned())
 }
 
 fn session_payload(result: &Value) -> Value {
@@ -926,7 +648,6 @@ fn session_payload(result: &Value) -> Value {
     result.clone()
 }
 
-/// The integer session id inside a status payload, under either known spelling.
 fn session_id_from(payload: &Value) -> Option<i64> {
     payload
         .get("kernelSessionId")
@@ -934,9 +655,6 @@ fn session_id_from(payload: &Value) -> Option<i64> {
         .and_then(Value::as_i64)
 }
 
-// ── Routes ──────────────────────────────────────────────────────────────────────────────
-
-/// The routes this module owns.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/gpu/lanes/kaggle/status", get(get_status))
@@ -962,11 +680,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/gpu/lanes/kaggle/kernels/delete", post(delete_kernel))
 }
 
-/// GET /api/gpu/lanes/kaggle/status
-///
-/// Report lane readiness: whether a Kaggle rental account is configured and its credential is in
-/// the vault. Does **not** contact Kaggle — a probe must stay free, and the one network check this
-/// lane could make (quota) has its own route.
 async fn get_status(State(app_state): State<AppState>) -> Json<Value> {
     let config = app_state.current_config().await;
     let accounts = configured_kaggle_accounts(&config);
@@ -1012,32 +725,15 @@ async fn get_status(State(app_state): State<AppState>) -> Json<Value> {
     }))
 }
 
-/// POST /api/gpu/lanes/kaggle/run
-///
-/// Submit a fine-tune job. Validates the deadline against the 12 h cap (refuses 400 if exceeded),
-/// builds the save_notebook payload from the job contract, calls the MCP server, and returns
-/// run_id, state submitted, and the full slug.
 async fn run_kaggle(
     State(app_state): State<AppState>,
     TypedJson(job_spec): TypedJson<KaggleJobSpec>,
 ) -> Result<Json<Value>, KaggleError> {
-    // Validate the deadline before anything is sent.
-    let deadline_secs = job_spec.deadline_secs.unwrap_or(MAX_DEADLINE_SECS);
-    if deadline_secs > MAX_DEADLINE_SECS {
-        return Err(KaggleError::Api(ApiError::bad(
-            "deadline_exceeds_cap",
-            format!(
-                "deadline_secs ({deadline_secs}) exceeds Kaggle's 12 h session cap (43200 s); we                  refuse to submit rather than silently clamp"
-            ),
-        )));
-    }
-    // No dataset check here: this route submits a *job*, and most jobs mount nothing - an
-    // abliteration or benchmark run downloads what it works on. The training-specific refusal
-    // lives in FineTuneJob::validate_as_training, where it is a fact about fine-tuning rather
-    // than a rule about every Kaggle job.
-
+    let deadline_secs = validated_deadline(job_spec.deadline_secs)?;
     let token = kaggle_credential(&app_state, &job_spec.account).await?;
-    let slug = full_slug(&job_spec)?;
+    let slug = resolve_slug(job_spec.slug.as_deref(), &job_spec.username, || {
+        kernel_slug_from_model(&job_spec.model)
+    })?;
     let request = fine_tune_request(&job_spec, &slug, deadline_secs)?;
 
     let (result, session_id) = save_and_start_session(
@@ -1054,8 +750,6 @@ async fn run_kaggle(
             format!("Kaggle did not start the kernel: {refusal}"),
         )));
     }
-    // Kaggle may echo the created notebook identity; trust it when present, else the slug we
-    // asked for is what was created.
     let saved_payload = session_payload(&result);
     let slug = saved_payload
         .get("slug")
@@ -1065,25 +759,19 @@ async fn run_kaggle(
         .unwrap_or(slug);
 
     let run_id = Uuid::new_v4().to_string();
-    let epoch_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
     app_state
         .kaggle
         .registry
         .insert(RunState {
             run_id: run_id.clone(),
-            account: job_spec.account.clone(),
-            model: job_spec.model.clone(),
-            dataset_sources: job_spec.dataset_sources.clone(),
-            accelerator: job_spec.accelerator.clone(),
+            account: job_spec.account,
+            model: job_spec.model,
+            dataset_sources: job_spec.dataset_sources,
+            accelerator: job_spec.accelerator,
             deadline_secs,
-            submitted_at: epoch_secs,
+            submitted_at: epoch_seconds(),
             submitted_instant: Instant::now(),
             slug: slug.clone(),
-            // The id `create_notebook_session` returned is the only handle that can cancel the
-            // run before its first poll; dropping it left a fresh run uncancellable.
             kernel_session_id: session_id,
             state: RunStateEnum::Submitted,
         })
@@ -1096,12 +784,6 @@ async fn run_kaggle(
     })))
 }
 
-/// GET /api/gpu/lanes/kaggle/run/{run_id}
-///
-/// Poll run state through the status tool. States: submitted, running, complete, failed, expired.
-///
-/// If the deadline has elapsed the run becomes expired and the route answers 504
-/// kaggle_deadline_exceeded — without asking Kaggle.
 async fn get_run_status(
     State(app_state): State<AppState>,
     Path(run_id): Path<String>,
@@ -1113,8 +795,6 @@ async fn get_run_status(
         .await
         .ok_or_else(|| KaggleError::NotFound(format!("run {run_id} not found")))?;
 
-    // The deadline is checked before anything is sent — an expired run is expired even if Kaggle
-    // never answers again.
     if Instant::now().duration_since(run.submitted_instant) > Duration::from_secs(run.deadline_secs)
     {
         let expired = RunState {
@@ -1141,11 +821,7 @@ async fn get_run_status(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let notebook_state = map_session_status(&payload);
-
-    // A cancelled session is a Failed the caller can tell apart from a kernel that failed on its
-    // own: the failureMessage travels in the detail field.
-    let new_state = match notebook_state {
+    let new_state = match map_session_status(&payload) {
         NotebookState::Complete => RunStateEnum::Complete,
         NotebookState::Running => RunStateEnum::Running,
         NotebookState::Failed | NotebookState::Cancelled => RunStateEnum::Failed,
@@ -1169,14 +845,10 @@ async fn get_run_status(
         "slug": run.slug,
         "kernel_session_id": kernel_session_id,
         "results": payload,
-        "detail": if failure.is_empty() { None } else { Some(failure) },
+        "detail": (!failure.is_empty()).then_some(failure),
     })))
 }
 
-/// POST /api/gpu/lanes/kaggle/run/{run_id}/cancel
-///
-/// Cancel the notebook session. Needs the integer session id the status tool reported; a run that
-/// has never been polled is answered 409 session_id_unknown rather than guessed at.
 async fn cancel_run(
     State(app_state): State<AppState>,
     Path(run_id): Path<String>,
@@ -1212,9 +884,6 @@ async fn cancel_run(
     })))
 }
 
-/// GET /api/gpu/lanes/kaggle/runs
-///
-/// List every run this process knows about.
 async fn list_runs(State(app_state): State<AppState>) -> Json<Value> {
     let runs = app_state.kaggle.registry.runs.lock().await;
     let items: Vec<RunListItem> = runs
@@ -1231,11 +900,6 @@ async fn list_runs(State(app_state): State<AppState>) -> Json<Value> {
     Json(json!({ "runs": items, "count": count }))
 }
 
-/// GET /api/gpu/lanes/kaggle/quota?account={id}
-///
-/// Read the account accelerator quota through the MCP tool. This is the lane only network probe:
-/// it is free, authenticated, and costs nothing. With no account parameter it uses the single
-/// configured Kaggle account, and refuses to guess when there are several.
 async fn get_quota(
     State(app_state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
@@ -1244,15 +908,12 @@ async fn get_quota(
     let configured = configured_kaggle_accounts(&config);
     let account_name = match params.get("account") {
         Some(name) => name.clone(),
+        None if configured.len() == 1 => configured[0].clone(),
         None => {
-            if configured.len() == 1 {
-                configured[0].clone()
-            } else {
-                return Err(KaggleError::Api(ApiError::bad(
-                    "account_required",
-                    format!("pass ?account=id; configured Kaggle accounts: {configured:?}"),
-                )));
-            }
+            return Err(KaggleError::Api(ApiError::bad(
+                "account_required",
+                format!("pass ?account=id; configured Kaggle accounts: {configured:?}"),
+            )));
         }
     };
     let token = kaggle_credential(&app_state, &account_name).await?;
@@ -1269,17 +930,7 @@ async fn get_quota(
     })))
 }
 
-/// The command that deletes one kernel.
-///
-/// `-y` is part of the contract, not a convenience. Without it the CLI asks
-/// `Are you sure you want to delete the kernel: <ref>? [yes/no]` on stdin; a conductor has no
-/// stdin, so the child reads EOF and dies with `EOFError: EOF when reading a line` — a traceback
-/// the per-account row would then report as the reason the delete failed, when the delete never
-/// ran. stdin is closed explicitly for the same reason: if a future CLI drops `-y`'s effect, the
-/// failure is an immediate EOF rather than a child waiting forever on a pipe nobody will write.
-///
-/// Split out from the handler so the argument list can be asserted without running anything.
-fn kaggle_delete_command(cli: &std::path::Path, kernel_ref: &str) -> std::process::Command {
+fn kaggle_delete_command(cli: &FsPath, kernel_ref: &str) -> std::process::Command {
     let mut command = std::process::Command::new(cli);
     command
         .args(KAGGLE_CLI_DELETE_ARGS)
@@ -1289,31 +940,6 @@ fn kaggle_delete_command(cli: &std::path::Path, kernel_ref: &str) -> std::proces
     command
 }
 
-/// POST /api/gpu/lanes/kaggle/kernels/delete
-///
-/// Delete one notebook by its full `owner/kernel-slug` ref.
-///
-/// # Why this route exists
-///
-/// A queued accelerator kernel holds one of the account's two batch GPU session slots, and
-/// Kaggle's MCP surface exposes nothing that releases one: there is no delete tool, and
-/// `cancel_notebook_session` answers "Permission 'kernelSessions.cancel' was denied" for this
-/// credential. Two kernels stuck in the queue therefore refuse every later accelerator submission
-/// ("Maximum batch GPU session count of 2 reached") and the lane cannot recover by itself. The
-/// `kaggle` CLI is the only client that can, so the lane shells out to it here — the one place
-/// this module leaves MCP, and the thing that turns a capped lane into a drainable one.
-///
-/// # What it answers
-///
-/// The same honest per-account row the GPU deploy routes use, so a partially-successful batch reads
-/// the same way everywhere: `{ref, ok, exit, duration_ms, output_tail, error_tail}` under
-/// `kernels`, with `ok`/`failed` counts beside it. A refused delete (a foreign ref is a 403) is
-/// reported as a row with `ok:false` and the CLI's own stderr tail rather than swallowed.
-///
-/// The deleted kernel is not written back into the lane's serve registry. It does not need to be:
-/// the serve supervisor polls every running kernel, and a kernel that has been deleted answers
-/// exactly as a finished one does — a persisted log with no endpoint — so the record retires
-/// itself on the next tick and a second writer here would only race it.
 async fn delete_kernel(
     State(app_state): State<AppState>,
     TypedJson(body): TypedJson<DeleteKernelSpec>,
@@ -1321,27 +947,19 @@ async fn delete_kernel(
     delete_kernel_with(&app_state, body, resolve_kaggle_cli()).await
 }
 
-/// The body of [`delete_kernel`], with the CLI already located.
-///
-/// Split out only so a test can hand it a fake executable — or none, which is the case that must
-/// still produce a useful refusal. Locating the binary reads the process environment, so keeping
-/// that out of the body is what lets the tests avoid mutating PATH or HOME under other tests.
 async fn delete_kernel_with(
     app_state: &AppState,
     body: DeleteKernelSpec,
-    cli: Option<std::path::PathBuf>,
+    cli: Option<PathBuf>,
 ) -> Result<Json<Value>, KaggleError> {
-    // Validate the request and resolve its credential before touching the host. A bad ref or an
-    // unknown account is the request's fault and must be answered as such whether or not the CLI
-    // happens to be installed.
     let kernel_ref = validated_kernel_ref(&body.r#ref)?;
     let token = kaggle_credential(app_state, &body.account).await?;
 
     let config_dir = app_state
         .config_path
         .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+        .map(FsPath::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     let cli = cli.ok_or_else(|| {
         KaggleError::Api(ApiError::bad(
             "kaggle_cli_unavailable",
@@ -1352,8 +970,6 @@ async fn delete_kernel_with(
         ))
     })?;
 
-    // A scratch HOME for the child, under the config directory: see [`kaggle_cli_env`] for why the
-    // CLI must not be allowed to read the host's own `~/.kaggle/access_token`.
     let scratch_home = config_dir.join("kaggle-cli-home");
     std::fs::create_dir_all(&scratch_home).map_err(|e| {
         KaggleError::Internal(format!(
@@ -1363,14 +979,10 @@ async fn delete_kernel_with(
     })?;
     let env = kaggle_cli_env(&token, &scratch_home, &config_dir);
 
-    // A subprocess must not run on a worker thread the runtime needs for other requests: a CLI
-    // waiting on a prompt or a slow API call would stall every other endpoint on this worker.
     let started = Instant::now();
     let cli_for_task = cli.clone();
     let ref_for_task = kernel_ref.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        // `env_clear` rather than `.envs` alone: the child gets exactly the three variables above
-        // and nothing inherited, so no ambient token, username or proxy can steer the identity.
         kaggle_delete_command(&cli_for_task, &ref_for_task)
             .env_clear()
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -1380,7 +992,7 @@ async fn delete_kernel_with(
     .map_err(|e| KaggleError::Internal(format!("the `kaggle kernels delete` task failed: {e}")))?;
 
     let duration_ms = started.elapsed().as_millis();
-    let row = match outcome {
+    let mut row = match outcome {
         Ok(output) => json!({
             "ref": kernel_ref,
             "ok": output.status.success(),
@@ -1389,9 +1001,6 @@ async fn delete_kernel_with(
             "output_tail": cli_output_tail(&output.stdout),
             "error_tail": cli_output_tail(&output.stderr),
         }),
-        // The binary was found a moment ago and now will not spawn. Reporting it as a failed row
-        // keeps one command's problem inside that command's answer instead of turning the whole
-        // call into an opaque 500 — and the message is the OS's, which names the cause.
         Err(e) => json!({
             "ref": kernel_ref,
             "ok": false,
@@ -1401,12 +1010,6 @@ async fn delete_kernel_with(
             "error_tail": format!("could not run `kaggle kernels delete`: {e}"),
         }),
     };
-    // The child's output is Kaggle's, and Kaggle does not print the token — but the CLI's own
-    // `--debug` mode dumps its environment, and a future version could put a request header in a
-    // traceback. The row is built from that output, so it is scrubbed with the same helper the
-    // Hugging Face probe uses: a credential that reaches a response is a credential that reaches a
-    // log, a bug report and a screenshot.
-    let mut row = row;
     crate::gpu_api::scrub_secret(&mut row, Some(&token));
     let ok = row.get("ok") == Some(&Value::Bool(true));
 
@@ -1419,69 +1022,17 @@ async fn delete_kernel_with(
     })))
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────────────────────
-
-// ── Serve runs ──────────────────────────────────────────────────────────────────────────
-//
-// A "serve run" is a Kaggle kernel that starts llama-server and publishes a tunnel URL on its
-// live log stream. It is the same push-and-poll machinery as a fine-tune, plus one extra read:
-// the kernel log, from which the endpoint is harvested. See mr_core::lane::serve for the job
-// contract and the kernel program.
-
-/// Where a kernel's live log stream lives. The owner/kernel pair is appended.
-///
-/// Deliberately NOT the MCP server: the hosted MCP tool list has no log tool, and the REST log
-/// endpoint is the same data over a documented route. It answers text/event-stream while the
-/// session runs and a persisted JSON blob once it is done.
-const KAGGLE_LOG_STREAM_BASE: &str = "https://www.kaggle.com/api/v1/kernels/logs/stream";
-
-/// Per-request budget for one log read. The server holds the request open until a log URL is
-/// published; 60 s is its default wait, so the client budget sits just above it.
-const LOG_STREAM_TIMEOUT: Duration = Duration::from_secs(75);
-
-/// How long a live SSE log stream may stay silent before the read closes it.
-///
-/// Kaggle holds the stream open for the life of the session, so silence means "nothing new for
-/// now", not "finished". Long enough to ride out a quiet download, short enough that a poll
-/// returns promptly.
-const LOG_STREAM_IDLE: Duration = Duration::from_secs(8);
-
-/// How long a submitted serve run suppresses a second wake for the same provider.
-///
-/// Long enough to cover a burst of client requests and a kernel that is genuinely booting; short
-/// enough that a kernel stuck in Kaggle's queue cannot disable the provider's only way to start.
-const WAKE_DEDUPE_WINDOW: Duration = Duration::from_secs(15 * 60);
-
-/// How long to ask Kaggle to wait for a worker to publish a log URL. The server caps this at
-/// 300 s; a queued kernel has no log to serve, and an immediate 500 is the normal answer.
-const LOG_WAIT_SECS: u64 = 45;
-
-/// Where the relay listens for a rental death. Both processes run on this machine, and the relay
-/// owns the park because it is what chooses an account and holds a request.
-const RELAY_RENTAL_DEATH_URL: &str = "http://127.0.0.1:20900/control/rental-death";
-
-/// Cap on a log body. A serve kernel prints a few hundred lines; a runaway loop must not exhaust
-/// the control plane memory.
-const MAX_LOG_BYTES: usize = 4 << 20;
-
-/// The request body for submitting a serve job.
 #[derive(Debug, Deserialize)]
 pub struct ServeSpec {
-    /// The Kaggle rental account this job bills (a config rental_accounts id).
     pub account: String,
-    /// The Kaggle username that owns the notebook. Required: identity is never invented.
     pub username: String,
-    /// The model to serve. Its repo and file name also derive the kernel slug.
     pub job: mr_core::lane::serve::ServeJob,
-    /// Optional full username/kernel-slug override.
     #[serde(default)]
     pub slug: Option<String>,
-    /// Optional session deadline; capped at the 12 h ceiling.
     #[serde(default)]
     pub deadline_secs: Option<u64>,
 }
 
-/// Per-serve-run metadata that persists across polls.
 #[derive(Debug, Clone)]
 struct ServeRunState {
     run_id: String,
@@ -1492,13 +1043,8 @@ struct ServeRunState {
     submitted_instant: Instant,
     deadline_secs: u64,
     routing_deadline: Instant,
-    /// The integer handle required by the cancellation tool.
     kernel_session_id: Option<i64>,
-    /// The endpoint the kernel published, once its log has been read and it is up.
     endpoint: Option<mr_core::lane::serve::ServeEndpoint>,
-    /// The job that submitted this run, kept so the provider record written on publish carries
-    /// every field a later wake needs (including a llama.cpp source build). Absent for a run
-    /// recovered from the journal, which only stores the tunnel identity.
     job: Option<mr_core::lane::serve::ServeJob>,
     state: RunStateEnum,
     detail: Option<String>,
@@ -1591,7 +1137,6 @@ impl ServeRunState {
     }
 }
 
-/// Shared registry of serve runs.
 #[derive(Debug, Default, Clone)]
 struct ServeRegistry {
     runs: Arc<Mutex<Vec<ServeRunState>>>,
@@ -1601,6 +1146,7 @@ impl ServeRegistry {
     async fn insert(&self, run: ServeRunState) {
         self.runs.lock().await.push(run);
     }
+
     async fn get(&self, run_id: &str) -> Option<ServeRunState> {
         self.runs
             .lock()
@@ -1609,21 +1155,18 @@ impl ServeRegistry {
             .find(|r| r.run_id == run_id)
             .cloned()
     }
+
     async fn update(&self, run_id: &str, updated: ServeRunState) {
         let mut runs = self.runs.lock().await;
         if let Some(pos) = runs.iter().position(|r| r.run_id == run_id) {
             runs[pos] = updated;
         }
     }
+
     async fn all(&self) -> Vec<ServeRunState> {
         self.runs.lock().await.clone()
     }
 
-    /// A run for this account and model that has not reached a terminal state.
-    ///
-    /// Matched on account and model rather than on slug because the slug is overridable per
-    /// submit: a wake derives its slug from the model file, so matching on slug would miss a run
-    /// an operator submitted under a name of their own and start a second kernel beside it.
     async fn live_for(&self, account: &str, model: &str) -> Option<ServeRunState> {
         self.runs
             .lock()
@@ -1636,27 +1179,12 @@ impl ServeRegistry {
     }
 }
 
-/// The text of a kernel log, and whether the session is still live.
 struct LogRead {
     text: String,
-    /// True when the answer was the persisted blob of a finished session rather than a live SSE
-    /// stream. A finished session can never publish again.
     finished: bool,
-    /// True when Kaggle said the session has no log yet (HTTP 500): queued, no worker allocated.
     not_ready: bool,
 }
 
-/// What one log read means for the session: the endpoint to route to, and the run's state.
-///
-/// * **An endpoint in the log** - running, and the journal learns the URL to route to.
-/// * **A finished log with no endpoint** - the session ran and never published; it failed. This
-///   is the only reading that ends a run, because it is the only one Kaggle states plainly: a
-///   persisted log is a session that is over.
-/// * **Anything else** - still queued or still starting, so the recorded endpoint is kept.
-///
-/// An HTTP 403 deliberately changes nothing. Kaggle returns it both for a deleted kernel and
-/// for a live one that has not published a log yet, so acting on it would retire a session that
-/// is still running and still billing.
 fn serve_step(
     read: &LogRead,
     previous: Option<mr_core::lane::serve::ServeEndpoint>,
@@ -1672,17 +1200,9 @@ fn serve_step(
     (endpoint, state)
 }
 
-/// Read a kernel's log stream in one REST call.
-///
-/// Three answers are meaningful and all three are Ok: a live SSE stream (the session is running),
-/// a persisted JSON blob (the session is done), and HTTP 500 (no worker yet - the normal state
-/// while queued). A 403 or 404 is ambiguous - deleted, not ours, or simply not started - so it is
-/// also Ok and likewise changes nothing.
 async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRead, KaggleError> {
     let url =
         format!("{KAGGLE_LOG_STREAM_BASE}/{owner}/{kernel}?waitForLogsUrlSeconds={LOG_WAIT_SECS}");
-    let client = sync_client()
-        .map_err(|e| KaggleError::Internal(format!("could not build the HTTPS client: {e}")))?;
     let request = Request::builder()
         .method(hyper::Method::GET)
         .uri(&url)
@@ -1692,7 +1212,8 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
         .body(Full::new(Bytes::new()))
         .map_err(|e| KaggleError::Internal(format!("could not build the log request: {e}")))?;
 
-    let response = match tokio::time::timeout(LOG_STREAM_TIMEOUT, client.request(request)).await {
+    let response = match tokio::time::timeout(LOG_STREAM_TIMEOUT, sync_client().request(request)).await
+    {
         Ok(Ok(response)) => response,
         Ok(Err(e)) => {
             return Err(KaggleError::KaggleApi(format!(
@@ -1716,11 +1237,6 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
     let collected = collect_log_body(response.into_body(), is_event_stream).await?;
 
     if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
-        // Ambiguous, and deliberately not an ending. Kaggle answers the same 403 for a deleted
-        // kernel and for a live one whose worker has not published a log yet - both measured.
-        // Calling this "finished" would retire a session that is still billing and still wanted,
-        // which is the one mistake the journal exists to prevent. So the run stays as it was, and
-        // the 403 is carried as detail for an operator to read.
         return Ok(LogRead {
             text: format!(
                 "Kaggle answered {status} for {owner}/{kernel}: deleted, or not visible to this account, or not started yet"
@@ -1730,7 +1246,6 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
         });
     }
     if status == StatusCode::INTERNAL_SERVER_ERROR {
-        // No worker allocated yet. Not an error: a queued kernel has no log.
         return Ok(LogRead {
             text: String::new(),
             finished: false,
@@ -1752,7 +1267,6 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
             not_ready: false,
         })
     } else {
-        // A finished session replays its log as a JSON array of stream events.
         Ok(LogRead {
             text: persisted_log_text(&body),
             finished: true,
@@ -1761,17 +1275,6 @@ async fn read_kernel_log(token: &str, owner: &str, kernel: &str) -> Result<LogRe
     }
 }
 
-/// Collect a log body, stopping at the sentinel or when a live stream goes quiet.
-///
-/// A running session's log is an SSE stream that Kaggle holds open: it pushes each line and then
-/// keeps the response alive for the next one, ending it only when the kernel ends. Collecting such
-/// a body to completion therefore waits for a stream that finishes when the session does - so the
-/// read sat for the whole timeout and gave up with "the kernel log body did not finish" while
-/// every line it wanted had already arrived in the first second. A serve run then never left
-/// `submitted`, never harvested its tunnel URL, and looked like a dead session that was in fact
-/// running. A live stream is now read frame by frame and closed at the END_OF_LOG sentinel, after
-/// LOG_STREAM_IDLE of silence, or at the size cap. The persisted blob of a finished session is a
-/// bounded body and is still read whole, under the longer timeout.
 async fn collect_log_body(
     body: hyper::body::Incoming,
     is_event_stream: bool,
@@ -1779,8 +1282,6 @@ async fn collect_log_body(
     let mut body = Limited::new(body, MAX_LOG_BYTES);
     let mut collected: Vec<u8> = Vec::new();
     loop {
-        // A live stream that has stopped talking has said everything it will say for now; waiting
-        // longer would only delay the poll that reads it. A bounded body gets the full timeout.
         let window = if is_event_stream {
             LOG_STREAM_IDLE
         } else {
@@ -1801,8 +1302,6 @@ async fn collect_log_body(
         if let Some(data) = frame.data_ref() {
             collected.extend_from_slice(data);
         }
-        // The sentinel is an SSE event name, so it is matched on the raw bytes rather than on the
-        // parsed payloads: `sse_data_lines` drops non-data lines, and the name is one of them.
         const SENTINEL: &[u8] = b"END_OF_LOG";
         if is_event_stream && collected.windows(SENTINEL.len()).any(|w| w == SENTINEL) {
             break;
@@ -1814,12 +1313,6 @@ async fn collect_log_body(
     Ok(Bytes::from(collected))
 }
 
-/// The concatenated data payloads of an SSE log stream.
-///
-/// Each event is one JSON object with a data string; the final sentinel event is named END_OF_LOG.
-/// Lines that are not data (comments, blank separators, event names) are dropped, and a payload
-/// that is not a JSON object is passed through as-is rather than discarded - the harvest only
-/// looks for its own sentinel, so an unexpected line is harmless.
 fn sse_data_lines(body: &str) -> String {
     let mut out = String::new();
     for line in body.lines() {
@@ -1848,7 +1341,6 @@ fn sse_data_lines(body: &str) -> String {
     out
 }
 
-/// The text of a persisted log blob: a JSON array of stream events, each with a data string.
 fn persisted_log_text(body: &str) -> String {
     let Ok(events) = serde_json::from_str::<Value>(body) else {
         return body.to_owned();
@@ -1865,50 +1357,22 @@ fn persisted_log_text(body: &str) -> String {
     out
 }
 
-/// POST /api/gpu/lanes/kaggle/serve
-///
-/// Submit a serve job: render the kernel, push it, and record the run so its log can be polled for
-/// the endpoint. The kernel slug derives from the model, so a caller gets a stable name without
-/// inventing one.
 async fn serve_kaggle(
     State(app_state): State<AppState>,
     TypedJson(spec): TypedJson<ServeSpec>,
 ) -> Result<Json<Value>, KaggleError> {
-    let deadline_secs = spec.deadline_secs.unwrap_or(MAX_DEADLINE_SECS);
-    if deadline_secs > MAX_DEADLINE_SECS {
-        return Err(KaggleError::Api(ApiError::bad(
-            "deadline_exceeds_cap",
-            format!(
-                "deadline_secs ({deadline_secs}) exceeds Kaggle's 12 h session cap (43200 s); we refuse to submit rather than silently clamp"
-            ),
-        )));
-    }
-    let slug = match &spec.slug {
-        Some(slug) if slug.contains('/') && !slug.split('/').any(str::is_empty) => slug.clone(),
-        Some(slug) => {
-            return Err(KaggleError::Api(ApiError::bad(
-                "slug_without_owner",
-                format!("{slug} is not a full Kaggle notebook slug; it needs username/kernel-slug"),
-            )))
-        }
-        None => format!(
-            "{}/{}",
-            spec.username,
-            serve_kernel_slug(&spec.job.model_file)
-        ),
-    };
-
-    let slug = validated_kernel_ref(&slug)?;
+    let deadline_secs = validated_deadline(spec.deadline_secs)?;
+    let slug = resolve_slug(spec.slug.as_deref(), &spec.username, || {
+        mr_core::lane::serve::serve_kernel_slug(&spec.job.model_file)
+    })?;
 
     let script = mr_core::lane::serve::render_serve_script(&spec.job)
         .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))?;
-    let request = serve_notebook_request(&spec.job, &slug, &script, deadline_secs)?;
+    let request = mr_core::lane::serve::serve_notebook_request(&spec.job, &slug, &script, deadline_secs)
+        .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))?;
     let token = kaggle_credential(&app_state, &spec.account).await?;
     let (result, session_id) =
         save_and_start_session(&token, request, &slug, true, "NVIDIA_TESLA_T4").await?;
-    // Refuse before anything is recorded. A serve record is a claim that a kernel exists and is
-    // billing; writing one for a submission Kaggle declined is worse than answering with the
-    // refusal, because nothing can ever cancel a session that was never created.
     if let Some(refusal) = save_notebook_refusal(&result) {
         return Err(KaggleError::Api(ApiError::bad(
             "kaggle_refused_submission",
@@ -1928,7 +1392,7 @@ async fn serve_kaggle(
     let submitted_instant = Instant::now();
     let run = ServeRunState {
         run_id: run_id.clone(),
-        account: spec.account.clone(),
+        account: spec.account,
         slug: slug.clone(),
         model: spec.job.model_file.clone(),
         submitted_at: epoch_seconds(),
@@ -1953,47 +1417,12 @@ async fn serve_kaggle(
     })))
 }
 
-/// The kernel slug for a serve job: the GGUF stem, lower-cased, serve- prefixed.
-fn serve_kernel_slug(model_file: &str) -> String {
-    mr_core::lane::serve::serve_kernel_slug(model_file)
-}
-
-/// The save_notebook payload for a serve job: the fine-tune shape, with the rendered serve kernel
-/// as the text and no datasets.
-fn serve_notebook_request(
-    job: &mr_core::lane::serve::ServeJob,
-    slug: &str,
-    script: &str,
-    deadline_secs: u64,
-) -> Result<Value, KaggleError> {
-    mr_core::lane::serve::serve_notebook_request(job, slug, script, deadline_secs)
-        .map_err(|e| KaggleError::Api(ApiError::bad("invalid_job", e)))
-}
-
-/// GET /api/gpu/lanes/kaggle/serve/{run_id}
-///
-/// Report a serve run, reading its kernel log for the published endpoint. A run whose kernel has
-/// not published yet is submitted, not an error: a fresh GPU kernel queues, pulls an image and
-/// downloads ~12 GB before it can print anything.
-/// Point a provider at the tunnel a live serve just published.
-///
-/// The quick tunnel a Kaggle kernel opens is minted per session, so the URL a provider was
-/// configured with dies the moment that kernel restarts. Until now the only thing that re-bound
-/// it was an operator calling `create-serve-deployment` by hand, which meant every fresh run left
-/// the provider pointing at a dead host and every request through it failing with a bare
-/// connect error.
-///
-/// This is the same provider shape `create-serve-deployment` writes - one provider per
-/// (platform, model), updated in place so a re-publish replaces the stale URL instead of
-/// accumulating a second provider for the same weights - reached from the serve poll instead of
-/// from a panel click. It is idempotent: a poll that finds the URL already correct writes
-/// nothing, which matters because the poll runs on every status read.
 async fn repoint_serve_provider(
     state: &AppState,
     run: &ServeRunState,
     endpoint: &mr_core::lane::serve::ServeEndpoint,
 ) -> Result<bool, ApiError> {
-    let platform = mr_core::rental::RentalPlatform::Kaggle.as_str().to_owned();
+    let platform = RentalPlatform::Kaggle.as_str().to_owned();
     let provider_id = crate::gpu_api::serve_provider_id(&platform, &run.model);
     let base_url = endpoint.base_url.trim().trim_end_matches('/').to_owned();
     if base_url.is_empty() {
@@ -2002,9 +1431,7 @@ async fn repoint_serve_provider(
     let model_id = run.model.clone();
 
     let _mutation = state.mutation_lock.lock().await;
-    let current = state.current_config().await;
-
-    let mut next = current.clone();
+    let mut next = state.current_config().await;
     if let Some(provider) = next
         .providers
         .iter_mut()
@@ -2038,11 +1465,7 @@ async fn repoint_serve_provider(
     let mut provider =
         mr_core::Provider::new(provider_id.clone(), mr_core::Dialect::OpenAi, &base_url);
     provider.label = Some(format!("{model_id} ({platform} tunnel)"));
-    // Bearer with no stored secret: the relay sends no Authorization header at all, which is what
-    // an open llama-server wants.
     provider.auth = mr_core::AuthKind::Bearer;
-    // A quick tunnel holds a response open while the model thinks; the defaults are tuned for
-    // hosted APIs that answer promptly.
     provider.idle_timeout_ms = 0;
     provider.total_timeout_ms = 0;
     provider.note = Some(
@@ -2069,8 +1492,6 @@ async fn repoint_serve_provider(
         "ctx": endpoint.ctx,
     });
     if let Some(job) = run.job.as_ref() {
-        // Keep the exact job that produced this tunnel so a wake can rebuild it, including a
-        // llama.cpp source build a stock release cannot replace.
         if let Some(map) = serve_record.as_object_mut() {
             map.insert("model_repo".to_owned(), json!(job.model_repo));
             map.insert("model_file".to_owned(), json!(job.model_file));
@@ -2130,8 +1551,6 @@ fn withdraw_serve_tunnel(config: &mut mr_core::config::Config, run: &ServeRunSta
             }),
         };
         if owns_tunnel && provider.enabled {
-            // Keep the provider and its wake recipe in config. Disabled providers are omitted
-            // from the relay snapshot, and a fresh run can re-enable this provider on publish.
             provider.enabled = false;
             serve.insert("routing_suspended".to_owned(), Value::Bool(true));
             changed = true;
@@ -2177,14 +1596,9 @@ async fn get_serve_status(
     })))
 }
 
-/// Tell the relay that a rented machine died, so it parks the whole platform.
-///
-/// Best-effort on purpose: the park is a safety measure, and a relay that is down or slow must
-/// not turn a finished serve run into a failed poll. The run is already marked ended in the
-/// journal by the time this runs, which is the durable part.
-async fn report_rental_death(run: &ServeRunState, detail: Option<&str>) {
-    let body = serde_json::json!({
-        "platform": mr_core::rental::RentalPlatform::Kaggle.as_str(),
+async fn report_rental_death(state: &AppState, run: &ServeRunState, detail: Option<&str>) {
+    let body = json!({
+        "platform": RentalPlatform::Kaggle.as_str(),
         "detail": detail.map(|d| format!("serve run {} ({}) on {}: {}", run.run_id, run.slug, run.account, d)),
     });
     let control_token = match mr_core::control_auth::load_token() {
@@ -2194,33 +1608,25 @@ async fn report_rental_death(run: &ServeRunState, detail: Option<&str>) {
             return;
         }
     };
-    let client = match sync_client() {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::warn!(%error, "could not build the client that reports a rental death");
-            return;
-        }
-    };
+    let url = relay_control_url(state, "/control/rental-death");
     let request = match Request::builder()
         .method(hyper::Method::POST)
-        .uri(RELAY_RENTAL_DEATH_URL)
+        .uri(&url)
         .header(header::CONTENT_TYPE, "application/json")
         .header(mr_core::control_auth::HEADER, control_token.as_str())
-        .body(http_body_util::Full::new(hyper::body::Bytes::from(
-            body.to_string(),
-        ))) {
+        .body(Full::new(Bytes::from(body.to_string())))
+    {
         Ok(request) => request,
         Err(error) => {
             tracing::warn!(%error, "could not build the rental-death request");
             return;
         }
     };
-    if let Err(error) = client.request(request).await {
+    if let Err(error) = sync_client().request(request).await {
         tracing::warn!(%error, "could not report a rental death to the relay");
     }
 }
 
-/// What one poll of a serve run learned.
 struct ServePoll {
     endpoint: Option<mr_core::lane::serve::ServeEndpoint>,
     state: RunStateEnum,
@@ -2229,15 +1635,6 @@ struct ServePoll {
     finished: bool,
 }
 
-/// Advance one serve run by one poll: read its kernel log, harvest the tunnel the kernel
-/// published, re-bind the provider to that tunnel, and keep the rental journal in step.
-///
-/// Shared deliberately by the status handler and the background supervisor. They must do exactly
-/// the same work, because they answer two different clients: the handler answers an operator who
-/// asked, and the supervisor answers a **request held behind a down rental endpoint** — a client
-/// that is waiting on a boot nobody asked about. Before this was shared the supervisor did not
-/// exist, so a held request re-dialled a URL nothing was going to update and the tunnel a fresh
-/// kernel published stayed invisible until someone happened to read the status by hand.
 async fn advance_serve(
     app_state: &AppState,
     run: &ServeRunState,
@@ -2290,7 +1687,7 @@ async fn advance_serve(
     app_state.kaggle.serves.update(&run.run_id, updated).await;
     drop(transition);
     if state == RunStateEnum::Failed {
-        report_rental_death(run, detail.as_deref()).await;
+        report_rental_death(app_state, run, detail.as_deref()).await;
     }
 
     Ok(ServePoll {
@@ -2310,7 +1707,6 @@ async fn check_serve_state(
     current_serve_poll(app_state, run).await
 }
 
-/// Called under the serve transition lock, including after any remote log read.
 async fn current_serve_poll(
     app_state: &AppState,
     run: &ServeRunState,
@@ -2337,27 +1733,9 @@ async fn current_serve_poll(
     Ok(None)
 }
 
-/// How often the supervisor re-reads a serve run that has not published a tunnel yet.
-///
-/// A serve kernel queues, pulls an image and downloads the weights before it can print anything;
-/// fifteen seconds is fast enough that a published tunnel is picked up well inside a held
-/// request's cold-start budget, and slow enough that an idle process does not hammer Kaggle.
-const SERVE_SUPERVISOR_INTERVAL: Duration = Duration::from_secs(15);
-
-/// Poll every in-flight serve run until each one publishes a tunnel or ends.
-///
-/// This is what closes the loop the request path opens: the relay holds a client behind a down
-/// rental endpoint, and something has to notice when that rental comes up. Without it the hold
-/// re-dials a dead URL until its budget runs out and then fails over — the exact behaviour the
-/// hold exists to avoid.
-///
-/// Bounded per tick by the registry's size, which is the number of serves this process started,
-/// so an instance with no serves costs one lock acquisition every interval and nothing else.
 pub fn spawn_serve_supervisor(state: AppState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(SERVE_SUPERVISOR_INTERVAL);
-        // Missed ticks are not owed: a slow Kaggle read must not queue a burst of catch-up polls
-        // behind it, each one spending a fresh log request.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
@@ -2389,10 +1767,6 @@ pub fn spawn_serve_supervisor(state: AppState) {
                         }
                     }
                     Err(error) => {
-                        // A log that is not ready yet is the ordinary case for a booting kernel,
-                        // so this is not an error; it is reported at info all the same, because a
-                        // supervisor that only speaks at debug is indistinguishable from one that
-                        // is not running, and that is exactly the doubt this line removes.
                         tracing::info!(run_id = %run.run_id, slug = %run.slug, ?error, "serve supervisor poll did not advance");
                     }
                 }
@@ -2401,31 +1775,12 @@ pub fn spawn_serve_supervisor(state: AppState) {
     });
 }
 
-/// The last n non-empty lines of a log, for an error detail.
 fn last_log_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let start = lines.len().saturating_sub(n);
     lines[start..].join("\n")
 }
 
-/// POST /api/gpu/lanes/kaggle/serve/wake
-///
-/// Start the serve a provider is bound to, so a client request can wake its own machine.
-///
-/// The relay holds a request when a rental endpoint is down, because re-dialling is what turns a
-/// booting kernel into a served request. For Kaggle that only helps if something actually starts
-/// the kernel: re-dialling a dead tunnel forever wakes nothing. This is the thing that starts it,
-/// and it is addressed by **provider id** rather than by a whole spec because the relay knows the
-/// provider it was about to call and nothing else - the username, account and job that produced
-/// the provider are recorded in its serve record, which is the same record that built it.
-///
-/// Idempotent by state rather than by timestamp: a provider whose serve is already submitted,
-/// running or ready is answered with that run and no second kernel is submitted, so a burst of
-/// client requests costs one kernel.
-///
-/// Costs real quota. A wake submits a GPU session that bills until its deadline or until it is
-/// cancelled, which is why this is a distinct endpoint a caller opts into rather than a side
-/// effect of reading a status.
 async fn wake_serve(
     State(app_state): State<AppState>,
     TypedJson(body): TypedJson<WakeServeSpec>,
@@ -2486,13 +1841,6 @@ async fn wake_serve(
             "the serve record names no model, so no kernel can be rendered",
         ))
     })?;
-    // Already on its way: answer with that run instead of submitting a second kernel, so a burst
-    // of client requests costs one. The window is bounded rather than open-ended, because a run
-    // that has sat in `submitted` without producing an endpoint is not making progress - it is a
-    // kernel stuck in Kaggle's queue - and letting it suppress wakes forever would turn one stuck
-    // kernel into a provider that can never be started again. Past the window a fresh submit is
-    // the only thing that can make progress, and Kaggle's own batch cap is what stops the repeats
-    // from piling up.
     if let Some(existing) = app_state
         .kaggle
         .serves
@@ -2509,10 +1857,6 @@ async fn wake_serve(
         })));
     }
 
-    // The job is rebuilt from the record, which carries every field a render needs. A field the
-    // record lacks is refused rather than defaulted: a default would boot a machine that serves
-    // something other than what this provider promises, and the provider's base_url would then
-    // point at a tunnel for the wrong model.
     let job_value = json!({
         "model_repo": serve.get("model_repo").cloned().unwrap_or(Value::Null),
         "model_file": model_file,
@@ -2559,21 +1903,13 @@ async fn wake_serve(
     Ok(Json(reply))
 }
 
-/// The request body for waking a serve by provider id.
 #[derive(Debug, Deserialize)]
 pub struct WakeServeSpec {
-    /// The provider whose kernel should be started.
     pub provider_id: String,
-    /// Optional session deadline; capped at the 12 h ceiling, like a direct submit.
     #[serde(default)]
     pub deadline_secs: Option<u64>,
 }
 
-/// POST /api/gpu/lanes/kaggle/serve/{run_id}/cancel
-///
-/// Stop a serve session. Needs the integer session id `create_notebook_session` returned; a run
-/// that has none - one recovered from a journal written before the id was persisted - is answered
-/// 409 rather than guessed at, because a wrong id would cancel somebody else's kernel.
 async fn cancel_serve(
     State(app_state): State<AppState>,
     Path(run_id): Path<String>,
@@ -2627,9 +1963,6 @@ async fn cancel_serve(
     })))
 }
 
-/// GET /api/gpu/lanes/kaggle/serves
-///
-/// List serving runs, including live sessions restored from the journal.
 async fn list_serves(State(app_state): State<AppState>) -> Json<Value> {
     let runs = app_state.kaggle.serves.all().await;
     let items: Vec<Value> = runs

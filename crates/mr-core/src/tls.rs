@@ -1,23 +1,9 @@
-//! Built-in TLS termination for the relay and the control plane.
-//!
-//! Both listeners take an optional `tls` block (`cert` + `key` PEM paths). When it is present the
-//! listener serves HTTPS instead of HTTP. The obvious source of a trusted pair on a tailnet is
-//! Tailscale's own `tailscale cert` (publicly trusted, MagicDNS hostname, auto-renewable); the
-//! paths are read from disk at startup, so renewing the files requires a restart.
-//!
-//! Nothing here invents a certificate: a missing file, an unreadable file, or a key that does not
-//! match the certificate is a startup error that names the file.
-
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
 use rustls::ServerConfig;
 
-/// Load a rustls server configuration from a certificate and a private key in PEM form.
-///
-/// Both files must exist, the certificate chain must contain at least one certificate, and the key
-/// must be a PKCS#8 private key (what `tailscale cert` and `openssl req` write).
 pub fn server_config(cert_path: &Path, key_path: &Path) -> Result<ServerConfig, String> {
     let cert_file = File::open(cert_path).map_err(|e| {
         format!(

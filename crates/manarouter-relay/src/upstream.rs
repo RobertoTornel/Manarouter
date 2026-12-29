@@ -1,34 +1,3 @@
-//! The upstream HTTP client: pooling, timeouts, and streaming passthrough.
-//!
-//! # What this module owns, and what it deliberately does not
-//!
-//! It owns everything about talking to a provider over TCP and TLS: connection reuse, the four
-//! timeouts, HTTP/2 negotiation, and the mechanics of getting a response body back without
-//! buffering it. Proxy endpoints are carried on [`UpstreamRequest`]: a proxied request is served
-//! only by the pool of its own proxy, and a proxy that cannot carry the request fails it — see
-//! `UpstreamRequest::proxy` for the fail-closed rule.
-//!
-//! It does **not** decide anything. It does not choose a provider, choose an account, attach a
-//! credential, build a route, translate a body, or know what a combo is. Those decisions were all
-//! made before the request arrived, and this module receives a fully formed request.
-//!
-//! # Why a hand-rolled pool rather than `reqwest`
-//!
-//! `reqwest` is convenient, and it was rejected for three concrete reasons:
-//!
-//! 1. **It buffers.** Reaching `bytes()` or `json()` reads the whole body. A router whose memory use
-//!    scales with response length is a router that falls over on the first long stream. This module
-//!    hands back an unread body and lets the caller pipe it.
-//! 2. **Its timeouts are request-scoped.** The relay needs a time-to-first-byte timeout that is
-//!    *separate* from the total timeout, because the hedged race keys on TTFB and a model that
-//!    thinks for 40 seconds before answering well must not be killed as if it had hung.
-//! 3. **It owns its connection pool behind its own client type**, which makes per-provider
-//!    `http2` preferences and per-provider idle settings awkward to express. Here they are fields on
-//!    the request.
-//!
-//! The cost is that this module is more code than a `reqwest` call. The benefit is that the
-//! properties above are enforced by construction rather than by remembering to configure them.
-
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -37,138 +6,45 @@ use http_body_util::BodyExt as _;
 use mr_core::model::Http2Preference;
 use rustls::client::Resumption;
 
-/// Everything needed to issue one upstream request.
-///
-/// Owned rather than borrowed so a request can be moved into a spawned task — which the hedged race
-/// requires, since it dispatches several at once and drops the losers.
 #[derive(Debug)]
 pub struct UpstreamRequest {
-    /// Almost always `POST`; `GET` is used for `/models` discovery.
     pub method: Method,
-    /// The absolute URL, already joined from the provider's base URL and the route's path.
     pub url: String,
-    /// The complete header set, credential already attached.
-    ///
-    /// Built by the caller because attaching a credential depends on `AuthKind`, which is routing
-    /// policy, and because a header the caller cannot see is a header the caller cannot log.
     pub headers: HeaderMap,
-    /// A pre-resolved proxy endpoint, when selection and the vault lookup chose one.
-    ///
-    /// `None` means a direct connection. `Some` means the request is written through that proxy
-    /// and **only** through it: if the tunnel cannot be established, [`Upstream::send`] fails the
-    /// request with [`UpstreamError::Proxy`] rather than egress directly. The decision record
-    /// (D4) is the reason — the next provider in a fallback might egress directly, and the
-    /// operator pinned this egress precisely so the request could not leave any other way. This
-    /// is the fail-closed rule, and it holds whether or not the request reached the provider.
     pub proxy: Option<crate::proxy::ProxyEndpoint>,
-    /// The request body. Empty for a `GET`.
     pub body: Bytes,
-    /// Whether to negotiate HTTP/2.
     pub http2: Http2Preference,
-    /// How long the TCP and TLS handshake may take.
     pub connect_timeout: Duration,
-    /// How long to wait for the first byte of the response *body*.
-    ///
-    /// Note "body": response *headers* arriving quickly is not success. A provider that accepts a
-    /// request and then stalls has not answered, and the race must see that stall.
     pub ttfb_timeout: Duration,
-    /// How long the whole request may take. `None` disables the limit, which is correct for a long
-    /// streamed generation and wrong for anything else.
     pub total_timeout: Option<Duration>,
 }
 
-/// A response whose body has **not** been read.
-///
-/// The body is a `hyper::body::Incoming` rather than `Bytes` precisely so that the caller can pipe
-/// it onward frame by frame. Anything that turns this into a `Vec<u8>` is a bug.
 #[derive(Debug)]
 pub struct UpstreamResponse {
-    /// The upstream's status. A 4xx or 5xx is returned as a *successful* result: it is a valid
-    /// answer from the upstream, and deciding whether to fall back is the caller's job.
     pub status: StatusCode,
-    /// The upstream's response headers, for forwarding and for rate-limit signal extraction.
     pub headers: HeaderMap,
-    /// The unread body.
     pub body: Body,
-    /// How long the first body byte took, measured from just before the request was written.
-    ///
-    /// This is what the hedged race compares against the eligibility window.
     pub ttfb: Duration,
-    /// `true` when the response was answered from an already-open connection.
-    ///
-    /// Surfaced because it is the difference between a 5 ms request and a 200 ms one, and because a
-    /// pool that has silently stopped reusing connections is otherwise invisible.
-    ///
-    /// It is always `false` for a **proxied** request: the reuse flag is reported by the connector
-    /// that opened the connection, and a tunnel through a proxy is opened by this crate's own
-    /// connector, which has no way to say whether the pool handed it an old connection or a new
-    /// one. A `false` here means "not known", not "not reused".
     pub reused_connection: bool,
 }
 
-/// The response body, in a form that can be streamed without buffering.
-///
-/// A concrete enum rather than a boxed trait object: there are exactly three cases, the
-/// non-generic type keeps the call sites readable, and it implements [`http_body::Body`] so it can
-/// be handed straight to hyper.
-///
-/// # Why `Streaming` carries a `first` frame
-///
-/// [`Upstream::send`] must report the time to the first byte of the **body**, because that is the
-/// metric the hedged race compares against its window. Measuring it means pulling one frame off the
-/// upstream's stream — and a pulled frame that is then dropped is the beginning of the response,
-/// silently lost.
-///
-/// So the frame is not dropped: it is stored here and yielded before the rest of the stream. The
-/// alternative designs are both worse. Buffering the whole body defeats streaming; re-requesting
-/// on a race would double the spend. The handoff is the honest way to measure TTFB and still
-/// deliver every byte, and putting it in the type means a caller cannot forget it.
 #[derive(Debug)]
 pub enum Body {
-    /// A streaming body from the upstream, with the already-measured first frame alongside it.
     Streaming {
-        /// The frame pulled to measure TTFB. Yielded first, exactly once.
-        ///
-        /// `None` means the stream ended immediately, which is legal for a `204` or a `HEAD`.
         first: Option<http_body::Frame<Bytes>>,
-        /// Everything after that frame, or `None` when there is nothing after it.
-        ///
-        /// `None` is not a placeholder for a test: an upstream response whose entire body arrived in
-        /// the first frame genuinely has no remainder, and representing that as an absent stream
-        /// rather than an empty one means the type can say so. It also makes the type constructible
-        /// without a network, which is what allows the frame handoff to be tested at all —
-        /// `hyper::body::Incoming` has no public constructor, and a body type that cannot be built
-        /// in a test is a body type whose framing bugs are found in production.
         rest: Option<hyper::body::Incoming>,
     },
-    /// A complete body already in memory. Used for synthesized responses such as a locally generated
-    /// routing error, never for an upstream's answer.
     Complete(Bytes),
-    /// A body a task writes into, for a provider the pooled client cannot express.
-    ///
-    /// The Cursor agent endpoint is a bidirectional HTTP/2 stream: the server asks questions while
-    /// the answer is being written, so the relay writes a request body without closing the stream.
-    /// `hyper`'s client cannot do that, so that transport opens its own `h2` stream and hands back a
-    /// channel here instead. The response is otherwise ordinary — same renderer, same tap, same
-    /// quota accounting — which is the point of adapting at the body rather than at the server.
     Channel(ChannelBody),
-    /// No body.
     Empty,
 }
 
-/// A response body fed by an `mpsc` channel.
-///
-/// Infallible by construction: a provider failure mid-stream is rendered *into* the stream by the
-/// driver that owns the exchange (an SSE `error` frame, which an OpenAI client already knows how to
-/// read), because a body error would make the relay treat the whole response as failed and drop the
-/// partial answer the client has already received.
 #[derive(Debug)]
 pub struct ChannelBody {
     rx: tokio::sync::mpsc::Receiver<Bytes>,
 }
 
 impl ChannelBody {
-    /// Wrap the receiving end of a channel a driver task writes into.
     pub fn new(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Self {
         Self { rx }
     }
@@ -182,13 +58,10 @@ impl http_body::Body for ChannelBody {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Bytes>, Self::Error>>> {
-        // `Receiver` is `Unpin`, so the pin is a formality imposed by the trait.
         match self.rx.poll_recv(cx) {
             std::task::Poll::Ready(Some(bytes)) => {
                 std::task::Poll::Ready(Some(Ok(http_body::Frame::data(bytes))))
             }
-            // The sender being dropped is the end of the body: the driver has finished, or the
-            // client went away and the task was cancelled.
             std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
@@ -196,42 +69,21 @@ impl http_body::Body for ChannelBody {
 }
 
 impl Body {
-    /// Whether this body is already entirely in memory.
-    ///
-    /// Lets a caller take the cheap path for a synthesized response without matching on the variant.
     pub fn is_complete(&self) -> bool {
         matches!(self, Body::Complete(_) | Body::Empty)
     }
 
-    /// The bytes of the first frame, if the body already holds it.
-    ///
-    /// The frame pulled to measure TTFB is stored here until the body is polled, so a caller that
-    /// only wants to *read* it — an error body's reset instant, say — can do so without consuming
-    /// anything and without the risk that comes with buffering a stream. `None` means the answer is
-    /// not available cheaply yet; a caller must then fall back rather than wait.
     pub fn first_frame_bytes(&self) -> Option<&Bytes> {
         match self {
             Body::Complete(bytes) => Some(bytes),
             Body::Streaming { first, .. } => first.as_ref().and_then(|f| f.data_ref()),
-            // A channel's bytes are written by another task at a time this caller cannot know, so
-            // there is no first frame to read without consuming it.
             Body::Channel(_) | Body::Empty => None,
         }
     }
 }
 
-/// The content type of Freecode's inference-progress envelope.
-///
-/// A request that advertises `x-freecode-inference-progress: 1` — which the desktop client always
-/// does on inference — is answered with a *progress stream* rather than a plain HTTP response:
-/// newline-delimited JSON records (`{"queued":true|false}`, `{"fallback":"rate_limited"}`-style
-/// notices) ending in a `{"status":<code>,"headers":[[name,value]...]}` record, with the real
-/// response's bytes following inline after that record's newline. The desktop reader is `Xle` in
-/// the bundled runtime; the relay reproduces it so a relayed client sees the reply the desktop
-/// app would see, not the envelope the desktop app unwraps.
 pub const INFERENCE_PROGRESS_CONTENT_TYPE: &str = "application/vnd.freecode.inference-progress";
 
-/// Whether `content_type` names the inference-progress envelope.
 pub fn is_inference_progress(content_type: Option<&str>) -> bool {
     content_type
         .and_then(|value| value.split(';').next())
@@ -239,14 +91,9 @@ pub fn is_inference_progress(content_type: Option<&str>) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case(INFERENCE_PROGRESS_CONTENT_TYPE))
 }
 
-/// The upper bound on one envelope record. Envelope records are tiny control lines; a longer one
-/// is malformed, and refusing to buffer it is what keeps a hostile stream from growing memory.
 const PROGRESS_MAX_RECORD: usize = 16 * 1024;
 
-/// The terminal record of a progress envelope: the real response's status and headers.
 fn progress_terminal_record(value: &serde_json::Value) -> Option<(u16, HeaderMap)> {
-    // Progress and fallback notices are not the response; only a record that carries a numeric
-    // in-range `status` and a header list names it. Anything else is a malformed envelope.
     if value.get("queued").is_some() || value.get("fallback").is_some() {
         return None;
     }
@@ -273,11 +120,6 @@ fn progress_terminal_record(value: &serde_json::Value) -> Option<(u16, HeaderMap
     Some((status, map))
 }
 
-/// Scan one chunk of a progress envelope for its terminal record.
-///
-/// Appends `bytes` to `buffer`, then parses every complete newline-terminated record it holds.
-/// Returns the terminal record when found — with everything after its newline left in `buffer` —
-/// and `None` while the terminal record is still outstanding.
 fn scan_progress_chunk(
     bytes: &[u8],
     buffer: &mut Vec<u8>,
@@ -293,8 +135,6 @@ fn scan_progress_chunk(
         }
         let value: serde_json::Value = match serde_json::from_slice(line) {
             Ok(value) => value,
-            // A partial or foreign line is not an envelope record; the outer content-type
-            // check already said this body is one, so this is a malformed envelope.
             Err(error) => {
                 return Err(UpstreamError::Body(format!(
                     "malformed inference progress record: {error}"
@@ -304,29 +144,18 @@ fn scan_progress_chunk(
         if let Some(found) = progress_terminal_record(&value) {
             return Ok(Some(found));
         }
-        // Progress (`queued`) and fallback notices are consumed and the scan continues.
     }
     Ok(None)
 }
 
-/// The outcome of unwrapping a progress envelope.
 #[derive(Debug)]
 pub struct UnwrappedProgress {
-    /// The real response's status, from the terminal record.
     pub status: u16,
-    /// The real response's headers, from the terminal record.
     pub headers: HeaderMap,
-    /// Real response bytes read while looking for the terminal record. Yielded before `rest`.
     pub leading: Bytes,
-    /// The unread remainder of the upstream stream, if any.
     pub rest: Option<hyper::body::Incoming>,
 }
 
-/// Read a Freecode inference-progress envelope to its terminal record.
-///
-/// `first` is the already-pulled TTFB frame; `inner` is the unread remainder. Returns the real
-/// response's status and headers plus the real body in stream order. The timeout bounds each
-/// subsequent read so a stalled envelope cannot hold the request past its budget.
 async fn unwrap_inference_progress(
     first: Option<http_body::Frame<Bytes>>,
     mut inner: hyper::body::Incoming,
@@ -375,13 +204,11 @@ async fn unwrap_inference_progress(
         None => read_one.await?,
     };
 
-    // Everything after the terminal record's newline is the real body already in hand.
     let leading = Bytes::from(buffer);
     Ok((status, headers, Body::resumed(leading, Some(inner))))
 }
 
 impl Body {
-    /// Wrap already-read real-body bytes plus the unread remainder as a streaming body.
     fn resumed(leading: Bytes, rest: Option<hyper::body::Incoming>) -> Body {
         let first = (!leading.is_empty()).then(|| http_body::Frame::data(leading));
         Body::Streaming { first, rest }
@@ -396,14 +223,10 @@ impl http_body::Body for Body {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Bytes>, hyper::Error>>> {
-        // Every variant is `Unpin` — `Incoming` is, and the others hold no self-references — so
-        // `get_mut` is sound and the pinning is a formality imposed by the trait.
         let this = self.get_mut();
         match this {
             Body::Streaming { first, rest } => {
                 if let Some(frame) = first.take() {
-                    // The stored frame is delivered before anything from the live stream, which is
-                    // what keeps the response intact.
                     return std::task::Poll::Ready(Some(Ok(frame)));
                 }
                 match rest {
@@ -415,9 +238,6 @@ impl http_body::Body for Body {
                 if bytes.is_empty() {
                     return std::task::Poll::Ready(None);
                 }
-                // `mem::take` so a second poll returns `None` rather than repeating the body. A
-                // body that yields its payload twice would corrupt any consumer that trusts
-                // `is_end_stream`.
                 std::task::Poll::Ready(Some(Ok(http_body::Frame::data(std::mem::take(bytes)))))
             }
             Body::Channel(channel) => match std::pin::Pin::new(channel).poll_frame(cx) {
@@ -432,13 +252,8 @@ impl http_body::Body for Body {
 
     fn is_end_stream(&self) -> bool {
         match self {
-            // Only knowable when there is no remainder. A live `Incoming` exposes no synchronous
-            // end-of-stream flag, so claiming `true` would truncate the response; `false` costs one
-            // extra poll and cannot lose data.
             Body::Streaming { first, rest } => first.is_none() && rest.is_none(),
             Body::Complete(b) => b.is_empty(),
-            // Knowable only by polling: the driver may have written nothing yet and still be about
-            // to. Claiming the end here would truncate the answer.
             Body::Channel(_) => false,
             Body::Empty => true,
         }
@@ -447,8 +262,6 @@ impl http_body::Body for Body {
     fn size_hint(&self) -> http_body::SizeHint {
         match self {
             Body::Complete(b) => http_body::SizeHint::with_exact(b.len() as u64),
-            // A streamed upstream response has no declared length in the common case: providers use
-            // chunked transfer encoding precisely because they cannot know the length up front.
             Body::Streaming { .. } | Body::Channel(_) | Body::Empty => {
                 http_body::SizeHint::default()
             }
@@ -456,101 +269,46 @@ impl http_body::Body for Body {
     }
 }
 
-/// Errors from the upstream client.
-///
-/// Deliberately distinguishes the cases the caller must react to differently. A connect failure and
-/// a first-byte timeout both mean "try the next step", but they mean different things to the quota
-/// tracker and different things in the log, and collapsing them would lose that.
 #[derive(Debug, thiserror::Error)]
 pub enum UpstreamError {
-    /// The URL could not be parsed, or used a scheme other than `http`/`https`.
     #[error("invalid upstream url: {0}")]
     BadUrl(String),
-    /// A header name or value was not valid. A bug in the caller, not the provider's fault.
     #[error("invalid header: {0}")]
     BadHeader(String),
-    /// The connection could not be established within the connect timeout.
     #[error("connect timeout after {0:?}")]
     ConnectTimeout(Duration),
-    /// The connection failed — refused, DNS failure, TLS verification failure.
     #[error("connect failed: {0}")]
     Connect(String),
-    /// The request was written but no response headers arrived in time.
     #[error("response headers timeout after {0:?}")]
     HeadersTimeout(Duration),
-    /// Headers arrived but the body never produced a first byte.
-    ///
-    /// This is the case the whole separate-TTFB design exists for: the provider accepted the
-    /// request and then stalled, which is exactly when a hedge should move on.
     #[error("no response body within {0:?}")]
     TtfbTimeout(Duration),
-    /// The transfer failed part-way through.
     #[error("upstream body error: {0}")]
     Body(String),
-    /// The whole request exceeded its total timeout.
     #[error("total timeout after {0:?}")]
     TotalTimeout(Duration),
-    /// The TLS stack could not be initialised. Fatal at startup, not per request.
     #[error("tls setup failed: {0}")]
     Tls(String),
-    /// The body was too large to buffer for a non-streaming request.
     #[error("upstream response exceeded {0} bytes")]
     BodyTooLarge(usize),
-    /// The proxy could not be reached, or refused the tunnel.
-    ///
-    /// A distinct variant because it is not the provider that failed: the request never left the
-    /// machine, and the operator needs to be told that the *egress* is broken rather than that the
-    /// provider is down. It is also the variant that must never be retried as a direct connection:
-    /// the tunnel may have carried the request before it broke, and a retry would send it twice.
     #[error("proxy egress failed: {0}")]
     Proxy(String),
 }
 
-/// The result type for this module.
 pub type Result<T> = std::result::Result<T, UpstreamError>;
 
-/// A client with a connection pool, shared by every worker in the relay.
-///
-/// Cloning is cheap and shares the pool. Exactly one instance should exist per process so that
-/// connections are not siloed per worker, which would multiply the number of TCP connections and
-/// defeat the point of pooling.
 #[derive(Debug, Clone)]
 pub struct Upstream {
     inner: std::sync::Arc<UpstreamInner>,
 }
 
-/// The shared client, and the pool settings that were used to build it.
-///
-/// The pool settings are kept as fields even though hyper owns the pool, because they are reported
-/// by `tools/bench` and by the panel's diagnostic view: "the pool is configured for 4 idle
-/// connections per host" is the first thing to check when requests are mysteriously slow, and
-/// re-deriving it from the configuration would risk reporting something other than what was built.
 struct UpstreamInner {
-    /// How long an idle connection is kept before being closed.
     pool_idle: Duration,
-    /// How many idle connections are kept per host.
-    ///
-    /// Four by default rather than one, because a hedge may need three at once and a fourth
-    /// concurrent request should not have to wait for a handshake. See
-    /// `docs/16-latency-engineering.md` §3.2.
     pool_max_idle_per_host: usize,
-    /// The shared hyper client. Its pool is configured here rather than at the call site so that
-    /// every request benefits; a per-request override would be a way to silently stop reusing
-    /// connections.
     client: hyper_util::client::legacy::Client<
         hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
         http_body_util::Full<Bytes>,
     >,
-    /// One client per proxy, each with its own pool.
-    ///
-    /// The pools are separate on purpose. A pool is keyed by origin, so a single pool holding both
-    /// direct and proxied connections to the same provider could hand a proxied request a direct
-    /// connection that was already open — and the request would leave from this machine instead of
-    /// from the proxy, which is precisely what an egress policy exists to prevent.
-    ///
-    /// The map is keyed by [`crate::proxy::ProxyEndpoint::pool_key`], which includes a fingerprint
-    /// of the credential: a tunnel that was opened with one password must not be reused for
-    /// another.
     proxied: std::sync::Mutex<
         std::collections::HashMap<
             String,
@@ -560,22 +318,11 @@ struct UpstreamInner {
             >,
         >,
     >,
-    /// TLS to the origin, shared by every proxied client.
-    ///
-    /// The same configuration the direct client uses, ALPN included: it is the origin that speaks
-    /// HTTP/2, not the proxy.
     origin_tls: tokio_rustls::TlsConnector,
-    /// TLS to the proxy, for an `https://` proxy.
-    ///
-    /// It must not offer `h2`: `CONNECT` is HTTP/1.1, and offering `h2` to a proxy and then
-    /// speaking HTTP/1.1 over it is a protocol violation some proxies answer by hanging up.
     proxy_tls: Option<tokio_rustls::TlsConnector>,
 }
 
 impl std::fmt::Debug for UpstreamInner {
-    /// A hand-written `Debug`, because the TLS connectors are not `Debug` and the pool map is
-    /// noise. The proxy count is reported because "how many pools are there" is the question an
-    /// operator asks when a request went out through a proxy they did not expect.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UpstreamInner")
             .field("pool_idle", &self.pool_idle)
@@ -589,17 +336,10 @@ impl std::fmt::Debug for UpstreamInner {
 }
 
 impl UpstreamInner {
-    /// The pool settings this client was built with, for diagnostics.
     pub fn pool_settings(&self) -> (Duration, usize) {
         (self.pool_idle, self.pool_max_idle_per_host)
     }
 
-    /// The client for a proxy, built the first time that proxy is used.
-    ///
-    /// One client per proxy means one pool per proxy, and a pool that holds only connections that
-    /// went through that proxy. The client is keyed by the endpoint *and its credential*, because a
-    /// tunnel is opened with a credential: reusing it for a different one would send the request
-    /// through a tunnel that was opened for someone else.
     fn proxy_client(
         &self,
         endpoint: &crate::proxy::ProxyEndpoint,
@@ -632,14 +372,6 @@ impl UpstreamInner {
 }
 
 impl Upstream {
-    /// Build the client.
-    ///
-    /// Loads the webpki root set **once**. Doing it per request would be a measurable cost on every
-    /// request for a value that never changes within a process lifetime.
-    ///
-    /// `enforce_http(false)` is what lets the same connector handle a plaintext `http://` provider,
-    /// which matters because the loopback local providers (Ollama, llama.cpp, vLLM) are all
-    /// plaintext and are common first-run targets.
     pub fn new(pool_idle: Duration, pool_max_idle_per_host: usize) -> Result<Self> {
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -647,26 +379,13 @@ impl Upstream {
         let mut tls = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        // ALPN order matters: the server picks the first protocol it also supports, so `h2` first
-        // means an h2-capable provider gets h2 and everyone else falls back to HTTP/1.1.
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-        // TLS session resumption: a repeat connection to the same provider can resume an existing
-        // session instead of paying a full handshake. This is the biggest single latency win on
-        // anything that is not already a warm socket — a cold TLS handshake dominates every other
-        // stage of the relay's added-latency budget. The store is bounded so a long-running relay
-        // cannot grow it without bound, and the same store serves every worker because the client
-        // is shared.
         tls.resumption = Resumption::in_memory_sessions(2048);
 
-        // The same trust store and ALPN offer for the origin hop of a proxied request: the
-        // certificate is verified against the *origin's* name, and the origin is what speaks h2.
         let tls = std::sync::Arc::new(tls);
         let origin_tls = tokio_rustls::TlsConnector::from(tls.clone());
 
-        // The proxy hop is a different handshake with a different peer. It gets its own
-        // configuration, and it must not offer `h2`: `CONNECT` is HTTP/1.1, and a proxy that
-        // answers an h2 ALPN with HTTP/1.1 bytes is a broken proxy.
         let mut proxy_tls_config = rustls::ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore {
                 roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -676,8 +395,6 @@ impl Upstream {
         let proxy_tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(proxy_tls_config));
 
         let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
-        // Nagle would delay a small request write while waiting for an ACK. See
-        // `docs/16-latency-engineering.md` §3.5.
         http.set_nodelay(true);
         http.enforce_http(false);
 
@@ -687,8 +404,6 @@ impl Upstream {
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
                 .pool_idle_timeout(pool_idle)
                 .pool_max_idle_per_host(pool_max_idle_per_host)
-                // Not `http2_only`: a provider that only speaks HTTP/1.1 must still work, and ALPN
-                // already negotiates h2 for those that support it.
                 .http2_only(false)
                 .build(https);
 
@@ -704,16 +419,10 @@ impl Upstream {
         })
     }
 
-    /// The client the relay uses by default.
-    ///
-    /// The pool sizes are the ones `docs/16-latency-engineering.md` §3.2 justifies: four idle
-    /// connections per host, because a hedge may need three at once and a fourth concurrent request
-    /// should not have to wait for a handshake.
     pub fn default_pool() -> Result<Self> {
         Self::new(Duration::from_secs(90), 4)
     }
 
-    /// Build an upstream client using the global latency pool configuration.
     pub fn from_latency(latency: &mr_core::config::LatencyConfig) -> Result<Self> {
         Self::new(
             Duration::from_secs(latency.pool_idle_secs),
@@ -721,22 +430,10 @@ impl Upstream {
         )
     }
 
-    /// The pool settings this client was built with.
     pub fn pool_settings(&self) -> (Duration, usize) {
         self.inner.pool_settings()
     }
 
-    /// Issue a request and return the response with its body unread.
-    ///
-    /// # The two-phase timing, and why it cannot be one timeout
-    ///
-    /// A provider that accepts a request and then stalls has not answered. The hedged race needs to
-    /// see that stall — it is the whole reason a hedge exists — so a single total-request timeout is
-    /// not enough: it would either kill a model that is thinking hard but about to answer well, or
-    /// report a stalled provider as healthy because its headers arrived.
-    ///
-    /// Hence three distinct deadlines here: connect, response headers, and first body byte. Only the
-    /// last is the TTFB the race compares against its window.
     pub async fn send(&self, request: UpstreamRequest) -> Result<UpstreamResponse> {
         let uri: http::Uri = request
             .url
@@ -750,10 +447,6 @@ impl Upstream {
             return Err(UpstreamError::BadUrl(request.url.clone()));
         }
 
-        // Version selection. Over TLS the ALPN offer in `new` decides what is actually spoken;
-        // this only forces a shape when the operator asked for one. `Auto` therefore means "the
-        // HTTP/1.1 shape, negotiated up to h2 if the server offered it", which is what hyper's
-        // legacy client does with a HTTP/1.1 request on an h2 connection.
         let version = match request.http2 {
             Http2Preference::Required => hyper::Version::HTTP_2,
             Http2Preference::Disabled | Http2Preference::Auto => hyper::Version::HTTP_11,
@@ -771,17 +464,6 @@ impl Upstream {
 
         let started = Instant::now();
 
-        // A proxied request uses the client of its proxy, and that client's pool holds only
-        // connections that went through that proxy.
-        //
-        // A proxy failure of any kind — a tunnel that never opened, one that opened and then
-        // broke — fails the request. Nothing is retried directly, not even the tunnel that never
-        // opened: the decision record (D4) is fail-closed, because the fallback provider a retry
-        // would reach might egress directly, and the operator pinned this egress precisely so the
-        // request could not leave any other way. The caller turns the returned
-        // [`UpstreamError::Proxy`] into a fatal 502 `proxy_error`, which is the loud failure the
-        // record asks for; it must not be folded into the ordinary transport-failure path, which
-        // would cooldown-and-failover to a provider that may not be allowed this egress.
         let resp = match &request.proxy {
             Some(endpoint) => {
                 let client = self.inner.proxy_client(endpoint)?;
@@ -802,10 +484,6 @@ impl Upstream {
         let status = resp.status();
         let headers = resp.headers().clone();
 
-        // `HttpInfo` is present exactly when a real connection was used, which is a reliable
-        // signal that differs from "no connection was needed". It does not distinguish a fresh
-        // connection from a reused one — hyper does not expose that — so this reports
-        // "connected", not "reused". Claiming `true` here would be a guess.
         let reused_connection = resp
             .extensions()
             .get::<hyper_util::client::legacy::connect::HttpInfo>()
@@ -815,18 +493,11 @@ impl Upstream {
         let first = match tokio::time::timeout(request.ttfb_timeout, inner.frame()).await {
             Ok(Some(Ok(frame))) => Some(frame),
             Ok(Some(Err(e))) => return Err(UpstreamError::Body(e.to_string())),
-            // An empty body is legal — a 204 or a HEAD — and is not a TTFB failure.
             Ok(None) => None,
             Err(_) => return Err(UpstreamError::TtfbTimeout(request.ttfb_timeout)),
         };
         let ttfb = started.elapsed();
 
-        // Freecode's inference-progress envelope: when the request advertised
-        // `x-freecode-inference-progress`, the body is newline-JSON control records ending in the
-        // real response's status and headers, with the real body following inline. The outer HTTP
-        // status is the envelope transport's, not the answer's — forwarding it raw would hand a
-        // client an unreadable envelope under a misleading 200. Unwrap here, where the TTFB frame
-        // is already in hand and the rest of the stream is still unread.
         if is_inference_progress(headers.get("content-type").and_then(|v| v.to_str().ok())) {
             let (status, headers, body) =
                 unwrap_inference_progress(first, inner, request.total_timeout).await?;
@@ -852,11 +523,6 @@ impl Upstream {
         })
     }
 
-    /// Read a response body completely, for the non-streaming paths that genuinely need it.
-    ///
-    /// The limit is enforced **as bytes arrive**, not after collecting. Collecting first and
-    /// checking afterwards is the same code with a memory-exhaustion hole in it: a hostile upstream
-    /// can send gigabytes before the check runs.
     pub async fn read_all(&self, mut body: Body, limit: usize) -> Result<Bytes> {
         match body {
             Body::Empty => return Ok(Bytes::new()),
@@ -867,7 +533,6 @@ impl Upstream {
                     Ok(bytes)
                 };
             }
-            // A channel body streams like `Streaming`; only its producer is different.
             Body::Streaming { .. } | Body::Channel(_) => {}
         }
 
@@ -880,19 +545,10 @@ impl Upstream {
                 }
                 out.extend_from_slice(&data);
             }
-            // Trailer frames carry no body data and are deliberately ignored: forwarding them would
-            // require knowing the client dialect's trailer semantics, which differ.
         }
         Ok(Bytes::from(out))
     }
 
-    /// Open a connection to `base_url` and discard it, so the first real request finds a warm
-    /// socket.
-    ///
-    /// Best effort by design. A provider that is down at startup must not stop the relay from
-    /// starting, and a prewarm failure is not a routing failure — the request that follows will try
-    /// properly and report its own error. Logging and swallowing is therefore correct here rather
-    /// than lazy.
     pub async fn prewarm(&self, base_url: &str, http2: Http2Preference) {
         let url = if base_url.ends_with('/') {
             base_url.to_owned()
@@ -919,11 +575,6 @@ impl Upstream {
     }
 }
 
-/// Send one request through `client` and return the response with its body unread.
-///
-/// Generic over the connector so that the direct client and a proxied one share this code path.
-/// The difference between them is which pool the connection comes from, not how the request is
-/// written or how its failures are classified.
 async fn send_with<C>(
     client: &hyper_util::client::legacy::Client<C, http_body_util::Full<Bytes>>,
     req: http::Request<http_body_util::Full<Bytes>>,
@@ -934,15 +585,6 @@ async fn send_with<C>(
 where
     C: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
 {
-    // Wait for the response *headers* under a deadline, not only for the body's first byte.
-    //
-    // Without this a provider that accepts the connection and then answers nothing holds the
-    // request open indefinitely: `total_timeout` is `None` for a normal provider (a long streamed
-    // generation must be allowed to finish), and the body deadline below has not started yet
-    // because there is no body to read. `ttfb_timeout` is the operator's statement of "an answer
-    // that has not begun by now is not coming", and headers are part of beginning to answer — so
-    // it bounds this wait too, and the caller sees a stall it can fail over from instead of a
-    // request that never returns.
     let (deadline, from_ttfb) = match request.total_timeout {
         Some(total) if total < request.ttfb_timeout => (total, false),
         _ => (request.ttfb_timeout, true),
@@ -957,13 +599,6 @@ where
     resp.map_err(|e| classify(&e, request, headers_at, proxied))
 }
 
-/// Map a transport error onto the variant that tells the caller what to do about it.
-///
-/// The distinction is not cosmetic. A connect failure means the next step should be tried
-/// immediately; a headers timeout means the provider accepted the connection and then went quiet,
-/// which is worth recording differently in the health table. Collapsing them into one "request
-/// failed" would lose that, and the operator would have no way to tell a dead endpoint from a slow
-/// one.
 fn classify(
     error: &hyper_util::client::legacy::Error,
     request: &UpstreamRequest,
@@ -971,15 +606,6 @@ fn classify(
     proxied: bool,
 ) -> UpstreamError {
     if proxied {
-        // The request was on its way through a proxy and never reached the provider. Reporting this
-        // as a plain connect failure would point the operator at the provider when the proxy is
-        // what broke.
-        //
-        // Every proxied failure — a connector that could not open the tunnel, a tunnel that
-        // stalled or broke after opening — is reported as `Proxy`, which the caller turns into a
-        // fatal `proxy_error`. The former `ProxyConnect` variant, whose "nothing was written, so a
-        // direct retry is safe" reasoning the decision record (D4) rejected, no longer exists: a
-        // request that was pinned to an egress must not leave by another, whatever went wrong.
         return UpstreamError::Proxy(error.to_string());
     }
     if headers_at >= request.connect_timeout {
@@ -995,47 +621,9 @@ fn classify(
     }
 }
 
-// =============================================================================================
-// Input-modality detection and default-model rewriting (Feature 3 / I9)
-// =============================================================================================
-//
-// # Why this lives in a module that otherwise only speaks HTTP
-//
-// The rule it implements is "never drop media, never send it somewhere that cannot read it", and
-// that rule is decided from the *request body* — the one artefact this module already treats as an
-// opaque byte string. Putting the decision here, as a pure function over `serde_json::Value`, keeps
-// it out of `server.rs` (which owns the request path and is edited by another worker) and keeps it
-// testable without a socket: no provider, no TLS, no clock.
-//
-// # The contract the caller must honour
-//
-// The returned id is a *request name*, exactly as written in `routing.defaults.<modality>`: it may
-// be `provider/model`, a bare model id, or a combo. It is **not** necessarily a model id the
-// provider will accept verbatim — `provider/model` is the operator-facing spelling, not the wire
-// id. The relay's `server.rs` must therefore re-resolve the returned name through the routing
-// snapshot and let the usual per-step code write `step.model` upstream; rewriting the body and
-// forwarding the bytes unchanged would send `provider/model` to a provider that knows only `model`.
-//
-// The rewrite is deliberately *not* a "strip the media" operation: the media stays in the body,
-// byte for byte. Only the `model` field moves. A relay that dropped an image to keep a route would
-// be answering a question the client did not ask.
-//
-// # Why the error is precise about a config key
-//
-// The operator is the only one who can fix this, and they fix it by setting one field. An error
-// that says "cannot route media" sends them to the docs; an error that names
-// `routing.defaults.image` sends them to the line to edit.
-
 use mr_core::config::RoutingDefaults;
 use mr_core::dialect::InputModality;
 
-/// The content-part `type` spellings that name media, and the modality each one means.
-///
-/// The spellings are deliberately a closed table rather than a prefix match. Two dialects are in
-/// play: OpenAI chat (`image_url`, `input_audio`), Anthropic messages (`image`, `audio`), and the
-/// relay's own Responses translator emits `input_image`/`input_audio`. A model called something
-/// else — `image_generation`, say — must not be guessed at, and a *text* part (`text`,
-/// `input_text`) must never be mistaken for media.
 const MEDIA_TYPES: [(&str, InputModality); 7] = [
     ("image_url", InputModality::Image),
     ("image", InputModality::Image),
@@ -1046,47 +634,24 @@ const MEDIA_TYPES: [(&str, InputModality); 7] = [
     ("video", InputModality::Video),
 ];
 
-/// Why a request carrying media could not be routed, worded for the operator who has to fix it.
-///
-/// `Clone` and `PartialEq` so a caller can attach the chosen model to a value it also logs, and so
-/// tests compare variants instead of formatting strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalityError {
-    /// The body carries a modality the chosen model does not accept, and no fallback is configured.
     NoDefault {
-        /// The modality the model refused.
         modality: InputModality,
-        /// The model that refused it, when the caller attached one via [`Self::with_model`].
         model: Option<String>,
     },
-    /// Several unsupported modalities are present and their defaults name different models.
-    ///
-    /// One chat completion has one `model` field, so a request cannot be split across two upstream
-    /// models; the operator must point both defaults at a single model that accepts both.
     ConflictingDefaults {
-        /// The first unsupported modality, in canonical order.
         first: InputModality,
-        /// The model its default names.
         first_model: String,
-        /// The first later modality whose default disagrees.
         other: InputModality,
-        /// The model *its* default names.
         other_model: String,
     },
-    /// A content part declared a type that looks like media but is not one this build knows.
     UnsupportedType {
-        /// The `type` string exactly as the body spelled it.
         wire_type: String,
     },
 }
 
 impl ModalityError {
-    /// Attach the model id that produced this error, so the message can quote it.
-    ///
-    /// The pure rewrite function does not know the model — it is given only an `accepts` predicate —
-    /// so the caller supplies the id at the point where it surfaces the error. Kept as a builder on
-    /// the error rather than an extra parameter so the rewrite's signature stays the one the routing
-    /// code can use interchangeably with any other step check.
     pub fn with_model(mut self, model: &str) -> Self {
         if let Self::NoDefault { model: slot, .. } = &mut self {
             *slot = Some(model.to_owned());
@@ -1094,10 +659,6 @@ impl ModalityError {
         self
     }
 
-    /// The config key the operator has to set to make this request routable, when there is one.
-    ///
-    /// Exposed so the caller can log a structured field next to the message instead of making the
-    /// operator read English to find out which setting to change.
     pub fn setting(&self) -> Option<String> {
         match self {
             Self::NoDefault { modality, .. } => {
@@ -1108,15 +669,11 @@ impl ModalityError {
                 first.as_str(),
                 other.as_str(),
             )),
-            // An unknown *type* is not a routing problem: no `routing.defaults` key can teach
-            // the relay a spelling it does not know, so naming one would send the operator to a
-            // line that cannot change the answer.
             Self::UnsupportedType { .. } => None,
         }
     }
 }
 
-/// The article and the plural the message needs, so it reads as English rather than as a template.
 fn modality_words(modality: InputModality) -> (&'static str, &'static str) {
     match modality {
         InputModality::Image => ("an image", "images"),
@@ -1168,27 +725,6 @@ impl std::fmt::Display for ModalityError {
 
 impl std::error::Error for ModalityError {}
 
-/// Which modalities a request body carries, in canonical [`InputModality`] order and deduplicated.
-///
-/// `Err` when a content part claims a media-like type this build cannot classify: such a body
-/// cannot be routed honestly, because the router would have to guess which default applies.
-///
-/// # What is inspected, and what is deliberately not
-///
-/// Only `messages[]` and `input[]` content **arrays** are read, and only parts that are objects with
-/// a string `type`. Everything else is skipped without error:
-///
-/// * `tool` schemas, `tools`, `functions`, `metadata`, `response_format`, `system` and every
-///   provider-specific field — a JSON schema describing an `image_url` property is not an image, and
-///   treating it as one would rewrite the model on a request that carries no media at all.
-/// * A `content` that is a plain string, or absent — the text-only majority, and the shape
-///   Anthropic uses for a single text block.
-/// * A part with no `type`, or a non-string `type` — it makes no modality claim.
-///
-/// Malformed *inner* shapes are skipped rather than rejected: the outer body already parsed as JSON,
-/// so the only way to reach these arms is a body whose field types are not what any dialect sends.
-/// Refusing such a body here would replace the provider's precise 400 with a vaguer one, and the
-/// relay's job is to shuttle bytes it does not understand rather than to police them.
 pub fn detect_input_modalities(
     body: &serde_json::Value,
 ) -> std::result::Result<Vec<InputModality>, ModalityError> {
@@ -1217,32 +753,17 @@ pub fn detect_input_modalities(
             }
         }
     }
-    // Canonical order (Image, Audio, Video, …) rather than the order the parts appeared in, because
-    // the order decides which default is *named* when several are unsupported. A body-order rule
-    // would make the same request produce different errors depending on how a client happened to
-    // order its parts.
     found.sort_unstable();
     found.dedup();
     Ok(found)
 }
 
-/// How one content-part `type` is classified.
 enum PartKind {
-    /// A modality this build routes.
     Modality(InputModality),
-    /// A media-looking type this build does not know.
     Unsupported,
-    /// Not media: text, tool calls, thinking blocks, and everything else.
     Ignored,
 }
 
-/// Classify one content-part `type`.
-///
-/// Unknown content-block kinds are errors rather than guessed as text: a provider may have added a
-/// new modality, and sending its payload to a model that cannot read it would silently violate the
-/// "always forward media" promise. The ignore-list covers known text, tool and reasoning parts
-/// that are not input modalities; metadata and tool schemas never reach this function because the
-/// detector walks only message/input content arrays.
 fn classify_part(wire_type: &str) -> PartKind {
     if let Some((_, modality)) = MEDIA_TYPES
         .iter()
@@ -1251,27 +772,14 @@ fn classify_part(wire_type: &str) -> PartKind {
         return PartKind::Modality(*modality);
     }
     match wire_type {
-        // Prose, and the tool plumbing that carries it.
         "text" | "input_text" | "output_text" | "text_delta" | "refusal" | "tool_use"
         | "tool_result" | "tool_calls" | "function_call" | "function" => PartKind::Ignored,
-        // Reasoning the model wrote, replayed as part of the transcript. It is text, not a new
-        // modality — and this relay emits precisely this shape itself: the Responses translator
-        // turns an assistant turn's `reasoning_content` into
-        // `{"type":"reasoning","content":[{"type":"reasoning_text",…}]}`. Detection runs on the
-        // *translated* body, so calling these unknown refused requests the relay had just built
-        // (a 400 on 2026-11-10 that no `routing.defaults` entry could have fixed).
         "reasoning" | "reasoning_text" | "summary_text" | "thinking" | "thinking_delta"
         | "redacted_thinking" | "thought" => PartKind::Ignored,
         _ => PartKind::Unsupported,
     }
 }
 
-/// Whether a body could carry media at all, without parsing it.
-///
-/// A cheap pre-check for the request path: the rewrite needs a full `serde_json` parse, and the
-/// overwhelming majority of requests are text-only. A body with none of the bytes `image`, `audio`
-/// or `video` in it cannot contain any of the spellings in [`MEDIA_TYPES`], so the parse can be
-/// skipped entirely. False positives are harmless — they cost one parse that then finds nothing.
 #[inline]
 pub fn may_carry_media(body: &[u8]) -> bool {
     [b"image".as_slice(), b"audio", b"video"]
@@ -1279,29 +787,6 @@ pub fn may_carry_media(body: &[u8]) -> bool {
         .any(|needle| memchr::memmem::find(body, needle).is_some())
 }
 
-/// Rewrite `model` to the configured default for a modality the chosen model cannot accept.
-///
-/// Returns `Ok(Some(model))` when the body was rewritten, and `Ok(None)` when nothing had to change:
-/// text-only bodies, and bodies whose every modality the chosen model already accepts. `accepts` is
-/// the chosen step's own predicate — `|m| step.accepts_modality(m)` at the call site — so this
-/// function never needs the snapshot, the provider, or the account.
-///
-/// # Multiple modalities
-///
-/// Order matters and is fixed: modalities are considered in canonical [`InputModality`] order
-/// (image, audio, video, pdf, file), so the *first* unsupported one is deterministic for a given
-/// body regardless of part order. Its default supplies the target id, and every other unsupported
-/// modality must agree: either it has the same default, or it has none (which is
-/// [`ModalityError::NoDefault`], naming that key) or a different one (which is
-/// [`ModalityError::ConflictingDefaults`], naming both). One chat completion has one `model` field,
-/// so "send the image here and the audio there" is not expressible, and quietly picking one of the
-/// two would send media to a model whose acceptance the operator never claimed.
-///
-/// # Malformed bodies
-///
-/// A body that is not a JSON object is left untouched (`Ok(None)`): there is no field to rewrite,
-/// and the caller's own validation reports the problem. A body whose inner shapes are unexpected is
-/// handled by [`detect_input_modalities`] the same way — skipped, not rejected.
 pub fn rewrite_model_for_modalities(
     body: &mut serde_json::Value,
     accepts: impl Fn(InputModality) -> bool,
@@ -1319,7 +804,6 @@ pub fn rewrite_model_for_modalities(
         return Ok(None);
     }
 
-    // The first unsupported modality, in canonical order, decides the target.
     let first = unsupported[0];
     let Some(target) = defaults.for_modality(first) else {
         return Err(ModalityError::NoDefault {
@@ -1349,7 +833,6 @@ pub fn rewrite_model_for_modalities(
     }
 
     let serde_json::Value::Object(object) = body else {
-        // Unreachable in practice: media was found inside the object, so the body is one.
         return Ok(None);
     };
     object.insert(
@@ -1391,7 +874,6 @@ mod progress_tests {
         assert!(progress_terminal_record(&json!({"queued": false})).is_none());
         assert!(progress_terminal_record(&json!({"queued": true})).is_none());
         assert!(progress_terminal_record(&json!({"fallback": "rate_limited"})).is_none());
-        // Out-of-range and missing headers are malformed, not terminal.
         assert!(progress_terminal_record(&json!({"status": 99, "headers": []})).is_none());
         assert!(progress_terminal_record(&json!({"status": 200})).is_none());
     }
@@ -1405,27 +887,22 @@ mod progress_tests {
             b"{\"status\":200,\"headers\":[[\"content-type\",\"text/event-stream\"]]}\n",
         );
         envelope.extend_from_slice(b"{\"ok\":true}");
-        // Feed it in awkward chunk boundaries.
         for cut in [1usize, 14, 15, 16, 30, 60, envelope.len()] {
             let mut buffer = Vec::new();
             let mut found = None;
             for chunk in envelope.chunks(cut.max(1)) {
                 if let Some(terminal) = scan_progress_chunk(chunk, &mut buffer).unwrap() {
                     found = Some(terminal);
-                    // The scan stops consuming records at the terminal; the rest of the chunks
-                    // are real body bytes and belong in the buffer untouched.
                     continue;
                 }
             }
             assert_eq!(found.map(|(s, _)| s), Some(200), "cut={cut}");
-            // The buffer holds everything after the terminal newline: the real body.
             assert_eq!(buffer, b"{\"ok\":true}".to_vec(), "cut={cut}");
         }
     }
 
     #[test]
     fn unwrapped_body_streams_leading_bytes_then_rest() {
-        // A complete envelope: two progress records, a terminal record, and body bytes.
         let envelope = concat!(
             "{\"queued\":true}\n",
             "{\"queued\":false}\n",
@@ -1433,7 +910,6 @@ mod progress_tests {
             "{\"ok\":true}"
         );
         let leading = Bytes::from_static(envelope.as_bytes());
-        // Extract what unwrap would: everything after the terminal record's newline.
         let marker = "{\"status\":200,\"headers\":[[\"content-type\",\"application/json\"]]}\n";
         let pos = leading.windows(marker.len()).position(|w| w == marker.as_bytes()).unwrap();
         let body = leading.slice(pos + marker.len()..);

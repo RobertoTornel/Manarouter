@@ -1,43 +1,3 @@
-//! MiniMax coding-plan usage (`minimax` and `minimax-cn`).
-//!
-//! Ported from OmniRoute's `open-sse/services/usage/minimax.ts` (MIT, © 2026 diegosouzapw).
-//!
-//! Two endpoints are tried in order per region, because a key that works on one answers `404` on
-//! the other:
-//!
-//! | provider | first | fallback |
-//! |---|---|---|
-//! | `minimax` | `https://www.minimax.io/v1/token_plan/remains` | `https://api.minimax.io/v1/api/openplatform/coding_plan/remains` |
-//! | `minimax-cn` | `https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains` | `https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains` |
-//!
-//! `404`, `405` and `5xx` mean "try the next"; `401`/`403`, an envelope `base_resp.status_code` of
-//! `1004`, or an auth-shaped `status_msg` mean "stop and report".
-//!
-//! # `countMeansRemaining`, the column-direction flag
-//!
-//! Upstream sets `countMeansRemaining = usageUrl.includes("/coding_plan/remains")`. The two
-//! endpoints return the same column name (`current_interval_usage_count`) but disagree on its
-//! meaning: on `token_plan/remains` it is **used**, on `coding_plan/remains` it is **remaining**.
-//! Reproduced here, keyed off the URL that produced the payload, and never guessed from the
-//! endpoint that was *asked for* elsewhere.
-//!
-//! # The `remains_time` trap
-//!
-//! `remains_time` / `weekly_remains_time` are **milliseconds relative**, so the reset is
-//! `now + remains_time`. Reading them as seconds (or adding the value to `end_time`) would place
-//! the reset roughly 1000× too far out; the helper below is the only place they are read, and this
-//! comment is here so nobody "fixes" it into seconds. When no relative value is present, the
-//! absolute `end_time` / `weekly_end_time` is parsed by
-//! [`crate::quota::types::parse_reset_time`] instead.
-//!
-//! # Both windows
-//!
-//! The upstream map has two entries — `session (5h)` and `weekly (7d)` — and the trait's
-//! [`UsageQuota`] return is a single value, so [`MiniMax::fetch`] returns the **session** window
-//! (the one an operator acts on first) and stamps its key onto `display_name`. [`parse_windows`]
-//! exposes the full keyed map, and [`windows`] the same rows with their [`WindowFamily`]; the panel
-//! can use them once it renders more than one window per account.
-
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -47,38 +7,30 @@ use crate::quota::http::{to_number, QuotaRequest};
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::{parse_reset_time, QuotaWindow, UsageQuota, WindowFamily};
 
-/// Fetcher id, stamped onto [`UsageQuota::source`].
 pub const ID: &str = "minimax";
 
-/// The upstream key for the five-hour window.
 pub const SESSION_KEY: &str = "session (5h)";
-/// The upstream key for the seven-day window.
 pub const WEEKLY_KEY: &str = "weekly (7d)";
 
-/// Coding-plan endpoints for the international provider, tried in order.
 pub const MINIMAX_USAGE_URLS: [&str; 2] = [
     "https://www.minimax.io/v1/token_plan/remains",
     "https://api.minimax.io/v1/api/openplatform/coding_plan/remains",
 ];
 
-/// Coding-plan endpoints for the mainland provider, tried in order.
 pub const MINIMAX_CN_USAGE_URLS: [&str; 2] = [
     "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains",
     "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
 ];
 
-/// The MiniMax coding-plan fetcher.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MiniMax;
 
 impl MiniMax {
-    /// A fetcher with no configuration of its own.
     pub fn new() -> Self {
         Self
     }
 }
 
-/// The ordered endpoints for a provider id, or `None` when the fetcher does not serve it.
 pub fn usage_urls(provider_id: &str) -> Option<&'static [&'static str]> {
     match provider_id {
         "minimax" => Some(&MINIMAX_USAGE_URLS),
@@ -87,13 +39,10 @@ pub fn usage_urls(provider_id: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-/// `obj[snake]` falling back to `obj[camel]` — upstream's `getFieldValue`.
 fn field<'a>(obj: &'a Value, snake: &str, camel: &str) -> Option<&'a Value> {
     obj.get(snake).or_else(|| obj.get(camel))
 }
 
-/// Only the text/coding buckets describe the coding plan; media buckets (`video`, `image`, `music`)
-/// must not win the representative-row pick.
 pub fn is_text_quota_model(model_name: &str) -> bool {
     let normalized = model_name.trim().to_ascii_lowercase();
     normalized.starts_with("minimax-m")
@@ -101,7 +50,6 @@ pub fn is_text_quota_model(model_name: &str) -> bool {
         || normalized == "general"
 }
 
-/// Whether a `base_resp.status_msg` reads like an authentication/plan failure.
 fn looks_like_auth_failure(message: &str) -> bool {
     const NEEDLES: [&str; 6] = [
         "token plan",
@@ -115,7 +63,6 @@ fn looks_like_auth_failure(message: &str) -> bool {
     NEEDLES.iter().any(|needle| normalized.contains(needle))
 }
 
-/// The session total used both for the session window and for the fallback plan label.
 pub fn session_total(model: &Value) -> f64 {
     to_number(field(
         model,
@@ -126,7 +73,6 @@ pub fn session_total(model: &Value) -> f64 {
     .max(0.0)
 }
 
-/// The weekly total.
 pub fn weekly_total(model: &Value) -> f64 {
     to_number(field(
         model,
@@ -137,7 +83,6 @@ pub fn weekly_total(model: &Value) -> f64 {
     .max(0.0)
 }
 
-/// The row with the largest total; ties keep the first, exactly as upstream's `reduce` does.
 fn representative<'a>(models: &[&'a Value], total: impl Fn(&Value) -> f64) -> Option<&'a Value> {
     let with_quota: Vec<&'a Value> = models
         .iter()
@@ -158,7 +103,6 @@ fn representative<'a>(models: &[&'a Value], total: impl Fn(&Value) -> f64) -> Op
     best
 }
 
-/// `now + remains_time` when the relative field is positive, else the absolute `end_time`.
 fn reset_at(
     model: &Value,
     captured_at_ms: i64,
@@ -167,14 +111,11 @@ fn reset_at(
 ) -> Option<i64> {
     let remains_ms = to_number(field(model, remains_keys.0, remains_keys.1)).unwrap_or(0.0);
     if remains_ms > 0.0 {
-        // Milliseconds relative. Reading this as seconds is the trap this comment exists for.
         return Some(captured_at_ms.saturating_add(remains_ms as i64));
     }
     field(model, end_keys.0, end_keys.1).and_then(parse_reset_time)
 }
 
-/// One window: a count quota when the endpoint reported a real total, else the remaining-percent
-/// signal a Coding Plan key returns with zero counts.
 fn build_window(
     models: &[&Value],
     total: impl Fn(&Value) -> f64,
@@ -200,7 +141,6 @@ fn build_window(
         return Some(UsageQuota::from_counts(used, total_value, reset));
     }
 
-    // The Coding Plan reports zero counts and a 0..100 remaining percent instead.
     let remaining = field(model, percent_keys.0, percent_keys.1)
         .filter(|value| !value.is_null())
         .and_then(|value| to_number(Some(value)))?;
@@ -208,7 +148,6 @@ fn build_window(
     Some(UsageQuota::from_counts(100.0 - clamped, 100.0, reset))
 }
 
-/// The text-model rows of a payload.
 fn text_models(body: &Value) -> Vec<&Value> {
     body.get("model_remains")
         .or_else(|| body.get("modelRemains"))
@@ -226,7 +165,6 @@ fn text_models(body: &Value) -> Vec<&Value> {
         .unwrap_or_default()
 }
 
-/// Strip MiniMax's own boilerplate out of a plan title, as upstream does with three regexes.
 fn clean_plan_title(raw: &str) -> String {
     let mut text = raw.trim().to_string();
     if text
@@ -235,7 +173,6 @@ fn clean_plan_title(raw: &str) -> String {
     {
         text = text.get(8..).unwrap_or_default().to_string();
     }
-    // Drop a case-insensitive "coding plan" and collapse the whitespace it leaves behind.
     let lowered = text.to_ascii_lowercase();
     if let Some(index) = lowered.find("coding plan") {
         text.replace_range(index..index + "coding plan".len(), " ");
@@ -243,7 +180,6 @@ fn clean_plan_title(raw: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The plan label, from the payload title or the session totals.
 pub fn plan_label(body: &Value, models: &[&Value]) -> String {
     let raw = ["current_subscribe_title", "plan_name", "plan"]
         .iter()
@@ -261,7 +197,6 @@ pub fn plan_label(body: &Value, models: &[&Value]) -> String {
         .unwrap_or_else(|| "Coding Plan".to_string())
 }
 
-/// The tier inferred from the largest session total.
 fn infer_plan_label(models: &[&Value]) -> Option<String> {
     let max_session_total = models
         .iter()
@@ -278,9 +213,6 @@ fn infer_plan_label(models: &[&Value]) -> Option<String> {
     }
 }
 
-/// The keyed windows upstream returns: `session (5h)` and `weekly (7d)`, each optional.
-///
-/// Pure, so tests drive it with captured JSON and a frozen `captured_at_ms` instead of a clock.
 pub fn parse_windows(
     body: &Value,
     captured_at_ms: i64,
@@ -325,7 +257,6 @@ pub fn parse_windows(
     windows
 }
 
-/// The same windows as [`QuotaWindow`]s, carrying the family their length implies.
 pub fn windows(body: &Value, captured_at_ms: i64, count_means_remaining: bool) -> Vec<QuotaWindow> {
     parse_windows(body, captured_at_ms, count_means_remaining)
         .into_iter()
@@ -340,7 +271,6 @@ pub fn windows(body: &Value, captured_at_ms: i64, count_means_remaining: bool) -
         .collect()
 }
 
-/// Wall-clock milliseconds, the reference point for the relative `remains_time` fields.
 fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -410,12 +340,8 @@ impl QuotaFetcher for MiniMax {
                 .trim()
                 .to_string();
 
-            // A 404/405/5xx is a region or outage miss, not a rejected key: the documented
-            // fallback runs first, and the message heuristic only decides for non-retryable
-            // statuses.
             let retryable =
                 response.status == 404 || response.status == 405 || response.status >= 500;
-            // Authentication failures never fall through: the next host would reject the same key.
             if response.status == 401
                 || response.status == 403
                 || status_code as i64 == 1004

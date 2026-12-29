@@ -1,30 +1,3 @@
-//! The Command Code CLI `alpha/generate` envelope and its private event stream.
-//!
-//! Command Code is not an OpenAI-shaped upstream even though a client reaches it with a Chat
-//! Completions request. The whole body is replaced by a fixed envelope
-//! (`config`/`memory`/`taste`/`skills`/`params`/`threadId`), and the answer always arrives as a
-//! private `text-delta` / `tool-*` / `finish` event stream — there is no non-streaming response and
-//! no `[DONE]` sentinel on the wire, so the translator is the only thing that knows where an answer
-//! ends.
-//!
-//! Three details are easy to get wrong and are handled deliberately here:
-//!
-//! * `params.stream` is always `true`, whatever the client asked for. A non-streaming client still
-//!   opens an SSE connection upstream; [`to_pivot_response`] exists to fold such a stream back into
-//!   one JSON object.
-//! * Tool declarations use `input_schema`, not `parameters`, and are **not** wrapped in
-//!   `{type:"function", function:{…}}` — the upstream silently ignores a tool it cannot read.
-//! * Errors are not OpenAI-shaped. They are `{"success":false,"error":{…}}`, both as an HTTP body
-//!   and as an `error`-typed stream event, and are rewritten into the client's error shape.
-//!
-//! ## Headers are not here
-//!
-//! [`TranslatedRequest`] carries a body content type, a forced-stream flag and a path — not headers.
-//! The relay must add `authorization: Bearer <key>`, `accept: text/event-stream`,
-//! `x-command-code-version` ([`COMMAND_CODE_VERSION`]) and `x-cli-environment`
-//! ([`CLI_ENVIRONMENT`]) itself; the constants are exposed for exactly that purpose.
-
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 use bytes::Bytes;
@@ -35,33 +8,20 @@ use crate::openai::{pivot_response_to_anthropic, AnthropicStreamState};
 use crate::sse;
 use crate::{Result, TranslateCtx, TranslateError, TranslatedRequest, SSE_DONE};
 
-/// CLI compatibility version sent in `x-command-code-version`.
-///
-/// The working CLI-envelope bridge supplied for this adapter uses version 1.82.1.
 pub const COMMAND_CODE_VERSION: &str = "1.82.1";
 
-/// The `x-cli-environment` value. Hard-coded upstream, not configurable.
 pub const CLI_ENVIRONMENT: &str = "production";
 
-/// The path appended to a provider's `CC_UPSTREAM_BASE` (default `https://api.commandcode.ai`).
 pub const GENERATE_PATH: &str = "alpha/generate";
 
-/// `max_tokens` when the client sends neither `max_completion_tokens` nor `max_tokens`.
 pub const DEFAULT_MAX_TOKENS: u64 = 64_000;
 
-/// `temperature` when the client omits it. The upstream default, not an OpenAI one.
 pub const DEFAULT_TEMPERATURE: f64 = 0.3;
 
-/// Convert a Chat Completions request body into a Command Code `alpha/generate` envelope.
-///
-/// The upstream is *always* streamed, so `force_stream` is unconditionally `true` even when the
-/// client asked for a single JSON object: the relay must read an SSE stream back either way.
 pub fn from_pivot_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<TranslatedRequest> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| TranslateError::MalformedRequest {
-        dialect: "openai",
-        detail: e.to_string(),
-    })?;
-    let obj = v
+    let pivot = crate::openai::to_pivot_request(ctx, body)?;
+    let obj = pivot
+        .value
         .as_object()
         .ok_or_else(|| TranslateError::MalformedRequest {
             dialect: "openai",
@@ -77,17 +37,11 @@ pub fn from_pivot_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Transla
     Ok(TranslatedRequest {
         body: Bytes::from(bytes),
         content_type: "application/json",
-        // Always true: `/alpha/generate` answers with an event stream regardless of the client's
-        // `stream` flag. The flag is the relay's only signal that it must decode SSE on this hop.
         force_stream: true,
         path_override: Some(GENERATE_PATH.to_string()),
     })
 }
 
-/// Build the envelope object from an already-parsed Chat Completions request.
-///
-/// Kept public and separate from [`from_pivot_request`] so a caller holding a parsed body can build
-/// the envelope without a second serialisation round trip.
 pub fn build_envelope(ctx: &TranslateCtx<'_>, obj: &Map<String, Value>) -> Value {
     let empty: Vec<Value> = Vec::new();
     let messages = obj
@@ -95,8 +49,6 @@ pub fn build_envelope(ctx: &TranslateCtx<'_>, obj: &Map<String, Value>) -> Value
         .and_then(Value::as_array)
         .unwrap_or(&empty);
 
-    // Assistant `tool_calls` are the only place a tool's name is recorded, and a later `tool`
-    // message may carry only the id. Collect the map first so a tool result can be labelled.
     let mut tool_names: HashMap<String, String> = HashMap::new();
     for message in messages {
         for call in tool_calls_of(message) {
@@ -120,14 +72,6 @@ pub fn build_envelope(ctx: &TranslateCtx<'_>, obj: &Map<String, Value>) -> Value
             .and_then(Value::as_str)
             .unwrap_or("user");
 
-        // A system prompt is a top-level envelope field, never a message.
-        //
-        // `developer` is OpenAI's successor to `system` and is what reasoning clients actually
-        // send (the pi-ai adapter picks it with `model.reasoning && supportsDeveloperRole`).
-        // `params.messages` accepts exactly three roles — `user`, `assistant` and `tool` — so
-        // forwarding an instruction message verbatim produced `{"role":"developer"}` at index 0 and
-        // the upstream rejected the entire request with a 400 naming `params.messages[0].role`.
-        // Both instruction spellings are lifted here, so the wire never carries either.
         if role == "system" || role == "developer" {
             let text = content_to_string(message.get("content").unwrap_or(&Value::Null));
             if !text.is_empty() {
@@ -136,8 +80,6 @@ pub fn build_envelope(ctx: &TranslateCtx<'_>, obj: &Map<String, Value>) -> Value
             continue;
         }
 
-        // `function` is the pre-`tool` spelling of a tool result; it carries `name` and
-        // `content` and no `tool_call_id`, which the branch below already tolerates.
         if role == "tool" || role == "function" {
             let id = message
                 .get("tool_call_id")
@@ -150,8 +92,6 @@ pub fn build_envelope(ctx: &TranslateCtx<'_>, obj: &Map<String, Value>) -> Value
                 .or_else(|| tool_names.get(id).cloned())
                 .unwrap_or_else(|| "unknown".to_string());
             let value = content_to_string(message.get("content").unwrap_or(&Value::Null));
-            // The upstream distinguishes a failed tool result from a successful one by textual
-            // convention, not by a flag.
             let kind = if value.starts_with("Error:") {
                 "error-text"
             } else {
@@ -174,8 +114,6 @@ pub fn build_envelope(ctx: &TranslateCtx<'_>, obj: &Map<String, Value>) -> Value
         if !text.is_empty() {
             parts.push(json!({"type": "text", "text": text}));
         }
-        // Content parts are ordered text first, then tool calls, which is what the upstream
-        // expects on an assistant turn that did both.
         for call in tool_calls_of(message) {
             let id = call.get("id").and_then(Value::as_str).unwrap_or("");
             let name = call
@@ -191,11 +129,6 @@ pub fn build_envelope(ctx: &TranslateCtx<'_>, obj: &Map<String, Value>) -> Value
                 "input": tool_input(args),
             }));
         }
-        // Anything left is `user` or `assistant`, or a role the upstream has never heard of.
-        // Emitting an unknown role unmodified guarantees a 400 that names a field the operator
-        // cannot see, so an unknown one is carried as `user` — the same content, a role the wire
-        // accepts. `assistant` is the only other role the envelope allows, and it must not be
-        // invented for a message the client marked as user intent.
         let role = if role == "assistant" {
             "assistant"
         } else {
@@ -219,8 +152,6 @@ pub fn build_envelope(ctx: &TranslateCtx<'_>, obj: &Map<String, Value>) -> Value
             if let Some(description) = function.get("description").and_then(Value::as_str) {
                 tool.insert("description".into(), json!(description));
             }
-            // `parameters` -> `input_schema` is the whole difference between a tool the upstream
-            // reads and one it ignores.
             let schema = function
                 .get("parameters")
                 .cloned()
@@ -235,7 +166,6 @@ pub fn build_envelope(ctx: &TranslateCtx<'_>, obj: &Map<String, Value>) -> Value
         .and_then(Value::as_u64)
         .or_else(|| obj.get("max_tokens").and_then(Value::as_u64))
         .unwrap_or(DEFAULT_MAX_TOKENS);
-    // `as_f64` keeps an explicit `0.0` (greedy sampling) rather than treating it as absent.
     let temperature = obj
         .get("temperature")
         .and_then(Value::as_f64)
@@ -269,7 +199,6 @@ pub fn build_envelope(ctx: &TranslateCtx<'_>, obj: &Map<String, Value>) -> Value
     })
 }
 
-/// The `tool_calls` array of a message, or an empty slice.
 fn tool_calls_of(message: &Value) -> &[Value] {
     message
         .get("tool_calls")
@@ -278,11 +207,6 @@ fn tool_calls_of(message: &Value) -> &[Value] {
         .unwrap_or(&[])
 }
 
-/// Flatten OpenAI's string-or-parts content into the plain text the envelope carries.
-///
-/// Mirrors the reference bridge: strings pass through, object parts contribute `text`, else a
-/// string `content`, else an `[Image URL: …]` placeholder (there is no vision support on this hop),
-/// and any other JSON value is stringified rather than dropped.
 fn content_to_string(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
@@ -314,12 +238,6 @@ fn content_to_string(v: &Value) -> String {
     }
 }
 
-/// Keep an image reference bounded when this dialect cannot carry image content.
-///
-/// A data URL contains the complete base64 image in the URL itself. Putting that URL into a text
-/// placeholder makes the upstream tokenize the binary payload as ordinary text — roughly one token
-/// per byte — even though nothing downstream can use it. Keep the media-type prefix, but never copy
-/// the payload. Remote URLs remain useful to the model, while unusually long ones are bounded too.
 fn image_placeholder(url: &str) -> String {
     const MAX_REMOTE_URL_CHARS: usize = 512;
     const MAX_DATA_PREFIX_CHARS: usize = 256;
@@ -346,10 +264,6 @@ fn image_placeholder(url: &str) -> String {
     format!("[Image URL: {bounded}]")
 }
 
-/// Turn an OpenAI tool-call `arguments` value into the envelope's `input` object.
-///
-/// Arguments arrive as a JSON *string*; the upstream wants the parsed value. A string that is not
-/// valid JSON is preserved under `arguments` rather than discarded, matching the reference bridge.
 fn tool_input(arguments: Option<&Value>) -> Value {
     match arguments {
         Some(Value::Object(_)) => arguments.cloned().unwrap_or_else(|| json!({})),
@@ -360,40 +274,25 @@ fn tool_input(arguments: Option<&Value>) -> Value {
     }
 }
 
-/// A UTC `YYYY-MM-DD` date from Unix milliseconds, without a date-library dependency.
 fn utc_date(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000);
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Days since the Unix epoch to a proleptic Gregorian `(year, month, day)`.
-///
-/// Howard Hinnant's `civil_from_days`, which is exact for every date this code can see and needs no
-/// leap-second table.
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
     let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
-// ---------------------------------------------------------------------------------------------
-// The upstream event stream
-// ---------------------------------------------------------------------------------------------
-
-/// One accumulated tool call.
-///
-/// Both `id` and `name` are always non-empty. That is an invariant of this struct, not a hope:
-/// a call the client cannot name cannot be dispatched, and a call with no id cannot be matched to
-/// its result, so neither is ever constructed with an empty string — the upstream event that would
-/// have produced one is dropped instead (see [`classify`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ToolCall {
     id: String,
@@ -401,41 +300,22 @@ pub(crate) struct ToolCall {
     arguments: String,
 }
 
-/// Everything that must survive from one upstream event to the next.
-///
-/// This is the Rust equivalent of the reference bridge's `content` / `toolCalls` / `toolIndices` /
-/// `sentRole` / `finishReason` / `usage` locals, and it is deliberately per-stream: sharing it
-/// between concurrent conversations is exactly how two answers get spliced together.
 #[derive(Debug, Clone)]
 pub(crate) struct StreamState {
     id: String,
     model: String,
     content: String,
-    /// The model's deliberation, kept apart from `content` because it is not the answer. It is
-    /// accumulated for the folded (non-streaming) response, where a client expects the whole
-    /// reasoning block in one message rather than a sequence of deltas.
     reasoning: String,
     tool_calls: Vec<ToolCall>,
-    /// Tool-call id to index in `tool_calls`. The incremental `tool-*` events name an id, and the
-    /// client deltas must carry the *index* that id already has — not a fresh one per fragment.
     tool_index: HashMap<String, usize>,
     finish_reason: String,
     prompt_tokens: u64,
     completion_tokens: u64,
-    /// Prompt tokens served from the provider's cache, and prompt tokens written *into* it.
-    ///
-    /// The live endpoint reports these under `totalUsage.inputTokenDetails.cacheReadTokens` and
-    /// `.cacheWriteTokens`. They were previously dropped, which is why a cache hit showed as zero
-    /// and the cost of every cached turn was overstated.
     cache_read_tokens: u64,
     cache_write_tokens: u64,
-    /// A later `cache-write-tokens` report, held until the stream ends so it can fill in a write
-    /// count the terminal usage left at zero.
     cache_write_tokens_fallback: Option<u64>,
     usage_seen: bool,
-    /// `role: "assistant"` rides the first delta of any kind, and is never repeated.
     sent_role: bool,
-    /// The terminal frame has been emitted; the next event starts a new stream.
     done: bool,
 }
 
@@ -461,58 +341,27 @@ impl StreamState {
     }
 }
 
-/// What one upstream event contributed, in client-visible terms.
 #[derive(Debug, Clone, PartialEq)]
 enum Step {
-    /// A text fragment.
     Text(String),
-    /// A fragment of the model's own deliberation, which is **not** the answer.
-    ///
-    /// The upstream emits `reasoning-delta` events carrying `text`, alongside `text-delta`. Both
-    /// used to be folded into `Ignored`, so a reasoning model's whole budget could be spent on
-    /// deliberation the client never saw: a probe returned `content: ""` with
-    /// `finish_reason: "length"` and 32 completion tokens, all of them reasoning. Reasoning
-    /// therefore rides its own delta key (`reasoning_content`), because mixed into `content` it
-    /// would render the model's scratch work as the answer.
     Reasoning(String),
-    /// A tool call opened, atomically or incrementally. For `tool-call` the arguments are already
-    /// complete; for `tool-use` / `tool-input-start` they are empty and arrive as [`Step::ToolArgs`].
     ToolOpen {
         index: usize,
         id: String,
         name: String,
         arguments: String,
     },
-    /// A fragment appended to an open tool call.
-    ///
-    /// `arguments` alone is all a fragment legitimately carries: the call it belongs to was opened
-    /// and named by a preceding event, and the client keys the block by the index that event
-    /// established. Nothing here can create a block — [`open_tool_call`] is the only constructor —
-    /// which is what keeps an id-less, nameless tool call from ever being emitted.
     ToolArgs { index: usize, arguments: String },
-    /// The upstream said it was done.
     Finish,
-    /// The upstream reported an error.
     Error(Value),
-    /// Nothing the client can use: a keep-alive, an unknown event, or an empty delta.
     Ignored,
 }
 
-/// A non-empty string field of an upstream event, or `None`.
-///
-/// `Value::as_str` answers `Some("")` for a present-but-empty string, so a bare
-/// `and_then(Value::as_str).unwrap_or_else(…)` fallback never runs for `"toolCallId": ""`. That is
-/// how an empty upstream tool-call id used to reach the client verbatim as `id: ""`, which the
-/// client then recorded as a tool call it could neither execute nor match — and which made the
-/// session log fail its own format validation on the next read.
 fn nonempty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-/// Fold one upstream event into `state` and report what the client should see.
 fn classify(state: &mut StreamState, v: &Value) -> Step {
-    // An error is recognised before the `type` switch because it may arrive either as an
-    // `error`-typed event or as the `{"success":false,…}` body shape on a stream line.
     if let Some(err) = error_envelope(v) {
         state.done = true;
         return Step::Error(err);
@@ -529,13 +378,10 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
             Step::Text(text.to_string())
         }
 
-        // Atomic: one event carries id, name and the complete argument string.
         "tool-call" => {
             let id = nonempty_str(v, "toolCallId")
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("call_{}", mr_core::ids::new_id()));
-            // `input` is an object upstream; stringify it because a Chat Completions client reads
-            // `function.arguments` as a JSON *string*.
             let arguments = v
                 .get("input")
                 .map(|input| input.to_string())
@@ -545,19 +391,9 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            // A tool call the client cannot name is not a tool call: naming it `""` hands the
-            // client a function it cannot dispatch. Drop the event and let the turn end as text,
-            // which is the honest outcome for a malformed upstream frame.
             if name.is_empty() {
                 return Step::Ignored;
             }
-            // A repeat of a call already opened under this id is the *same* tool call, not a second
-            // one. The incremental arm has always ignored the repeat; this arm did not, and
-            // `open_tool_call` repoints `tool_index` at the new entry. That is how a single upstream
-            // call reached the client as two blocks: the first holding the real argument string, the
-            // second carrying the *same* id with `{}`, because the repeat event has no `input`. A
-            // client can dispatch neither a duplicate id nor an empty argument object, and the
-            // first entry is the one that holds the answer.
             if state.tool_index.contains_key(&id) {
                 return Step::Ignored;
             }
@@ -571,10 +407,7 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
             }
         }
 
-        // Incremental: open with empty arguments, then append fragments.
         "tool-use" | "tool-input-start" => {
-            // Both spellings must be non-empty: a present-but-empty id would otherwise be recorded
-            // under `""` and could never be matched by a later fragment.
             let id = nonempty_str(v, "toolCallId")
                 .or_else(|| nonempty_str(v, "id"))
                 .map(str::to_string)
@@ -587,7 +420,6 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            // A nameless incremental open cannot be dispatched either; see the atomic arm above.
             if name.is_empty() {
                 return Step::Ignored;
             }
@@ -602,7 +434,6 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
         }
 
         "tool-delta" | "tool-input-delta" => {
-            // An empty id is "no id", which falls through to the most-recently-opened call.
             let id = nonempty_str(v, "toolCallId")
                 .or_else(|| nonempty_str(v, "id"))
                 .unwrap_or("");
@@ -610,8 +441,6 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
                 .tool_index
                 .get(id)
                 .copied()
-                // A fragment with no id, or with an id never opened, belongs to the most recently
-                // opened call — that is what the reference bridge assumes.
                 .or_else(|| state.tool_calls.len().checked_sub(1));
             let arguments = v
                 .get("text")
@@ -637,8 +466,6 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
 
         "finish" => {
             let reason = v.get("finishReason").and_then(Value::as_str).unwrap_or("");
-            // A `stop` after a tool call must not erase `tool_calls`: last writer wins, but only
-            // for the two length spellings the upstream uses.
             if reason == "length" || reason == "max_tokens" {
                 state.finish_reason = "length".to_string();
             }
@@ -651,8 +478,6 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
                     .get("outputTokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                // Cache accounting lives one level down, under `inputTokenDetails`. The vendor CLI
-                // reads exactly these two paths; anything else silently reports a cache miss.
                 let details = usage.get("inputTokenDetails");
                 state.cache_read_tokens = details
                     .and_then(|d| d.get("cacheReadTokens"))
@@ -668,7 +493,6 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
         }
 
         "error" => {
-            // `{"type":"error"}` with the details beside it, or nested under `error`.
             let err = v
                 .get("error")
                 .cloned()
@@ -682,10 +506,6 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
             Step::Error(err)
         }
 
-        // A dedicated cache-write report, sent *instead of* the counts on `finish-step`/`finish`
-        // when the provider only learns the figure later. The vendor CLI treats it as a fallback
-        // that applies only when the terminal usage did not already report a non-zero write count,
-        // so it is held rather than applied, and resolved when the stream finishes.
         "cache-write-tokens" => {
             if let Some(n) = v.get("cacheWriteTokens").and_then(Value::as_u64) {
                 state.cache_write_tokens_fallback = Some(n);
@@ -693,12 +513,6 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
             Step::Ignored
         }
 
-        // The model's deliberation, which is not the answer. The live endpoint spells this
-        // `reasoning-delta` with a `text` field, exactly like `text-delta`; `reasoning` and
-        // `thinking` are accepted too because older or alternate backends use them and the cost of
-        // tolerating a synonym is one match arm. Dropping these was why a reasoning model could
-        // answer with an empty `content` and `finish_reason: "length"`: every token it spent had
-        // been thrown away.
         "reasoning-delta" | "reasoning" | "thinking" | "thinking-delta" => {
             let text = v
                 .get("text")
@@ -712,14 +526,10 @@ fn classify(state: &mut StreamState, v: &Value) -> Step {
             Step::Reasoning(text.to_string())
         }
 
-        // `message-start`, `text-start`/`text-end`, `reasoning-start`/`reasoning-end`, `step-*`,
-        // `usage`, `provider-metadata`, `tool-result` and any Anthropic-shaped event carry nothing
-        // this dialect can forward.
         _ => Step::Ignored,
     }
 }
 
-/// Append a tool call and record its id, returning its index.
 fn open_tool_call(state: &mut StreamState, id: String, name: String, arguments: String) -> usize {
     let index = state.tool_calls.len();
     state.tool_index.insert(id.clone(), index);
@@ -731,26 +541,14 @@ fn open_tool_call(state: &mut StreamState, id: String, name: String, arguments: 
     index
 }
 
-/// A fresh `chatcmpl-…` id, matching the reference bridge's `requestId`.
 fn new_completion_id() -> String {
     format!("chatcmpl-{}", mr_core::ids::new_id())
 }
 
-// ---------------------------------------------------------------------------------------------
-// Errors — deliberately not OpenAI-shaped upstream
-// ---------------------------------------------------------------------------------------------
-
-/// Extract the upstream error object from the shapes Command Code actually sends.
-///
-/// The canonical failure body is `{"success":false,"error":{…}}`. An `error`-typed stream event
-/// nests the same object under `error`, and a bare `{"error":{…}}` is accepted too so a shape
-/// change does not turn a reported failure into a silent empty answer.
 fn error_envelope(v: &Value) -> Option<Value> {
     let failed = v.get("success").and_then(Value::as_bool) == Some(false);
     if let Some(error) = v.get("error") {
         if failed || v.get("choices").is_none() {
-            // An inner `{"error":{…}}` is already the error object; an inner non-object is kept as
-            // the message.
             return Some(error.clone());
         }
     }
@@ -760,7 +558,6 @@ fn error_envelope(v: &Value) -> Option<Value> {
     None
 }
 
-/// The human-readable message from an upstream error object.
 fn error_message(error: &Value) -> String {
     error
         .get("message")
@@ -770,10 +567,6 @@ fn error_message(error: &Value) -> String {
         .unwrap_or_else(|| "Command Code upstream error".to_string())
 }
 
-/// Rewrite an upstream error into the client's dialect error shape.
-///
-/// `code`, `status` and `docs` are preserved where present: dropping them is how a caller loses the
-/// one field that explains a failure.
 fn error_to_client(ctx: &TranslateCtx<'_>, error: &Value) -> Value {
     let message = error_message(error);
     if ctx.client_dialect == Dialect::Anthropic {
@@ -796,15 +589,6 @@ fn error_to_client(ctx: &TranslateCtx<'_>, error: &Value) -> Value {
     json!({"error": err})
 }
 
-// ---------------------------------------------------------------------------------------------
-// Upstream stream -> one client response
-// ---------------------------------------------------------------------------------------------
-
-/// Fold a complete Command Code stream (or a single non-streaming body) into the client dialect.
-///
-/// The upstream never answers with a JSON object — `accept: text/event-stream` is always set — so
-/// this function exists for the case where the relay has already buffered a whole stream, and for
-/// the failure path, where the buffered body is an error envelope rather than a stream at all.
 pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes> {
     let text = std::str::from_utf8(body).map_err(|e| TranslateError::MalformedResponse {
         dialect: "command-code-go",
@@ -825,15 +609,12 @@ pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes> {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(candidate) else {
-            // An unparseable line is skipped, exactly as the reference framing loop does.
             continue;
         };
         if let Some(err) = error_envelope(&v) {
             error = Some(err);
             break;
         }
-        // The live endpoint also emits bare JSON metadata events (`start`, `start-step`, etc.).
-        // They are not completion payloads and must not disturb the folded result.
         if v.get("type").and_then(Value::as_str).is_some() {
             if let Step::Error(err) = classify(&mut state, &v) {
                 error = Some(err);
@@ -841,7 +622,6 @@ pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes> {
             }
             continue;
         }
-        // A body that is already a Chat Completions object is passed on rather than re-derived.
         if existing.is_none() && v.get("choices").is_some() {
             existing = Some(v);
             continue;
@@ -856,8 +636,6 @@ pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes> {
         return to_bytes(error_to_client(ctx, &err));
     }
 
-    // A deferred `cache-write-tokens` figure fills in only what the terminal usage left at zero —
-    // the same precedence the streaming path applies.
     if let Some(n) = state.cache_write_tokens_fallback {
         if state.cache_write_tokens == 0 {
             state.cache_write_tokens = n;
@@ -879,16 +657,12 @@ pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes> {
     };
 
     let out = match ctx.client_dialect {
-        Dialect::Anthropic => {
-            let mut anthropic = AnthropicStreamState::default();
-            pivot_response_to_anthropic(ctx, &pivot, &mut anthropic)?
-        }
+        Dialect::Anthropic => pivot_response_to_anthropic(&pivot)?,
         _ => pivot,
     };
     to_bytes(out)
 }
 
-/// Build one `chat.completion` object from the accumulated stream.
 fn completion_object(state: &StreamState) -> Value {
     let mut message = if state.tool_calls.is_empty() {
         json!({"role": "assistant", "content": state.content})
@@ -904,8 +678,6 @@ fn completion_object(state: &StreamState) -> Value {
                 })
             })
             .collect();
-        // `content` is null only when the model said nothing before calling: text that preceded
-        // the calls is part of the answer and is kept.
         let content = if state.content.is_empty() {
             Value::Null
         } else {
@@ -913,9 +685,6 @@ fn completion_object(state: &StreamState) -> Value {
         };
         json!({"role": "assistant", "content": content, "tool_calls": tool_calls})
     };
-    // The deliberation the model produced on the way to the answer. Absent when there was
-    // none, rather than an empty string: a client that renders `reasoning_content` should not
-    // be handed a blank thinker.
     if !state.reasoning.is_empty() {
         message["reasoning_content"] = json!(state.reasoning);
     }
@@ -934,8 +703,6 @@ fn completion_object(state: &StreamState) -> Value {
             "prompt_tokens": state.prompt_tokens,
             "completion_tokens": state.completion_tokens,
             "total_tokens": state.prompt_tokens.saturating_add(state.completion_tokens),
-            // OpenAI's own spellings, so an OpenAI-shaped client (and this gateway's own usage tap)
-            // sees the cache split without having to know Command Code's nesting.
             "prompt_tokens_details": {
                 "cached_tokens": state.cache_read_tokens,
             },
@@ -945,7 +712,6 @@ fn completion_object(state: &StreamState) -> Value {
     })
 }
 
-/// Serialise a translated value, reporting a serialisation failure as a response error.
 fn to_bytes(value: Value) -> Result<Bytes> {
     serde_json::to_vec(&value)
         .map(Bytes::from)
@@ -955,43 +721,9 @@ fn to_bytes(value: Value) -> Result<Bytes> {
         })
 }
 
-/// Per-stream translation state for the Command Code dialect.
-///
-/// ## Why this is an owned value and not a thread-local
-///
-/// A Command Code answer arrives as a private event stream, so the translator has to remember what
-/// it has already seen: the accumulated text, every tool call opened so far, whether the opening
-/// role has been sent, the finish reason, and the usage the `finish` event reports. That state
-/// belongs to **one stream**.
-///
-/// It used to live in a `thread_local!`, cleared between streams by [`reset_stream_state`]. A
-/// thread-local is keyed by the *worker thread*, and a thread is not a stream: the relay polls a
-/// response body on whichever runtime worker is free, and two answers are routinely in flight on
-/// the same worker at once. Both wrote into the same cell, and the damage was specific and
-/// reproducible — one stream's `tool-delta` argument fragments were appended to the *other*
-/// stream's tool call, because the fragment arm falls back to "the most recently opened call" when
-/// its id is not found in the state it is holding.
-///
-/// The client then saw a second tool call with no id and no name. `deepseek-harness` can neither
-/// execute nor match such a call, so the turn died and the session log failed validation with
-/// `format v4 tool/result at seq N requires toolCallId matching its tool source`. Clearing the cell
-/// on a stream's first frame made that worse rather than better: it wiped the *other* live stream's
-/// state, which is the same defect seen from the other side.
-///
-/// Owning the state removes the whole class of bug: there is no shared cell, so there is nothing to
-/// reset and nothing to splice.
-///
-/// ## Why it also holds the Anthropic half
-///
-/// For an Anthropic client, every pivot chunk this dialect produces is framed by the inverse
-/// translator, which keeps its own accumulation (the open content block, tool-block indices,
-/// `message_start` bookkeeping). That state is *also* per stream, so it rides here; otherwise the
-/// Anthropic half of a stream would splice while the Chat Completions half did not.
 #[derive(Debug)]
 pub struct Translator {
-    /// The Command Code event accumulation, absent until the first frame arrives.
     state: Option<StreamState>,
-    /// The pivot→Anthropic framing state, used only when the client speaks Anthropic.
     anthropic: AnthropicStreamState,
 }
 
@@ -1002,10 +734,6 @@ impl Default for Translator {
 }
 
 impl Translator {
-    /// A translator with nothing accumulated.
-    ///
-    /// Create exactly one per upstream stream and drop it when the stream ends. Sharing one between
-    /// two streams reintroduces the splice documented on this type.
     pub fn new() -> Self {
         Self {
             state: None,
@@ -1013,56 +741,26 @@ impl Translator {
         }
     }
 
-    /// Whether a terminal frame has been translated, so the next event starts a fresh answer.
     pub fn is_finished(&self) -> bool {
         self.state.as_ref().map(|s| s.done).unwrap_or(false)
     }
 }
 
-thread_local! {
-    /// **Retained only for the legacy entry point.** [`translate`] does not read this; its state is
-    /// the [`Translator`] the caller owns. Kept so [`reset_stream_state`] still means something to a
-    /// caller that has not moved to the per-stream API.
-    #[allow(dead_code)]
-    static COMMAND_CODE_STREAM_STATE: RefCell<Option<StreamState>> = const { RefCell::new(None) };
-}
-
-/// Forget the legacy per-thread Command Code state.
-///
-/// **This is not how correctness is achieved any more.** A thread is not a stream, so this cannot
-/// separate two concurrent answers; [`Translator`] is what does that. Retained for callers still on
-/// the old entry point.
-pub fn reset_stream_state() {
-    COMMAND_CODE_STREAM_STATE.with(|cell| *cell.borrow_mut() = None);
-}
-
-/// Translate one Command Code event into client-dialect frames, against caller-owned state.
-///
-/// This is the entry point the relay uses. `translator` must be the same value for every frame of
-/// one stream and a fresh value for every other stream; see [`Translator`] for why.
 pub fn translate(
     translator: &mut Translator,
     ctx: &TranslateCtx<'_>,
     data: &str,
 ) -> Result<Vec<String>> {
     let trimmed = data.trim();
-    // The relay strips the `data:` prefix before calling this, but a raw NDJSON line would not
-    // have one, and tolerating both costs nothing.
     let candidate = trimmed.strip_prefix("data:").unwrap_or(trimmed).trim();
     if candidate.is_empty() || candidate == SSE_DONE {
         return Ok(Vec::new());
     }
     let Ok(v) = serde_json::from_str::<Value>(candidate) else {
-        // A keep-alive or a line the upstream never intended as an event: skipped, never fatal,
-        // because one bad frame must not kill an answer already half-delivered.
         return Ok(Vec::new());
     };
 
-    // Disjoint borrows of the two fields, so the Anthropic framing below can run while `state` is
-    // still borrowed for the chunk building above.
     let Translator { state, anthropic } = translator;
-    // `Translator::new` has no context to seed the Anthropic framing state from, so it starts
-    // with an empty message id and model; without this `message_start` would carry both blank.
     if anthropic.message_id.is_empty() {
         *anthropic = AnthropicStreamState::new(ctx.upstream_model);
     }
@@ -1078,8 +776,6 @@ pub fn translate(
             chunks.push(chunk(state, delta));
         }
 
-        // Deliberation rides its own key. A client that understands it renders the model thinking;
-        // one that does not ignores an unknown delta field, which is the correct degradation.
         Step::Reasoning(text) => {
             let delta = with_role(state, json!({"reasoning_content": text}));
             chunks.push(chunk(state, delta));
@@ -1115,14 +811,10 @@ pub fn translate(
         }
 
         Step::Finish => {
-            // An answer that produced no delta at all still gets a role chunk, so an Anthropic
-            // client has a `message_start` to hang its `message_stop` on.
             if !state.sent_role {
                 let delta = with_role(state, json!({}));
                 chunks.push(chunk(state, delta));
             }
-            // A deferred `cache-write-tokens` figure fills in only what the terminal usage left at
-            // zero — the same precedence the vendor CLI applies.
             if let Some(n) = state.cache_write_tokens_fallback {
                 if state.cache_write_tokens == 0 {
                     state.cache_write_tokens = n;
@@ -1135,9 +827,6 @@ pub fn translate(
         }
 
         Step::Error(err) => {
-            // The reference bridge swallows this event and reports a normal `stop`. That turns
-            // a real failure into an empty answer, so the error is forwarded instead — in the
-            // client's own error shape, and followed by that dialect's terminator.
             state.done = true;
             let body = error_to_client(ctx, err);
             match ctx.client_dialect {
@@ -1152,9 +841,6 @@ pub fn translate(
         Step::Ignored => {}
     }
 
-    // Every chunk is a Chat Completions chunk at this point; who is listening decides the
-    // framing. An Anthropic client's stream is rebuilt by the inverse translator rather than
-    // handed OpenAI frames it would reject.
     for c in &chunks {
         let body = c.to_string();
         match ctx.client_dialect {
@@ -1177,34 +863,6 @@ pub fn translate(
     Ok(out)
 }
 
-/// Translate one Command Code event into client-dialect frames.
-///
-/// A `finish` event is the only end-of-answer signal this upstream sends — there is no `[DONE]` on
-/// the wire — so the terminal `delta:{}` + `finish_reason` frame (and the client's own terminator)
-/// is emitted here rather than left to the relay.
-///
-/// **Prefer [`translate`].** This entry point accumulates into a per-thread cell, and a thread is
-/// not a stream, so two concurrent Command Code streams on one worker contaminate each other — see
-/// [`Translator`]. It is retained for callers that drive a single stream on a thread of their own,
-/// and as the Command Code arm of [`crate::translate_sse_data`].
-pub fn sse_to_pivot(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<String>> {
-    COMMAND_CODE_STREAM_STATE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.as_ref().map(|s| s.done).unwrap_or(false) {
-            *slot = None;
-        }
-        let mut translator = Translator {
-            state: slot.take(),
-            anthropic: AnthropicStreamState::default(),
-        };
-        let out = translate(&mut translator, ctx, data);
-        // A finished stream leaves nothing behind; an unfinished one is parked for its next frame.
-        *slot = translator.state.filter(|s| !s.done);
-        out
-    })
-}
-
-/// Add `role: "assistant"` to the first delta of a stream, and to no other.
 fn with_role(state: &mut StreamState, mut delta: Value) -> Value {
     if !state.sent_role {
         if let Some(obj) = delta.as_object_mut() {
@@ -1215,7 +873,6 @@ fn with_role(state: &mut StreamState, mut delta: Value) -> Value {
     delta
 }
 
-/// A `chat.completion.chunk` carrying one delta.
 fn chunk(state: &StreamState, delta: Value) -> Value {
     json!({
         "id": state.id,
@@ -1226,10 +883,6 @@ fn chunk(state: &StreamState, delta: Value) -> Value {
     })
 }
 
-/// The terminal chunk: an empty delta carrying the finish reason.
-///
-/// Usage is deliberately absent, matching both the upstream and the reference bridge — this hop
-/// never receives a `stream_options.include_usage` usage frame, and inventing one would lie.
 fn final_chunk(state: &StreamState) -> Value {
     let mut out = json!({
         "id": state.id,
@@ -1238,12 +891,6 @@ fn final_chunk(state: &StreamState) -> Value {
         "model": state.model,
         "choices": [{"index": 0, "delta": {}, "finish_reason": state.finish_reason}],
     });
-    // Command Code reports usage on its `finish` event, which is the frame this chunk is built
-    // from. Emitting it here is what makes a *streamed* answer's token counts observable at all:
-    // without it the client — and this gateway's own usage tap — sees a stream that ends with no
-    // usage, which is indistinguishable from an upstream that never reported any, and that is why
-    // tokens-per-second could never be computed. The key is attached only when counts were really
-    // sent, so an unreported stream still records nothing instead of a row of zeroes.
     if state.usage_seen {
         out["usage"] = json!({
             "prompt_tokens": state.prompt_tokens,

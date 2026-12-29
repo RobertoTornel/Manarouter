@@ -1,5 +1,5 @@
 import { api } from './api.js';
-import { errorBlock, field, h } from './dom.js';
+import { errorBlock, field, h, httpUrl } from './dom.js';
 
 const START_TIMEOUT_MS = 30_000;
 const SESSION_TIMEOUT_MS = 10 * 60_000 + START_TIMEOUT_MS;
@@ -23,17 +23,6 @@ export function oauthWait(ms, signal) {
   });
 }
 
-function httpUrl(value) {
-  try {
-    const url = new URL(value);
-    return ['http:', 'https:'].includes(url.protocol) ? url.href : null;
-  } catch {
-    return null;
-  }
-}
-
-// Reserve the tab in the click handler so popup blockers allow it. The link still works if
-// the browser refused the tab or it was closed while the start request was running.
 function reserveTab() {
   const tab = window.open('about:blank', '_blank');
   if (tab) tab.opener = null;
@@ -103,7 +92,7 @@ export function oauthControls({ connect, run, retire, onBusy, onSuccess, onError
       if (!completed && attempt.id) {
         try {
           await retire(attempt.id, AbortSignal.timeout(5000));
-        } catch { /* The server expires abandoned attempts. */ }
+        } catch {}
       }
       active = null;
       connect.disabled = false;

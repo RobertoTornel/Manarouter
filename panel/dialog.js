@@ -1,27 +1,16 @@
-// dialog.js — modal dialogs: generic confirm, and the show-once client-key reveal.
-//
-// Accessibility contract for every dialog here: role="dialog" + aria-modal, labelled by its
-// title; focus moves in on open and returns to the opener on close; Tab is trapped inside;
-// Escape cancels. Built with DOM APIs only (no innerHTML) — dialog text can contain server data.
-
-import { h, icon } from './dom.js';
+import { copyText, h, icon } from './dom.js';
 
 const FOCUSABLE = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
 
 let dialogSeq = 0;
 
-/** Append a uniquely-identified title heading and name the dialog with it. */
 function addTitle(card, text, cls) {
   const id = `dlg-title-${++dialogSeq}`;
   card.setAttribute('aria-labelledby', id);
   return h('h2', { id, class: cls }, text);
 }
 
-/**
- * Open a modal. build(content, close) fills the card; close(result) resolves and tears down.
- * Every caller gets focus management and the Escape/Tab handling for free.
- */
-function openDialog(root, build, { dismissable = true } = {}) {
+function openDialog(root, build, { dismissable = true, dismissValue = false } = {}) {
   const opener = document.activeElement;
   const backdrop = h('div', { class: 'dialog-backdrop' });
   const card = h('div', {
@@ -31,30 +20,26 @@ function openDialog(root, build, { dismissable = true } = {}) {
   });
   backdrop.append(card);
 
+  let resolve;
+  const done = new Promise((res) => { resolve = res; });
+
   function close(result) {
     document.removeEventListener('keydown', onKey, true);
     backdrop.remove();
     if (opener && typeof opener.focus === 'function') opener.focus();
-    if (result === undefined) result = false; // confirm dialogs resolve false on dismissal
-    resolve(result);
+    resolve(result === undefined ? dismissValue : result);
   }
-
-  let resolve;
-  const done = new Promise((res) => { resolve = res; });
 
   function onKey(e) {
     if (e.key === 'Escape' && dismissable) {
       if (e.target?.matches?.('[role="combobox"][aria-expanded="true"]')) return;
       e.stopPropagation();
-      close(false);
+      close(dismissValue);
       return;
     }
     if (e.key === 'Tab') {
-      // Focus trap: cycle within the dialog so keyboard users cannot fall behind the modal.
       const items = [...card.querySelectorAll(FOCUSABLE)].filter((el) => !el.disabled);
       if (!items.length) return;
-      // Focus can sit on the body after a backdrop click; without this the next Tab would
-      // walk the page behind the modal instead of staying in it.
       if (!card.contains(document.activeElement)) {
         items[0].focus();
         e.preventDefault();
@@ -71,21 +56,12 @@ function openDialog(root, build, { dismissable = true } = {}) {
   build(card, close);
   root.append(backdrop);
 
-  // Initial focus: on a danger confirm the cancel button is pre-focused — the safe choice.
   const initial = card.querySelector('[data-autofocus]') ?? card.querySelector(FOCUSABLE);
   if (initial) initial.focus();
 
   return { close, done };
 }
 
-/**
- * Confirm a (usually destructive) action. Resolves true only if the confirm button was pressed.
- *
- * WHY this exists as a shared primitive: every destructive action — deleting a provider with its
- * accounts' credentials, deleting a key clients authenticate with, restarting the process — must
- * pass through an explicit, keyboard-operable confirmation. `warnLines` carries the specific
- * consequence (e.g. "removes 2 accounts and their credentials") in amber.
- */
 export function confirmDialog(root, {
   title,
   message,
@@ -94,7 +70,7 @@ export function confirmDialog(root, {
   cancelLabel = 'Cancel',
   danger = true,
 } = {}) {
-  const { done, close } = openDialog(root, (card, close) => {
+  return openDialog(root, (card, close) => {
     card.append(
       addTitle(card, title),
       ...(message ? [h('p', { class: 'dialog-msg' }, message)] : []),
@@ -114,8 +90,7 @@ export function confirmDialog(root, {
         }, confirmLabel),
       ),
     );
-  }, { dismissable: true });
-  return done;
+  }, { dismissable: true }).done;
 }
 
 export function promptDialog(root, {
@@ -126,7 +101,7 @@ export function promptDialog(root, {
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
 } = {}) {
-  const { done, close } = openDialog(root, (card, close) => {
+  return openDialog(root, (card, close) => {
     const input = h('input', {
       class: 'input mono',
       type: 'text',
@@ -135,22 +110,16 @@ export function promptDialog(root, {
       'data-autofocus': '',
       style: 'width: 100%; margin: 12px 0 16px;',
     });
+    const submit = () => {
+      const val = input.value.trim();
+      if (val) close(val);
+    };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        const val = input.value.trim();
-        if (val) close(val);
+        submit();
       }
     });
-
-    const confirmBtn = h('button', {
-      class: 'btn btn-primary',
-      type: 'button',
-      onclick: () => {
-        const val = input.value.trim();
-        if (val) close(val);
-      },
-    }, confirmLabel);
 
     card.append(
       addTitle(card, title),
@@ -162,20 +131,16 @@ export function promptDialog(root, {
           type: 'button',
           onclick: () => close(null),
         }, cancelLabel),
-        confirmBtn,
+        h('button', {
+          class: 'btn btn-primary',
+          type: 'button',
+          onclick: submit,
+        }, confirmLabel),
       ),
     );
-  }, { dismissable: true });
-  return done;
+  }, { dismissable: true, dismissValue: null }).done;
 }
 
-/**
- * The one-time client-key reveal (POST /api/keys returns the plaintext exactly once).
- *
- * The backdrop is deliberately NOT click-to-dismiss: an accidental click must not destroy the
- * only copy of the secret. Escape still works — that is a deliberate keystroke. The key sits in
- * a readonly <input> so Copy/select is trivial; the value travels via .value, never markup.
- */
 export function secretKeyDialog(root, { key, label = 'Client key' }) {
   return openDialog(root, (card, close) => {
     const input = h('input', {
@@ -188,15 +153,10 @@ export function secretKeyDialog(root, { key, label = 'Client key' }) {
     });
     const copyBtn = h('button', { class: 'btn', type: 'button' }, 'Copy');
     copyBtn.addEventListener('click', async () => {
-      let ok = false;
-      try {
-        await navigator.clipboard.writeText(input.value);
-        ok = true;
-      } catch {
-        // Clipboard API can be unavailable (permissions/older builds); fall back to select+execCommand.
+      const ok = await copyText(input.value);
+      if (!ok) {
         input.focus();
         input.select();
-        try { ok = document.execCommand('copy'); } catch { ok = false; }
       }
       copyBtn.textContent = ok ? 'Copied' : 'Select & copy manually';
       setTimeout(() => { copyBtn.textContent = 'Copy'; }, 2000);
@@ -219,21 +179,12 @@ export function secretKeyDialog(root, { key, label = 'Client key' }) {
   }, { dismissable: true }).done;
 }
 
-/** Small close (✕) button used by drawers; aria-label required because it has no text. */
 export function closeButton(onClick, label = 'Close') {
   const b = h('button', { class: 'icon-btn', type: 'button', 'aria-label': label }, icon('x'));
   b.addEventListener('click', onClick);
   return b;
 }
 
-/**
- * A modal whose body the caller builds: `build(body, close)` fills it, and the returned promise
- * resolves with whatever `close` was called with (dismissal resolves `false`).
- *
- * This exists so a view can own its own modal *content* while the focus trap, Escape handling,
- * backdrop teardown and title plumbing stay in one place. A second `openDialog` inside a view
- * would be a second copy of the accessibility contract this file's header promises to keep.
- */
 export function contentDialog(root, title, build, { dismissable = true } = {}) {
   return openDialog(root, (card, close) => {
     const body = h('div', { class: 'dialog-body' });

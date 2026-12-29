@@ -27,7 +27,6 @@ SYNTHETIC_SECRET = "local-benchmark-placeholder-not-a-real-token"
 MAX_WARMUPS = 1000
 MAX_SAMPLES = 10000
 
-
 def bounded_int(value: str, *, minimum: int, maximum: int, name: str) -> int:
     try:
         number = int(value)
@@ -36,7 +35,6 @@ def bounded_int(value: str, *, minimum: int, maximum: int, name: str) -> int:
     if not minimum <= number <= maximum:
         raise argparse.ArgumentTypeError(f"{name} must be between {minimum} and {maximum}")
     return number
-
 
 def reserve_ports(count: int) -> tuple[list[int], list[socket.socket]]:
     sockets: list[socket.socket] = []
@@ -53,16 +51,11 @@ def reserve_ports(count: int) -> tuple[list[int], list[socket.socket]]:
             sock.close()
         raise
 
-
 def build(command: list[str], env: dict[str, str]) -> None:
     print("+", " ".join(command), flush=True)
     subprocess.run(command, cwd=ROOT, env=env, check=True)
 
-
-# Health checks must not follow `http_proxy`/`HTTP_PROXY` from the environment: every listener here is
-# loopback, and a configured proxy would turn a healthy local process into a startup timeout.
 _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
 
 def wait_http(url: str, process: subprocess.Popen[bytes], log_path: Path, timeout: float = 20) -> None:
     deadline = time.monotonic() + timeout
@@ -78,7 +71,6 @@ def wait_http(url: str, process: subprocess.Popen[bytes], log_path: Path, timeou
             last_error = exc
             time.sleep(0.05)
     raise RuntimeError(f"timed out waiting for {url}: {last_error}; see {log_path}")
-
 
 def stop_children(children: list[tuple[subprocess.Popen[bytes], object]]) -> None:
     for process, log_file in reversed(children):
@@ -96,14 +88,13 @@ def stop_children(children: list[tuple[subprocess.Popen[bytes], object]]) -> Non
         finally:
             log_file.close()
 
-
 def request(connection: http.client.HTTPConnection, path: str, body: dict) -> tuple[float, str | None]:
     encoded = json.dumps(body, separators=(",", ":")).encode()
     started = time.perf_counter_ns()
     try:
         connection.request("POST", path, body=encoded, headers={"Content-Type": "application/json"})
         response = connection.getresponse()
-        raw = response.read()  # consume the complete body so HTTPConnection can reuse TCP connection
+        raw = response.read()
         elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000
         if response.status != 200:
             return elapsed_ms, f"HTTP {response.status}: {raw[:300].decode(errors='replace')}"
@@ -120,14 +111,12 @@ def request(connection: http.client.HTTPConnection, path: str, body: dict) -> tu
     except (OSError, http.client.HTTPException, TimeoutError) as exc:
         return (time.perf_counter_ns() - started) / 1_000_000, f"{type(exc).__name__}: {exc}"
 
-
 def distribution(values: list[float]) -> dict[str, float | int | None]:
     if not values:
         return {"count": 0, "min_ms": None, "p50_ms": None, "p90_ms": None, "p95_ms": None, "p99_ms": None, "max_ms": None, "mean_ms": None, "stdev_ms": None}
     ordered = sorted(values)
 
     def percentile(p: float) -> float:
-        # Nearest-rank method, documented in report metadata.
         return ordered[max(0, min(len(ordered) - 1, int((p * len(ordered) + 0.999999) // 1) - 1))]
 
     return {
@@ -141,7 +130,6 @@ def distribution(values: list[float]) -> dict[str, float | int | None]:
         "mean_ms": statistics.fmean(values),
         "stdev_ms": statistics.stdev(values) if len(values) > 1 else 0.0,
     }
-
 
 def run_benchmark(warmups: int, samples: int, timeout: float) -> dict:
     env = os.environ.copy()
@@ -218,7 +206,6 @@ def run_benchmark(warmups: int, samples: int, timeout: float) -> dict:
                 direct_model, relay_model = "bench-model", "bench-mock/bench-model"
                 payload_direct = {"model": direct_model, "messages": [{"role": "user", "content": "local latency sample"}]}
                 payload_routed = {"model": relay_model, "messages": [{"role": "user", "content": "local latency sample"}]}
-                # Alternate order to reduce systematic bias while preserving a direct/routed pair.
                 order = ("direct", "relay") if index % 2 == 0 else ("relay", "direct")
                 pair_times: dict[str, float] = {}
                 pair_failed = False
@@ -271,7 +258,6 @@ def run_benchmark(warmups: int, samples: int, timeout: float) -> dict:
                 sock.close()
             stop_children(children)
 
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--warmups", type=lambda s: bounded_int(s, minimum=0, maximum=MAX_WARMUPS, name="warmups"), default=10)
@@ -292,7 +278,6 @@ def main() -> int:
     else:
         print(text)
     return 1 if report["errors"] else 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

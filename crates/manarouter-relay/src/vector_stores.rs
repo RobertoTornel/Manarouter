@@ -1,59 +1,9 @@
-//! The vector store surface: OpenAI's `/v1/vector_stores` routes, served locally.
-//!
-//! A vector store is a small, durable index owned by this relay. Files are attached from the batch
-//! lane's file store, chunked as **text**, embedded through the relay's own `/v1/embeddings` route,
-//! and ranked by cosine similarity. Nothing here proxies to a vendor: the store, the chunks and the
-//! search are ours, and the only outbound call is the embedding request the relay would have made
-//! anyway.
-//!
-//! Four decisions are worth stating plainly because they are visible to a client:
-//!
-//! * **Chunking is character-based, not token-based.** The chunker targets
-//!   [`CHUNK_TARGET`] characters with [`CHUNK_OVERLAP`] characters of overlap. The
-//!   `chunking_strategy` accepted on create is validated but does not change the chunker, and the
-//!   `chunking_strategy` returned on an attached file reports the static character strategy that
-//!   actually ran. Pretending a token strategy ran would make the response a lie.
-//! * **Scores are cosine similarity in `[-1, 1]`.** OpenAI's vector-store scores use a different
-//!   scale. They are not rescaled here, because a rescale would be a guess dressed as a number.
-//! * **`filters` are refused when non-empty.** No per-chunk attributes are stored, so a filtered
-//!   search would silently return the wrong set rather than an error.
-//! * **An embedding model is required to attach text or to search with text.** It is resolved from
-//!   the store's own `embedding_model` extension, then `MANAROUTER_EMBEDDING_MODEL`, then the first
-//!   provider in the routing snapshot that declares [`Capability::Embeddings`]. With none of those,
-//!   the store still exists and still lists; attaching and text search answer `409`.
-//!
-//! The store's own `embedding_model` field is a local extension: OpenAI has no such field. It is
-//! accepted on create and update so an operator can pin a store to one embedder without setting a
-//! process-wide variable. Changing it after files are attached does **not** re-embed the existing
-//! chunks; a query embedded with a different model may simply not match them.
-//!
-//! Storage is one directory per store under `state_dir()/vector_stores/<id>/`: `store.json` for the
-//! record (written atomically with a temporary file and a rename) and `chunks.jsonl` for the chunks
-//! (appended on attach, rewritten atomically on detach). The JSONL is read into memory when the
-//! store is opened.
-//!
-//! Attaching is bounded by [`MAX_CHUNKS`] chunks and [`MAX_TEXT_BYTES`] bytes of chunk text. That
-//! bound is a denial-of-service bound, not a product limit: without it one client could make the
-//! relay hold an unbounded index in memory. Exceeding it is a `413` that names the bound.
-//!
-//! This module also owns `POST /v1/search`, which has two shapes. A body carrying `model` is a
-//! provider search: its bytes are handed to the relay's ordinary dispatch, so the provider — and
-//! its declared capabilities — answers, and a provider that does not declare search yields the
-//! relay's `404 unsupported_endpoint`. A body carrying `vector_store_id` (one store) or
-//! `vector_store_ids` (several, merged by score) is local retrieval. If both `model` and a store
-//! key are present, `model` wins: the client asked the provider, and a local search would answer a
-//! different question. A merged local search requires every named store to resolve to the same
-//! embedding model, because cosine scores from different embedding spaces are not comparable.
-//! Every search result, on this route and on the scoped one, carries `vector_store_id` so a merged
-//! page says which store each hit came from.
-
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body as AxumBody;
 use axum::extract::{Path as RoutePath, Query, State};
@@ -66,59 +16,33 @@ use serde_json::{json, Map, Value};
 
 use mr_core::dialect::Capability;
 
-use crate::batch::Refusal;
-use crate::local_api::Authorized;
-use crate::local_api::{read_bytes, read_json_body};
+use crate::local_api::{
+    lock, now_seconds as now, read_bytes, read_json_body, Authorized, Refusal,
+};
 use crate::server::AppState;
 
-// --- Limits ---------------------------------------------------------------------------------
-
-/// The most chunks one store may hold. A denial-of-service bound, not a product limit.
 const MAX_CHUNKS: usize = 200_000;
-/// The most bytes of chunk text one store may hold. A denial-of-service bound, not a product limit.
 const MAX_TEXT_BYTES: usize = 100 * 1024 * 1024;
-/// Target chunk size, in characters.
 const CHUNK_TARGET: usize = 800;
-/// Overlap between adjacent chunks, in characters.
 const CHUNK_OVERLAP: usize = 100;
-/// How many chunks are sent to the embedder in one request.
 const EMBED_BATCH: usize = 64;
-/// The largest JSON body these routes accept.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
-/// The largest embedding response these routes will read.
 const EMBED_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-/// The largest `max_num_results` a search may ask for.
 const MAX_SEARCH_RESULTS: u32 = 50;
-/// The default `max_num_results`.
 const DEFAULT_SEARCH_RESULTS: usize = 10;
-/// The default page size for listings.
 const DEFAULT_LIMIT: usize = 20;
-/// The largest page size a listing may ask for.
 const MAX_LIMIT: usize = 100;
-/// The most files one create or one file batch may attach.
 const MAX_BATCH_FILES: usize = 500;
-/// The most stores one top-level local search may merge.
 const MAX_SEARCH_STORES: usize = 100;
-/// The longest store name, in characters.
 const MAX_NAME_CHARS: usize = 256;
-/// The most metadata pairs a store may carry.
 const MAX_METADATA_PAIRS: usize = 16;
-/// The longest metadata key, in characters.
 const MAX_METADATA_KEY_CHARS: usize = 64;
-/// The longest metadata string value, in characters.
 const MAX_METADATA_VALUE_CHARS: usize = 512;
-/// The longest embedding model name, in characters.
 const MAX_MODEL_CHARS: usize = 256;
 
 const STORE_FILE: &str = "store.json";
 const CHUNKS_FILE: &str = "chunks.jsonl";
 
-// --- Routes ---------------------------------------------------------------------------------
-
-/// The vector store routes, for the server to merge into its router.
-///
-/// Every handler authenticates first through [`crate::server::authorize_batch_request`], so a
-/// vector store request is refused with the same `401` envelope as the rest of the batch surface.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/vector_stores", get(list_stores).post(create_store))
@@ -146,9 +70,6 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/search", post(search_anywhere))
 }
 
-// --- Stored shapes --------------------------------------------------------------------------
-
-/// The record persisted as `store.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoreRecord {
     id: String,
@@ -161,7 +82,6 @@ struct StoreRecord {
     metadata: Map<String, Value>,
     #[serde(default)]
     expires_after: Option<Value>,
-    /// A local extension: the embedding model this store is pinned to, if any.
     #[serde(default)]
     embedding_model: Option<String>,
     #[serde(default)]
@@ -172,7 +92,6 @@ struct StoreRecord {
     usage_bytes: u64,
 }
 
-/// One attached file, as recorded in `store.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileRecord {
     file_id: String,
@@ -186,7 +105,6 @@ struct FileRecord {
     chunks: usize,
 }
 
-/// One synchronous file batch, as recorded in `store.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BatchRecord {
     id: String,
@@ -196,7 +114,6 @@ struct BatchRecord {
     file_counts: FileCounts,
 }
 
-/// The `file_counts` object OpenAI returns on stores and batches.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct FileCounts {
@@ -207,7 +124,6 @@ struct FileCounts {
     total: u64,
 }
 
-/// One chunk, as persisted in `chunks.jsonl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Chunk {
     file_id: String,
@@ -217,7 +133,6 @@ struct Chunk {
     vector: Vec<f32>,
 }
 
-/// The in-memory state of one store.
 #[derive(Clone)]
 struct StoreState {
     record: StoreRecord,
@@ -225,11 +140,6 @@ struct StoreState {
     chunks_need_rewrite: bool,
 }
 
-/// One store, with its own lock.
-///
-/// The lock is per store rather than global so that attaching to one store does not block a search
-/// in another. It is never held across an embedding call: embedding is a network round trip, and
-/// holding a lock across it would serialize every other request for that store behind it.
 struct Store {
     id: String,
     dir: PathBuf,
@@ -246,7 +156,6 @@ impl Store {
         self.dir.join(CHUNKS_FILE)
     }
 
-    /// The store as a client sees it, or a refusal when it has expired.
     fn view(&self) -> Result<Value, Refusal> {
         let state = lock(&self.state);
         if self.deleted.load(Ordering::SeqCst) || is_expired(&state.record, now()) {
@@ -256,7 +165,6 @@ impl Store {
     }
 }
 
-/// Every store under one root, loaded lazily.
 struct Registry {
     root: PathBuf,
     stores: Mutex<HashMap<String, Arc<Store>>>,
@@ -306,7 +214,6 @@ impl Registry {
     }
 }
 
-/// One registry per root, so a process has one in-memory index per state directory.
 static REGISTRIES: OnceLock<Mutex<HashMap<PathBuf, Arc<Registry>>>> = OnceLock::new();
 
 fn registry() -> Arc<Registry> {
@@ -349,8 +256,6 @@ fn open(id: &str) -> Result<Arc<Store>, Refusal> {
     open_store(&registry, id)
 }
 
-/// A snapshot of what an attach needs to know before it embeds, taken under the lock and then
-/// released. The re-check after embedding is what makes a concurrent detach or delete safe.
 struct AttachState {
     ids: HashSet<String>,
     chunks: usize,
@@ -382,14 +287,11 @@ fn snapshot_state(store: &Store) -> Result<AttachState, Refusal> {
     })
 }
 
-// --- HTTP handlers --------------------------------------------------------------------------
-
 async fn create_store(
     State(app): State<AppState>,
     Authorized(auth): Authorized,
     body: AxumBody,
 ) -> Response {
-    // A store created with files embeds them at create time — model calls made as this client.
     crate::local_api::json_result(create_store_inner(&app, &auth, body).await)
 }
 
@@ -423,8 +325,6 @@ async fn attach_file(
     Authorized(auth): Authorized,
     body: AxumBody,
 ) -> Response {
-    // Attaching a file embeds its chunks through the relay's own embeddings route — one model
-    // call per batch, made as this client. The key's scopes and quota apply to those calls.
     crate::local_api::json_result(attach_file_inner(&app, &auth, &id, body).await)
 }
 
@@ -448,7 +348,6 @@ async fn create_file_batch(
     Authorized(auth): Authorized,
     body: AxumBody,
 ) -> Response {
-    // Attaching a batch embeds every file in it — model calls made as this client.
     crate::local_api::json_result(create_file_batch_inner(&app, &auth, &id, body).await)
 }
 
@@ -465,37 +364,19 @@ async fn search(
     Authorized(auth): Authorized,
     body: AxumBody,
 ) -> Response {
-    // A text query is embedded before the search — a model call made as this client.
     crate::local_api::json_result(search_inner(&app, &auth, &id, body).await)
 }
 
-/// `POST /v1/search`: a provider search when the body names a model, local retrieval otherwise.
-///
-/// The two branches are decided from the body alone, before anything is looked up:
-///
-/// * a body with `model` is handed to [`crate::server::dispatch_internal`] byte for byte, so the
-///   relay's own capability gate (and its `404 unsupported_endpoint` when no step's provider
-///   declares the `search` capability) answers exactly as it would for a socket request;
-/// * a body without `model` is local retrieval over the stores this relay holds, and must name
-///   `vector_store_id` or `vector_store_ids`.
-///
-/// `model` wins when both are present. A request that names both is a client asking the provider;
-/// silently searching locally instead would answer a different question. There is no second
-/// handler for this path: the relay's router mounts this one.
 async fn search_anywhere(
     State(app): State<AppState>,
     Authorized(auth): Authorized,
     body: AxumBody,
 ) -> Response {
-    // The local branch of this route embeds the query — a model call made as this client — and
-    // the provider branch forwards the body to a model route, where the outcome matters again.
     match search_anywhere_inner(&app, &auth, body).await {
         Ok(response) => response,
         Err(refusal) => refusal.into_response(),
     }
 }
-
-// --- Handler bodies -------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct CreateRequest {
@@ -509,7 +390,6 @@ struct CreateRequest {
     chunking_strategy: Option<Value>,
     #[serde(default)]
     file_ids: Option<Vec<String>>,
-    /// A local extension: pin this store to one embedding model.
     #[serde(default)]
     embedding_model: Option<String>,
 }
@@ -968,7 +848,6 @@ fn detach_file_inner(id: &str, file_id: &str) -> Result<Value, Refusal> {
     record.last_active_at = now();
     let record_bytes = serde_json::to_vec(&record)
         .map_err(|error| Refusal::internal(format!("cannot encode the vector store: {error}")))?;
-    // Commit the logical deletion first. Recovery filters orphan chunks by the committed record.
     write_atomic(&store.store_path(), &record_bytes)
         .map_err(|error| Refusal::internal(format!("cannot write the vector store: {error}")))?;
     state.record = record;
@@ -1198,11 +1077,6 @@ async fn search_inner(
     }))
 }
 
-/// One ranked chunk, with the store it came from.
-///
-/// The store id is on every result because a merged search that cannot say which store answered is
-/// not usable, and keeping the field on the scoped route too means a client can switch between the
-/// two paths without changing its parser.
 struct Scored {
     vector_store_id: String,
     file_id: String,
@@ -1222,11 +1096,6 @@ fn scored_json(scored: &Scored) -> Value {
     })
 }
 
-/// Rank one store's chunks against `query`, returning at most `cap` of them and the exact number
-/// that passed the threshold.
-///
-/// `cap` is safe for a merged search as long as it is at least the final page size: a result outside
-/// a store's own top `cap` cannot be in the merged top `cap`.
 fn score_store(
     state: &StoreState,
     store_id: &str,
@@ -1292,9 +1161,6 @@ async fn search_anywhere_inner(
     auth: &crate::state::AuthOutcome,
     body: AxumBody,
 ) -> Result<Response, Refusal> {
-    // The raw bytes are kept: when the body carries a `model`, they are forwarded to `/v1/search`
-    // untouched, so the provider search keeps the relay's ordinary request semantics — and the
-    // client's key is enforced by the dispatch path, not assumed.
     let bytes = read_bytes(body, MAX_BODY_BYTES).await?;
     let value: Value = if bytes.is_empty() {
         Value::Null
@@ -1313,9 +1179,6 @@ async fn search_anywhere_inner(
         )
     })?;
     if object.contains_key("model") {
-        // `model` wins over the store keys; see the handler's comment. The bytes are passed
-        // through untouched so provider search keeps the relay's ordinary request semantics —
-        // and the client's key is enforced by the dispatch path, not assumed.
         return Ok(crate::server::dispatch_internal(
             app,
             Some(auth.clone()),
@@ -1389,8 +1252,6 @@ async fn search_anywhere_inner(
         }
     }
 
-    // Open every store before embedding anything, so a missing store is a 404 rather than a
-    // partial search, and resolve each store's model while doing so.
     let mut stores = Vec::with_capacity(ids.len());
     let mut model: Option<String> = None;
     for id in &ids {
@@ -1466,23 +1327,11 @@ async fn search_anywhere_inner(
     .into_response())
 }
 
-// --- Attach preparation ---------------------------------------------------------------------
-
-/// One file's chunks and vectors, ready to be recorded.
 struct PreparedFile {
     file_id: String,
     filename: Option<String>,
     pieces: Vec<String>,
     vectors: Vec<Vec<f32>>,
-}
-
-/// The metadata the batch lane writes next to a file, read here without touching its private API.
-#[derive(Deserialize)]
-struct BatchFileMeta {
-    #[serde(default)]
-    filename: Option<String>,
-    #[serde(default)]
-    deleted: bool,
 }
 
 async fn prepare_attachments(
@@ -1516,9 +1365,6 @@ async fn prepare_attachments(
         }
     }
 
-    // The caps are checked as each file is chunked, not after all of them: a request may name
-    // hundreds of files, and holding every one's text and chunks before refusing would let one
-    // request commit far more memory than the cap allows.
     let (max_chunks, max_text_bytes) = chunk_caps();
     let mut total_chunks = existing_chunks;
     let mut total_bytes = existing_bytes;
@@ -1580,56 +1426,24 @@ async fn prepare_attachments(
     Ok(prepared)
 }
 
-/// Read a file the batch lane published, without using its private accessors.
-///
-/// The batch lane's `root()` is public and its layout is stable: `files/<id>.json` for the metadata
-/// and `files/<id>.jsonl` for the body. Reading it here rather than widening the batch lane's API
-/// keeps the two surfaces independent.
 async fn read_batch_file(
     app: &AppState,
     file_id: &str,
 ) -> Result<(String, Option<String>), Refusal> {
-    let files = app.batch.root().join("files");
-    let meta_path = files.join(format!("{file_id}.json"));
-    let body_path = files.join(format!("{file_id}.jsonl"));
-    let owned_id = file_id.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let bytes = fs::read(&meta_path).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => Refusal::not_found("file", &owned_id),
-            _ => Refusal::internal(format!(
-                "cannot read the metadata of file \"{owned_id}\": {error}"
-            )),
-        })?;
-        let meta: BatchFileMeta = serde_json::from_slice(&bytes).map_err(|error| {
-            Refusal::internal(format!(
-                "the metadata of file \"{owned_id}\" is not valid: {error}"
-            ))
-        })?;
-        if meta.deleted {
-            return Err(Refusal::not_found("file", &owned_id));
-        }
-        let body = fs::read(&body_path).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => Refusal::not_found("file", &owned_id),
-            _ => Refusal::internal(format!("cannot read file \"{owned_id}\": {error}")),
-        })?;
-        let text = String::from_utf8(body).map_err(|_| {
-            Refusal::bad_request(
-                "invalid_request_error",
-                format!("file \"{owned_id}\" is not UTF-8 text, so it cannot be chunked"),
-            )
-        })?;
-        Ok((text, meta.filename))
-    })
-    .await
-    .map_err(|error| Refusal::internal(format!("reading file \"{file_id}\" failed: {error}")))?
+    let body = app
+        .batch
+        .file_bytes(file_id)
+        .await
+        .ok_or_else(|| Refusal::not_found("file", file_id))?;
+    let text = String::from_utf8(body).map_err(|_| {
+        Refusal::bad_request(
+            "invalid_request_error",
+            format!("file \"{file_id}\" is not UTF-8 text, so it cannot be chunked"),
+        )
+    })?;
+    Ok((text, app.batch.file_name(file_id)))
 }
 
-/// Append prepared files and, when given, a batch record, then write `store.json` once.
-///
-/// The chunks file is appended before the record is written, so a crash between the two leaves
-/// chunks that no file record names — harmless, because search only sees chunks through the record's
-/// files and a later detach rewrites the file. The reverse order would leave a file record whose
-/// chunks are missing, which is a half-attach and is what this function must never produce.
 fn append_prepared(
     store: &Store,
     state: &mut StoreState,
@@ -1637,7 +1451,6 @@ fn append_prepared(
     batch: Option<BatchRecord>,
 ) -> Result<(), Refusal> {
     if state.chunks_need_rewrite {
-        // A reattach must never make chunks from an earlier, detached copy visible again.
         write_chunks_atomic(&store.chunks_path(), &state.chunks).map_err(|error| {
             Refusal::internal(format!("cannot repair the vector store's chunks: {error}"))
         })?;
@@ -1658,7 +1471,6 @@ fn append_prepared(
         }
     }
     if let Err(error) = append_chunks(&store.chunks_path(), &chunks) {
-        // A failed append may have left a partial line behind; rewrite the file from memory.
         compact_chunks(store, state);
         return Err(Refusal::internal(format!(
             "cannot write the vector store's chunks: {error}"
@@ -1704,16 +1516,6 @@ fn append_prepared(
     Ok(())
 }
 
-// --- Embeddings -----------------------------------------------------------------------------
-
-/// Resolve the embedding model for a store, in the documented order.
-///
-/// 1. the store's own `embedding_model` extension,
-/// 2. `MANAROUTER_EMBEDDING_MODEL`,
-/// 3. the first provider in the routing snapshot that declares [`Capability::Embeddings`].
-///
-/// The chosen model is logged once at `debug`, because an operator debugging a dimension mismatch
-/// needs to know which model actually ran.
 fn configured_embedding_model(app: &AppState, explicit: Option<&str>) -> Option<String> {
     if let Some(model) = explicit.map(str::trim).filter(|model| !model.is_empty()) {
         let model = model.to_owned();
@@ -1759,16 +1561,6 @@ fn env_embedding_model() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Embed `texts` through the relay's own `/v1/embeddings` route.
-///
-/// The route is dispatched internally, so it goes through the same routing, credential and
-/// admission path as a client request. A non-2xx answer, a malformed body, a wrong vector count or a
-/// non-finite number is a failure with a message that names what went wrong; the caller turns that
-/// into a `502` and does not record a half-attached file.
-/// Map an embedding failure onto the refusal a client sees.
-///
-/// A refusal by the client's key passes through with its own status and code; anything else is
-/// the embedder failing and keeps the historical 502 `upstream_error` wrapping.
 fn embed_refusal(context: &str, error: EmbedError) -> Refusal {
     match error {
         EmbedError::Refused(status, code, message) => Refusal::with_status(status, code, message),
@@ -1780,16 +1572,8 @@ fn embed_refusal(context: &str, error: EmbedError) -> Refusal {
     }
 }
 
-/// Why an embedding call failed.
-///
-/// A refusal by the *client's key* — its model scope or its spent quota — is the client's answer,
-/// not an upstream failure, and it propagates with its own status and code so the client sees the
-/// scope refusal rather than a 502 blaming the embedder. Everything else is the embedder or the
-/// relay failing, and keeps the historical `upstream_error` wrapping.
 enum EmbedError {
-    /// The key was refused; the status and code pass through unchanged.
     Refused(StatusCode, &'static str, String),
-    /// The embedding failed for some other reason.
     Failed(String),
 }
 
@@ -1835,8 +1619,6 @@ async fn embed_texts(
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(500).collect());
-            // The key's own refusal is not the embedder's failure. It propagates unchanged so
-            // the client reads "your key may not call this model" instead of a 502.
             let code = serde_json::from_slice::<Value>(&bytes)
                 .ok()
                 .and_then(|value| {
@@ -1933,14 +1715,6 @@ async fn embed_texts(
     Ok(vectors)
 }
 
-// --- Chunking -------------------------------------------------------------------------------
-
-/// Split `text` into chunks of at most [`CHUNK_TARGET`] characters, with up to [`CHUNK_OVERLAP`]
-/// characters of overlap.
-///
-/// Paragraphs are preferred, then sentences, then characters. The function never splits a UTF-8
-/// code point: every cut is made at a `char` boundary. Empty or whitespace-only text produces no
-/// chunks.
 fn chunk(text: &str) -> Vec<String> {
     let units = split_units(text);
     let mut chunks: Vec<String> = Vec::new();
@@ -1959,9 +1733,6 @@ fn chunk(text: &str) -> Vec<String> {
             current_len += 1 + unit_len;
             continue;
         }
-        // Overlap only at a word boundary: a tail that fills the overlap window without meeting
-        // whitespace is a cut through a long run (a URL, a base64 blob, CJK text), and repeating
-        // part of it would duplicate characters without helping retrieval.
         let overlap = {
             let tail = overlap_tail(&current, CHUNK_OVERLAP);
             let tail_len = tail.chars().count();
@@ -2118,13 +1889,6 @@ fn is_sentence_end(character: char) -> bool {
     matches!(character, '.' | '!' | '?' | ';' | '。' | '！' | '？' | '；')
 }
 
-// --- Similarity -----------------------------------------------------------------------------
-
-/// Cosine similarity, in `[-1, 1]`.
-///
-/// Returns `0.0` — never `NaN` — for a length mismatch, an empty vector, a zero vector or a
-/// non-finite component. A `NaN` score would sort unpredictably and serialize as `null`, so the
-/// degenerate cases are answered rather than propagated.
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -2151,8 +1915,6 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     }
     score.clamp(-1.0, 1.0) as f32
 }
-
-// --- Validation -----------------------------------------------------------------------------
 
 fn validate_name(name: &str) -> Result<(), Refusal> {
     if name.chars().count() > MAX_NAME_CHARS {
@@ -2433,8 +2195,6 @@ fn already_attached(store_id: &str, file_id: &str) -> Refusal {
     )
 }
 
-// --- JSON views -----------------------------------------------------------------------------
-
 fn store_json(record: &StoreRecord) -> Value {
     let attached = record.files.len() as u64;
     json!({
@@ -2487,22 +2247,6 @@ fn batch_json(record: &StoreRecord, batch: &BatchRecord) -> Value {
     })
 }
 
-// --- Small helpers --------------------------------------------------------------------------
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    // A panic in another request must not turn this store into a permanent 500. The state is a
-    // record plus a chunk list, and every mutation either completed or was rolled back, so the
-    // poisoned value is safe to keep using.
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-// `read_json` and `read_bytes` are the shared [`crate::local_api::read_json_body`] and
-// [`crate::local_api::read_bytes`]: this surface's copies were where that envelope came from, byte
-// for byte. The one caller that needs the raw bytes (`search_anywhere`, to forward them to
-// `/v1/search` when the body carries a `model`) uses [`crate::local_api::read_bytes`] directly.
-
 fn parse_body<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Refusal> {
     if value.is_null() {
         return Err(Refusal::bad_request(
@@ -2516,13 +2260,6 @@ fn parse_body<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Refusal
             format!("the request body is not valid: {error}"),
         )
     })
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
 }
 
 fn chunk_caps() -> (usize, usize) {
@@ -2576,9 +2313,6 @@ fn is_file_id(id: &str) -> bool {
 }
 
 fn record_activity(store: &Store, id: &str) {
-    // Re-read the record under the lock: another request may have attached a file since this
-    // search scored its chunks, and writing a stale clone would erase that attachment from
-    // `store.json` while its chunks stayed on disk.
     let mut state = lock(&store.state);
     state.record.last_active_at = now();
     let Ok(bytes) = serde_json::to_vec(&state.record) else {
@@ -2589,8 +2323,6 @@ fn record_activity(store: &Store, id: &str) {
         tracing::warn!(store = %id, %error, "could not record vector store activity");
     }
 }
-
-// --- Disk -----------------------------------------------------------------------------------
 
 fn load_store(id: &str, dir: PathBuf) -> Result<Store, String> {
     let bytes = fs::read(dir.join(STORE_FILE))
@@ -2603,10 +2335,6 @@ fn load_store(id: &str, dir: PathBuf) -> Result<Store, String> {
     let chunks_path = dir.join(CHUNKS_FILE);
     let (mut chunks, torn) =
         read_chunks(&chunks_path).map_err(|error| format!("cannot read {CHUNKS_FILE}: {error}"))?;
-    // An attach appends its chunks before it writes the record, so a crash in between leaves chunks
-    // that no file record names. Search reads every loaded chunk, so they must not be loaded: they
-    // would be returned as results from a file that was never attached, and attaching that file
-    // again would duplicate them.
     let attached: HashSet<&str> = record
         .files
         .iter()
@@ -2631,11 +2359,6 @@ fn load_store(id: &str, dir: PathBuf) -> Result<Store, String> {
     Ok(store)
 }
 
-/// Read the chunks file, and say whether its last line was torn.
-///
-/// An append is not atomic, so a crash mid-append can leave a partial final line. That line is the
-/// unfinished attach and is dropped (the caller rewrites the file); a bad line anywhere else is
-/// corruption and fails the load.
 fn read_chunks(path: &Path) -> std::io::Result<(Vec<Chunk>, bool)> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
@@ -2672,8 +2395,6 @@ fn write_new_store(dir: &Path, record: &StoreRecord, chunks: &[Chunk]) -> Result
         let record_bytes = serde_json::to_vec(record).map_err(|error| {
             Refusal::internal(format!("cannot encode the vector store: {error}"))
         })?;
-        // Chunks first: `store.json` is what makes the store exist, so a crash between the two
-        // leaves a directory with no record (skipped at load), never a record naming absent chunks.
         write_chunks_atomic(&dir.join(CHUNKS_FILE), chunks).map_err(|error| {
             Refusal::internal(format!("cannot write the vector store's chunks: {error}"))
         })?;
@@ -2784,5 +2505,3 @@ mod tests {
         assert!(read_chunks(&path).is_err());
     }
 }
-
-// --- Test overrides -------------------------------------------------------------------------

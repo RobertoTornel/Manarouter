@@ -1,5 +1,3 @@
-//! Build the relay from local configuration and recover from startup errors.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -9,23 +7,12 @@ use crate::state::RelayState;
 use mr_core::config::Config;
 use mr_core::secret::Vault;
 
-/// What the relay needs before it can serve.
-///
-/// `host`/`port` are `Option` rather than defaulted so "not passed" stays distinguishable from
-/// "passed the default": a value with a default cannot tell those apart and would silently override a
-/// configuration file that says something else.
 #[derive(Debug, Default, Clone)]
 pub struct RelayOptions {
-    /// Interface to bind, overriding the configuration file.
     pub host: Option<String>,
-    /// TCP port, overriding the configuration file.
     pub port: Option<u16>,
 }
 
-/// Why a relay could not start.
-///
-/// A plain message rather than an error type: every one of these is terminal, printed for a human, and
-/// nothing downstream branches on which it was.
 #[derive(Debug)]
 pub struct StartupError(pub String);
 
@@ -43,10 +30,6 @@ impl StartupError {
     }
 }
 
-/// Resolve the bind address from the options, then the configuration, then the default.
-///
-/// Precedence is the flag, then the configuration file, then the struct default. The flag has to win
-/// or the option is a lie; the file has to beat the default or the setting is a decoration.
 pub fn resolve_addr(options: &RelayOptions, config: &Config) -> Result<SocketAddr, StartupError> {
     let host = options
         .host
@@ -54,11 +37,6 @@ pub fn resolve_addr(options: &RelayOptions, config: &Config) -> Result<SocketAdd
         .unwrap_or_else(|| config.relay.host.clone());
     let port = options.port.unwrap_or(config.relay.port);
 
-    // An IPv6 literal contains colons, so `{host}:{port}` is ambiguous and does not parse:
-    // `::1:20900` is read as a malformed address rather than as port 20900 on `::1`. Bracketing is
-    // how a socket address disambiguates, and an operator typing `--host ::1` should not have to know
-    // that — the error message would send them looking for a networking problem instead of a syntax
-    // one.
     let rendered = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -72,10 +50,6 @@ pub fn resolve_addr(options: &RelayOptions, config: &Config) -> Result<SocketAdd
     })
 }
 
-/// Whether a relay without client keys may bind this address.
-///
-/// A deliberate keyless mode is still only remote-accessible when the separate remote override is
-/// enabled. The helper stays pure so startup policy can be tested without binding a socket.
 pub fn keyless_bind_is_allowed(
     addr: SocketAddr,
     keys_configured: bool,
@@ -89,11 +63,6 @@ pub fn keyless_bind_is_allowed(
     }
 }
 
-/// Load and validate the configuration, reporting every problem rather than the first.
-///
-/// A missing file is the normal first run and `Config::load_default` already treats it as such;
-/// anything else is a real problem for the operator to fix, and it is returned rather than panicked
-/// because release builds set `panic = "abort"`.
 pub fn load_config() -> Result<Config, StartupError> {
     let config = Config::load_default().map_err(|e| {
         StartupError::new(format!(
@@ -128,8 +97,6 @@ fn build_state(config: &Config, addr: SocketAddr) -> Result<AppState, StartupErr
             .with_bind_addr(addr),
     );
 
-    // Missing keys are permitted only by the explicit config flag (or the bootstrap case where
-    // no keys exist at all), and remotely only when the separate escape hatch is also explicit.
     let keys_configured = relay.keys_are_configured();
     if !keyless_bind_is_allowed(
         addr,
@@ -173,19 +140,10 @@ fn build_state(config: &Config, addr: SocketAddr) -> Result<AppState, StartupErr
             .map_err(|e| StartupError::new(format!("could not open OAuth metadata store: {e}")))?,
     );
 
-    // The reloader needs its own handle, taken before `relay` is moved into the state.
     let reload_handle = Arc::clone(&relay);
 
     let kv_usage = Arc::new(crate::kv_budget::AdmissionPool::new());
 
-    // The batch lane is built before the state and given no workers yet, because it needs the state
-    // (to resolve a model and dispatch an item) and the state needs the lane (to serve `/v1/batches`).
-    // Opening it first also recovers unfinished batches from disk here, synchronously, before the
-    // listener exists: a batch that was interrupted by the last restart is queued by the time the
-    // first client can ask about it, instead of appearing to hang until the next restart.
-    //
-    // The executor is a handle rather than a value so that it can be filled in afterwards; the lane
-    // holds it as a `dyn ItemExecutor` and never knows the difference.
     let batch_executor = crate::server::ServerBatchExecutor::default();
     let batch = crate::batch::BatchLane::open(
         mr_core::config::state_dir().join("batches"),
@@ -197,32 +155,24 @@ fn build_state(config: &Config, addr: SocketAddr) -> Result<AppState, StartupErr
     let jobs = Arc::new(crate::jobs::JobLane::open(
         mr_core::config::state_dir().join("jobs"),
     ));
-    // Driver tasks died with the previous process: any non-terminal record on disk is now work
-    // nothing advances. Marking them failed is honest; their logs still explain how far they got.
     let orphaned = jobs.reap_orphans();
     if orphaned > 0 {
         tracing::warn!(orphaned, "marked interrupted jobs failed after the restart");
     }
 
-    // The config directory the waker stages from — the same free function RelayState
-    // captured at build, so the waker reads the tree the conductor stages into.
     let waker_dir = mr_core::config::config_dir();
 
-    // Shared internal authentication for the loopback `/control` endpoints. Provisioned before
-    // the listener exists so the conductor can read it at call time; an existing valid token is
-    // reused across relay restarts.
     let control_token = mr_core::control_auth::provision_token()
         .map_err(|e| StartupError::new(format!("could not provision the control token: {e}")))?;
 
     let state = AppState {
         relay,
-        quota_store: Arc::clone(&oauth_store),
+        store: Arc::clone(&oauth_store),
         no_key_required: config.no_key_required,
         health: Arc::new(Health::new()),
         vault,
         oauth_refreshers: Arc::new(oauth_refreshers),
-        quota: Arc::new(crate::quota::QuotaManager::new(Arc::clone(&oauth_store))),
-        oauth_store,
+        quota: Arc::new(crate::quota::QuotaManager::new(oauth_store)),
         sticky_success: Arc::new(crate::sticky::StickySuccess::default()),
         activity: Arc::new(crate::activity::ActivityLog::new()),
         account_inflight: Arc::new(crate::state::AccountInflight::default()),
@@ -241,22 +191,9 @@ fn build_state(config: &Config, addr: SocketAddr) -> Result<AppState, StartupErr
         );
     }
 
-    // Now that the state exists, hand the executor the pieces it needs and let the workers drain
-    // whatever was recovered. Until this point the queue is populated and nothing consumes it, which
-    // is exactly the state a recovered-but-not-yet-started batch should be in.
     batch_executor.install(state.clone());
     state.batch.start_workers(crate::batch::workers_from_env());
 
-    // Adopt routing changes written by the control plane, without a restart.
-    //
-    // The control plane compiles the snapshot and writes `config.json`, but the relay holds its own
-    // copy in memory from startup. Until this existed, every import or model addition required
-    // stopping and starting the relay — and the failure was quiet: `/v1/models` listed the old set and
-    // a request for a new model was a 404 that looked like a typo.
-    //
-    // A polling task rather than an inotify watcher: the file is small, this is off the request path,
-    // and a poll cannot miss an event that an editor's rename dance would confuse. One `stat` per
-    // interval is cheaper than the machinery that would replace it.
     spawn_config_reloader(reload_handle);
 
     Ok(state)
@@ -282,13 +219,7 @@ fn oauth_refreshers_over(
 type Prepared = (AppState, SocketAddr, Option<tokio_rustls::TlsAcceptor>);
 
 fn prepare(options: &RelayOptions) -> Result<Prepared, StartupError> {
-    let mut config = load_config()?;
-    if let Some(port) = std::env::var("MANAROUTER_CONTROL_PORT")
-        .ok()
-        .and_then(|port| port.parse().ok())
-    {
-        config.control.port = port;
-    }
+    let config = load_config()?;
     let addr = resolve_addr(options, &config)?;
     let tls = config
         .relay
@@ -300,8 +231,6 @@ fn prepare(options: &RelayOptions) -> Result<Prepared, StartupError> {
     Ok((build_state(&config, addr)?, addr, tls))
 }
 
-/// During recovery, keep a loopback error endpoint and retry the complete startup path.
-/// A successful retry opens the real vault, store and workers before it serves inference.
 async fn recover(options: &RelayOptions, mut error: StartupError) -> Option<Prepared> {
     use axum::{
         routing::{any, get},
@@ -376,18 +305,11 @@ pub async fn serve(options: RelayOptions) -> Result<(), StartupError> {
         .map_err(|e| StartupError::new(format!("the listener failed: {e}")))
 }
 
-/// Re-read the configuration periodically and install a freshly compiled snapshot when it changed.
-///
-/// Failures are logged and the loop continues: a configuration that momentarily will not parse (a
-/// half-written file, a hand-edit in progress) must not take down a relay that is serving traffic. The
-/// previously installed snapshot keeps working, which is the whole point of keeping routing data in an
-/// atomically swappable handle.
 fn spawn_config_reloader(relay: Arc<RelayState>) {
     tokio::spawn(async move {
         let path = mr_core::config::config_path();
         let mut last_seen = config_fingerprint(&path);
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
-        // The first tick fires immediately; the initial state was just loaded, so skip it.
         ticker.tick().await;
         loop {
             ticker.tick().await;
@@ -395,8 +317,6 @@ fn spawn_config_reloader(relay: Arc<RelayState>) {
             if now == last_seen {
                 continue;
             }
-            // Record before attempting the reload: a file that will not compile must not be retried on
-            // every tick forever, and once it *does* compile the mtime changes again.
             last_seen = now;
             match relay.reload() {
                 Ok(digest) => tracing::info!(

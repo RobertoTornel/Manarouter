@@ -1,45 +1,3 @@
-//! The Cursor transport: one server-streaming Connect-RPC call, framed by hand, fed by appends.
-//!
-//! # Why this is not an [`crate::upstream::Upstream`] request
-//!
-//! Every other provider in this relay is asked a question and answers it: one HTTP request in, one
-//! response out, which a pooled client can express. Cursor's agent endpoint is a *conversation*.
-//! `RunSSE` opens an HTTP/2 stream that stays open for the whole turn, the server sends protobuf
-//! messages asking for things it cannot know (the tool definitions this client was configured with,
-//! a key-value blob it wrote in an earlier turn, permission for a shell command), and the client
-//! has to answer those questions while the answer is being written.
-//!
-//! Those answers do **not** travel on the run stream. The stream's only request body is a
-//! `BidiRequestId` ([`cursor::bidi_request_id`]), sent whole and closed; every later client message
-//! is a unary `BidiAppend` naming that id ([`cursor::bidi_append_request`]). That shape is the
-//! installed CLI's, and it is visible on the wire: the bidi `Run` path answers a request head with
-//! `200` and then never grants flow-control capacity for a body, so a client that writes its turn
-//! onto that stream waits forever and the turn never starts.
-//!
-//! So the exchange is behind [`Exchange`] (one verb: `open`), the client's side of the conversation
-//! is behind [`ClientSink`] (one verb: `append`), and the production implementations fill both with
-//! `h2` while a test fills them with canned bytes. The driver — the part that decides what to
-//! answer, when a turn is over and what the client sees — is the same code in both cases, and it is
-//! the part worth testing, because it is where a wrong guess turns into a silent stall.
-//!
-//! # What is deliberately *not* here
-//!
-//! - **Proxies.** The relay can egress through a CONNECT proxy, but the pool that does it is
-//!   hyper's, and hyper's client cannot hand out a raw `h2` stream to write to. Rather than bypass
-//!   an operator's egress policy, the relay refuses a Cursor provider that has a proxy configured
-//!   (see `server.rs`), with a message that says exactly that.
-//! - **Client-version probing.** The reference client reads its version from its own install and
-//!   caches it on disk for six hours; this transport reads [`cursor::CLIENT_VERSION_ENV`] and
-//!   otherwise sends the pinned version. A wrong pin is a rejected request, so the pin is checked
-//!   against the shape the server accepts before it is used (see [`cursor::is_client_version`]).
-//! - **Tool execution.** The server can ask the client to run `read_file`, `grep`, a shell command
-//!   and so on. This transport answers the obligations a client genuinely has (the request context,
-//!   the KV blob) and, for `mcp_args`, answers `McpResult`'s `tool_not_found` arm: the tools
-//!   declared on the run request come from the calling client, the calls are surfaced to it as
-//!   OpenAI `tool_calls`, and the caller's real result returns on the next turn. Executing here too
-//!   would run the tool twice, so the request is declined rather than guessed at. A variant with no
-//!   schema at all is still reported as an error by field number.
-
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -49,82 +7,38 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use mr_dialects::cursor::{self, FrameDecoder, PreparedRun, RequestIdentity, StreamState};
 use mr_dialects::{TranslateCtx, TranslateError};
 
-/// How long the whole turn may take before the partial answer is closed with `length`.
-///
-/// The reference client uses the same five minutes. A turn that outlives it is not going to finish,
-/// and a client left waiting forever is worse than a truncated answer it can see is truncated.
 pub const TOTAL_TIMEOUT: Duration = Duration::from_millis(cursor::STREAM_TIMEOUT_MS);
 
-/// Whether a turn asks the server not to keep its contents as workspace context.
-///
-/// Ghost mode is the CLI's name for that choice. The transport never sends workspace context anyway
-/// (there is none to send), so the flag changes nothing about what a turn contains; `true` is the
-/// reference client's default and the one whose behaviour has been observed.
 pub const GHOST_MODE_DEFAULT: bool = true;
 
-/// How long the response head is held back, waiting for the turn's first decision.
-///
-/// This is not a timeout for the *turn*; it bounds only how long a client is made to wait for a
-/// refusal it will never see. Cursor's in-band refusals arrive within a few hundred milliseconds of
-/// the append, so five seconds is generous for them, and a turn whose first token is slower has
-/// already committed: it streams exactly as it did before this gate existed. The cost of holding the
-/// head is a slightly later first byte; the cost of not holding it is a refusal the relay cannot act
-/// on, because by then the client is already reading a `200`.
 const FIRST_ANSWER_GRACE: Duration = Duration::from_secs(5);
 
-/// The largest non-200 body this transport will buffer.
-///
-/// A refusal is a few hundred bytes of JSON. Reading an unbounded refusal body would let a
-/// misbehaving host spend the relay's memory, and the relay's error path only looks at the text.
 const MAX_ERROR_BODY: usize = 64 * 1024;
 
-/// How long opening a stream may take: the TCP connect, the TLS and h2 handshakes and the response
-/// head. The turn's own [`TOTAL_TIMEOUT`] only starts once the head has arrived, so without this a
-/// host that accepts the connection and then goes silent would hold the request forever.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long one `BidiAppend` may take, from its request to the end of its (tiny) reply. The reply is
-/// read to the end, so a server that answers the head and never closes the stream would otherwise
-/// stall the pump on its first append.
 const APPEND_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Anything that stops a Cursor turn.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The client's request cannot be expressed as a Cursor run.
-    ///
-    /// Becomes a `400` for the client: the request is what is wrong, not the provider.
     #[error("{0}")]
     Request(String),
 
-    /// The provider is configured in a way this transport cannot honour.
-    ///
-    /// Reported instead of sending a request that silently ignores the configuration.
     #[error("{0}")]
     Config(String),
 
-    /// The exchange could not be opened, or died mid-turn.
     #[error("cursor transport: {0}")]
     Transport(String),
 
-    /// The server sent bytes this codec cannot read.
     #[error(transparent)]
     Codec(#[from] cursor::CursorError),
 }
 
-/// One request to open a stream.
 #[derive(Debug, Clone)]
 pub struct ExchangeRequest {
-    /// The validated `https://host[:port]` origin.
     pub origin: String,
-    /// The RPC path: [`cursor::RUN_SSE_PATH`] or [`cursor::BIDI_APPEND_PATH`].
     pub path: &'static str,
-    /// The complete header list, credential included.
     pub headers: Vec<(String, String)>,
-    /// The whole request body, sent with the head and closed with it.
-    ///
-    /// One message and then end-of-stream: every call this transport makes is unary in the request
-    /// direction, including the run, whose later client messages go through [`ClientSink`] instead.
     pub body: Bytes,
 }
 
@@ -142,78 +56,36 @@ impl ExchangeRequest {
     }
 }
 
-/// A live response stream.
-///
-/// One verb: the read. The request direction is closed as the stream opens, so there is nothing to
-/// write here — the client's messages go through [`ClientSink`] — and a test that wants to prove
-/// the read side is all it needs to fake.
 pub trait ExchangeStream: Send {
-    /// The next bytes the server wrote, or `None` at a clean end of stream.
     fn next_chunk<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<Bytes>, Error>>;
 }
 
-/// The client's side of a turn: the messages the server waits for.
-///
-/// Separate from [`ExchangeStream`] because it is a different HTTP exchange with a different
-/// lifetime — a unary call per message, each on the same connection to the same host, all naming the
-/// id the run was opened with. Folding it into the stream would mean the driver had to know which
-/// of two shapes each write needs.
 pub trait ClientSink: Send {
-    /// Deliver one client message. The bytes are the bare protobuf message, unframed.
     fn append<'a>(&'a mut self, payload: Vec<u8>) -> BoxFuture<'a, Result<(), Error>>;
 }
 
-/// An opened stream, with the response head.
 pub struct ExchangeResponse {
-    /// The HTTP status.
     pub status: StatusCode,
-    /// The response headers.
     pub headers: HeaderMap,
-    /// The body, as frames.
     pub stream: Box<dyn ExchangeStream>,
 }
 
-/// How a connection to Cursor is opened.
-///
-/// A trait rather than a concrete client so the driver can be tested against canned frames, and so
-/// the proxy limitation has one obvious place to live.
 pub trait Exchange: Send + Sync {
-    /// Open a stream. The response head is awaited; body frames are not.
     fn open<'a>(
         &'a self,
         request: ExchangeRequest,
     ) -> BoxFuture<'a, Result<ExchangeResponse, Error>>;
 }
 
-/// A request that has been shaped but not sent.
 pub struct Prepared {
-    /// The encoded run request and the model id the frame names.
     pub run: PreparedRun,
-    /// Headers for the run request.
     headers: Vec<(String, String)>,
-    /// Headers for each append: the same credential and fingerprint, a unary content type.
     append_headers: Vec<(String, String)>,
-    /// Where the turn is opened, and where every one of its appends goes.
-    ///
-    /// One origin for both halves: the append names a stream that this server is holding, so the
-    /// two must not be split across hosts.
     pub origin: String,
-    /// The client version actually sent, for the log line that explains a rejected request.
     pub client_version: String,
-    /// The id the run is opened with, which every later client message has to name.
-    ///
-    /// The same UUID the request headers already carry as `x-request-id`: the server correlates the
-    /// stream, the appends and the trace by it, so minting a second one would split the turn.
     pub request_id: String,
 }
 
-/// Shape a request, failing before anything is sent if it cannot be expressed.
-///
-/// `authorization` is the header value the relay's own credential path produced, so the credential
-/// kind is decided in exactly one place; this transport never reads a vault. `origin_hint` is the
-/// provider's configured base URL, which is where the turn goes: this transport is the reference
-/// client's bidi-disabled shape, and in that mode the client points its agent client at its own
-/// backend rather than at a discovered agent host. See [`cursor::backend_origin`].
 pub fn prepare(
     ctx: &TranslateCtx<'_>,
     body: &[u8],
@@ -251,10 +123,6 @@ pub fn prepare(
     })
 }
 
-/// The version sent in `x-cursor-client-version`.
-///
-/// An override is honoured only when it is shaped like a real build id: an operator typo must not
-/// become a rejected request, and the pin is known to be accepted.
 fn resolve_client_version() -> String {
     match std::env::var(cursor::CLIENT_VERSION_ENV) {
         Ok(value) if cursor::is_client_version(&value) => value,
@@ -285,11 +153,6 @@ fn random_bytes<const N: usize>() -> [u8; N] {
     bytes
 }
 
-/// A fresh request id and trace context.
-///
-/// The bits are set the way RFC 4122 and W3C trace-context require rather than by copying a template:
-/// the server parses both, and a malformed id is a rejected request that looks like a credential
-/// problem.
 fn new_identity() -> Result<RequestIdentity, Error> {
     let mut uuid = random_bytes::<16>();
     uuid[6] = (uuid[6] & 0x0f) | 0x40;
@@ -314,48 +177,24 @@ fn new_identity() -> Result<RequestIdentity, Error> {
     Ok(identity)
 }
 
-/// What the pump decided about a turn before the client was shown anything.
-///
-/// The decision has to exist because a Cursor turn is accepted before the server has looked at it:
-/// the refusal for a model the account's plan does not include arrives a fraction of a second later,
-/// *inside* the stream. Handing the head to the client first would spend the relay's one chance to
-/// fail the account over — the refusal could then only arrive as a `200` carrying an error object,
-/// and the next attempt would be routed to the same account and refused in exactly the same way.
 enum Verdict {
-    /// The turn is producing an answer; the client may be shown it.
     Answer,
-    /// The turn will produce nothing, and the client has seen nothing.
     Refused {
         status: StatusCode,
-        /// The error body the relay reads its refusal out of.
         body: Bytes,
     },
 }
 
-/// Where the pump publishes the turn: the client's byte stream, and the first answer owed to the
-/// caller while the response head is still unsent.
-///
-/// The two travel together because they are both the *output* half of the transport: the pump reads
-/// from the server and writes here. Keeping the oneshot inside this value is also what makes
-/// "already decided" a single state the pump owns, rather than a parameter every helper must be
-/// handed separately.
 struct Answers {
     tx: tokio::sync::mpsc::Sender<Bytes>,
-    /// `None` once decided, or when the relay stopped waiting and the client already has the head.
     verdict: Option<tokio::sync::oneshot::Sender<Verdict>>,
 }
 
 impl Answers {
-    /// Whether the relay is still waiting, so a refusal can still replace the response head.
     fn waiting(&self) -> bool {
         self.verdict.is_some()
     }
 
-    /// Deliver the pump's first decision, if the relay is still waiting for one.
-    ///
-    /// `false` means the grace window closed first. The caller must then behave exactly as it did
-    /// before the gate existed, because the client is already reading the stream and there is
-    /// nothing left to take back.
     fn decide(&mut self, decision: Verdict) -> bool {
         match self.verdict.take() {
             Some(tx) => tx.send(decision).is_ok(),
@@ -364,13 +203,6 @@ impl Answers {
     }
 }
 
-/// The error object a refusal becomes.
-///
-/// It is shaped like an OpenAI error because that is what the client's own error path renders, and it
-/// keeps the server's sentence: an operator who sees "Model unavailable on Free" in a `429` knows
-/// exactly what to change, which is the difference between this and a bare status code. The `type` is
-/// the relay's own classification — `model_unavailable` means the plan lacks this model, not that the
-/// account is spent — and it is what `server.rs` reads to park one model rather than the account.
 fn refusal_body(refusal: &cursor::Refusal, status: StatusCode) -> Bytes {
     let kind = if refusal.model_unavailable {
         "model_unavailable"
@@ -391,10 +223,6 @@ fn refusal_body(refusal: &cursor::Refusal, status: StatusCode) -> Bytes {
     )
 }
 
-/// The error object for a turn that died before producing anything.
-///
-/// `upstream_error` and not `model_unavailable`: a connection that reset says nothing about the
-/// account's plan, so the relay must fail over without narrowing the cooldown to one model.
 fn failure_body(message: &str) -> Bytes {
     Bytes::from(
         serde_json::json!({
@@ -417,14 +245,6 @@ fn json_headers() -> HeaderMap {
     headers
 }
 
-/// Run one turn and hand back a response the relay can render like any other.
-///
-/// The returned body is a channel: the caller gets the response head as soon as the server answers
-/// it, and SSE bytes arrive as the turn produces them. Buffering would defeat the point of streaming
-/// and would make the relay's first-byte timeout measure the whole answer.
-///
-/// The head is held for [`FIRST_ANSWER_GRACE`] anyway, for one reason: the server accepts the turn
-/// before it validates it, so a refusal that the relay must act on arrives in-band. See [`Verdict`].
 pub async fn run(
     exchange: Arc<dyn Exchange>,
     prepared: Prepared,
@@ -433,8 +253,6 @@ pub async fn run(
     let started = Instant::now();
     let origin = prepared.origin.clone();
 
-    // The whole request side: the id the appends will name, and nothing else. See
-    // `cursor::bidi_request_id` for why the turn cannot be written onto this stream.
     let request = ExchangeRequest {
         origin: origin.clone(),
         path: cursor::RUN_SSE_PATH,
@@ -472,8 +290,6 @@ pub async fn run(
         format!("chatcmpl-{}", hex(&random_bytes::<12>())),
         created,
     )
-    // The run request already declared these; the turn's mid-flight `request_context` ask is
-    // answered from the same list, so the two cannot disagree about what the client offered.
     .with_tools(prepared.run.tools.clone());
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(16);
     let (verdict_tx, verdict_rx) = tokio::sync::oneshot::channel::<Verdict>();
@@ -501,12 +317,6 @@ pub async fn run(
         .await;
     });
 
-    // Hold the head until the turn has either produced something or been refused.
-    //
-    // A healthy turn pays nothing measurable for this: the pump signals on the first bytes it would
-    // have flushed, and the head then goes out as before. The deadline is what keeps a silent server
-    // from becoming a hang — on it the turn is committed and streams as it always did, because a slow
-    // first token is not a refusal and must not be turned into one.
     if let Ok(Ok(Verdict::Refused { status, body })) =
         tokio::time::timeout(FIRST_ANSWER_GRACE, verdict_rx).await
     {
@@ -533,19 +343,11 @@ pub async fn run(
     })
 }
 
-/// The client's side of a turn: one unary `BidiAppend` per message.
-///
-/// Every message is a fresh HTTP/2 request to the same host, naming the id the run was opened with
-/// and carrying the next `append_seqno`. That is more round trips than a bidi stream would need,
-/// and it is the only shape the server accepts: a body written on the run stream is never granted
-/// flow-control capacity, so the turn never starts.
 struct AppendSink {
     exchange: Arc<dyn Exchange>,
-    /// The agent host the run was opened against; appends must reach the same one.
     origin: String,
     request_id: String,
     headers: Vec<(String, String)>,
-    /// The next `append_seqno`, starting at zero as the reference client does.
     seqno: u32,
 }
 
@@ -586,9 +388,6 @@ impl ClientSink for AppendSink {
                 );
                 return Ok(());
             }
-            // The server's own words are the only way to tell a malformed append from a rejected
-            // credential, and they are the same class of text the relay already returns to its own
-            // client for a failed upstream. Bounded, because a reply is not trusted to be short.
             let detail: String = String::from_utf8_lossy(&reply)
                 .trim()
                 .chars()
@@ -635,7 +434,6 @@ async fn collect(
     Ok((Bytes::from(out), started.elapsed()))
 }
 
-/// The frame pump: read, answer, render, until the turn ends.
 async fn pump(
     mut stream: Box<dyn ExchangeStream>,
     mut sink: AppendSink,
@@ -647,8 +445,6 @@ async fn pump(
 ) {
     tracing::debug!(bytes = first.len(), "cursor: appending the run request");
     if let Err(error) = sink.append(first).await {
-        // Without the run request the turn cannot start, so there is nothing to read: report it as
-        // a transport failure rather than waiting out the timeout on a stream that will stay silent.
         let message = error.to_string();
         failed_before_answer(&mut state, &mut sink, &mut answers, &message).await;
         return;
@@ -657,8 +453,6 @@ async fn pump(
     let mut decoder = FrameDecoder::new();
     let mut grace: Option<Instant> = None;
     'turn: loop {
-        // The client hung up: nothing can be delivered any more, and reading on would keep a turn
-        // (and its provider-side work) alive until the deadline for nobody.
         if answers.tx.is_closed() {
             break;
         }
@@ -668,9 +462,6 @@ async fn pump(
             flush(&mut sink, effects, &answers.tx).await;
             break;
         }
-        // A composer turn can end without a `turn_ended`: the answer arrives, then the client is
-        // asked to write a blob and nothing else follows. The grace window is what turns that into
-        // an end instead of a five-minute wait.
         let read_by = grace.map_or(deadline, |at| at.min(deadline));
         let read_by = tokio::time::Instant::from_std(read_by);
         match tokio::time::timeout_at(read_by, stream.next_chunk()).await {
@@ -684,9 +475,6 @@ async fn pump(
             }
             Ok(Ok(None)) => {
                 if answers.waiting() && !state.has_text() {
-                    // The server closed the stream without writing an answer and without saying
-                    // why. That is not something the client should be handed as a `200`: another
-                    // account, or the same one later, may well answer.
                     let body = failure_body("the turn ended before it produced an answer");
                     if answers.decide(Verdict::Refused {
                         status: StatusCode::BAD_GATEWAY,
@@ -705,10 +493,6 @@ async fn pump(
                 break;
             }
             Ok(Ok(Some(chunk))) => {
-                // A stall is the failure this transport is most likely to meet, and it is
-                // indistinguishable from a slow model unless the bytes that did arrive are
-                // visible: a server that answers the head and then nothing is waiting for
-                // something this client never sent.
                 tracing::trace!(
                     bytes = chunk.len(),
                     elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -729,8 +513,6 @@ async fn pump(
                         tag = frame.payload.first().copied().unwrap_or(0),
                         "cursor: frame decoded"
                     );
-                    // A refusal that lands before any answer is the account's, not the client's, and
-                    // the relay can only act on it while the head is still unsent.
                     if answers.waiting() && !state.has_text() {
                         if let Some(refusal) = cursor::refusal(&frame) {
                             let status = StatusCode::from_u16(refusal.status())
@@ -754,8 +536,6 @@ async fn pump(
                     };
                     let next_grace = effects.kv_grace_deadline_ms;
                     let ended = effects.ended;
-                    // The first bytes that would have reached the client commit the turn: from here
-                    // on a failure is rendered in-stream, exactly as it always was.
                     if !effects.sse.is_empty() {
                         answers.decide(Verdict::Answer);
                     }
@@ -775,15 +555,8 @@ async fn pump(
         let message = error.to_string();
         failed_before_answer(&mut state, &mut sink, &mut answers, &message).await;
     }
-    // Dropping the sender ends the body, which is what tells the relay's renderer the stream is
-    // over; the `[DONE]` frame was already written above.
 }
 
-/// Report a turn that died before it produced anything.
-///
-/// While the relay is still waiting for a verdict the failure *becomes* the response, which is what
-/// lets the account be failed over. Once it has stopped waiting the old in-stream rendering applies,
-/// because the client is already reading the stream and the failure has to be visible there.
 async fn failed_before_answer(
     state: &mut StreamState,
     sink: &mut AppendSink,
@@ -808,39 +581,18 @@ async fn flush(
 ) {
     for payload in effects.outbound {
         if sink.append(payload).await.is_err() {
-            // An answer that cannot be delivered means the server's question is unanswered; the
-            // read side reports the end and the client keeps whatever was rendered so far.
             return;
         }
     }
     if !effects.sse.is_empty() && tx.send(Bytes::from(effects.sse)).await.is_err() {
-        // The client hung up. Nothing left to render.
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Production exchange: direct HTTP/2 over TLS
-// ---------------------------------------------------------------------------------------------
-
-/// The `h2` exchange, direct connections only.
-///
-/// # The proxy limitation, spelled out
-///
-/// An operator can route a provider through a CONNECT proxy. That path is implemented by this
-/// crate's own connector, which produces a hyper client; hyper's client owns its connection and does
-/// not expose a bidirectional stream. Bypassing the proxy would break an egress policy the operator
-/// deliberately configured, so the relay refuses a Cursor provider that has one rather than quietly
-/// going direct. Fixing it properly means teaching the egress connector to hand back a raw stream,
-/// which is a change to the proxy layer, not to this file.
 pub struct DirectH2Exchange {
     tls: tokio_rustls::TlsConnector,
 }
 
 impl DirectH2Exchange {
-    /// Build the TLS client.
-    ///
-    /// Only `h2` is offered: a server that does not negotiate it cannot serve this RPC, and
-    /// advertising HTTP/1.1 would let a connection succeed and then fail on the first frame.
     pub fn new() -> Result<Self, Error> {
         static CONFIG: OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
             OnceLock::new();
@@ -864,11 +616,6 @@ impl DirectH2Exchange {
     }
 }
 
-/// The exchange the relay uses, built once per process.
-///
-/// Handed out as an [`Arc`] because a turn's pump outlives the call that opened it: the appends it
-/// makes happen after `run` has already returned the response head, so the exchange has to be owned
-/// by the task, not borrowed from the caller.
 pub fn default_exchange() -> Result<Arc<dyn Exchange>, Error> {
     static EXCHANGE: OnceLock<Result<Arc<DirectH2Exchange>, String>> = OnceLock::new();
     let built = EXCHANGE.get_or_init(|| {
@@ -882,11 +629,6 @@ pub fn default_exchange() -> Result<Arc<dyn Exchange>, Error> {
     }
 }
 
-/// The read half of an opened stream, holding the write half alive.
-///
-/// Nothing writes through `send` again: the request body went out whole with the head. It is kept
-/// rather than dropped because dropping a send side that the connection has not finished flushing
-/// resets the stream, and a reset run stream is a turn that never starts.
 struct H2Stream {
     _send: h2::SendStream<Bytes>,
     recv: h2::RecvStream,
@@ -926,7 +668,6 @@ impl Exchange for DirectH2Exchange {
 }
 
 impl DirectH2Exchange {
-    /// Connect, handshake, send the request and wait for the response head.
     async fn open_stream(&self, request: ExchangeRequest) -> Result<ExchangeResponse, Error> {
         {
             let authority = request.origin.clone();
@@ -934,8 +675,6 @@ impl DirectH2Exchange {
             let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
                 .await
                 .map_err(|error| Error::Transport(format!("connect to {authority}: {error}")))?;
-            // Without this, a small frame split across segments waits on a delayed ACK — the same
-            // latency trap the pooled client avoids.
             let _ = tcp.set_nodelay(true);
             let server_name =
                 rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| {
@@ -951,7 +690,6 @@ impl DirectH2Exchange {
                 .await
                 .map_err(|error| Error::Transport(format!("h2 handshake: {error}")))?;
             tokio::spawn(async move {
-                // The connection future must be driven or no frame moves in either direction.
                 if let Err(error) = connection.await {
                     tracing::debug!(%error, "cursor h2 connection ended");
                 }
@@ -971,9 +709,6 @@ impl DirectH2Exchange {
                 .send_request(http_request, empty)
                 .map_err(|error| Error::Transport(error.to_string()))?;
             if !empty {
-                // One message, then end of stream: every call this transport makes is unary in the
-                // request direction. `send_data` buffers, so a small body is queued even when the
-                // server has not granted capacity yet — the run's `BidiRequestId` is tens of bytes.
                 let bytes = request.body.len();
                 send.send_data(request.body, true).map_err(|error| {
                     Error::Transport(format!("request body ({bytes} bytes): {error}"))
@@ -992,14 +727,6 @@ impl DirectH2Exchange {
     }
 }
 
-/// The absolute URI an HTTP/2 request needs.
-///
-/// HTTP/2 sends no request line: the destination travels in the `:scheme`, `:authority` and `:path`
-/// pseudo-headers, which `h2` derives from the URI. A path-only URI therefore has no scheme or
-/// authority to derive them from, and `h2` refuses it with "request URI missing scheme and
-/// authority" *after* the connection is already open — a failure that reads like a provider fault
-/// and, worse, cools the account down for a request this router never managed to send. Every Cursor
-/// turn died there until the origin was joined to the path.
 fn request_uri(origin: &str, path: &str) -> Result<http::Uri, Error> {
     let uri: http::Uri = format!("{}{}", origin.trim_end_matches('/'), path)
         .parse()

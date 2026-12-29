@@ -1,6 +1,6 @@
 import { api } from './api.js';
 import { contentDialog } from './dialog.js';
-import { errorBlock, field, h } from './dom.js';
+import { errorBlock, field, formActions, h } from './dom.js';
 
 const lane = '/api/gpu/lanes/kaggle';
 
@@ -22,7 +22,7 @@ export function serveKaggleModel(root, accounts) {
       field('GGUF file', file),
       h('p', { class: 'hint' }, 'Starting uses Kaggle GPU quota on a T4 ×2 runtime and opens a public tunnel without authentication.'),
       status,
-      h('div', { class: 'dialog-actions' }, start)));
+      formActions(start)));
 
     async function submit(event) {
       event.preventDefault();

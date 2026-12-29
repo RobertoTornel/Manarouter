@@ -1,17 +1,27 @@
-// view-keys.js — client keys: list, allow-list editing, and the create flow that shows the
-// plaintext exactly once (POST /api/keys returns { key: "mr-...", ... } and never again).
-
 import { api } from './api.js';
 import {
-  h, chip, field, toggle, emptyState, errorBlock, applyFieldErrors, clearFieldErrors,
+  h, chip, field, formActions, toggle, emptyState, errorBlock, applyFieldErrors, clearFieldErrors,
 } from './dom.js';
 import { profileSelect } from './view-accounts.js';
 import { extractList, linesToList, listToLines, formatCompact } from './format.js';
 
+const RATE_LIMIT_FIELDS = [
+  ['rps', 'Requests / second (RPS)', '/s'],
+  ['rpm', 'Requests / minute (RPM)', '/m'],
+  ['rpd', 'Requests / day (RPD)', '/d'],
+  ['rpw', 'Requests / week (RPW)', '/w'],
+];
+
+const ROLLING_CAP_WINDOWS = [
+  ['session_5h', '5h'],
+  ['weekly_1w', '1w'],
+  ['monthly_30d', '30d'],
+];
+
 export async function renderKeys(mount, ctx) {
   let keys = [];
   let profiles = [];
-  let editingId = null; // null = closed, 'new' = creating, id string = editing
+  let editingId = null;
 
   const tableWrap = h('div', { class: 'table-scroll' });
   const formSlot = h('div');
@@ -43,8 +53,6 @@ export async function renderKeys(mount, ctx) {
       return;
     }
     count.textContent = `${keys.length} key${keys.length === 1 ? '' : 's'}`;
-    // reload() also runs after rotating or deleting any row, so never rebuild an open form:
-    // that would silently discard caps the operator has typed. Close only a form whose key is gone.
     if (editingId && editingId !== 'new' && !keys.some((k) => k.id === editingId)) {
       editingId = null;
     }
@@ -66,8 +74,6 @@ export async function renderKeys(mount, ctx) {
       rotateBtn.addEventListener('click', () => rotateKey(k));
       const delBtn = h('button', { class: 'btn btn-sm btn-ghost btn-quiet-danger', type: 'button' }, 'Delete');
       delBtn.addEventListener('click', () => deleteKey(k));
-      // An empty allow-list means "no restriction", which is a fact about the key — not a missing
-      // value. A bare em dash read as "unknown" and repeated down the table as visual noise.
       const allowCell = (list) => {
         const summary = allowSummary(list);
         return summary ? h('td', { class: 'mono keys-allow' }, summary) : h('td', { class: 'cell-dim' }, 'all');
@@ -89,41 +95,24 @@ export async function renderKeys(mount, ctx) {
         'Edit a key to change its rate limits or rolling caps. Per-key request usage is recorded on the Quota page.'),
       h('table', { class: 'tbl' },
         h('thead', {}, h('tr', {},
-          h('th', { scope: 'col' }, 'Label'),
-          h('th', { scope: 'col' }, 'Prefix'),
-          h('th', { scope: 'col' }, 'State'),
-          h('th', { scope: 'col' }, 'Account'),
-          h('th', { scope: 'col' }, 'Allowed models'),
-          h('th', { scope: 'col' }, 'Allowed routes'),
-          h('th', { scope: 'col' }, 'Allowed combos'),
-          h('th', { scope: 'col' }, 'Req limit'),
-          h('th', { scope: 'col' }, 'Limits'),
-          h('th', { scope: 'col' }, ''))),
+          ...['Label', 'Prefix', 'State', 'Account', 'Allowed models', 'Allowed routes', 'Allowed combos', 'Req limit', 'Limits', '']
+            .map((label) => h('th', { scope: 'col' }, label)))),
         tbody));
   }
 
   function allowSummary(list) {
-    if (!list || !list.length) return null;
-    if (list.length <= 2) return list.join(' ');
-    return `${list.slice(0, 2).join(' ')} +${list.length - 2}`;
+    if (!list?.length) return null;
+    return list.length <= 2 ? list.join(' ') : `${list.slice(0, 2).join(' ')} +${list.length - 2}`;
   }
 
   function rollingCaps(limits) {
-    const rateParts = [
-      ['rps', '/s'],
-      ['rpm', '/m'],
-      ['rpd', '/d'],
-      ['rpw', '/w'],
-    ]
+    const rateParts = RATE_LIMIT_FIELDS
       .filter(([key]) => Number(limits?.[key]) > 0)
-      .map(([key, suffix]) => `${formatCompact(Number(limits[key]))}${suffix}`);
-    const windows = [
-      ['5h', limits?.session_5h],
-      ['1w', limits?.weekly_1w],
-      ['30d', limits?.monthly_30d],
-    ];
-    const hasRolling = windows.some(([, cap]) => cap && (Number(cap.tokens) > 0 || Number(cap.requests) > 0));
-    if (!rateParts.length && !hasRolling) return h('span', { class: 'keys-caps-none' }, 'uncapped');
+      .map(([key, , suffix]) => `${formatCompact(Number(limits[key]))}${suffix}`);
+    const activeWindows = ROLLING_CAP_WINDOWS
+      .map(([key, label]) => [label, limits?.[key]])
+      .filter(([, cap]) => cap && (Number(cap.tokens) > 0 || Number(cap.requests) > 0));
+    if (!rateParts.length && !activeWindows.length) return h('span', { class: 'keys-caps-none' }, 'uncapped');
     const rows = [];
     if (rateParts.length) {
       rows.push(h('div', { class: 'keys-caps-row' },
@@ -132,15 +121,12 @@ export async function renderKeys(mount, ctx) {
           h('span', { class: 'keys-caps-n' }, rateParts.join(' · ')),
           limits?.per_ip ? ' per IP' : '')));
     }
-    if (hasRolling) {
-      for (const [name, cap] of windows) {
-        if (!cap || (Number(cap.tokens) <= 0 && Number(cap.requests) <= 0)) continue;
-        rows.push(h('div', { class: 'keys-caps-row' },
-          h('span', { class: 'keys-caps-w' }, name),
-          h('span', { class: 'keys-caps-v' },
-            h('span', { class: 'keys-caps-n' }, capValue(cap.tokens)), ' tok · ',
-            h('span', { class: 'keys-caps-n' }, capValue(cap.requests)), ' req')));
-      }
+    for (const [name, cap] of activeWindows) {
+      rows.push(h('div', { class: 'keys-caps-row' },
+        h('span', { class: 'keys-caps-w' }, name),
+        h('span', { class: 'keys-caps-v' },
+          h('span', { class: 'keys-caps-n' }, capValue(cap.tokens)), ' tok · ',
+          h('span', { class: 'keys-caps-n' }, capValue(cap.requests)), ' req')));
     }
     return h('div', { class: 'keys-caps' }, ...rows);
   }
@@ -148,16 +134,6 @@ export async function renderKeys(mount, ctx) {
   function capValue(value) {
     const n = Number(value);
     return Number.isFinite(n) && n > 0 ? formatCompact(n) : '∞';
-  }
-
-  function capValuePayload(form, windowKey) {
-    const tokens = form.querySelector(`[data-field="limits.${windowKey}.tokens"]`);
-    const requests = form.querySelector(`[data-field="limits.${windowKey}.requests"]`);
-    const tokenCount = parseCap(tokens);
-    const requestCount = parseCap(requests);
-    return tokenCount === null || requestCount === null
-      ? null
-      : { tokens: tokenCount, requests: requestCount };
   }
 
   function parseCap(input) {
@@ -171,41 +147,12 @@ export async function renderKeys(mount, ctx) {
     return n;
   }
 
-  function rateLimitInputs(limits = {}) {
-    const rates = [
-      ['rps', 'Requests / second (RPS)'],
-      ['rpm', 'Requests / minute (RPM)'],
-      ['rpd', 'Requests / day (RPD)'],
-      ['rpw', 'Requests / week (RPW)'],
-    ];
-    return rates.map(([key, label]) => field(`${label} (0 = unlimited)`, h('input', {
+  function numericCapInput(fieldName, value) {
+    return h('input', {
       class: 'input', type: 'number', min: '0', step: '1', inputmode: 'numeric',
-      'data-field': `limits.${key}`, value: limits?.[key] ?? 0,
-    })));
-  }
-
-  function capInputs(limits = {}) {
-    const windows = [
-      ['session_5h', '5h'],
-      ['weekly_1w', '1w'],
-      ['monthly_30d', '30d'],
-    ];
-    return windows.flatMap(([key, label]) => {
-      const cap = limits?.[key] ?? {};
-      return [
-        field(`${label} token cap (0 = uncapped)`, h('input', {
-          class: 'input', type: 'number', min: '0', step: '1', inputmode: 'numeric',
-          'data-field': `limits.${key}.tokens`, value: cap.tokens ?? 0,
-        })),
-        field(`${label} request cap (0 = uncapped)`, h('input', {
-          class: 'input', type: 'number', min: '0', step: '1', inputmode: 'numeric',
-          'data-field': `limits.${key}.requests`, value: cap.requests ?? 0,
-        })),
-      ];
+      'data-field': fieldName, value: value ?? 0,
     });
   }
-
-  // ------------------------------------------------------------------ form
 
   function renderForm(k) {
     const isEdit = Boolean(k);
@@ -229,6 +176,16 @@ export async function renderKeys(mount, ctx) {
     const cancel = h('button', { class: 'btn', type: 'button' }, 'Cancel');
     cancel.addEventListener('click', () => { editingId = null; formSlot.replaceChildren(); });
 
+    const rateFields = RATE_LIMIT_FIELDS.map(([key, title]) =>
+      field(`${title} (0 = unlimited)`, numericCapInput(`limits.${key}`, k?.limits?.[key])));
+    const capFields = ROLLING_CAP_WINDOWS.flatMap(([key, title]) => {
+      const cap = k?.limits?.[key] ?? {};
+      return [
+        field(`${title} token cap (0 = uncapped)`, numericCapInput(`limits.${key}.tokens`, cap.tokens)),
+        field(`${title} request cap (0 = uncapped)`, numericCapInput(`limits.${key}.requests`, cap.requests)),
+      ];
+    });
+
     const form = h('form', { novalidate: true },
       isEdit ? null : h('p', { class: 'hint' },
         'The full key is shown exactly once, right after it is created. Only a hash and a short prefix are stored server-side.'),
@@ -238,42 +195,38 @@ export async function renderKeys(mount, ctx) {
       h('fieldset', { class: 'card' },
         h('legend', {}, 'Rate limits'),
         h('p', { class: 'hint' }, 'Sliding-window request limits enforced in memory. Enter 0 for unlimited.'),
-        h('div', { class: 'grid-fields' },
-          ...rateLimitInputs(k?.limits)),
+        h('div', { class: 'grid-fields' }, ...rateFields),
         perIp.row),
       h('fieldset', { class: 'card' },
         h('legend', {}, 'Rolling caps'),
         h('p', { class: 'hint' }, 'Enter 0 for uncapped. Token caps apply to prompt + completion tokens over rolling windows.'),
-        h('div', { class: 'grid-fields' },
-          ...capInputs(k?.limits))),
+        h('div', { class: 'grid-fields' }, ...capFields)),
       field('Allowed models (one per line, empty = all models)', models, { hint: 'Empty list means no restriction.' }),
       field('Allowed routes (one per line, empty = all routes)', routes),
       field('Allowed combos (one per line, empty = all combos)', combos, { hint: 'Combo names or ids. A combo-scoped key can only call those combos, and sees only their models in the model list.' }),
       owner ? field('Account owner', owner, { hint: 'Optional attribution for this client key.' }) : null,
       field('Note', note),
       enabled.row,
-      h('div', { class: 'dialog-actions' }, cancel, save));
+      formActions(cancel, save));
 
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       clearFieldErrors(form);
       save.disabled = true;
-      const rps = parseCap(form.querySelector('[data-field="limits.rps"]'));
-      const rpm = parseCap(form.querySelector('[data-field="limits.rpm"]'));
-      const rpd = parseCap(form.querySelector('[data-field="limits.rpd"]'));
-      const rpw = parseCap(form.querySelector('[data-field="limits.rpw"]'));
-      const limits = {
-        session_5h: capValuePayload(form, 'session_5h'),
-        weekly_1w: capValuePayload(form, 'weekly_1w'),
-        monthly_30d: capValuePayload(form, 'monthly_30d'),
-        rps,
-        rpm,
-        rpd,
-        rpw,
-        per_ip: perIp.input.checked,
-      };
-      if (rps === null || rpm === null || rpd === null || rpw === null
-        || limits.session_5h === null || limits.weekly_1w === null || limits.monthly_30d === null) {
+      const limits = { per_ip: perIp.input.checked };
+      let invalid = false;
+      for (const [key] of RATE_LIMIT_FIELDS) {
+        const value = parseCap(form.querySelector(`[data-field="limits.${key}"]`));
+        if (value === null) invalid = true;
+        limits[key] = value;
+      }
+      for (const [key] of ROLLING_CAP_WINDOWS) {
+        const tokens = parseCap(form.querySelector(`[data-field="limits.${key}.tokens"]`));
+        const requests = parseCap(form.querySelector(`[data-field="limits.${key}.requests"]`));
+        if (tokens === null || requests === null) invalid = true;
+        limits[key] = { tokens, requests };
+      }
+      if (invalid) {
         ctx.toast.warning('Enter whole-number limits of 0 or greater.');
         save.disabled = false;
         return;
@@ -296,8 +249,6 @@ export async function renderKeys(mount, ctx) {
           editingId = null;
           await reload();
         } else {
-          // The response carries the plaintext exactly once — hand it to the reveal dialog
-          // immediately; it is never stored in panel state.
           const created = await api.post('/api/keys', payload);
           editingId = null;
           formSlot.replaceChildren();

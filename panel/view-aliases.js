@@ -1,7 +1,3 @@
-// view-aliases.js — simple table editor: model-name aliases (from → to).
-// The Alias shape (mr-core/src/model.rs): { from, to, generated }. Editing means delete + add —
-// the API exposes POST and DELETE only (PUT /api/aliases/{name} does not exist in the contract).
-
 import { api } from './api.js';
 import { h, chip, field, toggle, emptyState, errorBlock, applyFieldErrors, clearFieldErrors } from './dom.js';
 import { extractList } from './format.js';
@@ -30,8 +26,6 @@ export async function renderAliases(mount, ctx) {
       field('To', toIn),
       h('div', { class: 'form-actions' }, addBtn)));
 
-  // The count belongs to the list, not to the page chrome: it sits with the table it counts, after
-  // the add form, so it never floats above unrelated controls.
   mount.replaceChildren(
     h('div', { class: 'aliases-view' },
       addForm,
@@ -74,7 +68,7 @@ export async function renderAliases(mount, ctx) {
       if (seq === loadSeq) tableWrap.replaceChildren(errorBlock(err));
       return;
     }
-    if (seq !== loadSeq) return; // a stale response must not overwrite a newer list
+    if (seq !== loadSeq) return;
     aliases = next;
     updateCount();
     renderTable();

@@ -1,89 +1,34 @@
-//! The verified GPU catalog: what each card is, what it costs, what it may execute, and which
-//! platform facts the generated bundle must honour.
-//!
-//! ## Why this is a table in the crate and not a fetch at runtime
-//!
-//! Modal publishes no per-GPU VRAM endpoint and no machine-readable price feed, so there is nothing
-//! to fetch. The alternative to a table is scraping `modal.com/pricing` at runtime, which would make
-//! a price a parser's opinion and would let an HTML change silently alter what the operator is told
-//! an hour of GPU costs. A table with a `checked_at` date, a `source_url` per row, and a test per
-//! number is the honest shape: when the number is wrong, the failure is a visible date, not a
-//! plausible-looking invoice.
-//!
-//! ## Provenance is per field, not per row
-//!
-//! Prices and canonical ids were re-verified against Modal's pricing page and `gpu.md`; **VRAM was
-//! not.** Modal publishes no VRAM table at all, so a card's memory figure comes from either Modal's
-//! own prose (`docs`), an NVIDIA datasheet (`datasheet`), or the operator's measurement inside a
-//! running container (`observed`). Those are not equally authoritative and the catalog says so per
-//! field via [`GpuSpec::vram_source`]. Datasheet capacity is also **not** usable capacity: the
-//! operator measured 95 GiB usable on the RTX PRO 6000 (96 GB) and 46 GiB on the L40S (48 GB), so
-//! both figures are carried and [`GpuSpec::usable_vram_bytes`] wins where it exists. The gap is then
-//! visible in the sizing delta rather than hidden inside a fudge factor.
-//!
-//! ## The three questions callers actually have
-//!
-//! 1. [`gpu_by_id`] — "is this a card Modal will accept, and what does it cost?" The ids here are
-//!    the exact `gpu=` values the generated `modal_app.py` emits, which is why `RTX-PRO-6000` is
-//!    hyphenated while its label keeps the space.
-//! 2. [`resolve_quant_for`] — "may this card execute this quantisation?" A verdict, not a boolean:
-//!    `unsupported` is a documented impossibility, `unverified` means the sources do not settle it.
-//!    Collapsing the two into one `false` would make the panel refuse a legal deployment, and
-//!    collapsing them into `true` would let the operator rent a card that cannot boot the model.
-//! 3. [`platform_by_id`] — "what will the platform let me do?" Concurrency ceilings, seats, and the
-//!    CUDA floor that a bundle's image must satisfy (for example B300's CUDA 13.1 minimum).
-
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
 use crate::rental::{FactSource, FreePlan};
 
-/// The date every row in this catalog was last checked against its `source_url`.
-///
-/// Exposed as a constant rather than copied into each row so a refresh changes one line and a stale
-/// catalog is obvious from the API response alone.
 pub const CATALOG_CHECKED_AT: &str = "2026-11-12";
 
-/// Where the prices and canonical ids were read from.
 pub const MODAL_PRICING_URL: &str = "https://modal.com/pricing";
 
-/// Where the platform rules were read from: multi-GPU limits, the H100→H200 upgrade, CUDA floors.
 pub const MODAL_GPU_DOCS_URL: &str = "https://modal.com/docs/guide/gpu.md";
 
-/// The compute-capability table every `*_source: documented` capability below was taken from.
 pub const CUDA_GPUS_URL: &str = "https://developer.nvidia.com/cuda/gpus";
 
-/// vLLM's quantisation hardware matrix — the source of the `min_compute_capability` rows.
 pub const VLLM_QUANT_MATRIX_URL: &str = "https://docs.vllm.ai/en/stable/features/quantization/";
 
-/// vLLM's quantised-KV-cache page. Note this is a *storage* feature: distinct from FP8 GEMM.
 pub const VLLM_KV_CACHE_URL: &str =
     "https://docs.vllm.ai/en/stable/features/quantization/quantized_kvcache/";
 
-/// The operator's own measurements (issue #4), and the only source of `observed` figures here.
 pub const ISSUE_4_URL: &str = "https://github.com/RobertoTornel/Manarouter/blob/7a6621ba71bedffcd101d1e0d97fafbeb7d03890/docs/research/issue-4-spec.md";
 
-/// A CUDA compute capability, ordered so `>=` means "at least this capable".
-///
-/// It serialises as the string everyone else writes it as, `"8.9"`, because the ingress JSON is
-/// read by people as well as parsers and `8.9` is what NVIDIA's tables say. Deserialisation accepts
-/// either a string or a JSON number, so a hand-written config containing `8.9` is not rejected for
-/// being an obvious typo-free float.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ComputeCapability {
-    /// The major number, e.g. `8` in `8.9`.
     pub major: u8,
-    /// The minor number, e.g. `9` in `8.9`.
     pub minor: u8,
 }
 
 impl ComputeCapability {
-    /// Construct a capability. `const` so the catalog rows can be built at compile time.
     pub const fn new(major: u8, minor: u8) -> Self {
         Self { major, minor }
     }
 
-    /// Read `"8.9"` (or `"9"`) — the form NVIDIA and vLLM both use.
     pub fn parse(value: &str) -> Option<Self> {
         let trimmed = value.trim();
         let (major, minor) = match trimmed.split_once('.') {
@@ -95,11 +40,6 @@ impl ComputeCapability {
         Some(Self { major, minor })
     }
 
-    /// Read a JSON number such as `8.9`. `9` and `9.0` both mean capability 9.0.
-    ///
-    /// A float capability is a lossy encoding of two integers, so the minor part is rounded rather
-    /// than truncated: `8.9` in binary floating point is `8.899999...`, and truncation would turn
-    /// the one capability that decides FP8 support into 8.8.
     pub fn from_f64(value: f64) -> Option<Self> {
         if !value.is_finite() || value < 0.0 || value >= 256.0 {
             return None;
@@ -115,7 +55,6 @@ impl ComputeCapability {
         })
     }
 
-    /// `"8.9"` — the canonical spelling, and what the wire format carries.
     pub fn as_string(&self) -> String {
         format!("{}.{}", self.major, self.minor)
     }
@@ -182,22 +121,16 @@ impl<'de> Deserialize<'de> for ComputeCapability {
     }
 }
 
-/// Where a card's VRAM figure came from. Weaker evidence than the price, and labelled as such.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VramSource {
-    /// Modal's own documentation states this figure in prose.
     Docs,
-    /// An NVIDIA (or partner) datasheet figure. Nameplate capacity, not usable capacity.
     Datasheet,
-    /// Measured inside a running container by the operator. The only figure that is usable capacity.
     Observed,
-    /// A widely repeated number that was not confirmed from a primary source in the research pass.
     Unverified,
 }
 
 impl VramSource {
-    /// The wire spelling.
     pub fn as_str(&self) -> &'static str {
         match self {
             VramSource::Docs => "docs",
@@ -208,91 +141,36 @@ impl VramSource {
     }
 }
 
-/// One card, as Modal offers it, with every fact's provenance attached.
-///
-/// `Serialize` only: this is a response shape. It is never read back from JSON, and saying so in the
-/// type stops anyone treating the table as operator-editable configuration.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GpuSpec {
-    /// The canonical `gpu=` value, exactly as the generated `modal_app.py` must emit it.
     pub id: &'static str,
-    /// The human label. Differs from `id` on purpose: `RTX-PRO-6000` vs `RTX PRO 6000`.
     pub label: &'static str,
-    /// Nameplate capacity as its source states it, read as GiB. `None` when nothing sources it.
-    ///
-    /// The unit is deliberate: sources mix GiB and decimal GB, and pretending to convert between
-    /// them would invent precision. The figure is consumed as GiB and the resulting error shows up
-    /// in the sizing delta, which is where a mixed-unit number belongs.
     pub vram_gib: Option<f64>,
-    /// [`Self::vram_gib`] in bytes, for the sizing arithmetic. `None` when [`Self::vram_gib`] is.
     pub vram_bytes: Option<u64>,
-    /// Where [`Self::vram_gib`] came from. `None` exactly when the two VRAM fields above are `None`.
     pub vram_source: Option<VramSource>,
-    /// Capacity the operator actually saw inside a container, when it was measured.
-    ///
-    /// This is what sizing uses in preference to the nameplate figure, because a container that
-    /// cannot allocate the last GiB will OOM mid-request rather than politely refusing.
     pub usable_vram_gib: Option<f64>,
-    /// [`Self::usable_vram_gib`] in bytes.
     pub usable_vram_bytes: Option<u64>,
-    /// Billed USD per GPU-second, as published. The unit Modal actually charges in.
     pub price_usd_per_second: f64,
-    /// Billed USD per GPU-hour. Must equal `price_usd_per_second * 3600`; asserted by a test.
     pub price_usd_per_hour: f64,
-    /// What the free plan allows for this card, as far as anything documents it.
-    ///
-    /// Modal documents **no** per-GPU gating: every card carries an unconditional price and the
-    /// binding constraint is the payment-method requirement in [`PlatformSpec`]. So this is
-    /// `unknown` for every card except the one the operator has an observation about.
     pub free_plan: FreePlan,
-    /// Where [`Self::free_plan`] came from — deliberately separate from [`Self::source`], which is
-    /// the price's provenance.
-    ///
-    /// Modal publishes no per-GPU free-tier gating, so `unknown` is a *documented* state on ten of
-    /// the eleven cards: what the documentation says is that there is no per-GPU table. The eleventh
-    /// is one operator's observation on a Starter workspace, and only that one may be `observed`.
-    /// Keeping the two provenances apart is what stops an observation from masquerading as a
-    /// published price fact, or a published price from borrowing an observation's authority.
     pub free_plan_source: FactSource,
-    /// Provenance of the id and the price.
     pub source: FactSource,
-    /// When the price and id were last checked.
     pub checked_at: &'static str,
-    /// Where the price and id were read from.
     pub source_url: &'static str,
-    /// The card's CUDA compute capability. `None` when no source states it — which makes every
-    /// quantisation verdict for that card `unverified` rather than optimistically assumed.
     pub compute_capability: Option<ComputeCapability>,
-    /// Provenance of [`Self::compute_capability`].
     pub compute_capability_source: Option<FactSource>,
-    /// Modal's ceiling on this card's count in one container. Not a flat 8: A10 is 4.
     pub max_gpus_per_container: u32,
-    /// The minimum CUDA toolkit version the container image must use, when Modal requires one.
     pub min_cuda: Option<&'static str>,
-    /// Whether requesting [`Self::id`] pins the hardware.
-    ///
-    /// False for `H100`, which Modal may silently run on an H200. That matters because it changes
-    /// the usable VRAM, so an H100 request cannot be budgeted as an 80 GiB card unless it is pinned.
     pub pins_hardware: bool,
-    /// The spelling that *does* pin the hardware, when one exists (`H100!`).
     pub pinned_spelling: Option<&'static str>,
-    /// Anything the generated bundle must know about this card.
     pub notes: &'static str,
 }
 
 impl GpuSpec {
-    /// The VRAM figure sizing should use: what a container can allocate, else nameplate capacity.
-    ///
-    /// Returns `None` when no source states any figure for the card. Guessing a plausible capacity
-    /// is how a KV budget becomes fiction, so the caller is made to handle the gap.
     pub fn vram_for_sizing(&self) -> Option<u64> {
         self.usable_vram_bytes.or(self.vram_bytes)
     }
 
-    /// Whether the card can do native FP8 GEMM (compute), not merely store FP8 (memory).
-    ///
-    /// These are separate axes and confusing them is the classic FP8 mistake: a T4 will happily hold
-    /// an fp8 KV cache and a Q4 checkpoint, and will not execute FP8 W8A8 matmuls at all.
     pub fn supports_native_fp8_gemm(&self) -> bool {
         match self.compute_capability {
             Some(cc) => cc >= ComputeCapability::new(8, 9),
@@ -301,14 +179,8 @@ impl GpuSpec {
     }
 }
 
-/// The compute capability below which native FP8 GEMM is unavailable, from vLLM's matrix.
 pub const NATIVE_FP8_GEMM_MIN: ComputeCapability = ComputeCapability::new(8, 9);
 
-/// Modal's card table, ordered cheapest first so a panel can render it as-is.
-///
-/// Eleven cards: the eight full-price compute cards plus the three A100/B200 family overlaps. B300
-/// is priced but has **no** sourced VRAM figure, so its VRAM fields are `None` and it cannot be
-/// sized — an honest gap rather than a guessed 288 GB.
 pub static GPUS: &[GpuSpec] = &[
     GpuSpec {
         id: "T4",
@@ -601,132 +473,73 @@ pub static GPUS: &[GpuSpec] = &[
     },
 ];
 
-/// Look a card up by its canonical `gpu=` value. Unknown ids — including `A10G` — return `None`.
 pub fn gpu_by_id(id: &str) -> Option<&'static GpuSpec> {
     let wanted = id.trim();
     GPUS.iter().find(|gpu| gpu.id == wanted)
 }
 
-/// Modal's Starter/Team limit table, as published on the pricing page.
-///
-/// This — not a per-GPU flag — is the real free-tier boundary. The Starter plan includes monthly
-/// credits and caps GPU concurrency at 10; every card still carries an unconditional price, and
-/// Modal documents no card as being unavailable on Starter. Any other reading would be an invention.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PlanLimit {
-    /// The plan id used by [`PlatformSpec::plans`]: `free` or `paid`.
     pub id: &'static str,
-    /// The plan's product name.
     pub label: &'static str,
-    /// Fixed monthly fee in USD. `0` for Starter.
     pub usd_per_month: u32,
-    /// Monthly included credits in USD.
     pub included_credits_usd: u32,
-    /// Concurrent GPUs allowed on the plan. `None` when the source does not state one.
     pub gpu_concurrency: Option<u32>,
-    /// Seats allowed, `None` when unlimited.
     pub seats: Option<u32>,
-    /// Provenance. `documented` for both rows: this is on the pricing page, not inferred.
     pub source: FactSource,
-    /// Where the row was read from.
     pub source_url: &'static str,
 }
 
-/// The GPU-concurrency ceiling the deployment validator reads, with its provenance.
-///
-/// Deliberately the same numbers as [`PlatformSpec::plan_limits`]; a test asserts they cannot drift,
-/// so the account-validation path and the catalog response never disagree about what Starter allows.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct PlanCeiling {
-    /// Concurrent GPUs on the free/Starter plan.
     pub free: u32,
-    /// Concurrent GPUs on the paid/Team plan.
     pub paid: u32,
-    /// Provenance of both numbers.
     pub source: FactSource,
-    /// Where both numbers were read from.
     pub source_url: &'static str,
 }
 
-/// What the platform actually lets a caller do — the part of the API that is not a GPU.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PlatformDeployment {
-    /// Whether a public REST deployment API exists. False: there is none, and saying so here stops
-    /// the panel from implying the conductor can deploy over HTTP.
     pub programmatic: bool,
-    /// Why not, in a sentence an operator can act on.
     pub explain: &'static str,
-    /// The CLI invocation the bundle documents.
     pub cli: &'static str,
-    /// The SDK entry points the bundle documents.
     pub sdk: &'static str,
-    /// How to request more than one card in a container: `gpu="H100:8"`.
     pub multi_gpu_syntax: &'static str,
-    /// `modal deploy` options worth exposing, including `--strategy [rolling|recreate]`.
     pub cli_options: &'static str,
-    /// The deployment strategies the CLI accepts.
     pub strategies: &'static [&'static str],
-    /// Whether `modal deploy` has `--detach`. It does not; a generated bundle must not claim it.
     pub has_detach_flag: bool,
 }
 
-/// One rental platform. Only Modal is seeded; the type is a table so a second platform is additive.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PlatformSpec {
-    /// Stable platform id, matching [`crate::rental::RentalPlatform::as_str`].
     pub id: &'static str,
-    /// Display name.
     pub label: &'static str,
-    /// Where the platform's documentation lives.
     pub docs_url: &'static str,
-    /// The pricing page the numbers below were read from.
     pub source_url: &'static str,
-    /// When those numbers were checked.
     pub checked_at: &'static str,
-    /// The plan ids a deployment can be billed to.
     pub plans: &'static [PlanRef],
-    /// How deployment works, and what it is not.
     pub deployment: PlatformDeployment,
-    /// The GPU-concurrency ceiling per plan.
     pub max_concurrent_containers: PlanCeiling,
-    /// The full plan table: price, credits, concurrency, seats.
     pub plan_limits: &'static [PlanLimit],
-    /// Whether using any GPU requires a payment method on file. True, per Modal's own docs — which
-    /// is why no card is marked free.
     pub payment_method_required: bool,
-    /// The container ceiling on the Starter plan, independent of GPUs.
     pub max_containers_starter: u32,
-    /// The `scaledown_window` bounds Modal accepts, in seconds.
     pub scaledown_window: ScaledownWindow,
-    /// The cards this platform offers.
     pub gpus: &'static [GpuSpec],
 }
 
-/// A plan id and its label, as the panel's account form offers them.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct PlanRef {
-    /// `free` or `paid`.
     pub id: &'static str,
-    /// The display label.
     pub label: &'static str,
 }
 
-/// The `scaledown_window` range Modal accepts, and its default.
-///
-/// The conductor validates `shutdown_cooldown_secs` against this, because an out-of-range value is
-/// rejected by `modal deploy` at deploy time — after the operator has already paid for the round
-/// trip, and with an error that does not name the field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ScaledownWindow {
-    /// Minimum accepted value, in seconds.
     pub min_seconds: u32,
-    /// The platform default, in seconds.
     pub default_seconds: u32,
-    /// Maximum accepted value, in seconds.
     pub max_seconds: u32,
 }
 
-/// The `scaledown_window` bounds and default, from Modal's documentation.
 pub const fn modal_scaledown_window() -> ScaledownWindow {
     ScaledownWindow {
         min_seconds: 2,
@@ -735,7 +548,6 @@ pub const fn modal_scaledown_window() -> ScaledownWindow {
     }
 }
 
-/// Modal, as this catalog describes it.
 const MODAL: PlatformSpec = PlatformSpec {
     id: "modal",
     label: "Modal",
@@ -801,10 +613,6 @@ const MODAL: PlatformSpec = PlatformSpec {
     gpus: GPUS,
 };
 
-/// Kaggle's entry. Its GPU is not priced per hour and it publishes no plan table: the quota is
-/// **weekly GPU-hours** on free accounts, which no `PlanLimit` row can express, so `plan_limits`
-/// is empty and the lane's `quota` rules (in `mr_core::lane::kaggle`) carry the numbers. The
-/// account form renders them instead of inventing a monthly ceiling.
 const KAGGLE: PlatformSpec = PlatformSpec {
     id: "kaggle",
     label: "Kaggle",
@@ -828,9 +636,6 @@ const KAGGLE: PlatformSpec = PlatformSpec {
         strategies: &[],
         has_detach_flag: false,
     },
-    // One weekly GPU-hours allowance, not a free/paid split, so the ceiling pair stays at zero
-    // instead of being read as "no GPUs on either plan". Nothing reads the pair for Kaggle: the
-    // lane's quota rules and the live quota route are the authority.
     max_concurrent_containers: PlanCeiling {
         free: 0,
         paid: 0,
@@ -848,10 +653,6 @@ const KAGGLE: PlatformSpec = PlatformSpec {
     gpus: &[],
 };
 
-/// Colab's entry. Consumer Colab bills **compute units**, not a monthly dollar plan and not
-/// GPU-hours, so it too publishes no `PlanLimit` rows; the lane's `quota` rules carry what the
-/// platform states and the panel shows them. No card has a price here: a Colab runtime is picked
-/// by its runtime spec, discovered at `GET /v1beta/runtimespecs`, never hardcoded.
 const COLAB: PlatformSpec = PlatformSpec {
     id: "colab",
     label: "Colab",
@@ -892,46 +693,30 @@ const COLAB: PlatformSpec = PlatformSpec {
     gpus: &[],
 };
 
-/// Every platform in the catalog. Ordered as the API returns them.
-///
-/// Sliced from a `const` copy rather than from the `static` above, because a `static` slice
-/// initialiser may not read another `static`.
 static PLATFORMS: [PlatformSpec; 3] = [MODAL, KAGGLE, COLAB];
 
-/// All platforms.
 pub fn platforms() -> &'static [PlatformSpec] {
     &PLATFORMS
 }
 
-/// Look a platform up by id.
 pub fn platform_by_id(id: &str) -> Option<&'static PlatformSpec> {
     let wanted = id.trim();
     PLATFORMS.iter().find(|platform| platform.id == wanted)
 }
 
-/// Modal, the only platform seeded today.
 pub fn modal() -> &'static PlatformSpec {
     &PLATFORMS[0]
 }
 
-/// How far a quantisation method is supported on a given card.
-///
-/// Three states rather than a boolean, because "the docs say no" and "the docs do not say" lead to
-/// different operator decisions: the first is a hard stop, the second is a decision the operator
-/// makes with the vendor's own log as the arbiter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum QuantSupport {
-    /// A documented capability on this card.
     Supported,
-    /// A documented impossibility on this card. Renting it will not boot the model.
     Unsupported,
-    /// The sources do not settle it. Surfaced as a warning, never as a silent success.
     Unverified,
 }
 
 impl QuantSupport {
-    /// The wire spelling.
     pub fn as_str(&self) -> &'static str {
         match self {
             QuantSupport::Supported => "supported",
@@ -940,48 +725,32 @@ impl QuantSupport {
         }
     }
 
-    /// Whether to let the deployment proceed: everything except a documented impossibility.
     pub fn runnable(&self) -> bool {
         !matches!(self, QuantSupport::Unsupported)
     }
 }
 
-/// One `[card_id, verdict]` cell of the quantisation matrix. Serialises as a two-element array.
 pub type QuantCell = (&'static str, QuantSupport);
 
-/// A quantisation method as `--quantization` accepts it, with the card verdicts that are known.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct QuantMethod {
-    /// The `--quantization` value.
     pub id: &'static str,
-    /// The display label.
     pub label: &'static str,
-    /// Weight bytes per parameter this method implies, when it is fixed. `None` when it depends on
-    /// the checkpoint (GGUF, and therefore anything that must be read from the file itself).
     pub bytes_per_param: Option<f64>,
-    /// The compute capability vLLM's matrix gives this method, `None` when it gives none.
     pub min_compute_capability: Option<ComputeCapability>,
-    /// Provenance of the matrix row.
     pub source: FactSource,
-    /// Where the row was read from.
     pub source_url: &'static str,
-    /// The card verdicts that depart from a plain `capability >= min` comparison: documented
-    /// impossibilities and cells the sources leave open. An empty slice means the comparison is all
-    /// there is; `None` means no per-card research was done and every card is unverified.
     pub cells: Option<&'static [QuantCell]>,
-    /// Why this row looks the way it does, including any disagreement between sources.
     pub notes: &'static str,
 }
 
 impl QuantMethod {
-    /// The verdict for one card, without the reason text.
     fn support_on(&self, gpu: &GpuSpec) -> QuantSupport {
         if let Some(cells) = self.cells {
             if let Some((_, support)) = cells.iter().find(|(id, _)| *id == gpu.id) {
                 return *support;
             }
         } else {
-            // No per-card research for this method: nothing about it is verified for any card.
             return QuantSupport::Unverified;
         }
         match (gpu.compute_capability, self.min_compute_capability) {
@@ -992,61 +761,38 @@ impl QuantMethod {
                     QuantSupport::Unsupported
                 }
             }
-            // Unknown card capability (B300 today): an unknown cannot clear a known floor.
             _ => QuantSupport::Unverified,
         }
     }
 }
 
-/// What a card can do with a quantisation method, and why.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct QuantVerdict {
-    /// The method's `--quantization` id.
     pub method: &'static str,
-    /// The card's canonical id.
     pub gpu: &'static str,
-    /// The verdict.
     pub support: QuantSupport,
-    /// How well-sourced the verdict is.
     pub confidence: FactSource,
-    /// The sentence the panel shows: the numeric rule where there is one, and the reason where the
-    /// sources disagree or a documented exclusion applies.
     pub reason: String,
 }
 
 impl QuantVerdict {
-    /// Whether the deployment may proceed: everything except a documented impossibility.
     pub fn runnable(&self) -> bool {
         self.support.runnable()
     }
 }
 
-/// One `--kv-cache-dtype` value.
-///
-/// This is the **storage** axis. FP8 KV storage needs CUDA 11.8+ and works on every card here,
-/// including the T4, which cannot execute an FP8 matmul at all. Keeping the two axes apart is what
-/// stops the catalog from refusing a legal T4 deployment or permitting an illegal FP8 GEMM.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct KvCacheDtype {
-    /// The `--kv-cache-dtype` value.
     pub id: &'static str,
-    /// The display label.
     pub label: &'static str,
-    /// Bytes per cached element. `None` for `auto`, which means "the model's dtype".
     pub bytes_per_element: Option<u32>,
-    /// Whether the value defers to the checkpoint's dtype instead of naming a width.
     pub follows_model_dtype: bool,
-    /// The minimum CUDA toolkit for the storage path, when the source gives one.
     pub min_cuda: Option<&'static str>,
-    /// Provenance.
     pub source: FactSource,
-    /// Where the row was read from.
     pub source_url: &'static str,
-    /// What it means in practice.
     pub notes: &'static str,
 }
 
-/// The `--kv-cache-dtype` values the catalog accepts, with the sizes sizing uses.
 pub static KV_CACHE_DTYPES: &[KvCacheDtype] = &[
     KvCacheDtype {
         id: "auto",
@@ -1120,19 +866,11 @@ pub static KV_CACHE_DTYPES: &[KvCacheDtype] = &[
     },
 ];
 
-/// The byte width of a KV-cache dtype. `None` when the id is unknown; `auto` falls back to 2.
-///
-/// `auto` is a *default*, not a fact about the cache, so it is resolved by the caller that knows the
-/// checkpoint's dtype and by the assumption line that records the fallback.
 pub fn kv_cache_dtype_by_id(id: &str) -> Option<&'static KvCacheDtype> {
     let wanted = id.trim();
     KV_CACHE_DTYPES.iter().find(|dtype| dtype.id == wanted)
 }
 
-/// vLLM's accepted quantisation methods that this catalog does **not** carry a verified row for.
-///
-/// They are listed so the API can explain the gap instead of reporting these ids as unknown: vLLM
-/// accepts them, and this research pass did not establish their per-card support.
 pub const UNRESOLVED_QUANT_IDS: &[&str] = &[
     "modelopt",
     "modelopt_fp4",
@@ -1145,7 +883,6 @@ pub const UNRESOLVED_QUANT_IDS: &[&str] = &[
     "online",
 ];
 
-/// The quantisation matrix. Rows come from vLLM's hardware matrix; unverified cells stay unverified.
 pub static QUANT_METHODS: &[QuantMethod] = &[
     QuantMethod {
         id: "none",
@@ -1365,22 +1102,15 @@ pub static QUANT_METHODS: &[QuantMethod] = &[
     },
 ];
 
-/// Every quantisation method the catalog knows, with its card verdicts.
 pub fn quant_methods() -> &'static [QuantMethod] {
     QUANT_METHODS
 }
 
-/// Look a quantisation method up by its `--quantization` value.
 pub fn quant_method_by_id(id: &str) -> Option<&'static QuantMethod> {
     let wanted = id.trim();
     QUANT_METHODS.iter().find(|method| method.id == wanted)
 }
 
-/// Resolve whether a card may run a quantisation method, or `None` when the method is unknown.
-///
-/// `None` is reserved for ids that are not in the catalog at all. An id vLLM accepts but this
-/// research pass did not cover comes back as an `unverified` verdict with a reason, because "not
-/// researched" and "not a real method" are different answers and the panel shows them differently.
 pub fn resolve_quant_for(gpu: &GpuSpec, quant_id: &str) -> Option<QuantVerdict> {
     let wanted = quant_id.trim();
     if let Some(method) = quant_method_by_id(wanted) {
@@ -1412,8 +1142,6 @@ pub fn resolve_quant_for(gpu: &GpuSpec, quant_id: &str) -> Option<QuantVerdict> 
     None
 }
 
-/// The sentence shown with a verdict: the numeric rule when the comparison decided it, the sources'
-/// own wording when a cell or a gap did.
 fn quant_reason(method: &QuantMethod, gpu: &GpuSpec, support: QuantSupport) -> String {
     let card = match gpu.compute_capability {
         Some(cc) => format!("compute capability {}", cc.as_string()),
@@ -1469,15 +1197,9 @@ fn quant_reason(method: &QuantMethod, gpu: &GpuSpec, support: QuantSupport) -> S
     }
 }
 
-/// Whether a card may store its KV cache in a given dtype.
-///
-/// Separate from [`resolve_quant_for`] because it is a different question with a different answer
-/// on the same card: FP8 *storage* is fine on a T4 while FP8 *compute* is not.
 pub fn resolve_kv_dtype_for(gpu: &GpuSpec, dtype_id: &str) -> Option<QuantVerdict> {
     let dtype = kv_cache_dtype_by_id(dtype_id)?;
     let support = match gpu.compute_capability {
-        // The storage path is a CUDA-toolkit requirement, not a capability requirement, so a card
-        // with a known capability can take every dtype here.
         Some(_) => QuantSupport::Supported,
         None => QuantSupport::Unverified,
     };

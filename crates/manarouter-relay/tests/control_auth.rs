@@ -38,8 +38,7 @@ fn test_state(token: &str) -> AppState {
         account_inflight: Arc::new(AccountInflight::default()),
         vault: Arc::new(Vault::in_memory()),
         oauth_refreshers: Arc::new(std::collections::HashMap::new()),
-        oauth_store: Arc::clone(&store),
-        quota_store: Arc::clone(&store),
+        store: Arc::clone(&store),
         quota: Arc::new(QuotaManager::new(Arc::clone(&store))),
         sticky_success: Arc::new(StickySuccess::default()),
         activity: Arc::new(ActivityLog::new()),
@@ -88,7 +87,6 @@ async fn control_endpoints_require_loopback_and_shared_token_before_body_parse()
     let remote = SocketAddr::from(([192, 0, 2, 10], 40001));
     let wrong = "c".repeat(64);
 
-    // Unauthenticated callers are refused before malformed JSON can be parsed.
     for (method, path) in [
         ("POST", "/control/probe"),
         ("POST", "/control/rental-death"),
@@ -116,7 +114,6 @@ async fn control_endpoints_require_loopback_and_shared_token_before_body_parse()
         );
     }
 
-    // A matching token in the query string does not authenticate; only the header does.
     let query_path = format!(
         "/control/activity?{}={token}",
         mr_core::control_auth::HEADER
@@ -139,7 +136,6 @@ async fn control_endpoints_require_loopback_and_shared_token_before_body_parse()
         .is_some_and(serde_json::Value::is_array));
     assert!(payload.get("cooldowns").is_some());
 
-    // Authenticated requests reach body parsing (400 for malformed JSON), not the auth refusal.
     for (method, path) in [
         ("POST", "/control/probe"),
         ("POST", "/control/rental-death"),
@@ -153,7 +149,6 @@ async fn control_endpoints_require_loopback_and_shared_token_before_body_parse()
         );
     }
 
-    // A valid authenticated rental-death request reaches the handler.
     let (status, body) = send(
         &app,
         "POST",

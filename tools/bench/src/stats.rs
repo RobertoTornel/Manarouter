@@ -1,23 +1,7 @@
-//! The pure parts of the tool: percentile arithmetic and the budget verdict.
-//!
-//! Nothing in this module touches the network, the clock or the filesystem, so the numbers the
-//! tool reports can be checked by reading the code, and the verdict can be tested without a
-//! relay, an upstream or a machine that is quiet.
-
 use std::cmp::Ordering;
 
-/// The percentile convention this tool uses.
-///
-/// **Nearest rank**: the `p`-th percentile of `n` sorted samples is the sample at 1-based rank
-/// `ceil(p/100 * n)`. No interpolation, so every reported percentile is a value that was actually
-/// observed, which is the only property worth having in a latency report: an interpolated
-/// percentile is a number that never happened.
 pub const PERCENTILE_METHOD: &str = "nearest-rank";
 
-/// The `p`-th percentile of `values`, by [`PERCENTILE_METHOD`].
-///
-/// `values` need not be sorted. Returns `None` for an empty series, because a percentile of
-/// nothing is not a number.
 pub fn percentile(values: &[f64], p: f64) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -25,32 +9,22 @@ pub fn percentile(values: &[f64], p: f64) -> Option<f64> {
     let mut sorted = values.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
     let p = p.clamp(0.0, 100.0);
-    // `ceil` of a non-negative quantity, floored at 1 so that p = 0 still names a real sample.
     let rank = ((p / 100.0) * sorted.len() as f64).ceil().max(1.0) as usize;
     let index = rank.min(sorted.len()) - 1;
     Some(sorted[index])
 }
 
-/// The shape of a latency series as reported by this tool.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Summary {
-    /// How many samples the series holds. Warmups are excluded before it gets here.
     pub count: usize,
-    /// The fastest sample.
     pub min: f64,
-    /// The median.
     pub p50: f64,
-    /// The 90th percentile.
     pub p90: f64,
-    /// The 99th percentile.
     pub p99: f64,
-    /// The slowest sample.
     pub max: f64,
-    /// The arithmetic mean.
     pub mean: f64,
 }
 
-/// Summarise a series of microsecond measurements.
 pub fn summarize(values: &[f64]) -> Option<Summary> {
     if values.is_empty() {
         return None;
@@ -69,26 +43,18 @@ pub fn summarize(values: &[f64]) -> Option<Summary> {
     })
 }
 
-/// What the measurement says about the budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// Both budgets are met.
     Pass,
-    /// At least one budget is breached; the strings say which.
     Fail(Vec<String>),
 }
 
 impl Verdict {
-    /// Whether the measurement met the budget.
     pub fn is_pass(&self) -> bool {
         matches!(self, Verdict::Pass)
     }
 }
 
-/// Judge a measurement against the budget.
-///
-/// A budget is breached when the measured value is **at or above** it: the budget is stated as
-/// "under 150 µs", so a measurement of exactly 150 µs is not under it.
 pub fn judge(p50_us: f64, p99_us: f64, budget_p50_us: f64, budget_p99_us: f64) -> Verdict {
     let mut reasons = Vec::new();
     if p50_us >= budget_p50_us {

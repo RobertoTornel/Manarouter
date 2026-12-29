@@ -1,7 +1,3 @@
-//! Server-owned state for interactive OAuth sessions.
-//!
-//! A bounded registry owns browser listeners and device-code state. Token results remain server-side
-//! until the conductor has durably attached the account.
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,56 +9,27 @@ use super::{DeviceAuthorization, DevicePoll, OAuthPlatform, Pkce, ScreenLogin, T
 
 const SESSION_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_SESSIONS: usize = 64;
-/// How soon after the page opens the first completion poll runs.
-///
-/// A browser-completion login is short: the human is already signed in to the provider in that
-/// browser, so the common case is one click and the page reports done within a second or two.
 const SCREEN_POLL_START: Duration = Duration::from_secs(1);
-/// Growth factor between polls while the human is still on the provider's page.
-///
-/// The cadence the page itself advertises: poll once a second, stretch by 1.2 each time, so an
-/// abandoned tab costs a request every ten seconds instead of one every ten milliseconds.
 const SCREEN_POLL_GROWTH: f32 = 1.2;
-/// Ceiling for [`SCREEN_POLL_GROWTH`].
 const SCREEN_POLL_MAX: Duration = Duration::from_secs(10);
 
-/// Why a session id cannot be used from this request. See [`OAuthSessions::validate_binding`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingError {
-    /// No such session, or it is past its TTL. Polling again cannot revive it.
     Gone,
-    /// A request for this session is already in flight; the next attempt will find it free.
     Busy,
-    /// The session exists, but another provider or platform started it.
     Mismatch,
 }
 
 #[derive(Clone)]
 pub struct OAuthSessions {
     sessions: Arc<Mutex<HashMap<String, Pending>>>,
-    /// Externally observable status of a sign-in, keyed by session id, for the
-    /// poll-by-status path (the Colab lane's `GET .../login/status`). Kept
-    /// separate from `sessions` so status remains readable during completion and
-    /// terminal failures remain readable after their session is retired.
-    /// Entries expire with the session TTL, exactly like the session itself.
     status: Arc<Mutex<HashMap<String, (SessionStatus, tokio::time::Instant)>>>,
-    /// Redirects pasted by hand, parked where a waiting browser flow can collect them.
-    /// The slot remains reachable while completion owns the listener or paste wait.
     manual: Arc<Mutex<HashMap<String, Arc<ManualSlot>>>>,
 }
 
-/// One waiting sign-in, as seen by a pasted redirect.
-///
-/// Holds the two things the comparison needs — the provider binding and the `state` this attempt
-/// was started with — plus the bound port, because the token exchange rebuilds the same
-/// `redirect_uri` the authorization request used.
 struct ManualSlot {
     provider_id: String,
-    platform_id: &'static str,
     state: String,
-    /// Whether this platform binds the code to the attempt with a PKCE verifier of its own. When
-    /// it does, a paste carrying only the code is still ours and is accepted; when it does not,
-    /// the state is the only thing tying the code to this sign-in and is required.
     pkce_bound: bool,
     port: u16,
     callback: Mutex<Option<Callback>>,
@@ -70,19 +37,10 @@ struct ManualSlot {
     expires: tokio::time::Instant,
 }
 
-/// The externally observable state of a sign-in, as the poll-by-status route reports it.
-///
-/// The status route needs the identity after exchange. The actual grant stays in the session.
 #[derive(Clone, Debug)]
 pub enum SessionStatus {
-    /// The attempt is live and still waiting for the browser (or a code).
     Pending,
-    /// The browser came back, the code was exchanged, and the identity resolved.
-    ///
-    /// Boxed so a `Failed` poll does not carry 272 bytes of unused token space on the
-    /// stack — the status map is the only place these live, but it is cloned on every read.
     Done(Box<super::AccountIdentity>),
-    /// The attempt failed; the string is the human-readable reason.
     Failed(String),
 }
 
@@ -130,12 +88,6 @@ enum PendingKind {
         tokens: TokenSet,
         identity: Option<super::AccountIdentity>,
     },
-    /// A login whose only return path is the operator copying `code#state` off the provider's page.
-    ///
-    /// No listener is bound — the provider sends the browser to a callback on *its* origin, which
-    /// this router could never receive — so the wait is on [`ManualSlot`] alone. The exchange is
-    /// otherwise the same one [`PendingKind::Browser`] performs, down to the PKCE verifier and the
-    /// cached [`PendingKind::BrowserComplete`] result.
     Paste {
         state: String,
         pkce: Option<Pkce>,
@@ -147,11 +99,6 @@ enum PendingKind {
         secret: Option<String>,
         result: Option<TokenSet>,
     },
-    /// The human finishes on the provider's own page; this router only watches for it.
-    ///
-    /// `result` mirrors the device flow: once tokens exist they are kept, so a repeated poll answers
-    /// with the same pair instead of spending another exchange, and a failure to read the identity
-    /// afterwards does not throw the tokens away.
     Screen {
         login: ScreenLogin,
         result: Option<TokenSet>,
@@ -159,7 +106,7 @@ enum PendingKind {
 }
 
 #[derive(Debug, Clone)]
-#[allow(clippy::large_enum_variant)] // Public result shape is stable; device flow is infrequent.
+#[allow(clippy::large_enum_variant)]
 pub enum PollResult {
     Pending {
         retry_after_seconds: u64,
@@ -199,11 +146,6 @@ impl OAuthSessions {
             });
         }
         self.ensure_capacity().await?;
-        // A new attempt for this provider supersedes an older one: the operator clicking Connect
-        // again means the previous browser is lost. More urgently, it releases the redirect port —
-        // Antigravity has exactly one registered port and no fallback, so an abandoned attempt
-        // would otherwise keep it bound for the whole TTL and make the retry fail with a port
-        // conflict that reads like a configuration error.
         self.discard_superseded(&provider_id, platform.id()).await;
         let listener = Loopback::bind(
             platform.redirect_ports(),
@@ -235,17 +177,12 @@ impl OAuthSessions {
                 stop: Arc::new(Notify::new()),
             })
             .await?;
-        // The status is observable from the moment the URL exists: a panel can start polling
-        // `?session_id=` before the browser has even opened.
         self.set_status(&id, SessionStatus::Pending, SESSION_TTL)
             .await;
-        // The paste fallback is reachable from the moment the URL exists: an operator whose
-        // browser cannot come back should not have to wait out the automatic path first.
         self.manual.lock().await.insert(
             id.clone(),
             Arc::new(ManualSlot {
                 provider_id,
-                platform_id: platform.id(),
                 state,
                 pkce_bound: platform.requires_pkce(),
                 port: redirect_port,
@@ -257,19 +194,6 @@ impl OAuthSessions {
         Ok((id, url))
     }
 
-    /// Begin a login the human completes by pasting `code#state` back here.
-    ///
-    /// The provider's redirect target is a page on its own origin — Claude's is
-    /// `https://console.anthropic.com/oauth/code/callback` — so no port can be bound and nothing
-    /// can be received automatically. What makes the flow work is that such a page *displays* the
-    /// code and state for the human to copy; [`submit_redirect`](Self::submit_redirect) parks the
-    /// pasted value in the same [`ManualSlot`] a browser flow would use, and
-    /// [`finish_browser`](Self::finish_browser) waits on that slot instead of a listener.
-    ///
-    /// `authorization_url` is built with port `0`, which is honest: the platform ignores the port
-    /// and substitutes its own fixed redirect URI. A platform that does not declare
-    /// [`paste_redirect_uri`](OAuthPlatform::paste_redirect_uri) is refused rather than started
-    /// with a URL that would end somewhere this router cannot see.
     pub async fn start_paste(
         &self,
         platform: &'static dyn OAuthPlatform,
@@ -281,8 +205,6 @@ impl OAuthSessions {
         self.ensure_capacity().await?;
         self.discard_superseded(&provider_id, platform.id()).await;
         let state = super::flow::new_state();
-        // A pasted code has no listener tying it to this attempt, so PKCE is what binds it. Every
-        // paste platform declares it; asking here means a future one cannot silently lose it.
         let pkce = platform.requires_pkce().then(Pkce::generate);
         let (url, secret) = platform
             .authorization_url_with_secret(&state, pkce.as_ref(), 0)
@@ -308,7 +230,6 @@ impl OAuthSessions {
             id.clone(),
             Arc::new(ManualSlot {
                 provider_id,
-                platform_id: platform.id(),
                 state,
                 pkce_bound: platform.requires_pkce(),
                 port: 0,
@@ -338,7 +259,6 @@ impl OAuthSessions {
         }
     }
 
-    /// Retire an attempt and interrupt its active callback or provider request.
     pub async fn cancel(&self, id: &str, provider_id: &str) -> bool {
         let mut sessions = self.sessions.lock().await;
         let Some(pending) = sessions
@@ -347,7 +267,6 @@ impl OAuthSessions {
         else {
             return false;
         };
-        // Once the caller starts writing the grant, completion owns the outcome.
         if pending.committing() {
             return false;
         }
@@ -357,8 +276,6 @@ impl OAuthSessions {
         self.status.lock().await.remove(id);
         drop(sessions);
         if let PendingKind::InProgress(released) = kind {
-            // Completion drops its listener before releasing this handle, even if its HTTP
-            // request disconnected. A retry can bind the original callback port immediately.
             let _ = released.await;
         }
         true
@@ -406,13 +323,6 @@ impl OAuthSessions {
         Ok((id, authorization))
     }
 
-    /// Begin a login the human finishes on the provider's own page.
-    ///
-    /// Returns the session id and the page to open. There is no listener and no paste fallback
-    /// because nothing comes back to this router: the only exits are a poll that reports the tokens
-    /// or the TTL. That is also why the supersession rule matters here — a second click on Connect
-    /// abandons the first page, and leaving both sessions alive would let a stale page complete a
-    /// login the operator has already replaced.
     pub async fn start_screen(
         &self,
         platform: &'static dyn OAuthPlatform,
@@ -451,16 +361,10 @@ impl OAuthSessions {
             sessions.retain(|_, pending| pending.expires > now);
             sessions.len()
         };
-        // The paste registry is reaped here too. Nothing else ever walks it, so without this every
-        // abandoned attempt leaves a slot behind for the life of the process — one more per TTL
-        // window, even though the session registry itself is capped at MAX_SESSIONS. Taken under
-        // its own lock, never nested with the session lock, so no ordering can deadlock.
         self.manual
             .lock()
             .await
             .retain(|_, slot| slot.expires > now);
-        // The status registry expires on the same clock, so an abandoned attempt cannot leave a
-        // `Done` payload readable in memory after the sign-in itself is gone.
         self.status
             .lock()
             .await
@@ -483,12 +387,6 @@ impl OAuthSessions {
         Ok(id)
     }
 
-    /// Check that `id` is a live session this request is allowed to use.
-    ///
-    /// The three failures are not interchangeable to the caller: a session that is gone can never
-    /// come back, one that is busy will work on the next attempt, and a mismatched binding will
-    /// never work at all. `BindingError` keeps them apart so the HTTP layer can answer with a
-    /// status the panel acts on instead of one it retries.
     pub async fn validate_binding(
         &self,
         id: &str,
@@ -511,7 +409,6 @@ impl OAuthSessions {
         Ok(())
     }
 
-    /// Record a status entry for a session, under its own lock and TTL.
     async fn set_status(&self, id: &str, kind: SessionStatus, ttl: Duration) {
         self.status
             .lock()
@@ -519,10 +416,6 @@ impl OAuthSessions {
             .insert(id.to_owned(), (kind, tokio::time::Instant::now() + ttl));
     }
 
-    /// The externally observable status of a sign-in, for the poll-by-status route.
-    ///
-    /// `None` means the id is unknown to this process — never started, or consumed more than
-    /// the TTL ago — which the route reports as `unknown`.
     pub async fn login_status(&self, id: &str) -> Option<SessionStatus> {
         let status = self.status.lock().await;
         let (kind, expires) = status.get(id)?;
@@ -532,13 +425,6 @@ impl OAuthSessions {
         Some(kind.clone())
     }
 
-    /// Whether a browser callback has parked for this attempt and nobody has consumed it yet.
-    ///
-    /// A non-consuming peek: the paste slot is the queue the loopback listener and the paste
-    /// fallback both fill, and [`finish_browser`](Self::finish_browser) is the only reader. A
-    /// status poll uses this to tell "the browser has come back but nobody exchanged the code
-    /// yet" from "still waiting", without stealing the callback out from under a blocking
-    /// completion that may be running in another request.
     pub async fn callback_parked(&self, id: &str, provider_id: &str) -> bool {
         let manual = self.manual.lock().await;
         let Some(slot) = manual.get(id) else {
@@ -548,11 +434,6 @@ impl OAuthSessions {
         slot.provider_id == provider_id && parked.is_some()
     }
 
-    /// Hand a pasted redirect URL to a sign-in that is already waiting for its browser callback.
-    ///
-    /// Returns as soon as the paste is accepted: the token exchange still happens in exactly one
-    /// place, [`finish_browser`], which is already waiting. Keeping it that way is the point — the
-    /// pasted path and the loopback path cannot drift apart, because there is only one path.
     pub async fn submit_redirect(
         &self,
         id: &str,
@@ -571,21 +452,10 @@ impl OAuthSessions {
         if tokio::time::Instant::now() >= slot.expires {
             return Err("this sign-in expired; start it again".into());
         }
-        let parsed = if slot.platform_id == "antigravity" {
-            super::flow::parse_antigravity_paste(pasted)?
-        } else {
-            super::flow::parse_pasted_redirect(pasted)?
-        };
-        // The state ties this code to *our* authorization request. It is not ceremony: without it,
-        // a code from a different flow can be bound to this session, and the router ends up
-        // holding somebody else's account. But where the platform enforces PKCE the code is
-        // already bound to this session's verifier — a foreign code simply fails at exchange — so
-        // a paste carrying only the code is accepted rather than refused. Asking for the whole URL
-        // there would be friction with nothing behind it, and the code alone is the easiest thing
-        // an operator can select out of a provider's page.
+        let parsed = super::flow::parse_pasted_redirect(pasted)?;
         let state =
             match parsed.state {
-                Some(state) if state == slot.state => state,
+                Some(state) if super::flow::state_matches(&slot.state, &state) => state,
                 Some(_) => return Err(
                     "that redirect belongs to a different sign-in attempt — its state parameter \
                      does not match this session; paste the URL from the attempt you just started"
@@ -680,9 +550,6 @@ impl OAuthSessions {
             self.reinsert(id.to_owned(), pending).await?;
             return Ok((tokens, identity));
         }
-        // Both returning flows end in the same exchange: the browser flow arrives at `callback` by
-        // listener or paste, the paste-only flow by paste alone. Only the wait differs, so only the
-        // wait is branched on.
         let (state, pkce, secret, callback) = match pending.kind {
             PendingKind::Browser {
                 state,
@@ -693,8 +560,6 @@ impl OAuthSessions {
                 let slot = self.manual.lock().await.get(id).cloned();
                 let callback: Callback = match slot {
                     Some(slot) => {
-                        // `notified()` is armed *before* the select so a paste that lands during
-                        // setup is not lost: `Notify` holds the permit until somebody waits on it.
                         let notified = slot.notify.notified();
                         tokio::select! {
                             result = listener.await_callback(&state, pending.platform.label(), SESSION_TTL) => {
@@ -711,8 +576,6 @@ impl OAuthSessions {
                             }
                         }
                     }
-                    // No slot means it was already cleaned up; still try the automatic path rather
-                    // than refusing a sign-in that may well succeed.
                     None => listener
                         .await_callback(&state, pending.platform.label(), SESSION_TTL)
                         .await
@@ -730,7 +593,6 @@ impl OAuthSessions {
                      expired); start it again"
                         .to_string()
                 })?;
-                // Armed before the check so a paste that lands in between is remembered.
                 let notified = slot.notify.notified();
                 let parked = slot.callback.lock().await.take();
                 let callback = match parked {
@@ -797,17 +659,14 @@ impl OAuthSessions {
         self.poll(id, provider_id, false).await
     }
 
+    pub async fn poll_screen(&self, id: &str, provider_id: &str) -> Result<PollResult, String> {
+        self.poll(id, provider_id, true).await
+    }
+
     async fn poll(&self, id: &str, provider_id: &str, screen: bool) -> Result<PollResult, String> {
         let (pending, _release) = self.take(id, provider_id).await?;
         let stop = pending.stop.clone();
-        let result = run_operation(&stop, pending.expires, async {
-            if screen {
-                self.poll_screen_inner(id, pending).await
-            } else {
-                self.poll_device_inner(id, pending).await
-            }
-        })
-        .await;
+        let result = run_operation(&stop, pending.expires, self.poll_inner(id, pending, screen)).await;
         let mut sessions = self.sessions.lock().await;
         if sessions
             .get(id)
@@ -818,21 +677,26 @@ impl OAuthSessions {
         result
     }
 
-    async fn poll_device_inner(
+    async fn poll_inner(
         &self,
         id: &str,
         mut pending: Pending,
+        screen: bool,
     ) -> Result<PollResult, String> {
-        let PendingKind::Device {
-            authorization,
-            secret,
-            result,
-        } = &mut pending.kind
-        else {
-            return Err("OAuth session is not a device flow".into());
+        let cached_tokens = match (&pending.kind, screen) {
+            (PendingKind::Device { result, .. }, false) => result.clone(),
+            (PendingKind::Screen { result, .. }, true) => result.clone(),
+            _ => {
+                self.reinsert(id.to_owned(), pending).await?;
+                return Err(if screen {
+                    "OAuth session is not a browser-completion login"
+                } else {
+                    "OAuth session is not a device flow"
+                }
+                .into());
+            }
         };
-        if let Some(tokens) = result.as_ref() {
-            let tokens = tokens.clone();
+        if let Some(tokens) = cached_tokens {
             let identity = match pending.platform.account_identity(&tokens).await {
                 Ok(identity) => identity,
                 Err(error) => {
@@ -854,17 +718,31 @@ impl OAuthSessions {
             }
         }
         pending.last_polled = Some(now);
-        let outcome = match pending
-            .platform
-            .device_poll_with_secret(authorization, secret.as_deref())
-            .await
-        {
+        if screen {
+            pending.interval = grow_screen_interval(pending.interval);
+        }
+        let outcome = match &pending.kind {
+            PendingKind::Device {
+                authorization,
+                secret,
+                ..
+            } => {
+                pending
+                    .platform
+                    .device_poll_with_secret(authorization, secret.as_deref())
+                    .await
+            }
+            PendingKind::Screen { login, .. } => pending.platform.screen_login_poll(login).await,
+            _ => unreachable!(),
+        };
+        let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.reinsert(id.to_owned(), pending).await?;
                 return Err(safe_error(error));
             }
         };
+        let adjust = |d: Duration| if screen { grow_screen_interval(d) } else { d };
         match outcome {
             DevicePoll::Pending => {
                 let retry_after_seconds = pending.interval.as_secs();
@@ -874,7 +752,7 @@ impl OAuthSessions {
                 })
             }
             DevicePoll::SlowDown => {
-                pending.interval = pending.interval.saturating_add(Duration::from_secs(5));
+                pending.interval = adjust(pending.interval.saturating_add(Duration::from_secs(5)));
                 pending.last_polled = Some(tokio::time::Instant::now());
                 let interval_seconds = pending.interval.as_secs();
                 self.reinsert(id.to_owned(), pending).await?;
@@ -885,138 +763,14 @@ impl OAuthSessions {
                 slow_down,
             } => {
                 let requested = Duration::from_secs(interval_seconds.max(1));
-                pending.interval = if slow_down {
+                pending.interval = adjust(if slow_down {
                     pending
                         .interval
                         .saturating_add(Duration::from_secs(5))
                         .max(requested)
                 } else {
                     requested
-                };
-                pending.last_polled = Some(tokio::time::Instant::now());
-                let interval_seconds = pending.interval.as_secs();
-                self.reinsert(id.to_owned(), pending).await?;
-                if slow_down {
-                    Ok(PollResult::SlowDown { interval_seconds })
-                } else {
-                    Ok(PollResult::Pending {
-                        retry_after_seconds: interval_seconds,
-                    })
-                }
-            }
-            DevicePoll::Success(tokens) => {
-                let identity = match pending.platform.account_identity(&tokens).await {
-                    Ok(identity) => identity,
-                    Err(error) => {
-                        if let PendingKind::Device { result, .. } = &mut pending.kind {
-                            *result = Some(tokens);
-                        }
-                        self.reinsert(id.to_owned(), pending).await?;
-                        return Err(safe_error(error));
-                    }
-                };
-                if let PendingKind::Device { result, .. } = &mut pending.kind {
-                    *result = Some(tokens.clone());
-                }
-                self.reinsert(id.to_owned(), pending).await?;
-                Ok(PollResult::Complete { tokens, identity })
-            }
-            DevicePoll::ExpiredToken => Ok(PollResult::Failed {
-                message: "device authorization expired; start again".into(),
-            }),
-            DevicePoll::AccessDenied => Ok(PollResult::Failed {
-                message: "authorization was denied".into(),
-            }),
-            DevicePoll::Failed { message } => {
-                self.reinsert(id.to_owned(), pending).await?;
-                Ok(PollResult::Failed {
-                    message: message.chars().take(240).collect(),
-                })
-            }
-        }
-    }
-
-    /// Ask the provider whether the page has been finished, advancing the poll cadence.
-    ///
-    /// The cadence belongs to the session rather than to the platform: it describes how hard this
-    /// router may knock on somebody else's door while a human is looking at it, which is the same
-    /// question for every platform that uses this flow.
-    pub async fn poll_screen(&self, id: &str, provider_id: &str) -> Result<PollResult, String> {
-        self.poll(id, provider_id, true).await
-    }
-
-    async fn poll_screen_inner(
-        &self,
-        id: &str,
-        mut pending: Pending,
-    ) -> Result<PollResult, String> {
-        let PendingKind::Screen { login, result } = &pending.kind else {
-            self.reinsert(id.to_owned(), pending).await?;
-            return Err("OAuth session is not a browser-completion login".into());
-        };
-        let login = login.clone();
-        if let Some(tokens) = result.as_ref() {
-            let tokens = tokens.clone();
-            let identity = match pending.platform.account_identity(&tokens).await {
-                Ok(identity) => identity,
-                Err(error) => {
-                    self.reinsert(id.to_owned(), pending).await?;
-                    return Err(safe_error(error));
-                }
-            };
-            self.reinsert(id.to_owned(), pending).await?;
-            return Ok(PollResult::Complete { tokens, identity });
-        }
-        let now = tokio::time::Instant::now();
-        if let Some(last) = pending.last_polled {
-            if now < last + pending.interval {
-                let wait = (last + pending.interval - now).as_secs().max(1);
-                self.reinsert(id.to_owned(), pending).await?;
-                return Ok(PollResult::Pending {
-                    retry_after_seconds: wait,
                 });
-            }
-        }
-        pending.last_polled = Some(now);
-        pending.interval = grow_screen_interval(pending.interval);
-        let outcome = match pending.platform.screen_login_poll(&login).await {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                self.reinsert(id.to_owned(), pending).await?;
-                return Err(safe_error(error));
-            }
-        };
-        match outcome {
-            DevicePoll::Pending => {
-                let retry_after_seconds = pending.interval.as_secs();
-                self.reinsert(id.to_owned(), pending).await?;
-                Ok(PollResult::Pending {
-                    retry_after_seconds,
-                })
-            }
-            DevicePoll::SlowDown => {
-                pending.interval =
-                    grow_screen_interval(pending.interval.saturating_add(Duration::from_secs(5)));
-                pending.last_polled = Some(tokio::time::Instant::now());
-                let interval_seconds = pending.interval.as_secs();
-                self.reinsert(id.to_owned(), pending).await?;
-                Ok(PollResult::SlowDown { interval_seconds })
-            }
-            DevicePoll::Waiting {
-                interval_seconds,
-                slow_down,
-            } => {
-                let requested = Duration::from_secs(interval_seconds.max(1));
-                pending.interval = if slow_down {
-                    grow_screen_interval(
-                        pending
-                            .interval
-                            .saturating_add(Duration::from_secs(5))
-                            .max(requested),
-                    )
-                } else {
-                    grow_screen_interval(requested)
-                };
                 pending.last_polled = Some(tokio::time::Instant::now());
                 let interval_seconds = pending.interval.as_secs();
                 self.reinsert(id.to_owned(), pending).await?;
@@ -1032,21 +786,31 @@ impl OAuthSessions {
                 let identity = match pending.platform.account_identity(&tokens).await {
                     Ok(identity) => identity,
                     Err(error) => {
-                        if let PendingKind::Screen { result, .. } = &mut pending.kind {
-                            *result = Some(tokens);
+                        match &mut pending.kind {
+                            PendingKind::Device { result, .. }
+                            | PendingKind::Screen { result, .. } => *result = Some(tokens),
+                            _ => {}
                         }
                         self.reinsert(id.to_owned(), pending).await?;
                         return Err(safe_error(error));
                     }
                 };
-                if let PendingKind::Screen { result, .. } = &mut pending.kind {
-                    *result = Some(tokens.clone());
+                match &mut pending.kind {
+                    PendingKind::Device { result, .. } | PendingKind::Screen { result, .. } => {
+                        *result = Some(tokens.clone());
+                    }
+                    _ => {}
                 }
                 self.reinsert(id.to_owned(), pending).await?;
                 Ok(PollResult::Complete { tokens, identity })
             }
             DevicePoll::ExpiredToken => Ok(PollResult::Failed {
-                message: "the login page expired; start again".into(),
+                message: if screen {
+                    "the login page expired; start again"
+                } else {
+                    "device authorization expired; start again"
+                }
+                .into(),
             }),
             DevicePoll::AccessDenied => Ok(PollResult::Failed {
                 message: "authorization was denied".into(),
@@ -1060,8 +824,6 @@ impl OAuthSessions {
         }
     }
 
-    /// Claim the attempt before saving. Once claimed, finish the local write even if the
-    /// HTTP client disconnects. A failed write leaves the exchanged grant available for retry.
     pub async fn commit<T: Send + 'static, E: Send + 'static>(
         &self,
         id: &str,
@@ -1165,7 +927,6 @@ impl Default for OAuthSessions {
     }
 }
 
-/// Stretch the completion-poll cadence toward its ceiling.
 fn grow_screen_interval(interval: Duration) -> Duration {
     interval
         .mul_f32(SCREEN_POLL_GROWTH)
@@ -1173,16 +934,6 @@ fn grow_screen_interval(interval: Duration) -> Duration {
         .max(SCREEN_POLL_START)
 }
 
-/// Bound what an upstream error can push into the log and the panel, keeping both of its ends.
-///
-/// Both ends matter, and a one-sided cut is what hid Google's verdict from the operator on
-/// 2026-11-10: "Cloud Code would onboard this account only as `standard-tier`, ... refused:
-/// free-tier (VALIDATION_REQUIRED): Your current ac" is where the message stopped. The head named
-/// the failure and the tail named the reason code that explains it, and the 240-character ceiling
-/// that was there cut the second off mid-word. A message at or under the ceiling now passes
-/// through whole; a longer one keeps most of its head and the rest of its tail, so a provider
-/// cannot flood the panel while its own verdict stays visible. Provider-supplied text has its own
-/// narrower ceiling (`refresh::clip`).
 fn safe_error(error: impl std::fmt::Display) -> String {
     const CAP: usize = 1000;
     const ELISION: &str = " ... ";

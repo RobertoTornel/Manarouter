@@ -1,93 +1,66 @@
-//! `mr jobs` — submit and drive custom GPU jobs against the relay's job lane (`/v1/jobs`).
-//!
-//! The lane (`crates/manarouter-relay/src/jobs.rs`, documented in `docs/27-gpu-jobs.md`) rents a
-//! card — or runs the local `demo` simulator — for a container image and a command. This module
-//! is the agent-facing CLI: one command tree, the same client key that calls a model, and JSON
-//! that round-trips the relay's own view.
-//!
-//! Design notes:
-//!
-//! * **Auth is the client key, and it never touches disk here.** The key comes from
-//!   `MR_CLIENT_KEY`, or stdin (`mr jobs … --key-stdin` styling is deliberately absent: a key
-//!   on the command line lands in shell history, so the environment or a pipe is the way).
-//! * **`wait` is a first-class subcommand**, not a flag: an agent babysitting a render for an
-//!   hour wants `mr jobs wait <id> --timeout 1h`, with the terminal state carried by the exit
-//!   code and the final view on stdout, not a hand-rolled poll loop.
-//! * **Tables for humans, JSON for agents.** `--json` prints the relay's response verbatim so an
-//!   agent can parse exactly what the lane said; the fallback human view is the same document.
-//! * The HTTP stack is the same bounded hyper/rustls client `provider test` uses.
-
-use bytes::Bytes;
 use std::time::Duration;
 
+use bytes::Bytes;
 use clap::Subcommand;
 use serde_json::{json, Value};
 
-use crate::output::{say, CliError, Exit};
+use crate::output::{resolve_relay_url, say, CliError, Exit};
 use crate::provider::net;
 use crate::Ctx;
 
-/// How long one HTTP call to the relay may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How often `wait` polls while a job runs.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Subcommand, Debug)]
 pub enum JobsCmd {
-    /// Submit a custom containerized job to a rental GPU (or the `demo` simulator).
+    #[command(about = "Submit a custom containerized job to a rental GPU (or the demo simulator).")]
     Submit {
-        /// Job backend: `demo` (local simulator, no cost) or `vast` (Vast.ai rental).
-        #[arg(long)]
+        #[arg(long, help = "Job backend: demo (local simulator, no cost) or vast (Vast.ai rental).")]
         backend: String,
-        /// Container image to run, e.g. `python:3.12-slim`.
-        #[arg(long)]
+        #[arg(long, help = "Container image to run, e.g. python:3.12-slim.")]
         image: String,
-        /// Command to run inside the container (repeatable; one quoted string splits on spaces).
-        #[arg(long, value_name = "ARG")]
+        #[arg(
+            long,
+            value_name = "ARG",
+            help = "Command to run inside the container (repeatable; one quoted string splits on spaces)."
+        )]
         command: Vec<String>,
-        /// Environment variables as NAME=VALUE (repeatable).
-        #[arg(long = "env", value_name = "NAME=VALUE")]
+        #[arg(long = "env", value_name = "NAME=VALUE", help = "Environment variables as NAME=VALUE (repeatable).")]
         env: Vec<String>,
-        /// GPU model to request (e.g. `RTX4090`); backend-dependent.
-        #[arg(long)]
+        #[arg(long, help = "GPU model to request (e.g. RTX4090); backend-dependent.")]
         gpu: Option<String>,
-        /// How many GPUs (1-8).
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, help = "How many GPUs (1-8).")]
         gpu_count: u32,
-        /// Disk to request, in GB.
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 16, help = "Disk to request, in GB.")]
         disk_gb: u32,
-        /// Kill the job after this many seconds (a card bills whether it progresses or not).
-        #[arg(long, default_value_t = 3600)]
+        #[arg(long, default_value_t = 3600, help = "Kill the job after this many seconds.")]
         max_seconds: u64,
-        /// Read the job body from a JSON file instead of the flags above.
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", help = "Read the job body from a JSON file instead of flags.")]
         body: Option<String>,
     },
-    /// List jobs, newest first.
+    #[command(about = "List jobs, newest first.")]
     List {
-        /// How many to show.
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, help = "How many to show.")]
         limit: usize,
-        /// Only jobs submitted after this job id (cursor from a previous page).
-        #[arg(long)]
+        #[arg(long, help = "Only jobs submitted after this job id (cursor from a previous page).")]
         after: Option<String>,
     },
-    /// Show one job: status, logs, artifacts.
+    #[command(about = "Show one job: status, logs, artifacts.")]
     Show { id: String },
-    /// Cancel a queued or running job.
+    #[command(about = "Cancel a queued or running job.")]
     Cancel { id: String },
-    /// Poll a job until it reaches a terminal state, then print the final view.
+    #[command(about = "Poll a job until it reaches a terminal state, then print the final view.")]
     Wait {
         id: String,
-        /// Give up after this long (`30s`, `10m`, `1h`...); the job itself keeps running.
-        #[arg(long, default_value = "10m")]
+        #[arg(
+            long,
+            default_value = "10m",
+            help = "Give up after this long (30s, 10m, 1h...); the job itself keeps running."
+        )]
         timeout: String,
     },
 }
 
-/// Run a jobs subcommand.
 pub async fn run(cmd: JobsCmd, ctx: &Ctx) -> Result<(), CliError> {
     match cmd {
         JobsCmd::Submit {
@@ -139,11 +112,7 @@ pub async fn run(cmd: JobsCmd, ctx: &Ctx) -> Result<(), CliError> {
     }
 }
 
-/// Build the submit body from flags, or read it from a JSON file with `--body`.
-///
-/// `--command "python render.py"` (one quoted flag) splits on whitespace the way a shell would
-/// have; explicit repeats stay verbatim, so a path with spaces survives via repeated flags.
-#[allow(clippy::too_many_arguments)] // the flags mirror `mr jobs submit` one-to-one
+#[allow(clippy::too_many_arguments)]
 fn build_body(
     backend: &str,
     image: &str,
@@ -192,16 +161,10 @@ fn build_body(
     Ok(object.to_string())
 }
 
-/// A terminal job state: `wait` stops here.
 fn terminal(status: &str) -> bool {
     matches!(status, "succeeded" | "failed" | "cancelled")
 }
 
-/// Poll until the job is done or the budget is spent.
-///
-/// A failed or cancelled job is not a failure of the request — the request worked — but an agent
-/// scripting `mr jobs wait … && next-step` needs the distinction, so the exit code carries it
-/// and the final view is still printed.
 async fn wait(ctx: &Ctx, id: &str, timeout: &str) -> Result<(), CliError> {
     let budget = humantime::parse_duration(timeout)
         .map_err(|_| CliError::usage(format!("--timeout is not a duration: {timeout}")))?;
@@ -233,23 +196,7 @@ async fn wait(ctx: &Ctx, id: &str, timeout: &str) -> Result<(), CliError> {
     }
 }
 
-/// The relay origin job requests go to: the configured relay listener.
-///
-/// TLS is not attempted here: the relay's own surface is the loopback data plane, and a remote
-/// data plane is a deliberate deployment the operator reaches with their own tooling.
-fn relay_base(ctx: &Ctx) -> Result<String, CliError> {
-    let cfg = ctx.load()?;
-    Ok(format!("http://{}:{}", cfg.relay.host, cfg.relay.port))
-}
-
-/// The client key: the `MR_CLIENT_KEY` environment variable, else stdin.
-///
-/// A key on the command line would land in shell history and `ps`, the same reason
-/// `mr account add --secret` is discouraged; the pipe (`mr jobs list <<< "$KEY"` or
-/// `echo "$KEY" | mr jobs list`) is the documented shape.
 fn client_key() -> Result<String, CliError> {
-    // `wait` calls this on every poll. Stdin is read to EOF, so the second read would find it
-    // empty and fail; the key is kept for the rest of the process instead.
     static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if let Some(key) = KEY.get() {
         return Ok(key.clone());
@@ -277,16 +224,15 @@ fn read_client_key() -> Result<String, CliError> {
     Ok(key)
 }
 
-/// One authenticated call to the relay's job lane; the reply is parsed as the relay's JSON view.
 async fn request(
     ctx: &Ctx,
     method: &str,
     path: &str,
     body: Option<&str>,
 ) -> Result<Value, CliError> {
-    let base = relay_base(ctx)?;
+    let cfg = ctx.load()?;
+    let base = resolve_relay_url(None, std::env::var("MANAROUTER_RELAY_URL").ok(), &cfg);
     let url = format!("{base}{path}");
-    let client = net::client();
     let headers = vec![(
         "authorization".to_owned(),
         format!("Bearer {}", client_key()?),
@@ -294,7 +240,7 @@ async fn request(
     let method = http::Method::from_bytes(method.as_bytes())
         .map_err(|_| CliError::usage(format!("not an HTTP method: {method}")))?;
     let reply = net::request(
-        &client,
+        net::client(),
         method,
         &url,
         &headers,
@@ -325,7 +271,6 @@ async fn request(
         .map_err(|e| CliError::failure(format!("the relay's reply for {path} is not JSON: {e}")))
 }
 
-/// Human output is the same document the agent gets, indented: one renderer, no drift.
 fn report(ctx: &Ctx, view: &Value) {
     if ctx.json {
         let _ = crate::output::print_json(view);

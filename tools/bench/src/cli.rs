@@ -1,35 +1,20 @@
-//! Command-line parsing, kept apart from the measurement so the flags can be read on their own.
-
 use std::path::PathBuf;
 
-/// The budget from `docs/16-latency-engineering.md` §6, in microseconds.
 pub const DEFAULT_BUDGET_P50_US: f64 = 150.0;
-/// The budget from `docs/16-latency-engineering.md` §6, in microseconds.
 pub const DEFAULT_BUDGET_P99_US: f64 = 500.0;
-/// The default number of warmup samples, which are measured and then thrown away.
 pub const DEFAULT_WARMUPS: usize = 10;
-/// The default number of measured samples.
 pub const DEFAULT_SAMPLES: usize = 100;
 
-/// The bounds the counts are held to, so a typo cannot ask for a million requests.
 pub const MAX_WARMUPS: usize = 1000;
-/// The bounds the counts are held to, so a typo cannot ask for a million requests.
 pub const MAX_SAMPLES: usize = 10_000;
 
-/// What the command line asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
-    /// Samples measured before the statistics start, and excluded from them.
     pub warmups: usize,
-    /// Samples that make up the reported statistics.
     pub samples: usize,
-    /// The p50 budget for the relay's added overhead, in microseconds.
     pub budget_p50_us: f64,
-    /// The p99 budget for the relay's added overhead, in microseconds.
     pub budget_p99_us: f64,
-    /// Report the numbers but never fail on a breach.
     pub report_only: bool,
-    /// Where to write the machine-readable report, if anywhere.
     pub json: Option<PathBuf>,
 }
 
@@ -46,16 +31,12 @@ impl Default for Options {
     }
 }
 
-/// What the command line asked the program to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
-    /// Run the measurement.
     Run(Box<Options>),
-    /// Print the help text and exit successfully.
     Help,
 }
 
-/// The help text.
 pub const HELP: &str = "\
 manarouter-bench — measure the relay's own added latency overhead
 
@@ -97,7 +78,6 @@ The default budgets are the ones stated in docs/16-latency-engineering.md §6: u
 added latency at p50, under 500 µs at p99.
 ";
 
-/// Parse the command line.
 pub fn parse<I>(args: I) -> Result<Request, String>
 where
     I: IntoIterator<Item = String>,
@@ -106,7 +86,6 @@ where
     let mut args = args.into_iter().peekable();
 
     while let Some(arg) = args.next() {
-        // `--flag=value` and `--flag value` are both accepted.
         let (flag, inline) = match arg.split_once('=') {
             Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
             None => (arg.clone(), None),
@@ -154,7 +133,6 @@ where
     Ok(Request::Run(Box::new(options)))
 }
 
-/// The value of a flag, whether it was written `--flag value` or `--flag=value`.
 fn take_value<I>(flag: &str, inline: Option<String>, args: &mut I) -> Result<String, String>
 where
     I: Iterator<Item = String>,
@@ -167,7 +145,6 @@ where
     }
 }
 
-/// A count, bounded so a typo cannot ask for a million requests.
 fn parse_count(value: &str, flag: &str, max: usize, min: usize) -> Result<usize, String> {
     let parsed: usize = value
         .parse()
@@ -180,7 +157,6 @@ fn parse_count(value: &str, flag: &str, max: usize, min: usize) -> Result<usize,
     Ok(parsed)
 }
 
-/// A budget in microseconds.
 fn parse_budget(value: &str, flag: &str) -> Result<f64, String> {
     let parsed: f64 = value
         .parse()

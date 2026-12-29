@@ -1,36 +1,3 @@
-//! `manarouter-bench` — measure the latency the relay itself adds.
-//!
-//! # The question
-//!
-//! Manarouter states a latency budget for itself: under **150 µs of added latency at p50** and
-//! under **500 µs at p99**, over talking to the provider directly
-//! (`docs/16-latency-engineering.md` §6). Nothing measured it. This tool does, and it answers one
-//! question — *does the relay add more than the budget?*
-//!
-//! # How
-//!
-//! A fake upstream is started on `127.0.0.1` and a one-provider relay is pointed at it. The same
-//! request is then measured twice: once directly against the fake upstream, and once through the
-//! relay's router, driven in-process so that no client-side TCP hop is counted as the relay's
-//! cost. The difference between the two is the relay's own added overhead.
-//!
-//! No network beyond loopback, no real credential, no cost. The credential is a synthetic string
-//! in a temporary vault that is deleted when the run ends.
-//!
-//! # What this tool is not
-//!
-//! It is not a CI gate. Microsecond-scale measurements on a shared machine are dominated by
-//! whatever else the machine is doing, so this is a **local, report-or-threshold** tool: run it on
-//! a quiet machine, read the numbers, and treat a breach as a reason to re-run rather than as a
-//! verdict on the relay. It is deliberately not wired into any workflow.
-//!
-//! # Detached from the root workspace
-//!
-//! This crate has its own `[workspace]` table, so it cannot break `cargo check --workspace` in
-//! the repository root, and every dependency is pinned to an exact version rather than inherited
-//! from the root's `[workspace.dependencies]`. The versions are the ones the root workspace
-//! resolves to, mirrored by hand — see `Cargo.toml`.
-
 mod cli;
 mod error;
 mod harness;
@@ -44,23 +11,15 @@ use crate::error::{Error, Result};
 use crate::harness::{Harness, Measurement};
 use crate::stats::{judge, summarize, Summary, Verdict, PERCENTILE_METHOD};
 
-/// Exit status for a budget breach.
 const EXIT_BUDGET: i32 = 1;
-/// Exit status for a hard error.
 const EXIT_ERROR: i32 = 2;
 
-/// Remove the temporary configuration directory, then exit with `code`.
-///
-/// `std::process::exit` does not run destructors, so the `TempDir` would otherwise be left behind
-/// on every exit path, contradicting the promise that the temporary state is deleted.
 fn exit_clean(config_dir: &Path, code: i32) -> ! {
     let _ = std::fs::remove_dir_all(config_dir);
     std::process::exit(code)
 }
 
 fn main() {
-    // The relay's state records the configuration directory even when it never reads it, so point
-    // it at a temporary one: this tool must not touch the operator's real configuration.
     let config_dir = tempfile::tempdir().expect("a temporary directory for the configuration path");
 
     let request = match cli::parse(std::env::args().skip(1)) {
@@ -79,7 +38,6 @@ fn main() {
         Request::Run(options) => *options,
     };
 
-    // Set before the runtime starts any thread: the environment is process-wide.
     std::env::set_var("MANAROUTER_CONFIG_DIR", config_dir.path());
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -119,37 +77,22 @@ fn main() {
     }
 }
 
-/// Everything the run produced.
 struct Report {
-    /// The human-readable summary.
     summary: String,
-    /// The verdict.
     verdict: Verdict,
-    /// Why the verdict went the way it did, when it went that way.
     reasons: Vec<String>,
-    /// The added-overhead statistics, in microseconds.
     added: Summary,
-    /// The baseline statistics, in microseconds.
     baseline: Summary,
-    /// The relay statistics, in microseconds.
     relay: Summary,
-    /// The URL both series were measured against.
     upstream_url: String,
-    /// The p50 budget the measurement was judged against, in microseconds.
     budget_p50_us: f64,
-    /// The p99 budget the measurement was judged against, in microseconds.
     budget_p99_us: f64,
-    /// The raw series, so the report can be re-analysed without re-measuring.
     measurement: Measurement,
-    /// The relay's upstream pool settings: idle seconds and connections per host.
     pool: (u64, usize),
-    /// The warmup samples that were discarded.
     warmups: usize,
-    /// The measured samples.
     samples: usize,
 }
 
-/// Run the measurement and build the report.
 async fn run(options: &cli::Options) -> Result<Report> {
     let harness = Harness::start().await?;
     let pool = harness.pool_settings();
@@ -206,7 +149,6 @@ async fn run(options: &cli::Options) -> Result<Report> {
     })
 }
 
-/// The human-readable summary.
 #[allow(clippy::too_many_arguments)]
 fn render_summary(
     options: &cli::Options,
@@ -286,7 +228,6 @@ fn render_summary(
     out
 }
 
-/// Write the machine-readable report.
 fn write_json(report: &Report, path: Option<&Path>) -> Result<()> {
     let Some(path) = path else {
         return Ok(());
@@ -335,7 +276,6 @@ fn write_json(report: &Report, path: Option<&Path>) -> Result<()> {
         .map_err(|e| Error::new(format!("{} could not be written: {e}", path.display())))
 }
 
-/// A summary as JSON.
 fn summary_json(summary: &Summary) -> serde_json::Value {
     serde_json::json!({
         "count": summary.count,

@@ -1,11 +1,3 @@
-//! `mr migrate` — import a previous installation.
-//!
-//! The rules the migration must keep, from docs/17 and plan §13: it reads a *copy* of the
-//! reference database and never the original, and it does nothing until `--apply` is given.
-//!
-//! OAuth transfer lives in [`mr_core::oauth::migrate`], because it needs the platform
-//! implementations and the vault; this module is the CLI surface over it and the reporting.
-
 use std::path::PathBuf;
 
 use mr_core::oauth::migrate::{
@@ -17,31 +9,39 @@ use crate::Ctx;
 
 #[derive(clap::Args, Debug)]
 pub struct MigrateCmd {
-    /// Which system to import from.
-    #[arg(value_enum)]
+    #[arg(value_enum, help = "Which system to import from.")]
     pub source: Source,
-    /// Perform the import. Without it the command only reports what it would do.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Perform the import. Without it the command only reports what it would do."
+    )]
     pub apply: bool,
-    /// Path to the reference database (default: ~/.omniroute/storage.sqlite).
-    #[arg(long, value_name = "PATH")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Path to the reference database (default: ~/.omniroute/storage.sqlite)."
+    )]
     pub db: Option<PathBuf>,
-    /// The reference data directory holding its `.env` (default: alongside the database).
-    #[arg(long, value_name = "DIR")]
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "The reference data directory holding its `.env` (default: alongside the database)."
+    )]
     pub data_dir: Option<PathBuf>,
-    /// Only consider these reference providers (repeatable), for example `--only codex`.
-    #[arg(long, value_name = "PROVIDER")]
+    #[arg(
+        long,
+        value_name = "PROVIDER",
+        help = "Only consider these reference providers (repeatable), for example `--only codex`."
+    )]
     pub only: Vec<String>,
 }
 
-/// Supported sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Source {
-    /// Import an OmniRoute installation.
+    #[value(help = "Import an OmniRoute installation.")]
     Omniroute,
 }
 
-/// Run a migrate subcommand.
 pub async fn run(cmd: MigrateCmd, ctx: &Ctx) -> Result<(), CliError> {
     match cmd.source {
         Source::Omniroute => run_omniroute(cmd, ctx).await,
@@ -66,10 +66,6 @@ async fn run_omniroute(cmd: MigrateCmd, ctx: &Ctx) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The machine-readable report.
-///
-/// A dry run and an applied run share one shape so a caller can diff them; `applied` is simply
-/// empty before `--apply`.
 fn report_json(report: &MigrationReport) -> serde_json::Value {
     serde_json::json!({
         "source": report.plan.source.display().to_string(),
@@ -102,7 +98,6 @@ fn transfer_json(t: &PlannedTransfer) -> serde_json::Value {
         "label": t.label,
         "email": t.email,
         "has_refresh_token": t.has_refresh,
-        // A fingerprint, never the credential.
         "credential_fingerprint": t.fingerprint,
         "active_in_reference": t.was_active,
         "cloudcode_project": t.cloudcode_project,
@@ -111,7 +106,6 @@ fn transfer_json(t: &PlannedTransfer) -> serde_json::Value {
     })
 }
 
-/// "1" or "12", plus an "s" only when it should have one.
 fn plural(n: usize) -> &'static str {
     if n == 1 {
         ""
@@ -120,7 +114,6 @@ fn plural(n: usize) -> &'static str {
     }
 }
 
-/// Human-readable output, shaped like the report `docs/17-migrating-from-omniroute.md` shows.
 fn print_human(report: &MigrationReport, applied: bool) {
     say(format!(
         "Reference database  {}",
@@ -129,8 +122,6 @@ fn print_human(report: &MigrationReport, applied: bool) {
     say("                    (copy opened read-only; original untouched)");
     say(format!("Original sha256     {}", report.plan.source_hash));
     if report.plan.source_changed {
-        // Reported, not fatal: the reference is usually running, and a live SQLite write changes
-        // the file. What matters is that the *copy* the import read is the one that was hashed.
         warn(
             "the reference database changed while it was being read (it is probably running); \
              the import used the copy taken at the start",
@@ -138,9 +129,6 @@ fn print_human(report: &MigrationReport, applied: bool) {
     }
     say(String::new());
 
-    // Two kinds of credential arrive here and they are not interchangeable: a key is copied as it
-    // stands, a grant is re-minted by a network call. Counting them together under one word would
-    // tell the operator the wrong thing about what the run costs.
     let importable = report.plan.importable();
     let keys = importable
         .iter()
@@ -161,8 +149,6 @@ fn print_human(report: &MigrationReport, applied: bool) {
             .as_deref()
             .map(|p| format!("  project {p}"))
             .unwrap_or_default();
-        // A grant with no project is importable *if* onboarding succeeds, which a dry run cannot
-        // know. Saying so is more honest than either hiding it or promising it.
         let caveat = if transfer.action == TransferAction::NeedsProject {
             "  (needs Cloud Code onboarding)"
         } else {
@@ -289,9 +275,6 @@ fn print_human(report: &MigrationReport, applied: bool) {
             say(format!("  {connection}   {reason}"));
         }
     }
-    // Only true when something was actually written; a run where every import failed leaves the
-    // existing configuration alone, and claiming otherwise would be a lie an operator would
-    // discover by reading the file.
     if !report.applied.is_empty() {
         say(String::new());
         say(format!(
@@ -302,9 +285,6 @@ fn print_human(report: &MigrationReport, applied: bool) {
             "routing snapshot written to {}",
             report.snapshot_path.display()
         ));
-        // A copied key is not a proven key: nothing here calls the upstream, so a key the reference
-        // stored but never used is only going to fail on first use. Saying "live" would be a claim
-        // the tool cannot make.
         say(
             "Keys were copied into the vault and grants were refreshed. No upstream was called to \
              prove them, so a key the reference stored but never used will fail on first use. The \

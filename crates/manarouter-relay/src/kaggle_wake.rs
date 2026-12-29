@@ -1,18 +1,3 @@
-//! Starting a Kaggle serve directly from the relay when a client request finds it down.
-//!
-//! A Kaggle serve is a notebook kernel that publishes a quick tunnel. When the kernel ends the
-//! tunnel dies with it, and re-dialling a dead tunnel wakes nothing. This module talks directly to
-//! Kaggle's hosted MCP server (`https://www.kaggle.com/mcp`) using the account credential from the
-//! relay's vault and the provider's recorded `serve` metadata — with no conductor hop in between.
-//!
-//! Two properties matter and are both tested here:
-//!
-//! 1. A burst of client requests submits **one** kernel. The per-provider interval prevents this
-//!    process from submitting twice inside [`MIN_DEPLOY_INTERVAL`].
-//! 2. A wake that cannot work says so once and leaves behaviour exactly as it was: non-Kaggle
-//!    platform, missing `serve` record, incomplete job, or missing credential all return
-//!    [`WakeOutcome::NoBundle`].
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,22 +14,17 @@ use serde_json::Value;
 
 use crate::modal_wake::{WakeOutcome, MIN_DEPLOY_INTERVAL};
 
-/// How long one MCP call may take.
 const MCP_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// The most bytes of one MCP reply this module will buffer.
 const MAX_MCP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-/// `Accept` header required by Kaggle's Streamable HTTP MCP endpoint.
 const MCP_ACCEPT: &str = "application/json, text/event-stream";
 
-/// Per-provider bookkeeping, so a burst of requests is one wake.
 #[derive(Debug, Default)]
 struct ProviderState {
     last_wake: Mutex<Option<Instant>>,
 }
 
-/// The process's direct Kaggle waker.
 #[derive(Debug)]
 pub struct KaggleWaker {
     endpoint: String,
@@ -58,12 +38,10 @@ impl Default for KaggleWaker {
 }
 
 impl KaggleWaker {
-    /// A waker aimed straight at Kaggle's hosted MCP server.
     pub fn new() -> Self {
         Self::on_endpoint(MCP_ENDPOINT)
     }
 
-    /// Build a waker targeting a specific MCP endpoint URL (used by offline tests).
     pub(crate) fn on_endpoint(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
@@ -80,11 +58,6 @@ impl KaggleWaker {
         )
     }
 
-    /// Submit this provider's serve kernel straight to Kaggle MCP.
-    ///
-    /// `platform` is the provider's rental platform. Anything but `kaggle` is
-    /// [`WakeOutcome::NoBundle`]. `serve` is the provider's `extra["serve"]` record, and
-    /// `token` is the Kaggle `KGAT_` bearer token resolved from the relay's vault.
     pub async fn wake(
         &self,
         provider_id: &str,
@@ -129,7 +102,6 @@ impl KaggleWaker {
                     return WakeOutcome::RecentDeploy;
                 }
             }
-            // Mark before the network call so a slow MCP answer cannot admit a duplicate submit.
             *last = Some(Instant::now());
         }
 
@@ -145,7 +117,6 @@ impl KaggleWaker {
                     %reason,
                     "not waking: Kaggle MCP did not accept the serve"
                 );
-                // Release the interval so a transient failure can be retried.
                 let mut last = state.last_wake.lock().unwrap_or_else(|e| e.into_inner());
                 *last = None;
                 WakeOutcome::NoBundle
@@ -154,7 +125,6 @@ impl KaggleWaker {
     }
 }
 
-/// Extract the Kaggle `serve` account id from a provider's `extra["serve"]` record.
 pub(crate) fn serve_account(serve: Option<&Value>) -> Option<&str> {
     serve
         .and_then(|s| s.get("account"))
@@ -162,7 +132,6 @@ pub(crate) fn serve_account(serve: Option<&Value>) -> Option<&str> {
         .filter(|s| !s.trim().is_empty())
 }
 
-/// Build `(full_slug, save_notebook_request)` from a provider's `extra["serve"]` record.
 fn build_serve_request(serve: &Value) -> Result<(String, Value), String> {
     let platform = serve.get("platform").and_then(Value::as_str).unwrap_or("");
     if platform != "kaggle" {
@@ -283,8 +252,6 @@ async fn mcp_call(
         })?
         .map_err(|e| format!("could not reach {endpoint}: {e}"))?;
     let status = response.status();
-    // Capped like the other rental calls: the reply is a small JSON-RPC envelope, so a body past
-    // the cap is a misbehaving endpoint, not something to buffer whole.
     let collected = tokio::time::timeout(
         MCP_TIMEOUT,
         http_body_util::Limited::new(response.into_body(), MAX_MCP_RESPONSE_BYTES).collect(),
@@ -398,7 +365,6 @@ mod tests {
             .await;
         assert_eq!(first, WakeOutcome::Waking);
 
-        // Second request inside the dedupe window joins the first without calling MCP again.
         let second = waker
             .wake("prov-1", Some("kaggle"), Some(&serve), Some("KGAT_secret"))
             .await;

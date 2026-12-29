@@ -1,26 +1,3 @@
-//! # mock-upstream — a deliberately dumb OpenAI-shaped provider
-//!
-//! Integration tests for the relay need an upstream that behaves like a real provider without a
-//! network, credentials or spend: it must answer `/v1/chat/completions`, optionally stream, be
-//! able to stall (so the hedged race and the TTFB timeout have something to race against), and be
-//! able to fail with a rate-limit answer a client will believe (so retry and account-fallback
-//! paths can be exercised end to end). It also serves a minimal CommandCode-style `/alpha/generate`
-//! stream, so the relay's OpenAI-to-CommandCode adapter can be tested without the private service.
-//!
-//! This crate is **detached from the workspace** (its own `[workspace]` table in `Cargo.toml`) so
-//! that a fixture can never break `cargo check --workspace`, and a fixture dependency bump can
-//! never show up as churn in the repository's lockfile. Build it with
-//! `cargo build --manifest-path tools/mock-upstream/Cargo.toml`.
-//!
-//! # What it reports, and why it reports a prefix of the credential
-//!
-//! The relay chooses an account by attaching that account's credential, and the credential is the
-//! *only* wire-visible difference between two accounts of one provider — a provider's `base_url`
-//! is shared by all its accounts. A test asserting "round-robin really rotated the accounts" has
-//! nothing else to assert on, so the mock echoes the first 8 characters of the credential it saw
-//! in `x-mock-auth-prefix`. That is enough to tell `alpha-key-1` from `beta-key-2`, and only that:
-//! the full value never leaves the mock, so it cannot end up in a test log.
-
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -37,44 +14,22 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
-// `StreamExt` must be in scope for `Iter::chain`: without it the name resolves against the
-// iterator prelude, and `stream::Iter` is a Stream, not an Iterator. `chain` itself is not
-// feature-gated in futures-util, so `default-features = false, features = ["std"]` is enough.
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
-/// How the binary should start, derived from the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
-    /// Interface to bind. Loopback by default: a test fixture must never be reachable from
-    /// somewhere that could mistake it for a real provider.
     pub bind: IpAddr,
-    /// Port to bind. `0` asks the OS for a free one; the binary prints the address it got.
     pub port: u16,
-    /// Artificial delay before the first response byte.
-    ///
-    /// This is the TTFB knob: the relay's hedge window, its `ttfb_timeout_ms` and its "slow
-    /// preferred model" tests are all driven with this rather than with real slowness.
     pub delay: Duration,
-    /// Answer every chat request with `429` and a `retry-after` header instead of a completion.
     pub fail: bool,
-    /// The `retry-after` value used by `--fail`, in seconds.
     pub retry_after_secs: u64,
-    /// Send this many SSE data frames and then destroy the connection (0 = never).
-    ///
-    /// The mock's answer to the relay's mid-stream failure paths: `MidstreamPolicy`, the
-    /// loser-cancel grace, and above all the splice guard that refuses to restart once a
-    /// `tool_calls` delta has been emitted. Those can only be tested against an upstream that dies
-    /// *after* saying something — an upstream that fails before the first byte exercises a
-    /// different code path.
     pub die_after: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
-            // Constructed, not parsed: `Default` is on the startup path of every test and an
-            // `expect` there would be a panic reachable from ordinary use.
             bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 18080,
             delay: Duration::ZERO,
@@ -85,24 +40,15 @@ impl Default for Options {
     }
 }
 
-/// What argument parsing wants the process to do instead of serving.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Exit {
-    /// Print to stdout and exit 0 (`--help`).
     Help(String),
-    /// Print to stderr and exit 2 (a usage error).
     Usage(String),
 }
 
 const USAGE: &str = "usage: mock-upstream [--bind IP] [--port N] [--delay MS] [--fail] \
                      [--retry-after SECS] [--die-after N] [--help]";
 
-/// Parse the command line.
-///
-/// Hand-rolled rather than clap: this binary has six flags, it exists to be spawned by tests, and
-/// a fixture carrying its own argument parser keeps the detached crate's dependency set small.
-/// Every rejection is an [`Exit::Usage`], never a panic — a typo in a test harness must fail as a
-/// message, not as an abort.
 pub fn parse_args<I, S>(args: I) -> Result<Options, Exit>
 where
     I: IntoIterator<Item = S>,
@@ -112,9 +58,6 @@ where
     let mut opts = Options::default();
     let mut i = 0usize;
 
-    // Read the value for `flag` at the current cursor, or report the missing value as a usage
-    // error. Index-based rather than a closure over the iterator, because a closure that borrows
-    // the cursor would also borrow it for the rest of the loop body.
     macro_rules! value {
         ($flag:literal) => {{
             let v = args
@@ -173,13 +116,9 @@ where
     Ok(opts)
 }
 
-/// The shared, per-process mock state.
 pub struct Mock {
-    /// How to behave, as parsed from the command line.
     pub opts: Options,
-    /// Mutable process-wide fault; request-local patches never modify it.
     fault: RwLock<Fault>,
-    /// Monotonic id suffix, so two responses in one test are distinguishable.
     seq: AtomicU64,
 }
 
@@ -220,9 +159,6 @@ impl Mock {
     }
 }
 
-/// Build the route table.
-///
-/// Provider routes plus a deliberately separate fault-control endpoint.
 pub fn app(opts: Options) -> Router {
     let mock = Arc::new(Mock::new(opts));
     Router::new()
@@ -234,7 +170,6 @@ pub fn app(opts: Options) -> Router {
         .with_state(mock)
 }
 
-/// Apply a process-wide partial fault patch and return the resulting complete configuration.
 async fn control(State(mock): State<Arc<Mock>>, body: Bytes) -> Response {
     let patch: FaultPatch = match serde_json::from_slice(&body) {
         Ok(patch) => patch,
@@ -256,7 +191,6 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Minimal CommandCode-compatible SSE stream for exercising the relay's dialect adapter.
 async fn commandcode_generate(
     State(mock): State<Arc<Mock>>,
     headers: HeaderMap,
@@ -308,7 +242,6 @@ async fn commandcode_generate(
     response
 }
 
-/// The model list, in OpenAI's shape.
 async fn models(State(_): State<std::sync::Arc<Mock>>) -> Response {
     json_response(
         StatusCode::OK,
@@ -321,8 +254,6 @@ async fn models(State(_): State<std::sync::Arc<Mock>>) -> Response {
     )
 }
 
-/// The whole point of the crate: an OpenAI-shaped chat completion, optionally streamed, with the
-/// latency and failure knobs applied.
 async fn chat_completions(
     State(mock): State<Arc<Mock>>,
     headers: HeaderMap,
@@ -358,11 +289,6 @@ async fn chat_completions(
     }
 }
 
-/// Parse the request and build the answer.
-///
-/// A body that is not JSON is answered with a 400 in the upstream's own error shape: that is what
-/// a real provider does, and a relay test that accidentally forwards garbage should see a
-/// plausible upstream rejection rather than a mock-specific one.
 async fn respond(mock: &Mock, headers: &HeaderMap, body: Bytes, fault: Fault) -> Response {
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -416,9 +342,6 @@ async fn respond(mock: &Mock, headers: &HeaderMap, body: Bytes, fault: Fault) ->
                     "logprobs": null,
                 }],
                 "usage": { "prompt_tokens": 16, "completion_tokens": 8, "total_tokens": 24 },
-                // Extra top-level key, deliberately: OpenAI clients ignore unknown fields, and a
-                // relay passthrough test needs proof that the *original* request bytes arrived
-                // unchanged — body_len would differ if the relay had re-serialised the JSON.
                 "echo": {
                     "model": model,
                     "body_len": body.len(),
@@ -430,7 +353,6 @@ async fn respond(mock: &Mock, headers: &HeaderMap, body: Bytes, fault: Fault) ->
     attach_echo_headers(resp, headers, body.len())
 }
 
-/// An SSE completion whose frames can be cut short by `--die-after`.
 async fn sse_response(
     _mock: &Mock,
     id: &str,
@@ -471,11 +393,6 @@ async fn sse_response(
     let ok_items: Vec<Result<String, std::io::Error>> = frames.into_iter().map(Ok).collect();
     let stream = futures_util::stream::iter(ok_items);
     let body = if dying {
-        // The error element makes hyper tear the connection down instead of ending the body
-        // cleanly: a truncated-but-clean SSE stream reads as a *complete* response to many
-        // clients, which would silently downgrade a mid-stream failure test into a test that
-        // never reached the failure. The short sleep gives the frames already written a moment to
-        // be ACKed, so a reset does not discard them before the client has read them.
         let error = futures_util::stream::once(async move {
             tokio::time::sleep(Duration::from_millis(25)).await;
             Err(std::io::Error::new(
@@ -494,9 +411,6 @@ async fn sse_response(
         .body(body)
     {
         Ok(resp) => resp,
-        // Cannot happen with static header names; answered with an empty 500 rather than
-        // unwrapping, because this binary also builds with `panic = "abort"` and a fixture that
-        // aborts a test run is worse than one that reports an error.
         Err(_) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "error": { "message": "mock-upstream: failed to build the SSE response" } }),
@@ -504,17 +418,11 @@ async fn sse_response(
     }
 }
 
-/// The credential the relay attached, as a short prefix. See the module docs for why 8 characters.
-///
-/// A `Bearer ` scheme is stripped first (ASCII case-insensitively), so the prefix of a JWT-style
-/// `Authorization` and of a raw `x-api-key` are the *token's* first characters — comparable
-/// across the two channels a relay might use.
 fn auth_prefix(headers: &HeaderMap) -> Option<String> {
     let value = headers
         .get("authorization")
         .or_else(|| headers.get("x-api-key"))?;
     let text = value.to_str().ok()?;
-    // `get(..7)` rather than slicing: it refuses a non-char-boundary, so no panic on odd bytes.
     let token = match text.get(..7) {
         Some(head) if head.eq_ignore_ascii_case("bearer ") => &text[7..],
         _ => text,
@@ -522,9 +430,6 @@ fn auth_prefix(headers: &HeaderMap) -> Option<String> {
     Some(token.chars().take(8).collect())
 }
 
-/// Echo the observed request metadata as response headers.
-///
-/// Headers as well as body because SSE has no body structure to hang an echo on.
 fn attach_echo_headers(mut resp: Response, headers: &HeaderMap, body_len: usize) -> Response {
     if let Ok(v) = body_len.to_string().parse() {
         resp.headers_mut().insert("x-mock-echo-body-len", v);
@@ -538,8 +443,6 @@ fn attach_echo_headers(mut resp: Response, headers: &HeaderMap, body_len: usize)
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response {
-    // A serialisation failure is impossible for these values; `b"{}"` keeps the response valid
-    // JSON rather than unwrapping on a path that ships with `panic = "abort"`.
     let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = status;

@@ -1,68 +1,3 @@
-//! GPU rental endpoints: what the hardware is, what a checkpoint needs, and what is already rented.
-//!
-//! Six routes, merged into the guarded router by `api::guarded_router`:
-//!
-//! * `GET  /api/gpu/catalog`  — the two catalogs (platforms → GPUs, plus the quant and KV tables);
-//! * `GET  /api/lanes`        — what each GPU host can be used for, and what it refuses;
-//! * `POST /api/gpu/probe`    — read a Hugging Face repository and say what it would take to serve it;
-//! * `GET  /api/gpu/rentals`  — the configured rental accounts and the providers derived from them;
-//! * `POST /api/gpu/apply`    — create a rental account, or turn one into a serving provider;
-//! * `POST /api/gpu/launch-plan` — what starting this checkpoint on this lane would cost and need.
-//!
-//! # What this module will not say
-//!
-//! Almost everything here is imported from `mr_core::gpu`, and the rule the catalog is built on is
-//! kept in the wire format: a fact is `documented`, `observed`, or `unverified`, and "unknown" is a
-//! value rather than a guess. `free_plan` is the sharp edge of that. Only one card in the catalog is
-//! *observed* to be unavailable on the free plan; every other card's free-plan state is `unknown`,
-//! and `unknown` is passed through as `unknown`. A panel that renders such a card as `(Paid)` is
-//! inventing a price the catalog never learned, so the catalog carries the three-state value and a
-//! note saying so, and `rentals` reports an account's plan as the operator declared it, never
-//! inferred from the card.
-//!
-//! # Where the data comes from
-//!
-//! Rental accounts are a typed field on the configuration, `Config::rental_accounts`, so they are
-//! read and written through it. The wire shape is [`RentalAccount`]'s own: a configuration with no
-//! such key has no accounts, and an entry that does not parse fails the whole load with the file
-//! name rather than being silently dropped. Deployments live in `Provider::extra["rental"]`, which
-//! is the layout `mr_core::rental::parse_deployment` already reads, and are written back through
-//! `AppState::commit` like every other configuration change.
-//!
-//! # Credentials
-//!
-//! Nothing here ever returns, logs, or formats a secret. A rental account's platform credential is
-//! written once, when the account is created, at the vault id `rental:<account id>`, as the
-//! combined `wk-<id>.ws-<secret>` string the three existing Modal readers already split on
-//! (`split_once('.')`). A Hugging Face token is a separate entity with a separate id: it is
-//! written to `hf:<token id>` by `create-hf-token`, reported as `secret_ref` and a fingerprint,
-//! and named by each deployment that needs it (`deployment.hf_token`). It is deliberately not
-//! derived from an account, because one token commonly serves deployments on several accounts and
-//! one account may host deployments that need different tokens. Both ids are derived from their
-//! own slug rather than accepted from the client. Creating a deployment performs no vault write at
-//! all: the providers it derives point at the credentials the account and token already own, so
-//! applying another deployment cannot rotate or duplicate them, and a credential that is missing
-//! is refused instead of being given a placeholder.
-//!
-//! # The probe, and the gated-repository fallback
-//!
-//! A gated checkpoint answers `401` with `X-Error-Code: GatedRepo` for `config.json`, so its
-//! architecture cannot be read directly. Most gated repositories on the Hub are quantised copies of
-//! a public base model, and their card names it in `cardData.base_model`. The probe therefore has
-//! three ordered sources of architecture facts, and it says which one it used:
-//!
-//! 1. the repository's own `config.json` → `arch.source = "repo"`;
-//! 2. the base repository's `config.json`, fetched anonymously → `arch.source = "base_model"`,
-//!    carrying the relation and whether that relation is one that preserves the architecture;
-//! 3. neither → `arch.source = "unavailable"` and a reason.
-//!
-//! The metadata call (`GET /api/models/<repo>`) is always anonymous: it is where the gating state
-//! and the base-model hint come from, and the Hub answers it without a token even for gated
-//! repositories. A caller's Hugging Face token is used only on the `config.json` fetch, only in an
-//! `Authorization: Bearer` header, and never in a URL — URLs end up in logs. Every response is
-//! passed through [`scrub_secret`] before it leaves the process, so "the token is not in the body"
-//! holds by construction even if a future error path were to interpolate it.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,44 +32,18 @@ use serde_json::{json, Map, Value};
 use crate::api::{object_body, sha256_hex, ApiError, ApiResult, JsonBody};
 use crate::state::AppState;
 
-/// Vault id of an account's platform credential.
-///
-/// `rental:<account id>` is not an invention of this module: `docs/research/ARCHITECTURE-gpu-rentals.md`
-/// §4 shows `"secret_ref": "rental:mana-modal"` for the account whose id is `mana-modal`, and the
-/// conductor derives the ref from the id rather than accepting one, so the panel, the CLI and the
-/// relay cannot disagree about where a credential lives.
-///
-/// The value stored there is the **combined** Modal credential, `wk-<token_id>.ws-<token_secret>`.
-/// That is deliberate: `relay/server.rs`, `api.rs` and `mr-cli/provider.rs` all authenticate by
-/// reading the secret and `split_once('.')` into the `modal-key` / `modal-secret` headers, so a
-/// structured bundle would have to be re-encoded at every one of those call sites.
-fn rental_credential_id(account_id: &str) -> String {
+pub(crate) fn rental_credential_id(account_id: &str) -> String {
     format!("rental:{account_id}")
 }
 
-/// Vault id where an account's Modal API token pair is stored.
-///
-/// Separate from [`rental_credential_id`]: the proxy pair authenticates the relay's inference
-/// requests, the API pair authenticates the Modal CLI/API, and the two are never merged into one
-/// entry.
 fn rental_api_credential_id(account_id: &str) -> String {
     format!("rental:{account_id}:api")
 }
 
-/// **Legacy.** Vault id where a Hugging Face token was stored when it belonged to an account.
-///
-/// New tokens live at [`hf_token_vault_id`] and are named by a deployment. This id is still read
-/// for an account written before that split, so an existing gated-repository setup keeps probing.
 fn rental_hf_token_id(account_id: &str) -> String {
     format!("rental:{account_id}:hf")
 }
 
-/// Whether a string is shaped like a combined Modal credential.
-///
-/// Modal's dashboard shows a token id (`wk-…`) and a token secret (`ws-…`), and the relay splits the
-/// stored string on the single dot between them. A value with no dot, or with more than one, would
-/// authenticate as a mangled key rather than fail loudly, so it is rejected at the door with an
-/// explanation instead of being stored and discovered later as a 401.
 fn modal_credential_problem(value: &str) -> Option<String> {
     let mut parts = value.split('.');
     let id = parts.next().unwrap_or_default();
@@ -159,12 +68,6 @@ fn modal_credential_problem(value: &str) -> Option<String> {
     None
 }
 
-/// Whether a string is shaped like a combined Modal **API** credential.
-///
-/// Modal shows two credential kinds with the same two-half shape: proxy auth tokens (`wk-…` /
-/// `ws-…`) for endpoint requests, and API tokens (`ak-…` / `as-…`) for the Modal API and CLI.
-/// This validator is for the second kind; the pair is stored as its own vault entry, never merged
-/// with the proxy pair.
 fn modal_api_credential_problem(value: &str) -> Option<String> {
     let mut parts = value.split('.');
     let id = parts.next().unwrap_or_default();
@@ -190,14 +93,6 @@ fn modal_api_credential_problem(value: &str) -> Option<String> {
     None
 }
 
-/// Splits a combined Modal credential into its two halves exactly as the relay does.
-///
-/// Modal shows two credential kinds with this same two-half shape: proxy auth tokens
-/// (`wk-…` / `ws-…`) and API tokens (`ak-…` / `as-…`). This splits on the first dot so each half
-/// can be fed to the Modal CLI as `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET`.
-///
-/// Returns `None` when the value has no dot, more than one dot, or an empty half — the same shape
-/// [`modal_credential_problem`] already rejects.
 fn modal_credential_split(value: &str) -> Option<(&str, &str)> {
     let mut parts = value.split('.');
     let token_id = parts.next()?;
@@ -208,17 +103,10 @@ fn modal_credential_split(value: &str) -> Option<(&str, &str)> {
     Some((token_id, token_secret))
 }
 
-/// The phrase the panel matches to offer the automatic Modal CLI download.
 const MODAL_CLI_MISSING: &str = "Modal cli needed";
 
-/// Guards against two concurrent automatic Modal CLI installs in this process.
 static MODAL_CLI_INSTALLING: AtomicBool = AtomicBool::new(false);
 
-/// Where the conductor looks for the `modal` CLI, in order: an explicit `MANAROUTER_MODAL_BIN`
-/// override, the service's PATH, common per-user Python/tool bin directories, and the isolated
-/// environment the install endpoint creates inside the config directory. Resolving to an absolute
-/// path keeps lookup and execution in agreement even when the child runs with a restricted
-/// environment.
 fn modal_cli_binary(config_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("MANAROUTER_MODAL_BIN") {
         let candidate = PathBuf::from(explicit);
@@ -283,7 +171,6 @@ fn modal_cli_status(config_dir: Option<&Path>) -> Value {
     }
 }
 
-/// Find a helper executable (`uv`, `python3`) on PATH or in `~/.local/bin`.
 fn find_helper(name: &str) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
@@ -307,12 +194,6 @@ fn command_failure(label: &str, output: &std::process::Output) -> String {
     format!("{label} exited {}: {}", output.status, output_tail(detail))
 }
 
-/// Cache environment variables for `uv` / `pip` inside the writable `modal-cli` install root.
-///
-/// The systemd user unit sets `ProtectHome=read-only` with `ReadWritePaths` limited to the
-/// config and state directories, so `$HOME/.cache/uv` is read-only. Redirecting every cache
-/// directory into `cache_root` keeps `uv venv`, `uv pip install`, and `pip install` inside the
-/// writable config tree.
 fn modal_install_env(cache_root: &Path) -> [(&'static str, PathBuf); 4] {
     [
         ("UV_CACHE_DIR", cache_root.join("uv")),
@@ -322,9 +203,6 @@ fn modal_install_env(cache_root: &Path) -> [(&'static str, PathBuf); 4] {
     ]
 }
 
-/// Install the Modal CLI into an isolated environment under the config directory, using `uv` when
-/// available and falling back to `python3 -m venv` + pip. The value never touches argv; only the
-/// package name and paths do.
 fn install_modal_cli_blocking(config_dir: &Path) -> Result<PathBuf, String> {
     let install_root = config_dir.join("modal-cli");
     if let Some(existing) = modal_cli_binary(Some(config_dir)) {
@@ -437,8 +315,6 @@ async fn install_modal_cli(config_dir: PathBuf) -> Result<PathBuf, String> {
         .map_err(|e| format!("the Modal CLI install task failed: {e}"))?
 }
 
-/// POST /api/gpu/apply `install-modal-cli`: download the Modal CLI into the conductor's isolated
-/// environment. No credential is read or sent by this action.
 async fn install_modal_cli_action(state: &AppState) -> ApiResult<Value> {
     if MODAL_CLI_INSTALLING.swap(true, Ordering::SeqCst) {
         return Err(ApiError::conflict(
@@ -470,18 +346,6 @@ async fn install_modal_cli_action(state: &AppState) -> ApiResult<Value> {
     }
 }
 
-/// The environment a per-account `modal deploy` (or `modal token info`) run needs so that each
-/// account deploys under **its own** credential and its own workspace.
-///
-/// Modal 1.6.4 resolves credentials from the environment rather than from `.modal.toml`:
-/// `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` take precedence over every profile, and a platform
-/// credential (`wk-<id>.ws-<secret>`) splits into exactly those two halves.
-///
-/// There is **no `MODAL_WORKSPACE` environment variable** in the installed CLI (`modal deploy
-/// --help` has no workspace flag; the workspace is looked up from the credential itself, see
-/// [`modal_workspace_from_credential_env`]), so passing one would be silently ignored. Per-account
-/// isolation is therefore honest by construction: each account's token pair authenticates its own
-/// workspace, and `modal deploy` publishes that account's app under that account's workspace.
 fn modal_api_env(token_id: &str, token_secret: &str) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("MODAL_TOKEN_ID".to_owned(), token_id.to_owned()),
@@ -489,22 +353,10 @@ fn modal_api_env(token_id: &str, token_secret: &str) -> BTreeMap<String, String>
     ])
 }
 
-/// Derives an account's workspace from its own credential by asking Modal directly.
-///
-/// Runs `modal token info` with the account's credential in the environment. Modal answers
-/// `Workspace: <name> [dim](<id>)[/dim]`, so the first whitespace-delimited word after that label
-/// is the workspace slug. This is a read-only call: it inspects the token, it starts nothing.
-///
-/// Returns `Err` when the CLI is missing, the credential is rejected, or the output cannot be
-/// parsed — the caller then marks that account's deploy row failed with the honest reason and
-/// continues the others, never silently deploying into somebody else's workspace.
 async fn modal_workspace_from_credential_env(
     program: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<String, String> {
-    // `modal token info` is a subprocess: it must not run on a worker thread that the runtime
-    // needs for other requests. A hung CLI (bad token, waiting on a prompt) previously stalled
-    // the whole deploy loop for every later account too.
     let program = program.to_path_buf();
     let env_owned = env.clone();
     let output = tokio::task::spawn_blocking(move || {
@@ -554,26 +406,12 @@ async fn modal_workspace_from_credential_env(
     Ok(workspace)
 }
 
-/// The Hub's metadata endpoint. Anonymous, always.
 const HF_API_ROOT: &str = "https://huggingface.co/api/models";
 
-/// The Hub's direct file endpoint. `{repo}` and `{revision}` are filled in by the caller.
-///
-/// This is `https://huggingface.co/{repo}/raw/{revision}/config.json`, **not** the better-known
-/// `/resolve/{revision}/config.json`. The `resolve` path does not return the file: it answers
-/// `HTTP 307` with a `Location` pointing at `/api/resolve-cache/models/...`, and the shared
-/// outbound client in `mr_core::quota::http` is a bare `hyper` client that does not follow
-/// redirects. Verified against the live Hub on 2026-11-12: `resolve/main/config.json` for
-/// `Qwen/Qwen3.8-27B` returned `307` with the cache `Location`, while
-/// `raw/main/config.json` returned `200` with `content-length: 4312`. The `raw` path is
-/// same-origin and needs no redirect machinery, which keeps the token-bearing request from
-/// being replayed against a CDN host.
 const HF_FILE_ROOT: &str = "https://huggingface.co";
 
-/// Contexts at which a sizing answer reports session counts, filtered to what fits.
 const SIZING_CONTEXTS: [u64; 4] = [8_192, 32_768, 131_072, 1_048_576];
 
-/// The routes this module owns.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/gpu/catalog", get(get_catalog))
@@ -594,18 +432,10 @@ async fn create_notebook(JsonBody(body): JsonBody) -> ApiResult<Json<Value>> {
         .map_err(|message| ApiError::bad("invalid_body", message))
 }
 
-// ---------------------------------------------------------------------------
-// GET /api/gpu/catalog
-// ---------------------------------------------------------------------------
-
 async fn get_catalog() -> Json<Value> {
     Json(catalog_body())
 }
 
-/// The two catalogs, serialised straight from the `'static` tables.
-///
-/// Every value is a `Serialize`-only response shape in `mr_core::gpu::catalog`, so it is converted
-/// once here and never read back into a typed form.
 pub fn catalog_body() -> Value {
     let platform_rows: Vec<Value> = platforms()
         .iter()
@@ -747,7 +577,6 @@ pub fn catalog_body() -> Value {
     })
 }
 
-/// One GPU card, in the shape the panel reads.
 fn gpu_row(gpu: &GpuSpec) -> Value {
     json!({
         "id": gpu.id,
@@ -773,30 +602,10 @@ fn gpu_row(gpu: &GpuSpec) -> Value {
     })
 }
 
-// ---------------------------------------------------------------------------
-// GET /api/lanes
-// ---------------------------------------------------------------------------
-
 async fn get_lanes() -> Json<Value> {
     Json(lanes_body())
 }
 
-/// What each known GPU host may be used for, with the refusals already worked out.
-///
-/// The catalogue route above answers "what hardware exists"; this one answers "what may I do with
-/// it", which is a different question and has a different source: the platform's terms and its
-/// documentation about inbound networking. Two of the four hosts researched for issues #11–#13
-/// cannot be driven the way their issues asked, and the reason is encoded in `mr_core::lane` rather
-/// than in a paragraph: [`plan_lane`] refuses the combination and hands back the clause.
-///
-/// The plans below are computed for **one account and the operator's own traffic**, which is the
-/// only shape a default configuration has. A client that wants to know about a second account or
-/// about serving other people can read the raw `accounts`/`use_scope` fields in the same rows; the
-/// panel shows the one-account answer because that is the answer for everyone who has not already
-/// decided to break a term of service.
-///
-/// Nothing here is a live quota. `quota` rows are the platform's stated rules, and a lane that has
-/// run out of hours fails at submission, which is where the counter actually lives.
 fn lanes_body() -> Value {
     let rows: Vec<Value> = LaneKind::ALL
         .iter()
@@ -812,8 +621,6 @@ fn lanes_body() -> Value {
                 "synchronous": serving.refusals,
                 "batch": batch.refusals,
             });
-            // Warnings are what the platform's terms say; refusals are what the platform cannot do.
-            // They are separate keys because only one of them can stop a lane running.
             row["warnings"] = json!({
                 "synchronous": serving.warnings,
                 "batch": batch.warnings,
@@ -827,14 +634,6 @@ fn lanes_body() -> Value {
     })
 }
 
-// ---------------------------------------------------------------------------
-// POST /api/gpu/probe
-// ---------------------------------------------------------------------------
-
-/// Everything the probe needs, assembled from the request body.
-///
-/// `Debug` is written by hand and prints whether a token was supplied, never the token. A derived
-/// `Debug` on this struct would be a secret leak waiting for the first `tracing::debug!`.
 pub(crate) struct ProbeInput {
     repo: String,
     revision: Option<String>,
@@ -921,15 +720,6 @@ async fn post_probe(
     Ok(Json(body))
 }
 
-/// The Hugging Face token for this probe.
-///
-/// Three spellings, in this order: a literal `hf_token` in the body (a one-off paste, never
-/// stored), an `hf_token_id` naming a recorded [`HuggingFaceToken`], or a legacy `account_id`
-/// whose account still carries `hf_secret_ref`. The middle one is the normal case and is what makes
-/// the token independent of the account: the same token id serves any account.
-///
-/// The token is never echoed in an error: every message below says *that* a token is missing, not
-/// which value was looked for.
 async fn probe_token(state: &AppState, map: &Map<String, Value>) -> ApiResult<Option<String>> {
     if let Some(token) = string_field(map, "hf_token") {
         return Ok(Some(token));
@@ -978,14 +768,12 @@ async fn probe_token(state: &AppState, map: &Map<String, Value>) -> ApiResult<Op
     }
 }
 
-/// The probe proper, with the transport passed in so tests can answer without a network.
 pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Value {
     let mut warnings: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
     let from_name = params_from_name(&input.repo);
 
-    // --- 1. repository metadata, anonymously ---
     let mut hub_url = metadata_url(&input.repo, input.revision.as_deref());
     if input.gguf || input.basalt {
         hub_url.push_str("?blobs=true");
@@ -1025,7 +813,6 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    // --- 2. the repository's own architecture ---
     let config_url = raw_config_url(&input.repo, input.revision.as_deref());
     let (own_facts, own_failure) =
         match fetch_config(http, &config_url, input.token.as_deref()).await {
@@ -1039,10 +826,7 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
     let mut arch_shares = true;
     let mut facts = own_facts;
 
-    // --- 3. the base model, when the repository's own config could not be read ---
     if facts.is_none() {
-        // The base model id comes from the repository's own (untrusted) model card and is spliced
-        // into a Hub URL, so it must be a plain `owner/name` before it is used.
         let hint = metadata
             .as_ref()
             .and_then(base_model_hint_from_hf_api)
@@ -1050,8 +834,6 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         match hint {
             Some(hint) => {
                 let base_url = raw_config_url(&hint.repo_id, None);
-                // Anonymous on purpose: the base model is expected to be public, and a token that
-                // unlocked one repository has no business travelling to another.
                 match fetch_config(http, &base_url, None).await {
                     Ok(base_facts) => {
                         arch_source = "base_model";
@@ -1099,9 +881,6 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         }
     }
 
-    // A selected GGUF header takes precedence over architecture inferred from a base model.
-    // Basalt packs are not GGUF and must never be parsed as one; their file list is still
-    // reported so the panel can offer the pack choices.
     if !input.basalt && (facts.is_none() || input.model_file.is_some()) {
         let file = input.model_file.as_deref().or_else(|| {
             if gguf_files.len() == 1 {
@@ -1143,11 +922,8 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         }
     }
 
-    // --- 4. gating ---
-
     let needs_token = match gated_state {
         Some(GatedState::Auto) | Some(GatedState::Manual) => true,
-        // The metadata call failed, but a 401 on the config call is its own evidence.
         _ => matches!(
             own_failure.as_ref(),
             Some(ConfigFailure::Gated { .. }) | Some(ConfigFailure::Unauthorized { .. })
@@ -1167,7 +943,6 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         );
     }
 
-    // --- 5. the architecture object ---
     let kv_bytes_per_element = kv_element_bytes(&input.kv_cache_dtype, facts.as_ref());
     let mut arch = match facts.as_ref() {
         Some(facts) => serde_json::to_value(facts).unwrap_or_else(|_| json!({})),
@@ -1191,7 +966,6 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         }
     }
 
-    // --- 6. parameters ---
     let params = json!({
         "total": params_total.or(from_name.as_ref().map(|hint| hint.value)),
         "source": if params_total.is_some() {
@@ -1206,8 +980,6 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
             "token": hint.token,
         })),
         "agrees_with_name": match (params_total, from_name.as_ref()) {
-            // The Hub counts an MoE checkpoint's active parameters differently from a name that
-            // only advertises the total, so agreement is a band rather than an equality.
             (Some(total), Some(hint)) => Some(
                 (total as f64 - hint.value as f64).abs() / hint.value as f64 <= 0.05,
             ),
@@ -1215,7 +987,6 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         },
     });
 
-    // --- 7. quantisations ---
     let gpu = input.gpu.as_deref().and_then(|id| {
         let found = gpu_by_id(id);
         if found.is_none() {
@@ -1233,7 +1004,6 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
         input.weight_quant.as_deref(),
     );
 
-    // --- 8. sizing ---
     let (sizing, confidence, sizing_weight_bytes) = sizing_for(
         input,
         facts.as_ref(),
@@ -1269,7 +1039,6 @@ pub(crate) async fn probe_http(http: &dyn QuotaHttp, input: &ProbeInput) -> Valu
     })
 }
 
-/// A minimal little-endian reader over the GGUF header bytes.
 struct GgufReader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -1306,11 +1075,9 @@ impl<'a> GgufReader<'a> {
         Some(String::from_utf8_lossy(raw).into_owned())
     }
 
-    /// Skips one metadata value of `ty`. Arrays are skipped by reading their element
-    /// type and count and walking that many elements — no value bytes are interpreted.
     fn skip_value(&mut self, ty: u32, depth: usize) -> Option<()> {
         if depth > 4 {
-            return None; // nested arrays beyond what a header can carry
+            return None;
         }
         match ty {
             0 => self.take(1).map(|_| ()),
@@ -1343,17 +1110,11 @@ impl<'a> GgufReader<'a> {
     }
 }
 
-/// A GGUF geometry fact: one key and the scalar value the probe reads out of it.
 struct GgufFact {
     key: String,
     value: u64,
 }
 
-/// Reads the architecture facts this probe cares about from a GGUF header.
-///
-/// Only the header's first kilobytes are needed, so the fetch is a Range request: a
-/// checkpoint's GGUF is many gigabytes, and a full download to read five numbers would
-/// be the probe's own self-inflicted worst latency.
 async fn gguf_arch_facts(
     http: &dyn QuotaHttp,
     url: &str,
@@ -1379,14 +1140,6 @@ async fn gguf_arch_facts(
     parse_gguf_facts(&mut reader)
 }
 
-/// Maps the GGUF header's architecture keys onto the same ArchFacts shape the
-/// config.json path produces, so the sizing step consumes either source unchanged.
-/// The mapping is the GGUF convention: `{arch}.block_count` is the layer count,
-/// `{arch}.embedding_length` the residual width, `{arch}.attention.head_count` the
-/// query heads, `head_count_kv` the KV heads (absent means MHA, which the config
-/// path spells the same way), and `attention.key_length` the per-head width
-/// (derived as embedding/head_count when the header omits it, also as the config
-/// path derives it).
 fn arch_facts_from_gguf(facts: &[GgufFact]) -> ArchFacts {
     let get = |key: &str| {
         facts
@@ -1394,9 +1147,6 @@ fn arch_facts_from_gguf(facts: &[GgufFact]) -> ArchFacts {
             .find(|fact| fact.key == key)
             .map(|fact| fact.value)
     };
-    // general.architecture is a string value, which the scalar read skips, so the
-    // {arch} prefix is recovered from the first architecture key that carries one
-    // (`{arch}.block_count` and friends all spell it).
     let prefix = facts
         .iter()
         .find_map(|fact| fact.key.strip_suffix(".block_count"))
@@ -1419,12 +1169,9 @@ fn arch_facts_from_gguf(facts: &[GgufFact]) -> ArchFacts {
     }
 }
 
-/// Walks one GGUF header and lifts the architecture facts out of it.
 fn parse_gguf_facts(reader: &mut GgufReader<'_>) -> Result<Vec<GgufFact>, String> {
     let magic = reader.u32().ok_or("the header has no GGUF magic")?;
     if &magic.to_le_bytes() != b"GGUF" {
-        // GGUF stores the magic as the bytes G G U F, which as a little-endian u32
-        // reads 0x46554747; compare both ways to be exact.
         if magic != u32::from_le_bytes(*b"GGUF") {
             return Err("the file does not start with the GGUF magic".to_owned());
         }
@@ -1481,7 +1228,6 @@ fn gguf_probe_keeps_geometry_when_the_header_range_ends_mid_metadata() {
 #[cfg(test)]
 #[test]
 fn output_tail_cuts_on_a_char_boundary_and_hub_urls_encode_the_revision() {
-    // 600 three-byte characters then one ASCII byte: the 1500-byte cut lands inside a character.
     let text = format!("{}a", "└".repeat(600));
     let tail = output_tail(&text);
     assert!(tail.starts_with('…') && tail.ends_with('a'));
@@ -1496,14 +1242,9 @@ fn output_tail_cuts_on_a_char_boundary_and_hub_urls_encode_the_revision() {
     );
 }
 
-/// Why a `config.json` fetch failed. Only the variants the probe reacts to are distinguished; the
-/// rest carry the message that will be shown to the operator.
 enum ConfigFailure {
-    /// `401`/`403` with `X-Error-Code: GatedRepo`.
     Gated { status: u16 },
-    /// `401`/`403` without that header.
     Unauthorized { status: u16 },
-    /// Anything else, already phrased for a human.
     Other(String),
 }
 
@@ -1527,8 +1268,6 @@ impl std::fmt::Display for ConfigFailure {
 
 fn metadata_url(repo: &str, revision: Option<&str>) -> String {
     match revision {
-        // The revision is operator text: encode it so `/`, `?`, `#` and `..` stay inside one path
-        // segment of the Hub URL (a branch such as `refs/pr/1` becomes `refs%2Fpr%2F1`).
         Some(revision) => format!(
             "{HF_API_ROOT}/{repo}/revision/{}",
             urlencoding::encode(revision)
@@ -1537,13 +1276,11 @@ fn metadata_url(repo: &str, revision: Option<&str>) -> String {
     }
 }
 
-/// The URL of a repository's own `config.json`, served as a file rather than as a redirect.
 fn raw_config_url(repo: &str, revision: Option<&str>) -> String {
     let revision = urlencoding::encode(revision.unwrap_or("main"));
     format!("{HF_FILE_ROOT}/{repo}/raw/{revision}/config.json")
 }
 
-/// The JSON metadata call. Never carries a token: see the module docs.
 async fn fetch_json(
     http: &dyn QuotaHttp,
     url: &str,
@@ -1571,8 +1308,6 @@ async fn fetch_config(
     }
     let response = match http.request(request).await {
         Ok(response) => response,
-        // A transport error is phrased without the URL: the URL is safe today, but an error
-        // message is the wrong place to start depending on that.
         Err(e) => return Err(ConfigFailure::Other(format!("the request failed: {e}"))),
     };
     if !response.is_success() {
@@ -1639,19 +1374,12 @@ fn gating_explanation(state: Option<GatedState>, needs_token: bool, had_token: b
     }
 }
 
-/// Bytes per KV-cache element: the named dtype when the catalog knows it, else the model's own
-/// dtype, else `None`.
 fn kv_element_bytes(dtype: &str, facts: Option<&ArchFacts>) -> Option<u32> {
     kv_cache_dtype_by_id(dtype)
         .and_then(|row| row.bytes_per_element)
         .or_else(|| facts.and_then(ArchFacts::torch_dtype_bytes))
 }
 
-/// The parameter count advertised in a repository name, e.g. `Qwen3.8-27B` → 27 000 000 000.
-///
-/// Only a number that is immediately followed by a `b`/`B` and then a non-alphanumeric counts, so
-/// the `3.8` in that name is not mistaken for a parameter count, and the *last* such token wins
-/// because model names put the size at the end.
 fn params_from_name(repo: &str) -> Option<NameParams> {
     let name = repo.rsplit('/').next().unwrap_or(repo);
     let bytes = name.as_bytes();
@@ -1697,16 +1425,12 @@ fn params_from_name(repo: &str) -> Option<NameParams> {
     best
 }
 
-/// A parameter count read off the repository name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameParams {
-    /// The token that was read, e.g. `27B`.
     pub token: String,
-    /// What that token means in parameters.
     pub value: u64,
 }
 
-/// One row of the probe's `quants` list.
 fn quant_rows(declared: Option<&str>, gpu: Option<&GpuSpec>, chosen: Option<&str>) -> Vec<Value> {
     let declared_norm = declared.map(normalise_quant);
     let mut rows = Vec::new();
@@ -1737,8 +1461,6 @@ fn quant_rows(declared: Option<&str>, gpu: Option<&GpuSpec>, chosen: Option<&str
                 "no GPU was named, so nothing was checked against a card".to_owned(),
             ),
         };
-        // Keep what the checkpoint already carries, and what this card can actually run. A row
-        // that is neither is noise: the panel's job is to offer a choice that works.
         let runnable = verdict
             .as_ref()
             .map(|verdict| verdict.runnable())
@@ -1761,8 +1483,6 @@ fn quant_rows(declared: Option<&str>, gpu: Option<&GpuSpec>, chosen: Option<&str
             "id": method.id,
             "label": method.label,
             "in_repo": is_declared,
-            // The contract's spelling of the same fact: the checkpoint itself carries this
-            // quantisation. `in_repo` says the same thing and is what the panel reads.
             "per_repo": is_declared,
             "evidence": evidence,
             "bytes_per_param": method.bytes_per_param,
@@ -1780,7 +1500,6 @@ fn normalise_quant(id: &str) -> String {
     id.trim().to_ascii_lowercase().replace('_', "-")
 }
 
-/// Size the deployment, if and only if the three inputs it needs are all known.
 fn sizing_for(
     input: &ProbeInput,
     facts: Option<&ArchFacts>,
@@ -1810,8 +1529,6 @@ fn sizing_for(
         return (Value::Null, "unavailable", Value::Null);
     };
 
-    // Which quantisation the weights will be read at: the requantisation the caller asked for,
-    // else whatever the checkpoint declares, else the checkpoint's own dtype.
     let declared = facts.and_then(|facts| facts.quant_method.as_deref());
     let method_id = input
         .weight_quant
@@ -1910,9 +1627,6 @@ fn sizing_for(
     request = request.with_contexts(contexts);
 
     let result = size_deployment(&request);
-    // `size_deployment` reports the rejection inside `warnings` as well, so a bare `push` here
-    // repeats the same sentence twice under two different openings. Keep the prefixed framing and
-    // drop the repeat, then de-duplicate the rest: the response is read by a person.
     if let Some(rejection) = result.rejection.as_deref() {
         let framed = format!("the sizing arithmetic refused: {rejection}");
         if !warnings.contains(&framed) {
@@ -1932,10 +1646,6 @@ fn sizing_for(
     )
 }
 
-// ---------------------------------------------------------------------------
-// GET /api/gpu/rentals
-// ---------------------------------------------------------------------------
-
 async fn get_rentals(State(state): State<AppState>) -> Json<Value> {
     Json(rentals_body(&state).await)
 }
@@ -1946,10 +1656,6 @@ pub async fn rentals_body(state: &AppState) -> Value {
     let mut deployments = Vec::new();
     let mut deployment_errors = Vec::new();
 
-    // One read for the whole body: the month-to-date GPU spend per (provider, model) pair, for
-    // the spend-cap bars. The window is the calendar month in UTC — the same definition the
-    // relay's enforcement uses, so a bar that shows 80% and a request that was refused for
-    // being over the cap can never disagree about the window they measured.
     let now_ms = u64::try_from(mr_core::ids::Millis::now().0).unwrap_or(0);
     let month_start_ms = mr_core::rental_caps::month_start_ms(now_ms);
     let month_window = mr_core::rental_caps::month_window_label(now_ms);
@@ -1985,14 +1691,10 @@ pub async fn rentals_body(state: &AppState) -> Value {
                     &config.rental_accounts,
                 );
                 deployments.push(json!({
-                // The combos that still route through this provider, so the panel can say why a
-                // delete would refuse and what accepting it would drop.
                 "combo_ids": config.combos.iter().filter(|combo| combo.steps.iter().any(|step| step.provider.as_str() == provider.id.as_ref())).map(|combo| combo.id.to_string()).collect::<Vec<_>>(),
                     "provider_id": provider.id.as_ref(),
                     "label": provider.label,
                     "enabled": provider.enabled,
-                    // Derived, never the stored literal: every part of the app name can move
-                    // after create time, and a frozen URL then names an app nobody deployed.
                     "base_url": derived_endpoint.clone().unwrap_or_else(|| provider.base_url.clone()),
                     "base_url_derived": derived_endpoint.is_some(),
                     "model": model,
@@ -2009,10 +1711,6 @@ pub async fn rentals_body(state: &AppState) -> Value {
                     "gpu_count": deployment.gpu_count,
                     "total_vram_bytes": deployment.total_vram_bytes(),
                     "price_usd_per_hour": deployment.price_usd_per_hour(),
-                    // The declared monthly cap (null = uncapped), the month-to-date spend
-                    // attributed to this (provider, model) pair, and the window label that
-                    // spend was measured over. The spend answers the same question the relay's
-                    // enforcement asks, from the same ledger over the same window.
                     "monthly_cap_usd": mr_core::rental_caps::monthly_cap_usd_from_extra(
                         &provider.extra
                     ),
@@ -2021,9 +1719,6 @@ pub async fn rentals_body(state: &AppState) -> Value {
                         .copied()
                         .unwrap_or(0.0),
                     "month_window": month_window,
-                    // The engine this deployment serves with, its display name from the
-                    // catalog's engine table, and the GGUF file inside the repository an
-                    // engine that weights one file (llama.cpp) was pointed at.
                     "engine": deployment.engine.as_str(),
                     "engine_label": mr_core::gpu::spec_for(&deployment.engine)
                         .map(|spec| spec.label),
@@ -2071,9 +1766,6 @@ pub async fn rentals_body(state: &AppState) -> Value {
         }),
     };
 
-    // One month of attributed GPU spend per account, for the quota bars. The window is the
-    // calendar month to the minute; the exact instant is reported beside the totals so a bar can
-    // never be read as "since forever".
     let now_ms = mr_core::ids::Millis::now();
     let month_ago = mr_core::ids::Millis(now_ms.0.saturating_sub(30 * 24 * 3600 * 1000));
     let per_account_usage: std::collections::BTreeMap<String, Value> = state
@@ -2095,8 +1787,6 @@ pub async fn rentals_body(state: &AppState) -> Value {
             )
         })
         .collect();
-    // The ledger's whole bill minus what any account could be charged with. Not derived by
-    // summing the bars: the SQL bucket is the honest number, and its being small is fine.
     let unattributed = state
         .store
         .gpu_usage_totals_by_account(month_ago, now_ms)
@@ -2114,9 +1804,6 @@ pub async fn rentals_body(state: &AppState) -> Value {
         })
         .unwrap_or(Value::Null);
 
-    // Sorted by the operator's preference so the table's order *is* the failover order; an
-    // operator who drags an account to the top is describing what should be tried first, and a
-    // view that re-sorted alphabetically would contradict the ranking it displays.
     let ordered_accounts = mr_core::rental::accounts_in_priority_order(accounts);
     let account_rows: Vec<Value> = ordered_accounts
         .iter()
@@ -2155,18 +1842,11 @@ pub async fn rentals_body(state: &AppState) -> Value {
                 "has_hf_token": account.hf_secret_ref.is_some(),
                 "hf_token_fingerprint": hf_fingerprint,
                 "max_concurrent_containers": account.max_concurrent_containers,
-                // The workspace is how an operator tells two accounts of the same platform apart:
-                // several Modal accounts routinely point at different workspaces under the same
-                // login, and a table that shows only the id leaves them guessing which is which.
                 "workspace": account.workspace,
-                // A rank is only meaningful next to its neighbours, so the panel gets the whole
-                // preference order rather than having to re-derive it from this list's order.
                 "priority": account.priority,
                 "quota_usd": account.quota_usd,
                 "note": account.note,
                 "plan_limits": account.extra.get("plan_limits").cloned().unwrap_or(Value::Null),
-                // The ledger records which rental account served each request (v9); rows older
-                // than that, or without an account, land in the unattributed bucket.
                 "usage": per_account_usage.get(&account.id).cloned().unwrap_or(Value::Null),
                 "usage_unavailable": (!per_account_usage.contains_key(&account.id)).then_some(
                     "no GPU spend has been attributed to this account in the window",
@@ -2176,8 +1856,6 @@ pub async fn rentals_body(state: &AppState) -> Value {
         })
         .collect();
 
-    // Tokens are listed beside accounts, never inside them: the whole point of the split is that a
-    // token is not owned by whichever account happened to be created first.
     let hf_token_rows: Vec<Value> = config
         .huggingface_tokens
         .iter()
@@ -2207,11 +1885,6 @@ pub async fn rentals_body(state: &AppState) -> Value {
     let errors = deployment_errors;
 
     json!({
-        // The GPU price catalogue reconciliation date, named for what it is. It used to be a
-        // bare checked_at on a response about accounts and deployments, which read as though the
-        // rentals themselves had been checked that day; nothing consumes it, so the only thing the
-        // old spelling could do was mislead. The rows carrying real provenance are the catalogue
-        // rows (gpu_catalog), where each one names its own source and date.
         "catalog_checked_at": CATALOG_CHECKED_AT,
         "accounts": account_rows,
         "hf_tokens": hf_token_rows,
@@ -2230,16 +1903,10 @@ pub async fn rentals_body(state: &AppState) -> Value {
     })
 }
 
-/// The one fact about a deployment that the operator most wants at a glance: does it fit.
 fn fit_of(deployment: &RentalDeployment) -> Value {
     let Some(sizing) = deployment.sizing.as_deref() else {
         return json!({"known": false, "reason": "no sizing was recorded for this deployment"});
     };
-    // A client may forward only the figures it computed — `gpu`, `kv_pool_tokens`, a context — and
-    // leave `SizingResult`'s derived fields absent, because they are conveniences the conductor
-    // fills in. Reporting `null` for a deployment that had sized perfectly would say "unknown" about
-    // something known, so recompute from the pool the client did send. The panel now forwards all
-    // of them; this keeps the answer honest for any other caller.
     let pool = sizing.kv_pool_tokens_aligned.or(sizing.kv_pool_tokens);
     let sessions_at_max_len = sizing.simultaneous_sessions_at_max_len.or_else(|| {
         (sizing.max_model_len > 0)
@@ -2255,27 +1922,10 @@ fn fit_of(deployment: &RentalDeployment) -> Value {
     })
 }
 
-/// The configured rental accounts.
-///
-/// They live in [`Config::rental_accounts`], a typed field, so a document whose entries do not parse
-/// fails the whole load with the file name and line rather than being silently dropped here. That is
-/// why there is no per-entry error list: by the time a [`Config`] exists, every account in it is one
-/// this build understood.
 fn rental_accounts(config: &Config) -> &[RentalAccount] {
     &config.rental_accounts
 }
 
-/// A deployment's enabled accounts, in the operator's preference order.
-///
-/// The deployment stores the accounts it may use; each account's *rank* is stored once on the
-/// account itself, because an account is a platform credential that several deployments can
-/// share. Rank therefore has to be joined in here rather than read off the deployment.
-///
-/// Order matters beyond display: these ids are walked in sequence when a deployment is brought
-/// online or acted on, so an operator who ranks the free-tier account first gets the free-tier
-/// account tried first. Accounts the config no longer carries keep their stored position at the
-/// end instead of vanishing — a missing account record is a configuration problem the caller
-/// reports, not a reason to silently skip the account.
 fn accounts_in_preference_order(config: &Config, deployment: &RentalDeployment) -> Vec<String> {
     let enabled = deployment.enabled_accounts();
     let known = rental_accounts(config);
@@ -2291,27 +1941,12 @@ fn accounts_in_preference_order(config: &Config, deployment: &RentalDeployment) 
             (rank, stored_index, id)
         })
         .collect();
-    // Stored index breaks ties, so equal ranks keep the order the deployment was written in.
     ranked.sort_by_key(|(rank, stored_index, _)| (*rank, *stored_index));
     ranked.into_iter().map(|(_, _, id)| id).collect()
 }
 
-// ---------------------------------------------------------------------------
-// POST /api/gpu/launch-plan
-// ---------------------------------------------------------------------------
-
-/// What the `schedule` field accepts, repeated wherever the value is rejected.
-///
-/// A bare `"batched"` is deliberately not accepted. It carries no size, and choosing one on the
-/// operator's behalf would make `"batched"` indistinguishable from `"sequential"` — the two
-/// answers differ by a factor of N in how much money is running at once, so the ambiguity is
-/// handed back rather than resolved by guessing.
 const SCHEDULE_HINT: &str = "the launch plan needs \"schedule\": \"sequential\" for one card at a                              time, or \"batched:N\" for a deliberate group of N cards; a bare                              \"batched\" is refused because it does not say how many";
 
-/// `POST /api/gpu/launch-plan` — order the configured deployments into launch waves.
-///
-/// This is a read: it computes a plan and writes nothing. The relay is not told about it, the
-/// config is not changed, and no card is started. Starting one is a separate, explicit action.
 async fn post_launch_plan(
     State(state): State<AppState>,
     JsonBody(body): JsonBody,
@@ -2326,12 +1961,6 @@ async fn post_launch_plan(
     Ok(Json(launch_plan_body(&state, schedule).await))
 }
 
-/// The plan itself, separated from the extractor so it can be called without a router.
-///
-/// Waves carry indices into the `deployments` array rather than copies of each deployment: a plan
-/// is about the *set* the caller already has, and repeating every field inside each wave would let
-/// the two copies drift. The `deployments` array is included so those indices can be read, since
-/// a list of bare integers is not an answer.
 pub async fn launch_plan_body(state: &AppState, schedule: RentalSchedule) -> Value {
     let config = state.current_config().await;
     let accounts = rental_accounts(&config);
@@ -2382,12 +2011,8 @@ pub async fn launch_plan_body(state: &AppState, schedule: RentalSchedule) -> Val
         "max_live": plan.schedule.max_live(),
         "waves": waves,
         "problems": problems,
-        // A deployment that does not parse cannot be planned, and silently omitting it would make
-        // the plan look complete. It is reported next to the plan instead.
         "malformed": malformed,
         "deployments": listed,
-        // A multi-line literal keeps the source indentation inside the string; the note is read by
-        // the panel verbatim, so it is concatenated instead of wrapped.
         "note": concat!(
             "`waves` holds indices into `deployments`. An account's ",
             "`max_concurrent_containers` is reported as a problem, never enforced here, ",
@@ -2397,21 +2022,11 @@ pub async fn launch_plan_body(state: &AppState, schedule: RentalSchedule) -> Val
     })
 }
 
-// ---------------------------------------------------------------------------
-// POST /api/gpu/apply
-// ---------------------------------------------------------------------------
-
 async fn post_apply(
     State(state): State<AppState>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Json<Value>> {
     let map = object_body(body, "apply")?;
-    // Adopt anything another process wrote before this edit reads the configuration. Every
-    // handler below clones the in-memory copy, mutates it, and saves the whole document, so a
-    // stale copy does not merely miss the other writer's change - it silently reverts it. That
-    // is not hypothetical: `mr alias add` writes the same file, and applying a deployment right
-    // after it used to drop the alias that had just been added. reload_from_disk takes the
-    // mutation lock itself, so it has to happen here rather than inside the handlers.
     state.reload_from_disk().await;
     match string_field(&map, "action").as_deref() {
         Some("create-account") => create_account(&state, &map).await.map(Json),
@@ -2465,11 +2080,6 @@ async fn post_apply(
     }
 }
 
-/// Validate one pasted `oauth_grant` object into the document the lane reads.
-///
-/// The document is validated field by field before anything is serialised, so a wrong type is
-/// refused with the field's name rather than stored and discovered later as a lane that reports
-/// `credential_error`.
 fn checked_grant(
     grant_map: &Map<String, Value>,
 ) -> ApiResult<crate::colab_api::ColabGrantDocument> {
@@ -2481,8 +2091,6 @@ fn checked_grant(
                 format!("the grant document is not the shape the lane reads: {e}"),
             )
         })?;
-    // serde's type error names the type it wanted but not always the field; the operator sees one
-    // line, so the field is restated explicitly.
     if let Some(problem) = crate::colab_api::grant_document_field_problems(&document) {
         return Err(ApiError::bad("invalid_body", problem));
     }
@@ -2492,7 +2100,6 @@ fn checked_grant(
     Ok(document)
 }
 
-/// The per-field half of [`checked_grant`]: names, types, and the scopes list.
 fn validate_grant_fields(grant_map: &Map<String, Value>) -> ApiResult<()> {
     for (field, value) in grant_map {
         if !matches!(
@@ -2535,10 +2142,6 @@ fn validate_grant_fields(grant_map: &Map<String, Value>) -> ApiResult<()> {
     Ok(())
 }
 
-/// The grant the browser sign-in already stored for the lane, when it is there and usable.
-///
-/// `None` covers both "nothing was stored" and "what was stored is not a document this lane can
-/// read"; the caller's message is the same either way, because the recovery is the same.
 async fn stored_grant_document(state: &AppState) -> Option<crate::colab_api::ColabGrantDocument> {
     let stored = {
         let vault = state.vault.lock().await;
@@ -2552,12 +2155,6 @@ async fn stored_grant_document(state: &AppState) -> Option<crate::colab_api::Col
     checked_grant(grant_map).ok()
 }
 
-/// Overlay the fields an account record sent onto the grant the sign-in stored.
-///
-/// The stored document is the base because it is the thing that already works: it holds the
-/// access token, the refresh token and the client that minted them, none of which the operator
-/// can re-supply by hand. The record's fields win, so `quota_project` can be re-pointed — and
-/// nothing else about the credential changes unless it was named.
 fn amended_grant(
     stored: &crate::colab_api::ColabGrantDocument,
     overlay: &Map<String, Value>,
@@ -2573,8 +2170,6 @@ fn amended_grant(
     for (key, value) in overlay {
         fields.insert(key.clone(), value.clone());
     }
-    // The merged map goes back through `checked_grant`, so an amended field is validated by
-    // exactly the rules a pasted one is: there is one door into the vault, not two.
     Ok(base.as_object().cloned().unwrap_or_default())
 }
 
@@ -2609,8 +2204,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
                 ));
             }
         },
-        // Absent means unknown. Guessing free would be the exact mistake the catalog's three-state
-        // free plan exists to prevent.
         None => RentalPlan::Unknown,
     };
     let workspace = match string_field(&account_map, "workspace") {
@@ -2620,9 +2213,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
             }
             Some(workspace)
         }
-        // Only Modal needs a workspace: it is the first half of that platform's derived endpoint
-        // URL. Requiring it from a Kaggle or custom account would record a field that platform
-        // does not have, so an absent workspace stays absent there.
         None if platform == RentalPlatform::Modal => {
             return Err(ApiError::bad(
                 "invalid_body",
@@ -2635,9 +2225,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     };
     let token_id = string_field(&account_map, "token_id");
     let token_secret = string_field(&account_map, "token_secret");
-    // A Hugging Face token is not account state. Accepting one here is what used to tie a token to
-    // whichever account happened to be created first, so it is refused with the action that does
-    // hold one: `create-hf-token`, whose id a deployment then names.
     if account_map.contains_key("hf_token") || account_map.contains_key("hf_secret_ref") {
         return Err(ApiError::bad(
             "invalid_body",
@@ -2645,31 +2232,12 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
              action and name it from the deployment's `hf_token` field",
         ));
     }
-    // A Colab account is one OAuth grant for the whole lane, not a per-account API token. The
-    // grant document is the lane's fixed contract (see `colab_api::ColabGrantDocument`); its
-    // credential belongs at the lane's own vault id so the lane's resolver finds it, and the
-    // account record's `secret_ref` names the same id so the panel and the ledger agree. The
-    // remaining grant fields ride the account map's `extra` — the same flatten map that keeps
-    // unknown account keys, so nothing new has to be invented in `mr-core` to hold them.
-    // An account can also be recorded *after* a browser sign-in: the login routes already wrote
-    // the grant to the lane's vault id, so the request carries no `oauth_grant` and the record
-    // only needs to point at what is there. Requiring a pasted grant in that case would make the
-    // panel's own Sign in with Google button dead-end on a 400.
-    // An empty object is not a pasted grant: the panel sends one only when the operator filled a
-    // field, so `{}` here means "the sign-in already wrote it" and must fall through to the
-    // stored document rather than being validated as a tokenless grant.
     let pasted_grant = account_map
         .get("oauth_grant")
         .and_then(Value::as_object)
         .filter(|map| !map.is_empty());
     let colab_grant = if platform == RentalPlatform::Colab {
         match pasted_grant {
-            // A grant object with no token is an *amendment* of what the sign-in stored, not a
-            // grant: the operator is re-pointing a live grant at their own Cloud project, and
-            // demanding they re-paste an hour-long access token to change one setting would make
-            // the lane's own advice ("set `quota_project` and store the grant again") impossible
-            // to follow from the panel. Only the fields sent are overlaid onto the stored
-            // document, so the token half survives untouched.
             Some(grant_map) if !grant_map.contains_key("access_token") => {
                 match stored_grant_document(state).await {
                     Some(stored) => Some(checked_grant(&amended_grant(&stored, grant_map)?)?),
@@ -2677,9 +2245,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
                 }
             }
             Some(grant_map) => Some(checked_grant(grant_map)?),
-            // No pasted grant: the sign-in stored the document already. It is read back and
-            // re-validated here so the account record's `secret_ref` still names a document the
-            // lane can actually use, rather than trusting that some earlier call wrote one.
             None => Some(stored_grant_document(state).await.ok_or_else(|| {
                 ApiError::bad(
                     "invalid_body",
@@ -2690,9 +2255,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     } else {
         None
     };
-    // A Colab credential is the grant above. The Modal/Kaggle token fields are that platform's
-    // shape, and accepting them here would write a `rental:<id>` entry the lane never reads,
-    // so the request is told which field its platform actually takes.
     if colab_grant.is_some()
         && (account_map.contains_key("token")
             || account_map.contains_key("token_id")
@@ -2715,8 +2277,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         Some(Value::Null) | None => None,
         Some(value) => Some(validate_priority(value)?),
     };
-    // `plan_limits` may arrive beside the account or inside it; both are stored verbatim under the
-    // account's flatten map, which is how an unknown-key field survives `mr-core` untouched.
     let plan_limits = map
         .get("plan_limits")
         .or_else(|| account_map.get("plan_limits"))
@@ -2725,8 +2285,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         validate_plan_limits(limits)?;
     }
 
-    // Either the two halves Modal's dashboard shows, or the combined string the operator already
-    // holds. Both become the same single vault value; sending both spellings at once is ambiguous.
     let combined = match (string_field(&account_map, "token"), token_id, token_secret) {
         (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
             return Err(ApiError::bad(
@@ -2744,9 +2302,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         )),
     };
     if let Some(combined) = &combined {
-        // The two-half shape is Modal's. A Kaggle credential is one opaque KGAT token — it may
-        // contain no dot at all, and judging it by Modal's shape would refuse valid tokens with a
-        // message about a dashboard that has nothing to do with the platform.
         if platform == RentalPlatform::Modal {
             if let Some(problem) = modal_credential_problem(combined) {
                 return Err(ApiError::bad("invalid_credential", problem));
@@ -2758,9 +2313,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
             ));
         }
     }
-    // The Modal API token pair is a second, optional credential: the proxy pair above authenticates
-    // inference, the API pair authenticates the Modal CLI/API. Same two-half rule, separate vault
-    // entry.
     let api_token_id = string_field(&account_map, "api_token_id");
     let api_token_secret = string_field(&account_map, "api_token_secret");
     let api_combined = match (
@@ -2818,9 +2370,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
 
     let credential_id = rental_credential_id(&id);
     if let Some(combined) = &combined {
-        // A vault id belongs to exactly one account: `Vault::put` replaces in place, so a second
-        // account reusing this id would silently take the credential away from the first, and the
-        // first account's providers would start authenticating with someone else's workspace.
         {
             let vault = state.vault.lock().await;
             if vault.contains(&credential_id) {
@@ -2844,7 +2393,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         {
             let vault = state.vault.lock().await;
             if vault.contains(&api_credential_id) {
-                // The primary credential may already be in this transaction; do not orphan it.
                 drop(vault);
                 state.tx_rollback(tx).await;
                 return Err(ApiError::conflict(format!(
@@ -2862,18 +2410,9 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         }
         account.api_secret_ref = Some(api_credential_id.clone());
     }
-    // The Colab grant is written to the lane's fixed vault id, inside the same transaction as
-    // the account record, so a failed commit rolls the secret back and never leaves an
-    // orphaned grant behind. Overwriting an existing grant is allowed: `Vault::put` replaces in
-    // place, and the id is derived from the lane, never from the caller, so the value at it can
-    // only be a previous Colab grant — this is how the grant is rotated.
     let mut lane_vault = None;
     if let Some(document) = &colab_grant {
         let lane_id = crate::colab_api::COLAB_CREDENTIAL_ID.to_owned();
-        // Only a pasted grant is written here. A grant the browser sign-in stored is already at
-        // this id, and re-serialising it from the record would rewrite a live credential —
-        // normalising an absent `client_secret` into an explicit null, for instance — on an
-        // operation that only meant to name it.
         if pasted_grant.is_some() {
             let serialized = match serde_json::to_string(document) {
                 Ok(serialized) => serialized,
@@ -2891,8 +2430,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
                 )));
             }
         }
-        // The account's own credential ref names the lane id, so the account and the lane read
-        // the same document and the panel's fingerprint answer describes the right secret.
         account.secret_ref = Some(lane_id.clone());
         lane_vault = Some(lane_id);
     }
@@ -2915,9 +2452,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
             .and_then(|id| vault.fingerprint_of(id))
             .map(str::to_owned)
     };
-    // The lane's own verdict about the grant just written, taken from the lane's resolver.
-    // This is what makes "recorded" an observable claim: the panel shows this state, and it is
-    // the same document `GET /api/gpu/lanes/colab` reports.
     let lane_state = if let Some(lane_id) = &lane_vault {
         let mut lane_state = crate::colab_api::ColabState::with_vault_resolver(state.vault.clone());
         lane_state = lane_state.with_credential_id(lane_id.clone());
@@ -2963,11 +2497,6 @@ async fn create_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     }))
 }
 
-/// Update a rental account's non-secret fields and optionally rotate either credential pair.
-///
-/// Every field is optional; absent fields keep their current value. A credential pair is replaced
-/// only when both halves are supplied (or the combined string), so editing an account never forces
-/// re-entering a secret.
 async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult<Value> {
     let account_value = map.get("account").cloned().unwrap_or(Value::Null);
     let account_map = object_body(account_value, "account")?;
@@ -3025,8 +2554,6 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
             ));
         }
     }
-    // Absent keeps the stored ceiling; explicit null clears it — the same spelling every other
-    // clearable field here takes.
     if let Some(value) = account_map.get("quota_usd") {
         if value.is_null() {
             account.quota_usd = None;
@@ -3034,7 +2561,6 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
             account.quota_usd = Some(validate_quota_usd(value)?);
         }
     }
-    // Same spelling as the ceiling above: absent keeps the stored rank, explicit null clears it.
     if let Some(value) = account_map.get("priority") {
         if value.is_null() {
             account.priority = None;
@@ -3057,7 +2583,6 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
 
     let mut tx = crate::state::VaultTx::default();
 
-    // Rotate the proxy-token pair when both halves (or the combined string) are supplied.
     let proxy_token = string_field(&account_map, "token");
     let proxy_token_id = string_field(&account_map, "token_id");
     let proxy_token_secret = string_field(&account_map, "token_secret");
@@ -3079,8 +2604,6 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         }
     };
     if let Some(combined) = &proxy_combined {
-        // Platform-aware for the same reason create_account is: Modal's two-half shape is not
-        // every platform's shape, and a Kaggle token has no halves to check.
         if account.platform == RentalPlatform::Modal {
             if let Some(problem) = modal_credential_problem(combined) {
                 return Err(ApiError::bad("invalid_credential", problem));
@@ -3093,7 +2616,6 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         }
     }
 
-    // Same for the Modal API pair.
     let api_token = string_field(&account_map, "api_token");
     let api_token_id = string_field(&account_map, "api_token_id");
     let api_token_secret = string_field(&account_map, "api_token_secret");
@@ -3121,11 +2643,6 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
         }
     }
 
-    // A Colab account's credential is the lane grant, so the same shape `create-account`
-    // accepts has to work here. Without this, an operator whose grant is refused for naming a
-    // project they may not use could not apply the lane's own remedy to an account that already
-    // exists: the Save window has no grant fields, and re-creating the account is refused as a
-    // duplicate id.
     let redesigned_grant = if account.platform == RentalPlatform::Colab {
         match account_map
             .get("oauth_grant")
@@ -3144,8 +2661,6 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     } else {
         None
     };
-    // Every check above has passed; only now are secrets written, so a refused request cannot
-    // leave a rotated credential behind without the record that names it.
     if let Some(combined) = &proxy_combined {
         let credential_id = rental_credential_id(&id);
         if let Err(e) = state.tx_put(&mut tx, &credential_id, combined).await {
@@ -3234,7 +2749,6 @@ async fn update_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     }))
 }
 
-/// Delete a rental account and its vault entries, refusing when deployments still bill through it.
 async fn delete_account(state: &AppState, map: &Map<String, Value>) -> ApiResult<Value> {
     let account_value = map.get("account").cloned().unwrap_or(Value::Null);
     let account_map = object_body(account_value, "account")?;
@@ -3290,10 +2804,6 @@ async fn delete_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     }
     drop(guard);
 
-    // Best-effort vault cleanup after the config commit: orphaned entries are harmless (they are
-    // never referenced again) but leaving them would leak old credentials on disk.
-    // A ref another account still names (every Colab account points at the lane's one grant) is
-    // kept: deleting it would silently sign the surviving account out.
     {
         let still_named = |ref_id: &str| {
             remaining.iter().any(|other| {
@@ -3319,7 +2829,6 @@ async fn delete_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
                 vault.delete(ref_id);
             }
         }
-        // `delete` only stages the removal; without a flush a crash would resurrect the credential.
         if let Err(e) = vault.flush() {
             tracing::warn!("the vault could not be flushed after deleting account `{id}`: {e}");
         }
@@ -3333,13 +2842,6 @@ async fn delete_account(state: &AppState, map: &Map<String, Value>) -> ApiResult
     }))
 }
 
-/// Update a deployment's editable fields, re-generating the bundle and the provider in place.
-///
-/// Editing is identity-preserving: the provider id (derived from account+repo+mode+gpu count)
-/// stays the same, so the running relay keeps its route while the bundle and base URL are
-/// regenerated. `startup_flags`, `max_model_len`, `max_num_seqs`, `kv_cache_dtype`,
-/// `weight_quant`, `shutdown_cooldown_secs` and `base_url` are patchable; `accounts` may be
-/// replaced wholesale (the provider's account set is rebuilt from it).
 async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiResult<Value> {
     let provider_id = match string_field(map, "provider_id") {
         Some(id) => id,
@@ -3361,7 +2863,6 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             ApiError::not_found(format!("there is no provider with id `{provider_id}`"))
         })?;
 
-    // The current deployment record is the base; edits are layered on top.
     let mut provider = current.providers[provider_index].clone();
     let mut deployment = parse_deployment(provider.id.as_ref(), &provider.extra)
         .map_err(|e| ApiError::internal(format!("the deployment record could not be read: {e}")))?
@@ -3372,10 +2873,6 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             )
         })?;
 
-    // The deployment map is optional: an accounts-only request — the panel's per-model account
-    // toggle posts `accounts` and nothing else — carries no `deployment` object, and refusing it
-    // made the toggle impossible. An empty map changes no model field and the account logic below
-    // does the work; a non-object `deployment` is still a bad request.
     let deployment_map = match map.get("deployment") {
         Some(Value::Object(deployment_map)) => deployment_map.clone(),
         Some(Value::Null) | None => Map::new(),
@@ -3387,12 +2884,6 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         }
     };
 
-    // Absent vs explicit-null. `string_field` trims and drops empty strings, so a field the panel
-    // always sends — the edit window posts every input it holds, and a blank optional input is an
-    // empty string — could not be distinguished from a field nobody mentioned. Sending `null`
-    // instead clears an optional; sending nothing keeps what is stored. The `if let` sites below
-    // all read this map, so one lookup here is what makes "only the new information overrides"
-    // hold for the whole form.
     fn clearable_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<Option<&'a Value>> {
         map.get(key).map(|value| {
             if value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty()) {
@@ -3492,12 +2983,6 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             ));
         }
     }
-    // The monthly spend cap: absent from the request means "keep what is stored", explicit
-    // null clears it, a number replaces it — the same grammar as the other optional fields.
-    // Negative is refused here rather than clipped: a cap that spends negative money is a
-    // typo, and silently reading it as "uncapped" (what the pure helper does) would let the
-    // typo through to production spend. The field lives inside the rental record's JSON, so
-    // it is set on the deployment's flattened extra rather than as a typed field.
     if let Some(value) = deployment_map.get("monthly_cap_usd") {
         if value.is_null() {
             deployment
@@ -3550,9 +3035,6 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             deployment.hf_secret_name = Some(name);
         }
     }
-    // `hf_token` names the Hugging Face token this deployment bundles mount. Update honors the
-    // same resolution as create, including `null` to clear a previously named token: a public
-    // repository needs none, and mounting an absent Modal secret fails the deploy.
     if deployment_map.contains_key("hf_token") {
         if deployment_map["hf_token"].is_null() {
             deployment.hf_token = None;
@@ -3591,7 +3073,6 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
 
     apply_engine_fields(&deployment_map, &mut deployment)?;
 
-    // Re-validate the GPU/quant/dtype choices against the catalog.
     let gpu = gpu_by_id(&deployment.gpu).ok_or_else(|| {
         ApiError::bad("invalid_body", "the deployment's GPU is not in the catalog")
     })?;
@@ -3604,17 +3085,7 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     let bundle = deployment_bundle(provider.id.as_str(), &deployment, gpu)?;
     deployment.bundle_id = Some(bundle.id.clone());
 
-    // Rebuild the provider's account set from the deployment's account list. Only *enabled*
-    // accounts join the provider: the relay fails over across exactly those, and a toggled-off
-    // account stays in the record but is skipped here.
-    //
-    // A request that omits `accounts` keeps the deployment's stored list: an edit of one field
-    // (the model, the card, a startup flag) must not silently drop the second account a
-    // multi-account deployment was built with. An explicit list — including the single-account
-    // form — still replaces it.
     let parsed_accounts = match map.get("accounts") {
-        // `deployment` is the record as it stands, so a toggle-shaped edit keeps the app name
-        // already recorded instead of falling back to a derived name never published.
         Some(_) => {
             parse_deployment_accounts(map.get("accounts"), &deployment.account, Some(&deployment))?
         }
@@ -3668,9 +3139,6 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         ));
     }
 
-    // Keep enabled accounts in priority failover order (lowest priority number first, unset last,
-    // tie-break by id) so the relay tries them in the operator's chosen order and automatically
-    // switches to the next account when the current one fails or is exhausted.
     if has_explicit_accounts {
         let mut paired: Vec<(&RentalAccount, String)> =
             accounts.into_iter().zip(credential_ids).collect();
@@ -3691,11 +3159,6 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         .extra
         .insert(mr_core::rental::RENTAL_EXTRA_KEY.to_owned(), extra);
 
-    // The endpoint override: a value replaces it, an empty string or `null` clears it back to
-    // the URL derived from the account's workspace — the same "only the new information
-    // overrides" rule the rest of this form follows. A multi-account deployment that clears its
-    // template goes back to it, and one that was recorded with a concrete URL keeps it until the
-    // operator clears it.
     if let Some(value) = deployment_map.get("base_url") {
         let url = value.as_str().map(str::trim).filter(|url| !url.is_empty());
         match url {
@@ -3709,9 +3172,6 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
                 provider.base_url = url.to_owned();
             }
             None => {
-                // Clearing back to the derived URL: recompute it the way create would, from the
-                // account the deployment now names and the multi-account rule. Refuse rather than
-                // guess when the platform cannot derive one.
                 let first = accounts.first().ok_or_else(|| {
                     ApiError::bad(
                         "invalid_body",
@@ -3761,10 +3221,6 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     }
     let mut newly_added_accounts: Vec<String> = Vec::new();
     if has_explicit_accounts {
-        // Keep the identity of an account that already exists so its ledger rows, cached quota
-        // state and combo-step selections survive the edit; mint a fresh row only for a rental the
-        // provider did not have yet. Rows are matched by credential (`rental:<id>`), the stable
-        // link between a deployment's rental account and the derived provider account.
         let mut existing_by_credential: std::collections::HashMap<String, mr_core::Account> =
             provider
                 .accounts
@@ -3786,11 +3242,6 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         }
     }
 
-    // A deployment whose shape changed must not keep the URL of the app it used to be. The
-    // explicit override above wins when the operator sent one; otherwise the stored URL is
-    // brought back in line with the account/repo/card this record now names. Without this an
-    // edit that swapped the account left a literal naming the old app, and Modal answered the
-    // first request with `invalid function call`.
     if !deployment_map.contains_key("base_url") {
         if let Some(derived) =
             mr_core::rental::derived_provider_base_url(&deployment, &current.rental_accounts)
@@ -3837,23 +3288,7 @@ async fn update_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     }))
 }
 
-/// Sequential `modal deploy` of a deployment across its enabled accounts.
-///
-/// Each enabled account gets its own bundle (account-specific app name) in a state-directory
-/// staging folder, and `modal deploy` is run to completion for one account before the next starts,
-/// with a short pause in between. This is what makes a multi-account model come online one account
-/// at a time instead of racing two cold starts against each other.
 async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiResult<Value> {
-    let provider_id = match string_field(map, "provider_id") {
-        Some(id) => id,
-        None => {
-            return Err(ApiError::bad(
-                "invalid_body",
-                "the deployment needs a `provider_id` naming the provider to deploy",
-            ))
-        }
-    };
-    // Optional pause between accounts, in seconds (default 5).
     let pause_secs = map
         .get("pause_secs")
         .and_then(Value::as_u64)
@@ -3861,32 +3296,24 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         .min(60);
 
     let RentalTarget {
-        provider_id: _,
+        provider_id,
         config,
         deployment,
         account_ids,
         staging_root,
-    } = rental_target(state, map, |_verb| {
-        "the deployment needs a `provider_id` naming the provider to deploy".to_owned()
-    })
-    .await?;
+    } = rental_target(state, map, "deploy").await?;
 
     let gpu = gpu_by_id(&deployment.gpu).ok_or_else(|| {
         ApiError::bad("invalid_body", "the deployment's GPU is not in the catalog")
     })?;
     let cli = require_modal_cli(state)?;
 
-    // The real endpoint per account, exactly as `modal deploy` printed it. Collected so it can
-    // be written back to the provider: a locally derived URL cannot reproduce the hash Modal
-    // appends when it has to truncate an over-long hostname label.
     let mut printed_endpoints: Vec<(String, String)> = Vec::new();
     let mut results: Vec<Value> = Vec::with_capacity(account_ids.len());
     for account_id in &account_ids {
         let mut per_account = deployment.clone();
         per_account.account = account_id.clone();
 
-        // Run this account's deploy under *its* credential, and decide which workspace the app
-        // publishes under, exactly as `control_deployment` does for its verbs.
         let (_account, env, workspace) =
             match rental_account_target(state, &config, account_id).await {
                 Ok(resolved) => resolved,
@@ -3924,8 +3351,6 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             }
         };
 
-        // Stage this account's bundle beside the configuration so `modal deploy` runs against
-        // the file this exact account will publish, under this account's own credential.
         let dir = staging_root.join(account_id);
         std::fs::create_dir_all(&dir).map_err(|e| {
             ApiError::internal(format!(
@@ -3940,9 +3365,6 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             ))
         })?;
 
-        // Push the deployment's Hugging Face token into this account's Modal workspace before the
-        // deploy, so a gated repository or Basalt conversion resolves the mounted secret. The
-        // value stays in a private file, never in argv or the response.
         if deployment_mounts_hf_secret(&per_account) {
             let secret_name = deployment_hf_secret_name(&per_account);
             if let Err(problem) = validate_secret_name(&secret_name) {
@@ -4027,22 +3449,13 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             "error_tail": output_tail(&String::from_utf8_lossy(&stderr)),
         }));
 
-        // Wait a bit before starting the next account, so the previous cold start settles.
         if account_id != account_ids.last().unwrap() && pause_secs > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(pause_secs)).await;
         }
     }
 
-    // Write the printed endpoint back onto the provider. This is the whole point of reading it:
-    // a deployment's derived URL and the app Modal actually published diverge whenever the
-    // hostname label is over DNS's limit, and a provider left pointing at the derived guess
-    // answers every request with `modal-http: invalid function call`. A single-account deployment
-    // records it as `base_url`; a multi-account one carries the template and fills per account.
     if let Some((_, url)) = printed_endpoints.first() {
         if printed_endpoints.len() == 1 {
-            // The deploys above ran for minutes with no lock held, so `config` is stale by now:
-            // re-read under the mutation lock rather than writing the old snapshot back over
-            // whatever changed meanwhile.
             let _guard = state.mutation_lock.lock().await;
             let mut next = state.current_config().await;
             if let Some(row) = next
@@ -4072,31 +3485,8 @@ async fn deploy_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     }))
 }
 
-/// The endpoint URL a `modal deploy` run printed, if it printed one.
-///
-/// This is the only authoritative endpoint a deployment has. Modal derives the host from
-/// `<workspace>--<app-name>-serve`, but when that label exceeds DNS's 63 characters it truncates
-/// from the front and appends a hash of its own choosing (`...-qwen3-8-27b-unce-b76d15`). No
-/// amount of local arithmetic reproduces that hash, so a derived URL in that case names a host
-/// nobody deployed and the first request answers `modal-http: invalid function call`.
-///
-/// The conductor is the only thing that runs `modal deploy`, so this is the only place the real
-/// URL can be learned -- which is why it is read from the output and stored, rather than
-/// recomputed later from the deployment's shape.
-///
-/// Returns `None` when the output carries no URL (an old CLI, a failed deploy, or output that was
-/// truncated before the line), leaving any existing value alone rather than replacing it with a
-/// guess.
 fn printed_modal_url(stdout: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stdout);
-    // Modal wraps its output to the terminal width, so a long endpoint arrives split across lines:
-    //
-    //     └── https://ytmformana--manarouter-rental-ytm-qwen3-8-27b-uncens-str-e7107f.
-    //         us-east.modal.run 🔑
-    //
-    // A whitespace-splitting parser sees two fragments and returns neither. Collapsing whitespace
-    // first reassembles the host, and bounding each candidate at the next `https://` keeps the
-    // later `View Deployment: https://modal.com/apps/...` line from being mistaken for an endpoint.
     let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let mut from = 0;
     while let Some(start) = flat[from..].find("https://").map(|i| i + from) {
@@ -4115,35 +3505,18 @@ fn printed_modal_url(stdout: &[u8]) -> Option<String> {
     None
 }
 
-/// Default number of log lines `deployment-logs` returns when the body names no `tail`.
-///
-/// Large enough to hold a cold boot (image pull, weight download, engine start) plus the requests
-/// after it, which is the window an operator is normally looking at when a model "errors out".
 const DEFAULT_LOG_TAIL: u32 = 200;
 
-/// Ceiling on `tail`.
-///
-/// `modal app logs` writes to stdout unbounded, and the whole tail is held in memory before it is
-/// returned. This caps one request's cost at a few hundred KiB instead of letting a request body
-/// ask for a million lines.
 const MAX_LOG_TAIL: u32 = 5_000;
 
-/// What a [`control_deployment`] call does to each account's app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
-    /// `modal app stop <app> -y` — terminate every container and leave the app undeployed.
     Stop,
-    /// `modal app rollover <app>` — new containers from the same deployed app version.
     Restart,
-    /// `modal app logs <app> --tail <n>` — read-only; starts nothing.
-    ///
-    /// The tail is bounded by the handler before it reaches here, so this cannot be turned into an
-    /// unbounded log drain by a request body.
     Logs { tail: u32 },
 }
 
 impl Lifecycle {
-    /// The action name the response body carries, which is the panel's own verb.
     fn action(self) -> &'static str {
         match self {
             Self::Stop => "stop-deployment",
@@ -4152,7 +3525,6 @@ impl Lifecycle {
         }
     }
 
-    /// The Modal subcommand this lifecycle runs, appended after `modal app`.
     fn verb(self) -> &'static str {
         match self {
             Self::Stop => "stop",
@@ -4161,13 +3533,6 @@ impl Lifecycle {
         }
     }
 
-    /// The argument list for the command, after the app name.
-    ///
-    /// `stop` asks for confirmation on a TTY and aborts without one (`confirm_or_suggest_yes` in
-    /// `modal/cli/utils.py` raises `SystemExit` when stdin is not a terminal), so `-y` is
-    /// mandatory here: this runs in a subprocess with no stdin. `rollover` has no confirmation
-    /// flag at all. `logs` needs an explicit `--tail` because without one it streams forever and
-    /// this call has no way to hang up.
     fn args(self) -> Vec<String> {
         match self {
             Self::Stop => vec!["-y".to_owned()],
@@ -4176,38 +3541,15 @@ impl Lifecycle {
         }
     }
 
-    /// Whether this lifecycle changes platform state.
-    ///
-    /// Logs do not, so the response says `applies_on: "never"` rather than claiming a change that
-    /// did not happen.
     fn mutates(self) -> bool {
         !matches!(self, Self::Logs { .. })
     }
 }
 
-/// The Modal app name a deployment publishes under, per account.
-///
-/// The same derivation the bundle and the recorded `base_url` use (
-/// [`mr_core::rental::modal_app_name`]), so stopping the derived name stops the app that is
-/// actually serving. `deployment.account` must already be the account this name is for: a
-/// multi-account rental publishes one app per account, and stopping only the primary's would
-/// leave the others billing.
-///
-/// Derivation is only correct while the deployment's *shape* is unchanged. The slug is built from
-/// the account and repository names, so an operator who adds, removes or renames an account
-/// changes the derived name, while the app already deployed keeps the old one. A deployment in
-/// that state reported `No App with name … found` for an app that was running and billing. When
-/// an account records the name it was actually deployed under, [`deployed_app_name`] prefers it.
 fn deployment_app_name(deployment: &RentalDeployment) -> String {
     mr_core::rental::modal_app_name(mr_core::rental::DeploymentShape::of(deployment))
 }
 
-/// The app name to address for one account, honouring a name recorded at deploy time.
-///
-/// `recorded` is the per-account app name the deployment stored when it published; it wins over
-/// derivation because it is the name Modal actually accepted. The Modal *URL* is deliberately
-/// not consulted: it carries a truncated, hashed slug (`…-uncens-str-e7107f`), not the app name,
-/// so parsing it back would invent a name that matches nothing.
 fn deployed_app_name(deployment: &RentalDeployment, recorded: Option<&str>) -> String {
     match recorded.map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) => name.to_owned(),
@@ -4215,39 +3557,25 @@ fn deployed_app_name(deployment: &RentalDeployment, recorded: Option<&str>) -> S
     }
 }
 
-/// What [`rental_target`] resolves for a Modal-CLI action.
 struct RentalTarget {
-    /// The request's `provider_id`, named by every error and response that follows.
     provider_id: String,
-    /// The configuration the target was resolved against. Deploy also writes back to it.
     config: Config,
-    /// The parsed rental-deployment record for `provider_id`.
     deployment: RentalDeployment,
-    /// The deployment's enabled accounts, in the deployment's own preference order.
     account_ids: Vec<String>,
-    /// The per-account staging directory this file runs the CLI inside of.
     staging_root: std::path::PathBuf,
 }
 
-/// Resolve the shared preamble of the Modal-CLI handlers.
-///
-/// `deploy_deployment` and `control_deployment` must agree on every step here, because the panel
-/// renders their answers with one renderer and an operator comparing a deploy failure with a stop
-/// failure is comparing the same facts. The order is deliberate: a deployment that does not exist
-/// must answer `not_found` / `not_a_rental_deployment` without depending on the modal CLI being
-/// installed, on a credential being present, or on the deployment having an enabled account.
-///
-/// `verb` renders the action into the message that names it when the request carries no
-/// `provider_id` (`deploy` for [`deploy_deployment`], the `Lifecycle` verb otherwise).
 async fn rental_target(
     state: &AppState,
     map: &Map<String, Value>,
-    verb: impl Fn(&str) -> String,
+    verb: &str,
 ) -> ApiResult<RentalTarget> {
-    let provider_id = match string_field(map, "provider_id") {
-        Some(id) => id,
-        None => return Err(ApiError::bad("invalid_body", verb(""))),
-    };
+    let provider_id = string_field(map, "provider_id").ok_or_else(|| {
+        ApiError::bad(
+            "invalid_body",
+            format!("the deployment needs a `provider_id` naming the provider to {verb}"),
+        )
+    })?;
 
     let config = state.current_config().await;
     let provider = config
@@ -4274,8 +3602,6 @@ async fn rental_target(
         ));
     }
 
-    // Stage next to the configuration (the config directory is the one durable, writable location
-    // this process is guaranteed to own). The per-account CLI runs under `sh -c` inside it.
     let staging_root = state
         .config_path
         .parent()
@@ -4291,12 +3617,6 @@ async fn rental_target(
     })
 }
 
-/// One Modal CLI run through `sh -c` under this account's credential, in its staging directory.
-///
-/// `sh -c` (rather than exec'ing the pieces) is what both the deploy and the lifecycle verbs
-/// already did: the bundle's command is a shell command line, and `modal app` is built as one so
-/// the app name cannot break out of it (it is `[a-z0-9-]`). A hung CLI must not pin a runtime
-/// worker thread, so the process runs on the blocking pool.
 async fn run_modal_cli(
     program: PathBuf,
     command: String,
@@ -4314,8 +3634,6 @@ async fn run_modal_cli(
     run_modal_args(program, &args, dir, env).await
 }
 
-/// Run the resolved `modal` binary with explicit arguments. Arguments are passed directly, not
-/// through a shell, so a path with spaces stays one argument and no value is interpolated.
 async fn run_modal_args(
     program: PathBuf,
     args: &[String],
@@ -4340,9 +3658,6 @@ async fn run_modal_args(
     .map_err(|e| std::io::Error::other(format!("the modal task failed: {e}")))?
 }
 
-/// Validate the Modal secret name the deployment mounts. Modal names are short slugs of letters,
-/// digits, dashes and underscores; refusing anything else keeps a typo from becoming a confusing
-/// CLI failure in every focused account.
 fn validate_secret_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 64
@@ -4357,14 +3672,8 @@ fn validate_secret_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The default name every generated bundle mounts when the deployment names none.
 const DEFAULT_HF_SECRET_NAME: &str = "manarouter-hf";
 
-/// The Hugging Face token value this deployment will push to Modal, when it names one.
-///
-/// A deployment that names no token has nothing to provision: the operator may have created the
-/// secret directly in their workspace, and the bundle only references it by name. A named token
-/// that is missing from the vault is a refusal rather than a silent deploy without `HF_TOKEN`.
 async fn deployment_hf_token_value(
     state: &AppState,
     config: &Config,
@@ -4408,12 +3717,6 @@ async fn deployment_hf_token_value(
     Ok(Some((token_id.to_owned(), value)))
 }
 
-/// Create or overwrite the Modal secret the bundle mounts, passing the value through a private
-/// JSON file (`--from-json`) rather than argv so it cannot appear in a process list or a log.
-///
-/// The temporary file lives in the account's staging directory with mode `0600` and is removed
-/// before returning, including on failure. Any CLI output is scrubbed of the token value before
-/// it can reach an error string.
 async fn provision_modal_hf_secret(
     cli: &Path,
     dir: &Path,
@@ -4457,8 +3760,6 @@ async fn provision_modal_hf_secret(
         "--force".to_owned(),
     ];
     let result = run_modal_args(cli.to_path_buf(), &args, dir.to_path_buf(), env).await;
-    // The payload file is a credential copy: remove it before reporting anything, and never let a
-    // cleanup failure mask the real result.
     let _ = std::fs::remove_file(&temp_path);
     let (status, stdout, stderr) = result
         .map_err(|e| format!("could not run `modal secret create`: {}", scrub_text(&e.to_string(), token_value)))?;
@@ -4481,7 +3782,6 @@ fn scrub_text(text: &str, secret: &str) -> String {
     }
 }
 
-/// The secret name this deployment's bundle mounts.
 fn deployment_hf_secret_name(deployment: &RentalDeployment) -> String {
     deployment
         .hf_secret_name
@@ -4491,13 +3791,10 @@ fn deployment_hf_secret_name(deployment: &RentalDeployment) -> String {
         .unwrap_or_else(|| DEFAULT_HF_SECRET_NAME.to_owned())
 }
 
-/// Whether the generated bundle references the Hugging Face Modal secret.
 fn deployment_mounts_hf_secret(deployment: &RentalDeployment) -> bool {
     deployment.hf_secret_name.is_some() || deployment.hf_token.is_some() || basalt_converts(deployment)
 }
 
-/// Resolve the Modal CLI for a CLI run, or return the actionable `modal_cli_missing` error the
-/// panel recognizes to offer the automatic download.
 fn require_modal_cli(state: &AppState) -> ApiResult<PathBuf> {
     let config_dir = state.config_path.parent();
     modal_cli_binary(config_dir).ok_or_else(|| {
@@ -4511,14 +3808,6 @@ fn require_modal_cli(state: &AppState) -> ApiResult<PathBuf> {
     })
 }
 
-/// Resolve one account of a deployment for a Modal-CLI run: the account record, the credential
-/// environment the CLI authenticates with, and the workspace the run publishes under.
-///
-/// The API pair authenticates the CLI; the legacy proxy pair is the fallback for accounts written
-/// before API tokens existed. A recorded workspace is trusted; otherwise Modal is asked directly
-/// under this account's credential — `modal token info` prints `Workspace: <name>` and starts
-/// nothing. `Err` is the honest per-account reason: the caller turns it into that account's row
-/// and keeps the other accounts running, rather than deploying into someone else's workspace.
 async fn rental_account_target(
     state: &AppState,
     config: &Config,
@@ -4566,12 +3855,9 @@ async fn rental_account_target(
     Ok((account, env, workspace))
 }
 
-/// The last `limit` characters of `text`, prefixed with an ellipsis when it was truncated.
 fn output_tail(text: &str) -> String {
     let text = text.trim();
     if text.len() > 1500 {
-        // Modal's output carries box-drawing characters and emoji, so the cut must land on a char
-        // boundary or slicing panics.
         let mut start = text.len() - 1500;
         while !text.is_char_boundary(start) {
             start += 1;
@@ -4584,17 +3870,6 @@ fn output_tail(text: &str) -> String {
     }
 }
 
-/// `modal app stop` / `modal app rollover` for every enabled account of a deployment.
-///
-/// The counterpart of [`deploy_deployment`]: the same per-account credential resolution, the same
-/// staging directory, the same sequential loop, and the same shape of answer, so the panel can
-/// render all three verbs with one renderer.
-///
-/// Nothing is written to the config and no container is started: `stop` releases the card and
-/// `rollover` replaces containers of an app that is already deployed. `rollover` on an app Modal
-/// reports as not deployed fails that account's row with Modal's own message rather than deploying
-/// something, because an operator who asks to restart an app that was never deployed must be told
-/// so, not handed a cold start they did not ask for.
 async fn control_deployment(
     state: &AppState,
     map: &Map<String, Value>,
@@ -4606,22 +3881,13 @@ async fn control_deployment(
         deployment,
         account_ids,
         staging_root,
-    } = rental_target(state, map, |verb| {
-        format!(
-            "the deployment needs a `provider_id` naming the provider to {}",
-            verb
-        )
-    })
-    .await?;
+    } = rental_target(state, map, lifecycle.verb()).await?;
 
     let cli = require_modal_cli(state)?;
     let mut results: Vec<Value> = Vec::with_capacity(account_ids.len());
     for account_id in &account_ids {
-        // This account's app, not the deployment's primary one: see [`deployment_app_name`].
         let mut per_account = deployment.clone();
         per_account.account = account_id.clone();
-        // A name recorded at deploy time beats derivation, because the derived slug moves when
-        // the deployment's account list does and the published app does not.
         let recorded = deployment
             .accounts
             .as_ref()
@@ -4647,18 +3913,12 @@ async fn control_deployment(
                 }
             };
 
-        // `modal app <verb> <app> [args]`, run through `sh -c` like the deploy command, in the
-        // account's own staging directory with the account's own credential in the environment.
-        // The app name is derived from a slug, so it is `[a-z0-9-]` and cannot break out of the
-        // command string.
         let mut command = format!("modal app {} {}", lifecycle.verb(), app);
         for arg in lifecycle.args() {
             command.push(' ');
             command.push_str(&arg);
         }
         let run_dir = staging_root.join(account_id);
-        // A staging directory that does not exist means this account never deployed anything: the
-        // per-account row says so and the other accounts still run, exactly like a failed CLI.
         if let Err(e) = std::fs::create_dir_all(&run_dir) {
             results.push(json!({
                 "account": account_id,
@@ -4689,10 +3949,6 @@ async fn control_deployment(
         let ok = status.success();
         let stdout_text = String::from_utf8_lossy(&stdout);
         let stderr_text = String::from_utf8_lossy(&stderr);
-        // `modal app logs` for an app that does not exist is not always an error: in a
-        // workspace with no such app it exits 0 and prints nothing, so a bare exit-status check
-        // reports "ok" for a read that returned no evidence at all. That is worse than useless
-        // to an operator asking why a model is failing, so an empty read is its own outcome.
         let empty_read =
             matches!(lifecycle, Lifecycle::Logs { .. }) && ok && stdout_text.trim().is_empty();
         let error_tail = if empty_read {
@@ -4723,13 +3979,10 @@ async fn control_deployment(
         "accounts": results,
         "ok": ok_count,
         "failed": results.len() - ok_count,
-        // Reading logs changes nothing; claiming "immediately" would be a false statement about a
-        // call that only read.
         "applies_on": if lifecycle.mutates() { "immediately" } else { "never" },
     }))
 }
 
-/// Delete a deployment: removes the derived provider (and thus the route) from the config.
 async fn delete_deployment(state: &AppState, map: &Map<String, Value>) -> ApiResult<Value> {
     let provider_id = match string_field(map, "provider_id") {
         Some(id) => id,
@@ -4760,11 +4013,6 @@ async fn delete_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             )
         })?;
 
-    // A combo may still route through this provider. Refusing outright dead-ends the operator:
-    // the delete button is on the deployment row, and the thing blocking it is a combo on another
-    // page. Without `force` the answer names the combos that hold it so the panel can say which;
-    // with `force` the steps are dropped from those combos and the deployment is removed, which is
-    // the same edit made in one action instead of two screens.
     let holders: Vec<String> = current
         .combos
         .iter()
@@ -4805,22 +4053,12 @@ async fn delete_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             "repo": deployment.repo,
         },
         "detached_from_combos": holders,
-        // Combos that existed only to route to this provider. They were deleted with it, and the
-        // answer says so rather than leaving the operator to notice they are gone.
         "deleted_combos": emptied,
         "restart_pending": state.restart.is_pending(),
         "applies_on": "immediately",
     }))
 }
 
-/// Remove `provider_id` from every combo, and drop the combos that leaves empty.
-///
-/// A combo keeping a step that names a deleted provider would fail every request through it, so the
-/// step always goes. A combo whose *only* step it was would then be empty, which the config
-/// validator refuses ("combo has no steps") — so it is removed too, rather than turning a
-/// deployment delete into a validation failure the operator has no way to act on from that page.
-///
-/// Returns the removed combos as `{"id", "name"}` so the answer can name what went with it.
 fn detach_provider(config: &mut mr_core::config::Config, provider_id: &str) -> Vec<Value> {
     for combo in config.combos.iter_mut() {
         combo
@@ -4837,7 +4075,6 @@ fn detach_provider(config: &mut mr_core::config::Config, provider_id: &str) -> V
     emptied
 }
 
-/// Validate a weight-quant and KV-cache-dtype combo against a GPU.
 fn check_quant_and_dtype(gpu: &GpuSpec, weight_quant: &str, kv_cache_dtype: &str) -> ApiResult<()> {
     if weight_quant != "none" {
         match resolve_quant_for(gpu, weight_quant) {
@@ -4879,10 +4116,6 @@ fn check_quant_and_dtype(gpu: &GpuSpec, weight_quant: &str, kv_cache_dtype: &str
     Ok(())
 }
 
-/// Refuse a deployment whose own record is inconsistent with the catalog.
-///
-/// The gate both `create_deployment` and `update_deployment` run after every field is applied:
-/// each problem becomes one detail row, which the panel maps back onto the input it names.
 fn catalog_problems_error(deployment: &RentalDeployment) -> Option<ApiError> {
     let review = deployment.problems();
     if review.is_empty() {
@@ -4901,15 +4134,6 @@ fn catalog_problems_error(deployment: &RentalDeployment) -> Option<ApiError> {
     )
 }
 
-/// Parse the `accounts` payload into ordered account references with per-model toggles.
-///
-/// Accepts a list of objects (`{"id": ..., "enabled": bool}`) or plain id strings. `None`/empty
-/// means the legacy single `account_id` form.
-/// The app name already recorded for `id` on the deployment being edited, if any.
-///
-/// Carrying it forward is what makes the field survive an edit: a caller that resends only
-/// `{id, enabled}` is describing a toggle, not asserting that the app was never published under a
-/// name of its own.
 fn carried_app_name(existing: Option<&RentalDeployment>, id: &str) -> Option<String> {
     existing?
         .accounts
@@ -4953,20 +4177,12 @@ fn parse_deployment_accounts(
                     )
                 })?;
             let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-            // A body that names only `id`/`enabled` must not erase the name this account was
-            // actually deployed under: the panel resends the account list on every edit (its
-            // enable toggle sends exactly `{id, enabled}`), so taking the name from the body alone
-            // would re-point `stop` at a derived name that was never published. An explicit
-            // `app_name` in the body still wins, which is how an operator corrects a stale one.
             let recorded = obj
                 .get("app_name")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned);
-            // The name is later passed to `modal app stop <name>` as one argv entry among
-            // several (the command line is split on whitespace), so a name with spaces or a
-            // leading `-` would smuggle in CLI options.
             if let Some(name) = &recorded {
                 if name.starts_with('-')
                     || !name
@@ -4993,7 +4209,6 @@ fn parse_deployment_accounts(
             ));
         }
     }
-    // Reject duplicates so provider account sets stay unambiguous.
     let mut seen = std::collections::HashSet::new();
     for account in &out {
         if !seen.insert(account.id.clone()) {
@@ -5006,12 +4221,6 @@ fn parse_deployment_accounts(
     Ok(Some(out))
 }
 
-/// Create a Hugging Face token, or replace the value of one that already exists.
-///
-/// The token is its own entity because it authenticates a repository fetch, not a rental: the same
-/// token may be named by deployments on several accounts, and an account may host deployments that
-/// need none. The vault id is derived from the token id, exactly as an account's credential id is
-/// derived from the account id, and only the id and a fingerprint are ever returned.
 async fn create_hf_token(state: &AppState, map: &Map<String, Value>) -> ApiResult<Value> {
     let token_value = map.get("token").cloned().unwrap_or(Value::Null);
     let token_map = object_body(token_value, "token")?;
@@ -5046,9 +4255,6 @@ async fn create_hf_token(state: &AppState, map: &Map<String, Value>) -> ApiResul
         .iter()
         .find(|token| token.id == id)
         .cloned();
-    // Replacing the value of a recorded token is a rotation, and is allowed deliberately: the id
-    // names the vault entry, so `Vault::put` replaces the value in place and every deployment that
-    // names this token picks the new value up without being re-applied.
     let mut token = existing
         .clone()
         .unwrap_or_else(|| HuggingFaceToken::new(&id));
@@ -5095,11 +4301,6 @@ async fn create_hf_token(state: &AppState, map: &Map<String, Value>) -> ApiResul
     }))
 }
 
-/// Check the shape of a `plan_limits` array without interpreting it.
-///
-/// The catalog's per-plan limits are documented facts about a platform; an operator copying their
-/// own plan's numbers is adding a *third* source, so the entries are stored as given and only their
-/// shape is enforced.
 fn validate_plan_limits(value: &Value) -> ApiResult<()> {
     let Some(entries) = value.as_array() else {
         return Err(ApiError::bad(
@@ -5127,15 +4328,6 @@ fn validate_plan_limits(value: &Value) -> ApiResult<()> {
     Ok(())
 }
 
-/// Validate an operator-declared per-account quota, in US dollars.
-///
-/// The ceiling must be a finite, non-negative number: a negative quota would read as "already
-/// spent past the limit" and park the account, and a NaN would poison every comparison it
-/// entered. `0` is legitimate — it means "do not spend on this account".
-/// A priority rank: a non-negative whole number, or `null` to clear it.
-///
-/// Bounded to a `u32` because it is only ever a sort key; a value past that is a mistake worth
-/// naming rather than silently clamping, since clamping would tie it with a real rank.
 fn validate_priority(value: &Value) -> ApiResult<u32> {
     let Some(number) = value.as_u64() else {
         return Err(ApiError::bad(
@@ -5169,10 +4361,6 @@ fn validate_quota_usd(value: &Value) -> ApiResult<f64> {
     Ok(amount)
 }
 
-/// Read the `batch` object of a `create-deployment` body.
-///
-/// Kept separate from the long field list so the two decisions it encodes — a batch has a size, and
-/// only a batch that ships early has a timeout — are testable without an HTTP round trip.
 fn parse_batch_shape(value: &Value, mode: RentalMode) -> ApiResult<BatchShape> {
     if mode != RentalMode::Batch {
         return Err(ApiError::bad(
@@ -5248,8 +4436,6 @@ fn parse_batch_shape(value: &Value, mode: RentalMode) -> ApiResult<BatchShape> {
 }
 
 async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiResult<Value> {
-    // Either a single `account_id` or an `accounts` list of several. The list takes precedence;
-    // neither is an error naming what is missing.
     let account_id = string_field(map, "account_id").unwrap_or_default();
     let deployment_map = object_body(
         map.get("deployment").cloned().unwrap_or(Value::Null),
@@ -5283,9 +4469,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
             format!("`{gpu_id}` is not a GPU id in the catalog; see GET /api/gpu/catalog"),
         ));
     };
-    // Optional. Absent means "derive it from the account's workspace and the app name the bundle
-    // will use"; present is an explicit override, and the value `modal deploy` printed is the one
-    // that should win.
     let base_url_override = string_field(&deployment_map, "base_url");
     if let Some(url) = &base_url_override {
         if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -5327,8 +4510,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         },
         None => RentalMode::default(),
     };
-    // A batch deployment states how it fills a batch, because "batching N" is undefined without
-    // it. A streaming deployment may not carry one: the value would be a setting nothing reads.
     let batch = match deployment_map.get("batch") {
         None | Some(Value::Null) => None,
         Some(value) => Some(parse_batch_shape(value, mode)?),
@@ -5344,9 +4525,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         .get("shutdown_cooldown_secs")
         .and_then(Value::as_u64)
         .map(|value| value.min(u64::from(u32::MAX)) as u32);
-    // Optional. A requantisation is a recipe the operator runs separately, never something this
-    // endpoint executes; accepting the plan here only keeps it with the deployment that will serve
-    // the resulting checkpoint, so a supplied plan is never silently dropped.
     let requantize = match deployment_map.get("requantize") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
@@ -5359,9 +4537,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         ),
     };
 
-    // Hardware legality. An `unsupported` verdict is a refusal with the catalog's own reason; an
-    // `unverified` one is allowed and carried out as a warning, because "the catalog has not
-    // checked" is not the same as "the catalog says no".
     let mut warnings = Vec::new();
     if weight_quant != "none" {
         match resolve_quant_for(gpu, &weight_quant) {
@@ -5430,9 +4605,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         }
     }
 
-    // The monthly spend cap: absent means "no cap", a non-negative number sets one. Negative
-    // is refused here rather than silently read as "uncapped": a cap that spends negative
-    // money is a typo, and the typo should stop at the API instead of at production spend.
     let monthly_cap_usd = match deployment_map.get("monthly_cap_usd") {
         None | Some(Value::Null) => None,
         Some(value) => match value.as_f64() {
@@ -5471,10 +4643,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     let guard = state.mutation_lock.lock().await;
     let current = state.current_config().await;
 
-    // A deployment may bill through one account or several: the provider gets one credential per
-    // chosen account, and the relay fails over across them exactly as it does for a provider with
-    // several accounts.
-    // A new deployment has no recorded app name yet, so there is nothing to carry forward.
     let parsed_accounts = parse_deployment_accounts(
         map.get("accounts")
             .or_else(|| deployment_map.get("accounts")),
@@ -5527,17 +4695,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     }
     let account = accounts[0];
 
-    // Several deployments may share one account, and one model-on-a-GPU may be recorded under
-    // several accounts: each pairing gets its own provider id (`provider_id_for` above), so two
-    // models under one account stay distinguishable, and so do the same model under two accounts.
-    // The account owns the credential and the vault entry; each deployment names the account it
-    // bills through, and usage is attributed per provider. Account creation and model setup are
-    // therefore separate acts, which is the point of the two entities.
-
-    // One account may host the same checkpoint more than once — a streaming endpoint on one card
-    // and a batch endpoint on another, or two batch sizes on two cards — so the identity carries the
-    // mode and the card, and each of those is its own provider, app and endpoint. Both the derived
-    // URL (below) and the provider id read this shape, so they cannot disagree.
     let shape = mr_core::rental::DeploymentShape {
         account_id: &account.id,
         repo: &repo,
@@ -5546,12 +4703,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         gpu_count: gpu_count as u32,
     };
 
-    // One URL or several. A single-account deployment records the concrete URL derived from its
-    // workspace and app name (or the operator's `base_url` override). A multi-account deployment
-    // cannot carry one concrete hostname: each account's app lives under its own workspace, so a
-    // single URL would serve every account from one of them. It records the URL template instead,
-    // and each account carries its workspace/app placeholders; the relay fills them at request time
-    // from the chosen account (see `mr_core::rental::MULTI_ACCOUNT_RENTAL_URL_TEMPLATE`).
     let multi_account = accounts.len() > 1;
     let base_url = match (multi_account, base_url_override) {
         (true, Some(_)) => {
@@ -5573,10 +4724,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
                 .map(str::trim)
                 .filter(|workspace| !workspace.is_empty())
             else {
-                // The id in the message must be the *account's* id, not the request's legacy
-                // `account_id` field: a deployment selected through the `accounts` list leaves
-                // that field empty, and the empty backticks sent the operator hunting for an
-                // account nobody could name. Same question, answered with the right name.
                 return Err(ApiError::bad(
                     "invalid_body",
                     format!(
@@ -5614,10 +4761,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         )));
     }
 
-    // The account's own credential is written once, when the account is created; this deployment
-    // only points at it. The vault id is derived from the account id, so every deployment on this
-    // account reads the same entry: a rotation on the account reaches all of them, and no copy can
-    // go stale. Another account cannot point here, because its id derives a different vault id.
     let mut credential_ids: Vec<String> = Vec::with_capacity(accounts.len());
     {
         let vault = state.vault.lock().await;
@@ -5640,10 +4783,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         }
     }
 
-    // The Hugging Face token is named by the deployment, not inherited from the account: the same
-    // token may serve deployments on several accounts, and this deployment may need none. A named
-    // token must exist and hold a vault entry, so a gated repository fails here rather than at the
-    // first fetch inside a container.
     let hf_token =
         match string_field(map, "hf_token").or_else(|| string_field(&deployment_map, "hf_token")) {
             Some(token_id) => {
@@ -5677,11 +4816,8 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         };
 
     let mut deployment = RentalDeployment::new(account.id.clone(), &repo, gpu.id);
-    // Stored in the record even when only the legacy single-account form was used: it becomes the
-    // source of truth for the derived provider's account set and for sequential deploys.
     deployment.accounts = Some(selected.clone());
     deployment.hf_token = hf_token;
-    // The Modal secret the container mounts, when the operator named one in their own workspace.
     let hf_secret_name = string_field(map, "hf_secret_name")
         .or_else(|| string_field(&deployment_map, "hf_secret_name"));
     deployment.hf_secret_name = hf_secret_name;
@@ -5724,9 +4860,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     let bundle = deployment_bundle(&provider_id, &deployment, gpu)?;
     deployment.bundle_id = Some(bundle.id.clone());
 
-    // A recorded token id is not a token in the container. The bundle mounts the Modal secret by
-    // name and never carries the value, so the secret has to exist before the first deploy; say
-    // that now rather than letting the first fetch inside the container discover it.
     if deployment.hf_token.is_some() || basalt_converts(&deployment) {
         let secret_name = deployment
             .hf_secret_name
@@ -5770,15 +4903,11 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     };
     provider.models.push(model);
 
-    // Each chosen rental account becomes one account of the derived provider, referencing its own
-    // vault entry. The relay fails over across them like any multi-account provider.
     for (rental, credential_id) in accounts.iter().zip(credential_ids.iter()) {
         let mut account_row = mr_core::Account::new(rental.label.clone());
         account_row.secret_ref = Some(credential_id.clone());
         account_row.max_concurrent = 1;
         if multi_account {
-            // Fill the URL template for this account: the app name is per account, so the shape is
-            // rebuilt with this account's id, never the first account's.
             let Some(workspace) = rental
                 .workspace
                 .as_deref()
@@ -5847,8 +4976,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     next.providers.push(provider);
     let restart_reason = change_needs_restart(&current, &next);
 
-    // No vault write here: the credential already exists and the provider merely references it, so
-    // the commit's own rollback covers the only mutable step.
     if let Err(error) = state.commit_locked(next).await {
         return Err(error.into());
     }
@@ -5876,8 +5003,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         "action": "create-deployment",
         "provider_id": provider_id,
         "account_id": account.id,
-        // The token id this deployment named, or null for a public repository. The id, never the
-        // value: the value lives at `hf:<id>` and is read only when a probe needs it.
         "deployment": {
             "account": deployment.account,
             "repo": deployment.repo,
@@ -5885,8 +5010,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
         },
         "accounts": accounts_payload,
         "vault": {
-            // The first account's own entry, referenced — not copied. A second deployment on the
-            // same account references this same entry.
             "secret_id": credential_ids[0],
             "fingerprint": accounts_payload[0].get("fingerprint").cloned(),
         },
@@ -5906,8 +5029,6 @@ async fn create_deployment(state: &AppState, map: &Map<String, Value>) -> ApiRes
     }))
 }
 
-/// A generated deployment bundle: the file, its name, an id derived from its contents, and the
-/// command that deploys it.
 struct Bundle {
     id: String,
     filename: String,
@@ -5915,15 +5036,6 @@ struct Bundle {
     command: String,
 }
 
-/// The batch assembler this file generates for `mode: batch`.
-///
-/// vLLM schedules whatever arrives and never holds a request back waiting for a fuller batch, so
-/// "a batch of N" is not a vLLM flag: it is this queue. It is stdlib-only on purpose — it has to run
-/// in whatever image vLLM runs in, and every extra import is one more way for a paid container to
-/// fail at boot. The panel's generator emits the same layer for the same reason, in the same words.
-/// How many simultaneous requests a streaming container admits when the deployment records no
-/// `max_num_seqs`. Modal admits one input per container by default, so a second concurrent request
-/// starts a second GPU; a live run did exactly that and reached ten cards at $3.03/hour each.
 const DEFAULT_STREAMING_INPUTS: &str = "32";
 
 const BATCH_ASSEMBLER: &str = r#"
@@ -5940,7 +5052,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 UPSTREAM = "http://127.0.0.1:%d" % VLLM_PORT
 PENDING = queue.Queue()
 
-
 def _post(body):
     request = urllib.request.Request(
         UPSTREAM + "/v1/chat/completions",
@@ -5956,7 +5067,6 @@ def _post(body):
     except Exception as error:  # a dead upstream must still answer its waiters
         return 502, "application/json", json.dumps({"error": str(error)}).encode()
 
-
 def _wait_until_serving():
     # A cold container loads weights for minutes; dispatching before vLLM answers only turns
     # that wait into a batch of failed requests.
@@ -5966,7 +5076,6 @@ def _wait_until_serving():
                 return
         except Exception:
             time.sleep(5.0)
-
 
 def _assemble():
     _wait_until_serving()
@@ -6003,7 +5112,6 @@ def _assemble():
             slot["answer"] = answer
             slot["done"].set()
 
-
 class BatchHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -6038,13 +5146,6 @@ class BatchHandler(BaseHTTPRequestHandler):
         self._reply(status, content_type, payload)
 "#;
 
-/// Whether the pinned vLLM image can drive a card whose catalog entry requires a newer CUDA
-/// toolkit.
-///
-/// The bundle pins `vllm/vllm-openai:v0.35.0`, a CUDA 13.2.1 build, which satisfies every card in
-/// the catalog (`min_cuda` is at most 13.1). Kept as an explicit check so a future catalog row
-/// needing a CUDA newer than the pinned image is refused with a clear message instead of emitting
-/// a bundle that fails at container startup.
 fn vllm_image_pairing_problem(gpu: &GpuSpec) -> Option<String> {
     let min = gpu.min_cuda?;
     let (major, minor) = min
@@ -6052,7 +5153,6 @@ fn vllm_image_pairing_problem(gpu: &GpuSpec) -> Option<String> {
         .map(|(a, b)| (a, b))
         .unwrap_or((min, "0"));
     let required = (major.parse::<u32>().ok()?, minor.parse::<u32>().unwrap_or(0));
-    // vLLM v0.35.0 is built on CUDA 13.2.1.
     if required <= (13, 2) {
         return None;
     }
@@ -6063,21 +5163,6 @@ fn vllm_image_pairing_problem(gpu: &GpuSpec) -> Option<String> {
     ))
 }
 
-/// Environment the vLLM image must set for the card to work at all, as `(name, value)` pairs in
-/// the order they are emitted. Other engines get an empty list: these variables are vLLM-only and
-/// applied unconditionally to a llama.cpp or Basalt bundle would be noise at best.
-///
-/// * **sm_120 (RTX PRO 6000 Blackwell)** — vLLM's DeepGEMM path died at startup on this capability
-///   with `Unknown recipe` in `layout.hpp:76`; `VLLM_USE_DEEP_GEMM=0` falls back to CUTLASS
-///   block-scaled GEMM.
-/// * **Every card** — `VLLM_USE_FLASHINFER_SAMPLER=0`, because vLLM's sampler JIT-compiled a
-///   flashinfer kernel with `nvcc` even in text-only mode, and the image has no CUDA toolkit
-///   (`Could not find nvcc and default cuda_home='/usr/local/cuda' doesn't exist`), killing the
-///   engine while it profiles.
-///
-/// The test is on the major number being **12**, not `>= 12.0`: 12 is consumer/workstation
-/// Blackwell (RTX PRO 6000 and RTX 50 series), whose DeepGEMM recipe was missing. Datacenter
-/// Blackwell is sm_100 (B200) and sm_103 (B300), which DeepGEMM supports.
 fn image_environment(
     engine: &mr_core::gpu::Engine,
     gpu: &GpuSpec,
@@ -6094,10 +5179,6 @@ fn image_environment(
     env
 }
 
-/// Whether this Basalt deployment converts a safetensors checkpoint at container start.
-///
-/// A `model_file` ending in `.basalt` is a published pack and is downloaded directly; an absent
-/// `model_file` (or one naming a safetensors repo) converts the repository's checkpoint instead.
 fn basalt_converts(deployment: &RentalDeployment) -> bool {
     deployment.engine == mr_core::gpu::Engine::Basalt
         && !deployment
@@ -6106,13 +5187,8 @@ fn basalt_converts(deployment: &RentalDeployment) -> bool {
             .is_some_and(|file| file.to_ascii_lowercase().ends_with(".basalt"))
 }
 
-/// The `.basalt` pack name a conversion writes inside the container.
 const BASALT_CONVERTED_FILE: &str = "converted.basalt";
 
-/// Setup code shared by engines whose model is downloaded from a Hugging Face repository at
-/// container start, plus the binary variable for that engine. `model_file` is the file inside the
-/// repository; both the local path and the URL are Python string literals in a file `modal deploy`
-/// imports on the operator's host, so they are escaped.
 fn model_download_setup(
     deployment: &RentalDeployment,
     model_file: &str,
@@ -6131,13 +5207,6 @@ fn model_download_setup(
     )
 }
 
-/// Setup code for a Basalt deployment whose repository is a safetensors checkpoint rather than a
-/// published `.basalt` pack: the container downloads the complete repository (authenticated with
-/// `HF_TOKEN` from the mounted Modal secret, never logged or written here), fetches the pinned
-/// Basalt source archive's converter, and runs `convert.py --checkpoint ... --out ...` at boot.
-/// Both the converter archive and converted pack live on the mounted cache volume
-/// (`/root/.cache/huggingface`)
-/// so a cold start after the first one reuses them instead of converting again.
 fn basalt_conversion_setup(deployment: &RentalDeployment) -> String {
     let version = mr_core::gpu::engine::BASALT_VERSION;
     format!(
@@ -6157,14 +5226,11 @@ REVISION = {revision}
 BASALT_VERSION = {version}
 MODEL_PATH = CACHE_DIR + "/packs/" + REPO.replace("/", "--") + ".basalt"
 
-
 def _hub_token():
     return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
 
-
 def _repo_url(path):
     return "https://huggingface.co/" + REPO + "/resolve/" + (REVISION or "main") + "/" + path
-
 
 def _download_repo(destination):
     import json
@@ -6201,7 +5267,6 @@ def _download_repo(destination):
         os.replace(partial, target)
     print("downloaded " + str(len(files)) + " files to " + destination, flush=True)
 
-
 def _install_converter():
     import tarfile
     import urllib.request
@@ -6228,7 +5293,6 @@ def _install_converter():
                 members.append(member)
         tar.extractall(CONVERTER_DIR, members=members, filter="data")
 
-
 def _convert_model():
     import shutil
     import subprocess
@@ -6253,7 +5317,6 @@ def _convert_model():
     finally:
         shutil.rmtree(source_dir, ignore_errors=True)
 
-
 def _prepare_model():
     os.makedirs(MODEL_DIR, exist_ok=True)
     os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
@@ -6266,7 +5329,6 @@ def _prepare_model():
         done.write("ok")
     HF_CACHE.commit()
 
-
 # Only inside the container: `modal deploy` imports this file on the machine that runs it.
 if not modal.is_local():
     _prepare_model()"#,
@@ -6276,15 +5338,6 @@ if not modal.is_local():
     )
 }
 
-/// Render `modal_app.py` for a deployment.
-///
-/// Nothing in `mr_core` generates this file, so it is generated here. Every interpolation is
-/// escaped for a Python string literal, and the repository id is validated before it gets this far,
-/// so the file cannot be broken out of by a crafted `repo`.
-///
-/// Fallible: a card whose catalog entry requires a CUDA toolkit newer than the template's pinned
-/// vLLM image is refused (see [`vllm_image_pairing_problem`]) rather than generating a bundle that
-/// would fail at container startup.
 fn deployment_bundle(
     provider_id: &str,
     deployment: &RentalDeployment,
@@ -6295,8 +5348,6 @@ fn deployment_bundle(
             return Err(ApiError::bad("gpu_unsupported", problem));
         }
     }
-    // The same derivation the recorded `base_url` uses, so the URL the panel shows is the URL this
-    // app is deployed under.
     let app_name =
         mr_core::rental::modal_app_name(mr_core::rental::DeploymentShape::of(deployment));
     let gpu_spec = if deployment.gpu_count > 1 {
@@ -6309,30 +5360,14 @@ fn deployment_bundle(
         .max_model_len
         .map(|len| len.to_string())
         .unwrap_or_else(|| "None".to_owned());
-    // `MAX_NUM_SEQS` does double duty: it caps the sequences a step schedules when the operator
-    // set one, and it is the number of inputs a streaming container admits. vLLM's own default of
-    // 1024 sequences is more than a hybrid model can often admit, and leaving this at 1 made every
-    // simultaneous request start another GPU container; 32 is a modest ceiling that neither pins
-    // vLLM's scheduler (an unset value still emits no flag) nor pays for a card per request.
     let max_seqs = deployment
         .max_num_seqs
         .map(|seqs| seqs.to_string())
         .unwrap_or_else(|| DEFAULT_STREAMING_INPUTS.to_owned());
-    // Never emit a `--quantization` flag, whatever the selected weight dtype claims. vLLM reads
-    // the checkpoint's own quant_method from config.json; a flag that disagrees with the artefact
-    // makes _verify_quantization raise ValueError at startup and the container serves nothing (a
-    // resolved quant should be recorded as the repo's production method, not interpolated into a flag.
-    // The command the container runs, built by mr-core's engine table for this
-    // deployment's engine, rendered as Python list rows. The vllm branch of
-    // serve_command is byte-identical to the rows the template used to inline,
-    // which the golden tests pin on both sides.
     let _override_used = deployment.command_override.is_some();
     let engine_args = match deployment.command_override.as_deref() {
         Some(command) => mr_core::gpu::split_command(command).unwrap_or_default(),
         None => {
-            // The platform wiring is part of the generated command: --host/--port are the
-            // flags that make the server answer where the bundle's web server proxies, so
-            // they are appended to the engine's own argv, not interleaved into the rows.
             let mut wiring: Vec<String> = vec![
                 "--host".to_owned(),
                 "0.0.0.0".to_owned(),
@@ -6343,9 +5378,6 @@ fn deployment_bundle(
                 },
             ];
             if deployment.engine == mr_core::gpu::Engine::Basalt {
-                // Modal's web_server terminates the public edge and requires proxy auth. Basalt
-                // otherwise rejects non-loopback Host headers; '*' disables that check. No API
-                // key is generated or embedded here: Modal's requires_proxy_auth is the edge auth.
                 wiring.extend(["--allowed-host".to_owned(), "*".to_owned()]);
             }
             let mut extra = deployment.startup_flags.clone();
@@ -6372,9 +5404,6 @@ fn deployment_bundle(
     let serve_command_rows = {
         let mut out = String::new();
         for arg in &engine_args {
-            // A llama.cpp or Basalt container runs the binary and the downloaded model; the
-            // rows name the variables serve() defines for both instead of literal paths that do
-            // not exist until the container is up.
             if llama_mode && arg == "llama-server" {
                 out.push_str("\n        LLAMA_SERVER,");
                 continue;
@@ -6392,9 +5421,6 @@ fn deployment_bundle(
                 out.push_str("\n        MODEL_PATH,");
                 continue;
             }
-            // A batch app's server binds 8001 while Modal proxies 8000; the template
-            // spelled that port as the Python expression str(VLLM_PORT) so the number
-            // lives in one place (VLLM_PORT below). Keep that spelling.
             if deployment.mode == RentalMode::Batch && arg == "8001" {
                 out.push_str("\n        str(VLLM_PORT),");
             } else {
@@ -6406,12 +5432,7 @@ fn deployment_bundle(
         }
         out
     };
-    // Operator-supplied vLLM startup flags: each entry becomes one command-line argument, passed
-    // through verbatim after the generated ones so an explicit flag can override a default.
 
-    // What the recorded mode means for this file, in the file. A batch deployment gets the queue
-    // that decides when a batch ships, and the file says so; a streaming deployment keeps serving
-    // vLLM directly.
     let mode_note = match (deployment.mode, deployment.batch) {
         (RentalMode::Batch, Some(batch)) => {
             let when = match batch.fill {
@@ -6449,8 +5470,6 @@ fn deployment_bundle(
         ),
     };
 
-    // The assembler, when this deployment has a batch to assemble, and the two lines that differ
-    // between a batch app and a streaming one.
     let (batch_block, max_inputs, _vllm_port_arg, serve_tail) =
         match (deployment.mode, deployment.batch) {
             (RentalMode::Batch, Some(batch)) => {
@@ -6478,34 +5497,11 @@ fn deployment_bundle(
             ),
         };
 
-    // A gated repository needs a token inside the container, and the only place a token may live is
-    // a Modal secret the operator created. The file names it and mounts it; it never contains it.
-    // The Modal secret the container mounts is named by the deployment when the operator
-    // pointed it at an existing secret in their own workspace; otherwise the bundle keeps the
-    // name it has always used. Only the name is interpolated here; the token value never touches
-    // this file.
     let hf_secret_name = deployment
         .hf_secret_name
         .clone()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "manarouter-hf".to_owned());
-    // Whether the app mounts a secret is decided by whether the *deployment names one*, not by
-    // whether this build can see a token id.
-    //
-    // The old test was `hf_token.is_some()`, which is a stored *reference* to a token in the
-    // panel's vault - and the vault belongs to the panel, not to Modal. A deployment whose HF
-    // secret was created directly in the operator's Modal workspace (the documented way to serve
-    // a gated repo) therefore rendered **no** secret at all: vLLM started without `HF_TOKEN`,
-    // could not download the gated checkpoint, and the web server never opened its port. The
-    // container then died at the 300 s boot budget with nothing in the log but a timeout, which
-    // reads exactly like a slow boot rather than a missing credential.
-    //
-    // `hf_secret_name` is the honest signal: it is recorded by whoever set the deployment up and
-    // defaulted to the name every bundle has always mounted. Mounting a secret that does not
-    // exist fails the deploy loudly at `deploy` time, which is the correct failure for a gated
-    // repo configured without its secret; silently starting without one is not.
-    // A converting Basalt deployment also mounts it: conversion fetches the complete repository
-    // with HF_TOKEN when present, and the panel contract requires the secret for conversion.
     let converting = basalt_converts(deployment);
     let mounts_hf_secret =
         deployment.hf_secret_name.is_some() || deployment.hf_token.is_some() || converting;
@@ -6518,16 +5514,11 @@ fn deployment_bundle(
     } else {
         String::new()
     };
-    // A gated repository needs a token inside the container; a public one does not, and mounting an
-    // absent secret fails the deploy before the container even starts. The declaration and the
-    // mount must agree: this gates the mount on the declaration, not on `hf_token` alone.
     let secret_arg = if !secret_decl.is_empty() {
         "\n    secrets=[HF_SECRET],".to_owned()
     } else {
         String::new()
     };
-    // A converting Basalt deployment caches the source archive, the repo and the converted pack
-    // on a Modal volume so a cold start after the first reuses them instead of converting again.
     let volume_decl = if converting {
         "\nHF_CACHE = modal.Volume.from_name(\"manarouter-hf-cache\", create_if_missing=True)\n"
     } else {
@@ -6540,9 +5531,6 @@ fn deployment_bundle(
     };
     let startup_timeout = if converting { 3600 } else { 900 };
 
-    // Python dict literal for the image's environment, e.g. `{"A": "1", "B": "0"}`. Both the name
-    // and the value are string literals that come from this crate's own constants, so there is
-    // nothing operator-supplied to escape here.
     let image_env = {
         let pairs: Vec<String> = image_environment(&deployment.engine, gpu)
             .into_iter()
@@ -6551,9 +5539,6 @@ fn deployment_bundle(
         format!("{{{}}}", pairs.join(", "))
     };
 
-    // vLLM ships a pinned CUDA 13 image. llama.cpp and Basalt publish Linux archives rather
-    // than images: the container downloads the pinned release at boot/build time, so the image
-    // is a CUDA runtime base and the setup lines below do that once before serve() starts.
     let (image_base, build_steps, engine_setup) = if llama_mode {
         let tag = mr_core::lane::serve::LLAMA_TAG;
         let model_file = deployment.model_file.as_deref().unwrap_or("model.gguf");
@@ -6682,8 +5667,6 @@ def serve() -> None:
         startup_timeout = startup_timeout,
     );
 
-    // `PlatformSpec::deployment.has_detach_flag` is false for Modal, so the command is plain
-    // `modal deploy`: there is no detach flag to add.
     let command = format!("modal deploy {}", "modal_app.py");
     Ok(Bundle {
         id: format!("bundle-{}", &sha256_hex(&text)[..16]),
@@ -6693,7 +5676,6 @@ def serve() -> None:
     })
 }
 
-/// A Python string literal for `value`, safe against quotes, backslashes, and newlines.
 fn py_str(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -6711,11 +5693,6 @@ fn py_str(value: &str) -> String {
     out
 }
 
-/// Whether a change only takes effect when a process rebinds.
-///
-/// A listener's address is read once, at bind time, so changing it is the one edit in this module
-/// that a running process cannot adopt. Everything else — providers, accounts, models — lives in
-/// the routing snapshot, which the relay re-reads whenever its digest changes.
 fn change_needs_restart(before: &Config, after: &Config) -> Option<&'static str> {
     if before.relay.host != after.relay.host || before.relay.port != after.relay.port {
         return Some(
@@ -6731,19 +5708,10 @@ fn change_needs_restart(before: &Config, after: &Config) -> Option<&'static str>
     None
 }
 
-/// A provider id for a deployment: stable, lowercase, and derived from the account and repository
-/// so that applying the same deployment twice collides instead of duplicating.
 fn provider_id_for(shape: mr_core::rental::DeploymentShape<'_>) -> String {
-    // The same helper the panel and the derived URL use, so the provider id and the Modal app name
-    // cannot drift apart.
     mr_core::rental::app_slug(shape)
 }
 
-/// Why a value is not usable as a Modal workspace.
-///
-/// A workspace is a DNS label in `https://<workspace>--<app>-serve.modal.run`, so it is validated
-/// as one rather than guessed at; normalising it silently would record a workspace the operator
-/// did not type, and the derived URL with it.
 fn workspace_problem(workspace: &str) -> Option<String> {
     if workspace.is_empty() {
         return Some("`workspace` must not be empty".to_owned());
@@ -6766,7 +5734,6 @@ fn workspace_problem(workspace: &str) -> Option<String> {
     None
 }
 
-/// Why a value is not usable as an account id.
 fn slug_problem(id: &str) -> Option<String> {
     if id.is_empty() {
         return Some("the account `id` must not be empty".to_owned());
@@ -6792,7 +5759,6 @@ fn slug_problem(id: &str) -> Option<String> {
     None
 }
 
-/// Why a value is not usable as a Hugging Face repository id.
 fn repo_problem(repo: &str) -> Option<String> {
     if repo.is_empty() {
         return Some("the repository id must not be empty".to_owned());
@@ -6821,10 +5787,6 @@ fn repo_problem(repo: &str) -> Option<String> {
     None
 }
 
-/// Replace every occurrence of `secret` in a JSON value with `[redacted]`, recursively.
-///
-/// This is the last line of defence, not the first: no code path above puts a token into a
-/// response. It exists so that a future error message which interpolates one cannot leak it.
 pub fn scrub_secret(value: &mut Value, secret: Option<&str>) {
     let Some(secret) = secret.filter(|secret| !secret.is_empty()) else {
         return;
@@ -6857,11 +5819,6 @@ pub fn scrub_secret(value: &mut Value, secret: Option<&str>) {
     }
 }
 
-/// A non-empty trimmed string field.
-///
-/// This module's form reads every field through this one filter, so a field the panel always
-/// sends — the edit window posts every input it holds — is treated the same way everywhere:
-/// blank means absent.
 fn string_field(map: &Map<String, Value>, key: &str) -> Option<String> {
     map.get(key)
         .and_then(Value::as_str)
@@ -6870,13 +5827,6 @@ fn string_field(map: &Map<String, Value>, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The `engine` field, validated against mr-core's known engine table.
-///
-/// The engine is spelled as the id the catalog publishes (`vllm`, `llamacpp`, `basalt`,
-/// `maya`); anything else is refused with the valid ids named, because an unknown engine
-/// silently falling back to vLLM would deploy a container the record does not describe.
-/// Parsing goes through [`mr_core::gpu::Engine::parse`] so the stored record and the
-/// serving command agree on one spelling.
 fn engine_field(
     map: &Map<String, Value>,
     key: &str,
@@ -6897,14 +5847,6 @@ fn engine_field(
     Ok(Some(mr_core::gpu::Engine::parse(&raw)))
 }
 
-/// The four engine-facing deployment fields, applied to a record from a create/update body.
-///
-/// One helper for both handlers so the grammar cannot drift: `engine` must name a known
-/// engine, `model_file` a non-empty path, `gpu_utilization` the fraction of VRAM the
-/// server may claim (0.1..=1.0 — outside that band the container either OOMs the host or
-/// starves itself), and `command_override` a non-empty command mr-core's splitter can
-/// read. Absent fields leave the record alone, which is what an update of one field needs;
-/// explicit `null` clears the optional ones, the same grammar `max_model_len` follows.
 fn apply_engine_fields(
     map: &Map<String, Value>,
     deployment: &mut mr_core::rental::RentalDeployment,
@@ -6921,11 +5863,6 @@ fn apply_engine_fields(
                     "`model_file` must be a non-empty string or null",
                 )
             })?;
-            // The file is spliced into the generated bundle and a Hub URL, so it must be a plain
-            // relative path (no `..`, quotes aside from what the bundle escapes). The engine picks
-            // the suffix: Basalt takes a `.basalt` pack and converts the repository's safetensors
-            // checkpoint when `model_file` is absent; every other engine takes a GGUF file unless
-            // a `.basalt` pack is named explicitly.
             let basalt_engine = matches!(deployment.engine, mr_core::gpu::Engine::Basalt);
             let valid = if basalt_engine {
                 mr_core::notebook::valid_basalt_file(&file)
@@ -6995,7 +5932,6 @@ fn apply_engine_fields(
     Ok(())
 }
 
-/// `config` with `account` in [`Config::rental_accounts`], replacing any entry with the same id.
 fn with_hf_token(config: &Config, token: &HuggingFaceToken) -> Config {
     let mut next = config.clone();
     next.huggingface_tokens
@@ -7012,47 +5948,16 @@ fn with_account(config: &Config, account: &RentalAccount) -> Config {
     next
 }
 
-// -- Serve deployments ---------------------------------------------------------------
-//
-// A Kaggle serve run publishes an OpenAI-compatible llama.cpp endpoint at an ephemeral tunnel
-// URL. This action turns one into an ordinary provider plus the alias it publishes itself under,
-// so an operator who has just started a model can call it by name without hand-editing config:
-//
-//   create-serve-deployment { account, username, job, base_url }
-//     -> provider kaggle-<slug>, alias kaggle/<model> -> kaggle-<slug>/<model>, model entry.
-//
-// The provider serves with NO credential at all, which is the correct shape here rather than a
-// shortcut: the tunnel is open, llama-server asks for no key, and the relay already knows how to
-// send no Authorization header (AuthKind::Bearer with an account that names no vault slot of its
-// own). Recording a fake secret would be worse - it would be sent upstream and ignored.
-//
-// It is deliberately separate from create-deployment: that action generates and deploys a Modal
-// app through the Modal CLI, which has no Kaggle equivalent. A Kaggle serve IS a running kernel;
-// this action records it once its URL is known.
-
-/// The request body for binding a serve run to a provider.
 #[derive(Debug, Deserialize)]
 pub struct ServeDeploymentSpec {
-    /// The Kaggle rental account that owns the kernel.
     pub account: String,
-    /// The Kaggle username that owns the notebook.
     pub username: String,
-    /// The model to serve.
     pub job: mr_core::lane::serve::ServeJob,
-    /// The published OpenAI-compatible base URL, once the kernel has printed it.
-    ///
-    /// Required rather than derived: the tunnel hostname is minted per session and cannot be
-    /// guessed. The panel passes what harvest_endpoint read out of the kernel log.
     pub base_url: String,
-    /// Optional provider-id override; defaults to kaggle-<model slug>.
     #[serde(default)]
     pub provider_id: Option<String>,
 }
 
-/// The provider id a serve deployment publishes under.
-///
-/// Derived from the platform and the model, so the same model on the same platform always lands
-/// on the same provider id - a second call updates rather than duplicating.
 pub(crate) fn serve_provider_id(platform: &str, model_file: &str) -> String {
     let model = model_file
         .rsplit('/')
@@ -7080,7 +5985,6 @@ pub(crate) fn serve_provider_id(platform: &str, model_file: &str) -> String {
     )
 }
 
-/// Why a base URL is not usable for a serve deployment.
 fn serve_base_url_problem(base_url: &str) -> Option<String> {
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
@@ -7097,7 +6001,6 @@ fn serve_base_url_problem(base_url: &str) -> Option<String> {
     None
 }
 
-/// Bind a published Kaggle serve endpoint to a provider and the alias it publishes under.
 async fn create_serve_deployment(state: &AppState, map: &Map<String, Value>) -> ApiResult<Value> {
     let spec: ServeDeploymentSpec =
         serde_json::from_value(Value::Object(map.clone())).map_err(|e| {
@@ -7122,7 +6025,6 @@ async fn create_serve_deployment(state: &AppState, map: &Map<String, Value>) -> 
         ));
     }
 
-    // The account must exist and be a Kaggle one: the kernel it names is a Kaggle kernel.
     let current = state.current_config().await;
     let account = current
         .rental_accounts
@@ -7170,14 +6072,10 @@ async fn create_serve_deployment(state: &AppState, map: &Map<String, Value>) -> 
     let current = state.current_config().await;
     let mut next = current.clone();
 
-    // One provider per (platform, model): update in place so a re-published tunnel replaces the
-    // stale URL instead of accumulating a second provider for the same model.
     let existing = next
         .providers
         .iter()
         .position(|p| p.id.as_ref() == provider_id);
-    // Only a provider this action created may be replaced in place: an explicit `provider_id` that
-    // names some other provider (a hosted API, a rental) must not overwrite it.
     if let Some(position) = existing {
         if !next.providers[position].extra.contains_key("serve") {
             return Err(ApiError::conflict(format!(
@@ -7188,11 +6086,7 @@ async fn create_serve_deployment(state: &AppState, map: &Map<String, Value>) -> 
     }
     let mut provider = mr_core::Provider::new(provider_id.clone(), Dialect::OpenAi, &base_url);
     provider.label = Some(format!("{model_id} ({platform} tunnel)"));
-    // Bearer with no stored secret: the relay sends no Authorization header at all, which is what
-    // an open llama-server wants. See AuthKind and apply_auth.
     provider.auth = AuthKind::Bearer;
-    // A quick tunnel can hold a response open while the model thinks; the defaults are tuned for
-    // hosted APIs that answer promptly.
     provider.idle_timeout_ms = 0;
     provider.total_timeout_ms = 0;
     provider.note = Some(
@@ -7203,19 +6097,11 @@ async fn create_serve_deployment(state: &AppState, map: &Map<String, Value>) -> 
         json!({"id": model_id, "context_length": spec.job.ctx}),
     )
     .map_err(|e| ApiError::internal(format!("the model entry could not be built: {e}")))?];
-    // No credential of its own: an account with no secret_ref is the serves-without-a-credential
-    // shape the relay already understands, and it is what keeps a fake secret from being sent
-    // upstream.
     let mut account_row = mr_core::Account::new(format!("{model_id} tunnel"));
     account_row.secret_ref = None;
     account_row.max_concurrent = 1;
     provider.accounts = vec![account_row];
 
-    // The job's own parameters are recorded beside the identity, because a wake has to render the
-    // same kernel again from nothing but this record: the relay knows which provider it was about
-    // to call and nothing else, so anything missing here is a machine that cannot be restarted.
-    // `model_repo` in particular is not derivable from the model file name - it is the Hugging
-    // Face repository, which the operator picked and the file name does not encode.
     let serve_record = json!({
         "platform": platform,
         "account": spec.account,
@@ -7247,9 +6133,6 @@ async fn create_serve_deployment(state: &AppState, map: &Map<String, Value>) -> 
         None => next.providers.push(provider),
     }
 
-    // The alias the deployment publishes itself under. Replaced rather than duplicated, and
-    // marked generated so the loader's scrub rule keeps it (serve_alias_name always emits a live
-    // prefix).
     let alias = mr_core::Alias {
         from: alias_from.clone(),
         to: alias_to.clone(),
@@ -7408,8 +6291,6 @@ mod bundle_tests {
             assert_eq!(found["path"], json!(bin.display().to_string()));
         }
 
-        // Cache directories for `uv`/`pip` stay inside the writable install root rather than
-        // `$HOME/.cache`, which is read-only under `ProtectHome=read-only`.
         let cache_root = dir.path().join(".modal-cli-cache");
         let env = modal_install_env(&cache_root);
         for (key, value) in &env {
@@ -7485,7 +6366,6 @@ mod bundle_tests {
         assert!(payload.contains(token));
         #[cfg(unix)]
         assert_eq!(std::fs::read_to_string(&mode_log).unwrap().trim(), "600");
-        // The private payload file is removed before returning.
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)

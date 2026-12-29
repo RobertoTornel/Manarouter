@@ -1,29 +1,26 @@
-// view-overview.js — health summary, system inventory, relay reachability,
-// routing presets, and live request dispatch telemetry.
-
 import { api } from './api.js';
 import { h, chip, spinner } from './dom.js';
 import { formatUptime, formatAge, truncateMiddle, relayProbeUrl, extractList } from './format.js';
 import { comboRoutePreview, recentCombos } from './combo-live.js';
 import { buildConfigFixes, loadConfigProblems } from './config-fixes.js';
 
+function kvRow(label, attrs, ...content) {
+  return h('div', { class: 'kv-row' }, h('dt', {}, label), h('dd', attrs, ...content));
+}
+
 export async function renderOverview(mount, ctx) {
   const root = h('div', { class: 'overview-root' });
   mount.replaceChildren(root);
 
   const statGrid = h('div', { class: 'stat-grid stat-grid-resources' });
-  const coreGrid = h('div', { class: 'overview-core-grid' });
   const relayCard = h('section', { class: 'card overview-infra-card', 'aria-label': 'Relay' });
   const conductorCard = h('section', { class: 'card overview-infra-card', 'aria-label': 'Control plane' });
-  coreGrid.append(relayCard, conductorCard);
-
-  // The degraded-configuration banner, above the infrastructure cards: when the configuration
-  // will not load, that fact is the most important thing on this page and belongs at its top.
+  const coreGrid = h('div', { class: 'overview-core-grid' }, relayCard, conductorCard);
   const fixesSlot = h('div', { class: 'config-fixes-slot' });
 
-  /** Re-read the problems and repaint the banner. Called on load and after every repair. */
   async function refreshConfigFixes() {
     const state = await loadConfigProblems();
+    if (!mount.isConnected) return;
     const block = buildConfigFixes(state, {
       reload: () => refreshConfigFixes(),
       onEditRaw: () => { window.location.hash = '#/settings'; },
@@ -31,21 +28,19 @@ export async function renderOverview(mount, ctx) {
     fixesSlot.replaceChildren(...(block ? [block] : []));
   }
 
-  const combosCard = h('section', { class: 'card overview-combos-card', 'aria-label': 'Combos' });
-  const combosHead = h('div', { class: 'overview-section-head' },
-    h('div', { class: 'overview-section-title' },
-      h('h2', {}, 'Combos'),
-      h('span', { class: 'count', 'data-combos-count': '' }, 'Loading…')));
+  const combosCount = h('span', { class: 'count', 'data-combos-count': '' }, 'Loading…');
   const combosGrid = h('div', { class: 'overview-combos-grid' });
-  combosCard.append(combosHead, combosGrid);
+  const combosCard = h('section', { class: 'card overview-combos-card', 'aria-label': 'Combos' },
+    h('div', { class: 'overview-section-head' },
+      h('div', { class: 'overview-section-title' }, h('h2', {}, 'Combos'), combosCount)),
+    combosGrid);
 
-  const activityCard = h('section', { class: 'card overview-activity-card', 'aria-label': 'Recent requests' });
-  const activityHead = h('div', { class: 'overview-section-head' },
-    h('div', { class: 'overview-section-title' },
-      h('h2', {}, 'Recent requests'),
-      h('span', { class: 'count', 'data-activity-count': '' }, 'Loading…')));
+  const activityCount = h('span', { class: 'count', 'data-activity-count': '' }, 'Loading…');
   const activityTableWrap = h('div', { class: 'table-scroll overview-activity-scroll' });
-  activityCard.append(activityHead, activityTableWrap);
+  const activityCard = h('section', { class: 'card overview-activity-card', 'aria-label': 'Recent requests' },
+    h('div', { class: 'overview-section-head' },
+      h('div', { class: 'overview-section-title' }, h('h2', {}, 'Recent requests'), activityCount)),
+    activityTableWrap);
 
   root.append(fixesSlot, coreGrid, statGrid, combosCard, activityCard);
 
@@ -55,7 +50,7 @@ export async function renderOverview(mount, ctx) {
   let relayState = { status: 'probing', url: '', ms: null, err: null };
 
   function statBox(label, value, sub, route) {
-    const box = h('button', {
+    return h('button', {
       class: 'stat overview-stat-btn',
       type: 'button',
       title: `View ${label} (${value})`,
@@ -64,13 +59,11 @@ export async function renderOverview(mount, ctx) {
       h('div', { class: 'k' }, label),
       h('div', { class: 'v mono' }, value),
       h('div', { class: 's' }, sub));
-    return box;
   }
 
   function renderStats(health) {
-    statGrid.replaceChildren();
     if (!health) {
-      statGrid.append(h('div', { class: 'stat' },
+      statGrid.replaceChildren(h('div', { class: 'stat' },
         h('div', { class: 'k' }, 'CONTROL PLANE'),
         h('div', { class: 'v' }, 'UNREACHABLE'),
         h('div', { class: 's' }, 'Process socket not responding')));
@@ -78,40 +71,31 @@ export async function renderOverview(mount, ctx) {
     }
 
     const counts = health.counts ?? {};
-    const provList = cachedProviders;
     const totalAccounts = counts.accounts
-      ?? provList.reduce((acc, p) => acc + (p.accounts?.length ?? 0), 0);
-    const totalModels = provList.reduce((acc, p) => {
+      ?? cachedProviders.reduce((acc, p) => acc + (p.accounts?.length ?? 0), 0);
+    const totalModels = cachedProviders.reduce((acc, p) => {
       if (Array.isArray(p.models)) return acc + p.models.length;
       if (typeof p.model_count === 'number') return acc + p.model_count;
       return acc;
     }, 0);
 
-    const modelDisplay = totalModels > 0 ? totalModels.toLocaleString() : '—';
-    const comboDisplay = String(counts.combos ?? cachedCombos.length ?? 0);
-    const provDisplay = String(counts.providers ?? provList.length ?? 0);
-    const accDisplay = String(totalAccounts);
-    const keyDisplay = String(counts.keys ?? '—');
-    const aliasDisplay = String(counts.aliases ?? '—');
-
-    statGrid.append(
-      statBox('PROVIDERS', provDisplay, 'configured upstreams', '#/providers'),
-      statBox('ACCOUNTS', accDisplay, 'credentials in vault', '#/providers'),
-      statBox('MODELS', modelDisplay, 'catalogue models', '#/models'),
-      statBox('COMBOS', comboDisplay, 'routing presets', '#/combos'),
-      statBox('CLIENT KEYS', keyDisplay, 'caller credentials', '#/keys'),
-      statBox('ALIASES', aliasDisplay, 'model rewrites', '#/aliases'),
+    statGrid.replaceChildren(
+      statBox('PROVIDERS', String(counts.providers ?? cachedProviders.length ?? 0), 'configured upstreams', '#/providers'),
+      statBox('ACCOUNTS', String(totalAccounts), 'credentials in vault', '#/providers'),
+      statBox('MODELS', totalModels > 0 ? totalModels.toLocaleString() : '—', 'catalogue models', '#/models'),
+      statBox('COMBOS', String(counts.combos ?? cachedCombos.length ?? 0), 'routing presets', '#/combos'),
+      statBox('CLIENT KEYS', String(counts.keys ?? '—'), 'caller credentials', '#/keys'),
+      statBox('ALIASES', String(counts.aliases ?? '—'), 'model rewrites', '#/aliases'),
     );
   }
 
   function renderConductor(health) {
-    conductorCard.replaceChildren();
     const configError = health?.config_error ?? null;
     const isDegraded = Boolean(configError);
     const isHealthy = Boolean(health) && !isDegraded;
     const headRow = h('div', { class: 'infra-head' },
       h('div', { class: 'infra-title-wrap' },
-        h('span', { class: 'dot ' + (isHealthy ? 'dot-green' : isDegraded ? 'dot-amber' : 'dot-red'), 'aria-hidden': 'true' }),
+        h('span', { class: `dot ${isHealthy ? 'dot-green' : isDegraded ? 'dot-amber' : 'dot-red'}`, 'aria-hidden': 'true' }),
         h('h2', {}, 'Control plane')),
       isHealthy
         ? chip('Healthy', 'chip-green')
@@ -122,45 +106,33 @@ export async function renderOverview(mount, ctx) {
     const ctrlPort = ctx.state.ports?.control?.port ?? 20901;
     const ctrlHost = ctx.state.ports?.control?.host ?? '0.0.0.0';
     const digest = health?.snapshot?.digest;
-    const snapshotText = digest ? truncateMiddle(digest, 10, 8) : 'none';
     const snapshotAge = digest ? formatAge(health.snapshot?.built_at) : null;
-    const uptimeText = health ? formatUptime(health.uptime_secs) : '—';
-    const versionText = String(health?.version ?? '?');
 
-    const kv = h('dl', { class: 'kv infra-kv' },
-      h('div', { class: 'kv-row' },
-        h('dt', {}, 'SOCKET'),
-        h('dd', { class: 'mono' }, `${ctrlHost}:${ctrlPort}`)),
-      h('div', { class: 'kv-row' },
-        h('dt', {}, 'VERSION'),
-        h('dd', { class: 'mono' }, `v${versionText}`)),
-      h('div', { class: 'kv-row' },
-        h('dt', {}, 'UPTIME'),
-        h('dd', { class: 'mono', 'data-live': 'uptime' }, uptimeText)),
-      h('div', { class: 'kv-row' },
-        h('dt', {}, 'SNAPSHOT'),
-        h('dd', { class: 'mono', title: digest ? `digest ${digest}` : '' },
-          snapshotText,
-          snapshotAge ? h('span', { class: 'kv-note' }, `built ${snapshotAge}`) : null)),
-      h('div', { class: 'kv-row' },
-        h('dt', {}, 'CONSOLE AUTH'),
-        h('dd', {},
-          health?.password_set
-            ? chip('PASSWORD PROTECTED', 'chip-green')
-            : chip('No password', 'chip-amber'))),
+    const dl = h('dl', { class: 'kv infra-kv' },
+      kvRow('SOCKET', { class: 'mono' }, `${ctrlHost}:${ctrlPort}`),
+      kvRow('VERSION', { class: 'mono' }, `v${String(health?.version ?? '?')}`),
+      kvRow('UPTIME', { class: 'mono', 'data-live': 'uptime' }, health ? formatUptime(health.uptime_secs) : '—'),
+      kvRow('SNAPSHOT', { class: 'mono', title: digest ? `digest ${digest}` : '' },
+        digest ? truncateMiddle(digest, 10, 8) : 'none',
+        snapshotAge ? h('span', { class: 'kv-note' }, `built ${snapshotAge}`) : null),
+      kvRow('CONSOLE AUTH', {},
+        health?.password_set
+          ? chip('PASSWORD PROTECTED', 'chip-green')
+          : chip('No password', 'chip-amber')));
+
+    conductorCard.replaceChildren(
+      headRow,
+      dl,
+      isDegraded
+        ? h('div', { class: 'form-errors', role: 'alert' },
+            h('strong', {}, 'Configuration error — panel started degraded. '),
+            h('span', {}, configError),
+            h('div', { class: 'kv-note' }, health?.hint ?? 'Fix config.json, then restart the control plane.'))
+        : null,
     );
-
-    conductorCard.append(headRow, kv);
-    if (isDegraded) {
-      conductorCard.append(h('div', { class: 'form-errors', role: 'alert' },
-        h('strong', {}, 'Configuration error — panel started degraded. '),
-        h('span', {}, configError),
-        h('div', { class: 'kv-note' }, health?.hint ?? 'Fix config.json, then restart the control plane.')));
-    }
   }
 
   function renderRelay() {
-    relayCard.replaceChildren();
     const isUp = relayState.status === 'up';
     const isProbing = relayState.status === 'probing';
     const relayPort = ctx.state.ports?.relay?.port ?? 20900;
@@ -168,7 +140,7 @@ export async function renderOverview(mount, ctx) {
 
     const headRow = h('div', { class: 'infra-head' },
       h('div', { class: 'infra-title-wrap' },
-        h('span', { class: 'dot ' + (isUp ? 'dot-green' : isProbing ? 'dot-idle' : 'dot-red'), 'aria-hidden': 'true' }),
+        h('span', { class: `dot ${isUp ? 'dot-green' : isProbing ? 'dot-idle' : 'dot-red'}`, 'aria-hidden': 'true' }),
         h('h2', {}, 'Relay')),
       isUp
         ? chip('Online', 'chip-green')
@@ -189,46 +161,27 @@ export async function renderOverview(mount, ctx) {
         ? h('span', { class: 'kv-note mono' }, 'Testing socket…')
         : h('span', { class: 'kv-err mono' }, 'No response on loopback');
 
-    const kv = h('dl', { class: 'kv infra-kv' },
-      h('div', { class: 'kv-row' },
-        h('dt', {}, 'LISTEN SOCKET'),
-        h('dd', { class: 'mono' }, `${relayHost}:${relayPort}`)),
-      h('div', { class: 'kv-row' },
-        h('dt', {}, 'INTERFACES'),
-        h('dd', { class: 'mono' }, 'OpenAI (/v1) + Anthropic (/v1/messages)')),
-      h('div', { class: 'kv-row' },
-        h('dt', {}, 'PROBE STATUS'),
-        h('dd', {}, statusNote, h('span', { class: 'kv-actions' }, probeBtn))),
-      h('div', { class: 'kv-row' },
-        h('dt', {}, 'PROBE TARGET'),
-        h('dd', { class: 'mono kv-url' }, relayState.url || `http://127.0.0.1:${relayPort}/healthz`)),
-      h('div', { class: 'kv-row' },
-        h('dt', {}, 'FAILOVER POLICY'),
-        h('dd', {}, chip('AUTOMATIC RESET-AWARE', 'chip-neutral'))),
-    );
+    const dl = h('dl', { class: 'kv infra-kv' },
+      kvRow('LISTEN SOCKET', { class: 'mono' }, `${relayHost}:${relayPort}`),
+      kvRow('INTERFACES', { class: 'mono' }, 'OpenAI (/v1) + Anthropic (/v1/messages)'),
+      kvRow('PROBE STATUS', {}, statusNote, h('span', { class: 'kv-actions' }, probeBtn)),
+      kvRow('PROBE TARGET', { class: 'mono kv-url' }, relayState.url || `http://127.0.0.1:${relayPort}/healthz`),
+      kvRow('FAILOVER POLICY', {}, chip('AUTOMATIC RESET-AWARE', 'chip-neutral')));
 
-    relayCard.append(headRow, kv);
+    relayCard.replaceChildren(headRow, dl);
   }
 
   function renderCombos() {
-    combosGrid.replaceChildren();
-    const combos = cachedCombos;
-    const activityPayload = { entries: cachedActivity };
-    const recents = recentCombos(activityPayload, { now: Date.now() });
+    const recents = recentCombos({ entries: cachedActivity }, { now: Date.now() });
     const recentsMap = new Map(recents.map((r) => [r.combo, r]));
+    combosCount.textContent = `${cachedCombos.length} total · ${recents.length} active in 5 min`;
 
-    const countSpan = combosHead.querySelector('[data-combos-count]');
-    const activeCount = recents.length;
-    if (countSpan) {
-      countSpan.textContent = `${combos.length} total · ${activeCount} active in 5 min`;
-    }
-
-    if (!combos.length) {
-      combosGrid.append(h('div', { class: 'overview-empty' }, 'No routing combos configured.'));
+    if (!cachedCombos.length) {
+      combosGrid.replaceChildren(h('div', { class: 'overview-empty' }, 'No routing combos configured.'));
       return;
     }
 
-    for (const c of combos) {
+    combosGrid.replaceChildren(...cachedCombos.map((c) => {
       const recent = recentsMap.get(c.name);
       const preview = comboRoutePreview(c, recent);
       const isLive = preview.live;
@@ -236,15 +189,15 @@ export async function renderOverview(mount, ctx) {
       const stepCount = c.steps?.length ?? 0;
       const strategyName = c.strategy === 'reset-aware-priority' ? 'RESET-AWARE' : (c.strategy ?? 'priority').toUpperCase();
 
-      const tile = h('button', {
-        class: 'overview-combo-tile' + (isActive ? ' is-active' : ''),
+      return h('button', {
+        class: `overview-combo-tile${isActive ? ' is-active' : ''}`,
         type: 'button',
         title: `Open combo ${c.name}`,
         onclick: () => ctx.navigate(`#/combos/${encodeURIComponent(c.name)}`),
       },
         h('div', { class: 'combo-tile-top' },
           h('div', { class: 'combo-tile-name-wrap' },
-            h('span', { class: 'dot ' + (isLive ? 'dot-green' : isActive ? 'dot-idle' : 'dot-neutral'), 'aria-hidden': 'true' }),
+            h('span', { class: `dot ${isLive ? 'dot-green' : isActive ? 'dot-idle' : 'dot-neutral'}`, 'aria-hidden': 'true' }),
             h('span', { class: 'combo-tile-name' }, c.name)),
           chip(strategyName, 'chip-neutral')),
         h('div', { class: 'combo-tile-route mono', title: preview.title }, preview.route),
@@ -255,40 +208,20 @@ export async function renderOverview(mount, ctx) {
             : isActive
               ? chip(`${recent.count} calls · ${formatAge(recent.lastStartedAt)}`, 'chip-green')
               : chip('Idle', 'chip-neutral')));
-
-      combosGrid.append(tile);
-    }
+    }));
   }
 
   function renderActivity() {
-    activityTableWrap.replaceChildren();
-    const entries = cachedActivity;
-    const countSpan = activityHead.querySelector('[data-activity-count]');
-    if (countSpan) {
-      countSpan.textContent = `${Math.min(20, entries.length)} of ${entries.length}`;
-    }
+    activityCount.textContent = `${Math.min(20, cachedActivity.length)} of ${cachedActivity.length}`;
 
-    if (!entries.length) {
-      activityTableWrap.append(h('div', { class: 'overview-empty' },
+    if (!cachedActivity.length) {
+      activityTableWrap.replaceChildren(h('div', { class: 'overview-empty' },
         'No recent request activity recorded in relay ring buffer.'));
       return;
     }
 
-    const tbl = h('table', { class: 'tbl overview-activity-tbl' },
-      h('thead', {},
-        h('tr', {},
-          h('th', {}, 'TIMESTAMP'),
-          h('th', {}, 'COMBO'),
-          h('th', {}, 'REQUESTED MODEL'),
-          h('th', {}, 'DISPATCHED STEP'),
-          h('th', { class: 'num' }, 'LATENCY'),
-          h('th', { class: 'num' }, 'STATUS'))),
-      h('tbody', {}));
-
-    const tbody = tbl.querySelector('tbody');
     const now = Date.now();
-
-    for (const item of entries.slice(0, 20)) {
+    const rows = cachedActivity.slice(0, 20).map((item) => {
       const isRunning = item.finished_at == null && item.outcome == null;
       let durationStr = '—';
       if (item.started_at && item.finished_at) {
@@ -304,7 +237,7 @@ export async function renderOverview(mount, ctx) {
           ? chip('200 OK', 'chip-green')
           : chip(String(item.outcome ?? 'FAILED').toUpperCase(), 'chip-red');
 
-      const tr = h('tr', {},
+      return h('tr', {},
         h('td', { class: 'mono cell-dim' }, formatAge(item.started_at, now)),
         h('td', {},
           item.combo === 'direct'
@@ -318,11 +251,17 @@ export async function renderOverview(mount, ctx) {
         h('td', { class: 'mono cell-highlight', title: item.step }, item.step || '—'),
         h('td', { class: 'num mono' }, durationStr),
         h('td', { class: 'num' }, outcomeChip));
+    });
 
-      tbody.append(tr);
-    }
-
-    activityTableWrap.append(tbl);
+    activityTableWrap.replaceChildren(h('table', { class: 'tbl overview-activity-tbl' },
+      h('thead', {}, h('tr', {},
+        h('th', { scope: 'col' }, 'TIMESTAMP'),
+        h('th', { scope: 'col' }, 'COMBO'),
+        h('th', { scope: 'col' }, 'REQUESTED MODEL'),
+        h('th', { scope: 'col' }, 'DISPATCHED STEP'),
+        h('th', { scope: 'col', class: 'num' }, 'LATENCY'),
+        h('th', { scope: 'col', class: 'num' }, 'STATUS'))),
+      h('tbody', {}, ...rows)));
   }
 
   async function probeRelay() {
@@ -349,20 +288,21 @@ export async function renderOverview(mount, ctx) {
       await fetch(url, { mode: 'no-cors', cache: 'no-store', signal: controller.signal });
       ok = true;
     } catch (err) {
-      ok = false;
       relayState.err = String(err?.message ?? 'Fetch failed');
     } finally {
       clearTimeout(bail);
     }
 
     if (!mount.isConnected) return;
-    const elapsed = Math.round(performance.now() - start);
-    relayState = { status: ok ? 'up' : 'down', url, ms: elapsed, err: ok ? null : relayState.err };
+    relayState = {
+      status: ok ? 'up' : 'down',
+      url,
+      ms: Math.round(performance.now() - start),
+      err: ok ? null : relayState.err,
+    };
     renderRelay();
   }
 
-  // Health ticks arrive every 5 s and do not wait for this fetch, so a slow round can overlap the
-  // next one. Last-request-wins: an older round that finishes late must not overwrite newer data.
   let dataSeq = 0;
   async function refreshData() {
     if (!mount.isConnected) return;

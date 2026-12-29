@@ -1,19 +1,8 @@
-// view-gpu-rentals.js — rented GPU capacity behind one route.
-//
-// Inventory: deployments (model + engine chip, endpoint, state, monthly cap bar, per-row
-// Deploy/Stop/Restart/Logs/Edit/Delete), accounts (drag-priority rows, fingerprints only)
-// and HF tokens. Setup: one dialog — Platform, GPU, Serving engine, Model (drop target +
-// probe), Quant, Stream/Batch, Context with the derived max concurrency under it, an
-// Advanced disclosure (cache quant, requantize, non-approved-N in red, GPU utilization,
-// command preview + override), then the review footer with the monthly cap.
-//
-// The arithmetic lives in gpu-setup-model.js; this file renders and posts. No innerHTML:
-// server strings enter the DOM as text nodes through h(). No command-line instructions.
-
 import { api } from './api.js';
 import { createNotebook } from './gpu-notebook.js';
 import { h, chip, emptyState, errorBlock, field } from './dom.js';
 import { contentDialog } from './dialog.js';
+import { healthChipClass } from './format.js';
 import { cacheQuantField, contextField, modelFields, weightQuantField } from './gpu-model-fields.js';
 import { serveKaggleModel, showKaggleServes } from './kaggle-serving.js';
 import { oauthControls, oauthStart, redirectPaste } from './oauth.js';
@@ -111,17 +100,8 @@ function usd(v) {
   return n == null ? '—' : '$' + n.toFixed(2);
 }
 
-const RED_STATES = ['dead', 'error', 'unhealthy', 'failed', 'down', 'unreachable'];
-const AMBER_STATES = ['degraded', 'warning', 'pending', 'starting', 'restarting', 'cooling', 'cooldown'];
-const GREEN_STATES = ['healthy', 'ok', 'active', 'up', 'ready', 'running', 'connected'];
-
 function stateChip(word) {
-  const v = String(word ?? '').toLowerCase();
-  const cls = RED_STATES.includes(v) ? 'chip-red'
-    : AMBER_STATES.includes(v) ? 'chip-amber'
-    : GREEN_STATES.includes(v) ? 'chip-green'
-    : 'chip-neutral';
-  return chip(dashes(word), cls);
+  return chip(dashes(word), healthChipClass(word));
 }
 
 function engineChip(dep) {
@@ -155,6 +135,39 @@ function capBar(spent, cap, label) {
   return box;
 }
 
+function modalCliPrompt({ className, description, detail = '', onInstalled = null, showAccept = true }) {
+  const container = h('div', { class: className, role: 'group', 'aria-label': 'Modal CLI needed' });
+  const renderPanel = (message, { busy = false, allowAccept = showAccept, error = null } = {}) => {
+    container.toggleAttribute('aria-busy', busy);
+    const items = [
+      h('strong', { class: 'gpu-cli-needed-title' }, 'Modal cli needed'),
+      h('span', { class: 'hint' }, description),
+      message ? h('span', { class: 'hint' }, message) : null,
+    ].filter(Boolean);
+    if (allowAccept) {
+      const accept = button('Accept', async () => {
+        accept.disabled = true;
+        renderPanel('Installing the Modal CLI…', { busy: true, allowAccept: false });
+        try {
+          const reply = await applyCall({ action: 'install-modal-cli' });
+          if (!reply?.installed) {
+            throw new Error(asString(reply?.message) || 'The Modal CLI installer did not report success.');
+          }
+          renderPanel('Modal CLI installed. Retrying…', { busy: true, allowAccept: false });
+          if (onInstalled) await onInstalled();
+        } catch (err) {
+          renderPanel('The Modal CLI install failed.', { allowAccept: true, error: err });
+        }
+      }, { className: 'btn btn-primary' });
+      items.push(h('div', { class: 'gpu-actions' }, accept));
+    }
+    if (error) items.push(errorBlock(error));
+    container.replaceChildren(...items);
+  };
+  renderPanel(detail);
+  return container;
+}
+
 function outcomeBlock(outcome, { onAcceptCli = null } = {}) {
   if (!outcome) return null;
   const box = h('div', { class: 'gpu-outcome' });
@@ -170,37 +183,15 @@ function outcomeBlock(outcome, { onAcceptCli = null } = {}) {
     box.append(h('span', { class: 'hint' }, outcome.detail || 'The conductor refused the request.'));
     return box;
   }
-  const prompt = (message = outcome.detail || '') => {
-    const panel = h('div', { class: 'gpu-cli-needed', role: 'group', 'aria-label': 'Modal CLI needed' },
-      h('strong', { class: 'gpu-cli-needed-title' }, 'Modal cli needed'),
-      h('span', { class: 'hint' }, 'The Modal CLI is required on the conductor host to deploy or control deployments.'),
-      h('span', { class: 'hint' }, message));
-    if (!onAcceptCli) return panel;
-    const accept = button('Accept', async () => {
-      accept.disabled = true;
-      box.replaceChildren(prompt('Installing the Modal CLI…'));
-      box.lastChild.setAttribute('aria-busy', 'true');
-      try {
-        const reply = await applyCall({ action: 'install-modal-cli' });
-        if (!reply?.installed) {
-          throw new Error(asString(reply?.message) || 'The Modal CLI installer did not report success.');
-        }
-        box.replaceChildren(prompt('Modal CLI installed. Retrying…'));
-        await onAcceptCli();
-      } catch (err) {
-        box.replaceChildren(prompt('The Modal CLI install failed.'), errorBlock(err));
-      }
-    }, { className: 'btn btn-primary' });
-    panel.append(h('div', { class: 'gpu-actions' }, accept));
-    return panel;
-  };
-  box.append(prompt());
+  box.append(modalCliPrompt({
+    className: 'gpu-cli-needed',
+    description: 'The Modal CLI is required on the conductor host to deploy or control deployments.',
+    detail: outcome.detail || '',
+    showAccept: Boolean(onAcceptCli),
+    onInstalled: onAcceptCli,
+  }));
   return box;
 }
-
-// ---------------------------------------------------------------------------
-// Normalisers.
-// ---------------------------------------------------------------------------
 
 function normaliseAccount(raw) {
   const a0 = objectOf(raw) ?? {};
@@ -267,12 +258,8 @@ async function applyCall(payload) {
 }
 
 function dialogRoot() {
-  return document.getElementById('dialogs') ?? document.body;
+  return document.getElementById('dialog-root') ?? document.body;
 }
-
-// ---------------------------------------------------------------------------
-// Deployments table and per-row lifecycle actions.
-// ---------------------------------------------------------------------------
 
 function deploymentRow(view, ctx, dep) {
   const tr = h('tr', { class: 'gpu-dep-row', 'data-provider-id': dep.providerId });
@@ -308,7 +295,7 @@ function deploymentRow(view, ctx, dep) {
   const editBtn = button('Edit', () => setupModelDialog(view, ctx, dep));
   const deleteBtn = button('Delete', () => deleteDeploymentFlow(view, ctx, dep), { className: 'btn btn-danger' });
   tr.lifecycleButtons = [deployBtn, stopBtn, restartBtn, accountsBtn, editBtn, deleteBtn];
-  for (const button of tr.lifecycleButtons) button.disabled = view.pendingLifecycle.has(dep.providerId);
+  for (const btn of tr.lifecycleButtons) btn.disabled = view.pendingLifecycle.has(dep.providerId);
   const actionsCell = h('td', null, h('div', { class: 'gpu-actions' },
     deployBtn, stopBtn, restartBtn, accountsBtn, logsBtn, editBtn, deleteBtn));
   const outcome = h('div', { role: 'status' });
@@ -417,9 +404,7 @@ async function manageDeploymentAccountsDialog(view, ctx, dep) {
 async function refreshCliAvailability(view) {
   try {
     await view.refresh();
-  } catch {
-    // The retry action itself re-checks the CLI; a refresh failure is not fatal here.
-  }
+  } catch {}
 }
 
 async function lifecycleAction(view, ctx, dep, action, label) {
@@ -428,7 +413,7 @@ async function lifecycleAction(view, ctx, dep, action, label) {
   if (view.lastAction) view.lastAction[id] = () => lifecycleAction(view, ctx, dep, action, label);
   view.pendingLifecycle.add(id);
   const disable = (disabled) => {
-    for (const button of view.rowFor(id)?.lifecycleButtons ?? []) button.disabled = disabled;
+    for (const btn of view.rowFor(id)?.lifecycleButtons ?? []) btn.disabled = disabled;
   };
   disable(true);
   try {
@@ -467,9 +452,7 @@ async function logsFlow(view, ctx, dep) {
   } catch (err) {
     error = err;
   }
-  let closeRef = null;
-  const done = contentDialog(dialogRoot(), 'Logs — ' + (dep.label || dep.providerId), (body, close) => {
-    closeRef = close;
+  await contentDialog(dialogRoot(), 'Logs — ' + (dep.label || dep.providerId), (body, close) => {
     if (error) {
       body.append(errorBlock(error));
     } else if (result) {
@@ -480,10 +463,8 @@ async function logsFlow(view, ctx, dep) {
         body.append(h('p', { class: 'hint' }, 'The conductor returned no log lines.'));
       }
     }
-    const closeBtn = button('Close', () => close());
-    body.append(h('div', { class: 'dialog-actions' }, closeBtn));
+    body.append(h('div', { class: 'dialog-actions' }, button('Close', () => close())));
   });
-  await done;
 }
 
 async function deleteDeploymentFlow(view, ctx, dep) {
@@ -511,10 +492,6 @@ async function deleteDeploymentFlow(view, ctx, dep) {
   }
   await view.refresh();
 }
-
-// ---------------------------------------------------------------------------
-// Accounts: drag-priority rows, fingerprints only, delete via confirm.
-// ---------------------------------------------------------------------------
 
 function accountRow(view, ctx, account) {
   const tr = h('tr', { class: 'row-draggable', 'data-account-id': account.id });
@@ -597,7 +574,7 @@ function attachPriorityDrag(view, tbody, accounts) {
     document.body?.classList.add('gpu-dragging');
     if (e.dataTransfer) {
       e.dataTransfer.effectAllowed = 'move';
-      try { e.dataTransfer.setData('text/plain', draggedId); } catch { /* external only */ }
+      try { e.dataTransfer.setData('text/plain', draggedId); } catch {}
     }
   });
   tbody.addEventListener('dragend', endDrag);
@@ -641,7 +618,7 @@ function colabQuotaProjectField({ onEnabled, onBusy } = {}) {
   const enable = button('Enable Colab API', () => setup(select.value()));
   const create = button('Create project and enable Colab API', () => {
     if (!proposedProject) {
-      const suffix = Array.from(crypto.getRandomValues(new Uint8Array(6)), byte =>
+      const suffix = Array.from(crypto.getRandomValues(new Uint8Array(6)), (byte) =>
         byte.toString(16).padStart(2, '0')).join('');
       proposedProject = `manarouter-colab-${suffix}`;
     }
@@ -795,11 +772,7 @@ const COLAB_LOGIN = '/api/gpu/lanes/colab/login';
 
 async function addAccountFlow(view, ctx) {
   let stopSignIn;
-  const done = contentDialog(dialogRoot(), 'Add account', (body, close) => {
-    // The platforms the backend's create-account action knows how to serve, plus a free-form
-    // entry for anything else (the backend stores unknown slugs as `custom:<slug>`). Kept here
-    // rather than derived from /api/gpu/catalog: the catalog names platforms with GPUs; this
-    // dialog names platforms with credentials, and the two sets are not the same.
+  await contentDialog(dialogRoot(), 'Add account', (body, close) => {
     const PLATFORMS = [
       { value: 'modal', label: 'Modal' },
       { value: 'kaggle', label: 'Kaggle' },
@@ -825,10 +798,8 @@ async function addAccountFlow(view, ctx) {
         noteBox.replaceChildren();
       },
     });
-    // Colab's grant halves (sent as an oauth_grant object). Hidden for every other platform.
     const accessToken = h('input', { class: 'input', type: 'password', 'data-field': 'access_token', placeholder: 'paste a grant by hand (optional)' });
     const refreshToken = h('input', { class: 'input', type: 'password', 'data-field': 'refresh_token', placeholder: 'lets the lane renew it (optional)' });
-    // Modal's credential halves, and the single token Kaggle/custom take.
     const modalSecret = (name, placeholder) => h('input', {
       class: 'input mono', type: 'password', autocomplete: 'new-password',
       'data-field': name, placeholder,
@@ -839,9 +810,6 @@ async function addAccountFlow(view, ctx) {
     const tokenSecret = modalSecret('api_token_secret', 'as-…');
     const singleToken = h('input', { class: 'input mono', type: 'password', 'data-field': 'token', placeholder: 'the platform API token' });
     const workspace = h('input', { class: 'input mono', 'data-field': 'workspace', placeholder: 'workspace, e.g. mana' });
-    // A pasted `modal token set ...` command or Modal proxy header block fills the credential
-    // fields below per account; the textarea is cleared after parsing so secrets do not linger
-    // in the dialog DOM, and no parsed value is ever printed back.
     const credentialPaste = h('textarea', {
       class: 'input mono', 'data-field': 'modal_credentials_paste', rows: 3,
       'aria-label': 'Paste Modal credentials', autocomplete: 'off', spellcheck: 'false',
@@ -986,8 +954,6 @@ async function addAccountFlow(view, ctx) {
     }, { className: 'btn btn-primary' });
     const cancelBtn = button('Cancel', () => close());
 
-    // Per-platform form: which controls exist, and what the hint says. Rebuilt on change rather
-    // than toggled, so a platform switch never leaves a stale value behind in a hidden field.
     const dynamicBox = h('div', {});
     function renderPlatform() {
       const platform = platformSel.value();
@@ -1028,18 +994,12 @@ async function addAccountFlow(view, ctx) {
       signInFields,
       h('div', { class: 'dialog-actions' }, cancelBtn, saveButton));
   });
-  await done;
   stopSignIn?.();
 }
 
-// ---------------------------------------------------------------------------
-// The model-add dialog: Platform, GPU, Serving engine, Model (+drop, +probe),
-// Quant, Stream/Batch, Context + derived max concurrency, Advanced, review footer.
-// ---------------------------------------------------------------------------
-
 async function viewColabGpus() {
   const request = new AbortController();
-  const closed = contentDialog(dialogRoot(), 'Colab GPUs', (body) => {
+  await contentDialog(dialogRoot(), 'Colab GPUs', (body) => {
     const results = h('div', { role: 'status' });
     body.append(
       hint('Use these GPU options when choosing a runtime for your Colab notebook.'),
@@ -1072,7 +1032,6 @@ async function viewColabGpus() {
 
     void load();
   });
-  await closed;
   request.abort();
 }
 
@@ -1143,7 +1102,7 @@ function buildDeploymentPayload(mod, draft, catalog, dep, accountId) {
   if (d.platform === 'modal' || dep) deployment.hf_token = d.hfTokenId || null;
   const baseUrl = asString(d.baseUrl).trim();
   if (baseUrl) deployment.base_url = baseUrl;
-  else if (dep && dep.baseUrl) deployment.base_url = null; // clear an override back to the derived URL
+  else if (dep && dep.baseUrl) deployment.base_url = null;
   if (dep) {
     return { action: 'update-deployment', provider_id: dep.providerId, deployment };
   }
@@ -1189,12 +1148,8 @@ async function setupModelDialog(view, ctx, dep = null) {
   }
   const modalAccounts = view.rentalAccounts('modal');
   const state = { draft, error: null, accountId: modalAccounts.length === 1 ? modalAccounts[0].id : '' };
-  let closeRef = null;
+  let closeDialog = null;
   let refreshContext;
-  const done = contentDialog(dialogRoot(), dep ? 'Edit deployment' : 'Add model', (body, close) => {
-    closeRef = close;
-    paint(body, close);
-  });
 
   function dialogCard() {
     const root = dialogRoot();
@@ -1207,29 +1162,28 @@ async function setupModelDialog(view, ctx, dep = null) {
     const card = dialogCard();
     if (!card) return;
     const content = card.querySelector('.dialog-body') ?? card;
-    paint(content, () => closeRef());
+    paint(content, () => closeDialog?.());
   }
 
   function softRepaint() {
-    // Live derivations only — concurrency, non-approved-N warning, command preview.
-    // A full repaint would steal focus from the input being typed in.
     const card = dialogCard();
     if (!card) return;
-    refreshContext?.();
+    const derived = mod.maxConcurrency ? mod.maxConcurrency(state.draft, catalog, state.draft.probe) : null;
+    refreshContext?.(derived);
     if (mod.serveCommandPreview) {
-      const preview = mod.serveCommandPreview(state.draft, catalog);
+      const preview = mod.serveCommandPreview(state.draft, catalog, derived);
       const box = card.querySelector('.gpu-command-preview');
       if (box) {
         box.textContent = preview ?? 'Nothing generated yet: name a model first.';
       }
     }
     if (mod.nonApprovedN) {
-      const warn = mod.nonApprovedN(state.draft, catalog, state.draft.probe);
+      const warn = mod.nonApprovedN(state.draft, catalog, state.draft.probe, derived);
       let warnBox = card.querySelector('.gpu-nonapproved-n');
       if (warn && warn.warn) {
         if (!warnBox) {
           warnBox = h('p', { class: 'gpu-nonapproved-n' });
-          const advanced = card.querySelector('.gpu-advanced-body');
+          const advanced = card.querySelector('.gpu-advanced .disclosure-body');
           if (advanced) advanced.append(warnBox);
         }
         warnBox.textContent = warn.message;
@@ -1257,7 +1211,6 @@ async function setupModelDialog(view, ctx, dep = null) {
   function paint(body, close) {
     body.replaceChildren();
     const form = h('div', { class: 'form-fields' });
-    // 1. Platform
     const platforms = listOf(objectOf(catalog)?.platforms).map((p) => ({
       value: asString(objectOf(p)?.id),
       label: asString(objectOf(p)?.label) || asString(objectOf(p)?.id),
@@ -1324,7 +1277,6 @@ async function setupModelDialog(view, ctx, dep = null) {
       accountPicker.setOptions(modalAccounts.map(({ id, label }) => ({ value: id, label, hint: id === label ? null : id })));
       form.append(h('div', { class: 'field' }, fieldLabel('Modal account'), accountPicker.el));
     }
-    // 2. GPU cards, price + VRAM on the face
     const gpus = gpusForPlatform(catalog, state.draft.platform);
     const gpuCards = h('div', { class: 'gpu-card-picker' });
     for (const gpu of gpus) {
@@ -1347,7 +1299,6 @@ async function setupModelDialog(view, ctx, dep = null) {
       gpuCards.append(h('span', { class: 'hint' }, 'This platform lists no cards.'));
     }
     form.append(h('div', { class: 'field' }, fieldLabel('GPU'), gpuCards));
-    // 3. Serving engine
     let engineChoices = engines.map((e) => ({ value: e.id, label: e.label }));
     if (!engineChoices.length) {
       engineChoices = [{ value: 'vllm', label: 'vLLM' }];
@@ -1359,8 +1310,6 @@ async function setupModelDialog(view, ctx, dep = null) {
         if (state.draft.maxModelLen == null || state.draft.maxModelLen === '') {
           state.draft.maxModelLen = mod.BASALT_DEFAULT_CONTEXT;
         }
-        // Basalt's `--max-running` ceiling is 64; start at the ceiling so a fresh draft deploys
-        // with the most concurrency the server admits rather than Basalt's conservative default.
         if (state.draft.maxNumSeqs == null || state.draft.maxNumSeqs === '') {
           state.draft.maxNumSeqs = mod.BASALT_MAX_RUNNING;
         }
@@ -1397,7 +1346,6 @@ async function setupModelDialog(view, ctx, dep = null) {
         hint('Recorded under HF tokens; the vault value is never shown. A gated repository or Basalt conversion needs one.'));
       form.append(tokenField);
     }
-    // 6. Stream / Batch
     const modeBox = h('div', { class: 'gpu-mode-picker' });
     for (const entry of [['streaming', 'Stream'], ['batch', 'Batch']]) {
       const modeBtn = h('button', { type: 'button' }, entry[1]);
@@ -1411,27 +1359,24 @@ async function setupModelDialog(view, ctx, dep = null) {
     }
     form.append(h('div', { class: 'field' }, fieldLabel('Stream / batch'), modeBox));
     if (state.draft.mode === 'batch') {
-      const onBatchSize = (v) => {
+      const batchSize = numberControl('batchSize', state.draft.batchSize, (v) => {
         state.draft.batchSize = v;
         softRepaint();
-      };
-      const batchSize = numberControl('batchSize', state.draft.batchSize, onBatchSize);
+      });
       form.append(h('div', { class: 'field' }, fieldLabel('Batch size'), batchSize));
       const fillChoices = [
         { value: 'full', label: 'Wait until full' },
         { value: 'timeout', label: 'Ship after a timeout' },
       ];
-      const onFill = (v) => {
+      const fillSelect = selectControl('batchFill', fillChoices, state.draft.batchFill, (v) => {
         state.draft.batchFill = v;
         repaint();
-      };
-      const fillSelect = selectControl('batchFill', fillChoices, state.draft.batchFill, onFill);
+      });
       form.append(h('div', { class: 'field' }, fieldLabel('Ship a batch when'), fillSelect));
       if (state.draft.batchFill === 'timeout') {
-        const onTimeout = (v) => {
+        const timeout = numberControl('batchTimeoutSecs', state.draft.batchTimeoutSecs, (v) => {
           state.draft.batchTimeoutSecs = v;
-        };
-        const timeout = numberControl('batchTimeoutSecs', state.draft.batchTimeoutSecs, onTimeout);
+        });
         form.append(h('div', { class: 'field' }, fieldLabel('Timeout (seconds)'), timeout));
       }
     }
@@ -1463,7 +1408,6 @@ async function setupModelDialog(view, ctx, dep = null) {
       form.append(runningField);
     }
     form.append(buildAdvanced(state, mod, catalog, softRepaint));
-    // 9. Review footer: endpoint, price, monthly cap
     const gpu = gpus.map((g) => objectOf(g)).find((g) => asString(g?.id) === state.draft.gpu) ?? null;
     const derivedUrl = mod.modalBaseUrl ? mod.modalBaseUrl(state.draft) : null;
     const overrideUrl = asString(state.draft.baseUrl).trim();
@@ -1483,9 +1427,6 @@ async function setupModelDialog(view, ctx, dep = null) {
       state.draft.monthlyCapUsd = asNumber(capInput.value);
     });
     const capBox = h('div', null, fieldLabel('Monthly cap (USD)'), capInput);
-    // When the workspace + app name exceeds DNS's 63-character label limit, Modal truncates the
-    // hostname with an unpredictable hash, and the conductor refuses to guess. The override holds
-    // the URL `modal deploy` prints; it wins over the derived one in the provider record.
     const baseUrlInput = h('input', { class: 'input mono', type: 'url', 'data-field': 'baseUrl',
       placeholder: 'https://workspace--app-serve.modal.run', value: state.draft.baseUrl ?? '' });
     baseUrlInput.addEventListener('input', () => {
@@ -1495,7 +1436,6 @@ async function setupModelDialog(view, ctx, dep = null) {
     const baseUrlField = h('div', { class: 'field' }, fieldLabel('Override endpoint URL (optional)'), baseUrlInput,
       hint('Leave blank to derive from workspace and app name. If the derived URL is unavailable or `modal deploy` prints a different URL, paste the printed one here.'));
     form.append(h('div', { class: 'gpu-review-footer' }, endpointBox, priceBox, capBox), baseUrlField);
-    // 10. Actions
     const saveButton = button(dep ? 'Save changes' : 'Add model', async () => {
       saveButton.disabled = true;
       try {
@@ -1520,6 +1460,11 @@ async function setupModelDialog(view, ctx, dep = null) {
     }
     queueMicrotask(() => softRepaint());
   }
+
+  await contentDialog(dialogRoot(), dep ? 'Edit deployment' : 'Add model', (body, close) => {
+    closeDialog = close;
+    paint(body, close);
+  });
 }
 
 function buildAdvanced(state, mod, catalog, refresh) {
@@ -1527,13 +1472,8 @@ function buildAdvanced(state, mod, catalog, refresh) {
   adv.append(h('summary', null, 'Advanced'));
   const inner = h('div', { class: 'stack disclosure-body' });
   inner.append(cacheQuantField(state.draft, catalog, refresh));
-  const probe = state.draft.probe;
-  if (probe && mod.quantOptions && state.draft.gpu) {
-    const opts = mod.quantOptions(probe, state.draft.gpu, catalog);
-    const missing = (opts.unavailable ?? []).find((u) => u.id === state.draft.weightQuant);
-    if (missing && missing.requantize) {
-      inner.append(hint('The repository does not ship ' + state.draft.weightQuant + '; a requantize plan is recorded, never run by this panel.'));
-    }
+  if (state.draft.probe && state.draft.gpu && mod.isUnshippedQuant?.(state.draft.probe, state.draft.weightQuant, catalog)) {
+    inner.append(hint('The repository does not ship ' + state.draft.weightQuant + '; a requantize plan is recorded, never run by this panel.'));
   }
   const util = h('input', { class: 'input', type: 'range', min: '0.1', max: '1', step: '0.01',
     'data-field': 'gpuUtilization' });
@@ -1560,7 +1500,7 @@ function buildAdvanced(state, mod, catalog, refresh) {
   return adv;
 }
 
-export async function render(mount, ctx, param = null) {
+export async function render(mount, ctx) {
   let catalog, rentals, model;
   try {
     [catalog, rentals, model] = await Promise.all([
@@ -1569,7 +1509,7 @@ export async function render(mount, ctx, param = null) {
       import('./gpu-setup-model.js').catch(() => null),
     ]);
   } catch (error) {
-    mount.replaceChildren(errorBlock(error), button('Retry', () => render(mount, ctx, param)));
+    mount.replaceChildren(errorBlock(error), button('Retry', () => render(mount, ctx)));
     return;
   }
   if (model && model.catalogEngines && !model.catalogEngines(catalog).length) {
@@ -1577,17 +1517,28 @@ export async function render(mount, ctx, param = null) {
   }
   const rows = new Map();
   let refreshId = 0;
+  let cachedDeps = [];
+  let cachedAccounts = [];
+  let cachedTokens = [];
+
+  function syncCache() {
+    cachedDeps = listOf(rentals?.deployments).map(normaliseDeployment);
+    cachedAccounts = listOf(rentals?.accounts).map(normaliseAccount);
+    cachedTokens = listOf(rentals?.hf_tokens).map(normaliseHfToken);
+  }
+  syncCache();
+
   const view = {
     catalog,
     model,
     rentalAccounts(platform) {
-      return listOf(rentals?.accounts).map(normaliseAccount).filter(account => account.platform === platform);
+      return cachedAccounts.filter((account) => account.platform === platform);
     },
     allAccounts() {
-      return listOf(rentals?.accounts).map(normaliseAccount);
+      return cachedAccounts;
     },
     hfTokens() {
-      return listOf(rentals?.hf_tokens).map(normaliseHfToken).filter((token) => token.id);
+      return cachedTokens.filter((token) => token.id);
     },
     rowFor(providerId) { return rows.get(String(providerId)) ?? null; },
     pendingLifecycle: new Set(),
@@ -1599,6 +1550,7 @@ export async function render(mount, ctx, param = null) {
         const latest = await api.get('/api/gpu/rentals');
         if (request === refreshId) {
           rentals = latest;
+          syncCache();
           paint();
         }
       } catch {
@@ -1607,8 +1559,7 @@ export async function render(mount, ctx, param = null) {
     },
     async reorderAccounts(order) {
       const ranked = new Map(order.map((id, i) => [String(id), i]));
-      for (const raw of listOf(rentals?.accounts)) {
-        const acc = normaliseAccount(raw);
+      for (const acc of cachedAccounts) {
         const priority = ranked.get(String(acc.id));
         if (priority == null) continue;
         try {
@@ -1621,22 +1572,19 @@ export async function render(mount, ctx, param = null) {
     },
   };
   function paint() {
-    const deps = listOf(rentals?.deployments).map(normaliseDeployment);
-    const accounts = listOf(rentals?.accounts).map(normaliseAccount);
-    const tokens = listOf(rentals?.hf_tokens).map(normaliseHfToken);
     rows.clear();
-    for (const dep of deps) {
+    for (const dep of cachedDeps) {
       rows.set(dep.providerId, deploymentRow(view, ctx, dep));
     }
-    const depRows = deps.map((dep) => rows.get(dep.providerId));
+    const depRows = cachedDeps.map((dep) => rows.get(dep.providerId));
     const accountsSection = section('Accounts',
-      accounts.length
-        ? dataTable(['Priority', 'Account', 'Credentials', 'Quota', 'Actions'], accounts.map((acc) => accountRow(view, ctx, acc)))
+      cachedAccounts.length
+        ? dataTable(['Priority', 'Account', 'Credentials', 'Quota', 'Actions'], cachedAccounts.map((acc) => accountRow(view, ctx, acc)))
         : emptyState('No accounts yet. Add one to rent against.'),
       h('div', { class: 'gpu-actions' },
         button('Add account', () => addAccountFlow(view, ctx), { className: 'btn btn-primary' }),
         button('Create Colab notebook', () => createNotebook(dialogRoot(), 'Colab', catalog)),
-        accounts.some(({ platform }) => platform === 'colab') ? button('View Colab GPUs', viewColabGpus) : null));
+        cachedAccounts.some(({ platform }) => platform === 'colab') ? button('View Colab GPUs', viewColabGpus) : null));
     mount.replaceChildren(
       section('Deployments',
         depRows.length
@@ -1648,15 +1596,15 @@ export async function render(mount, ctx, param = null) {
           button('Kaggle serving runs', () => showKaggleServes(dialogRoot())))),
       accountsSection,
       section('HF tokens',
-        tokens.length
-          ? dataTable(['Token', 'Fingerprint', 'Note'], tokens.map((t) => tokenRow(t)))
+        cachedTokens.length
+          ? dataTable(['Token', 'Fingerprint', 'Note'], cachedTokens.map((t) => tokenRow(t)))
           : emptyState('No HF tokens recorded.'),
         h('div', { class: 'gpu-actions' },
           button('Add HF token', () => addHfTokenFlow(view, ctx), { className: 'btn btn-primary' }),
           h('a', { href: 'https://huggingface.co/settings/tokens', target: '_blank', rel: 'noopener noreferrer' },
             'Create a token on Hugging Face'))));
     const accountsBody = accountsSection.querySelector('tbody');
-    if (accountsBody) attachPriorityDrag(view, accountsBody, accounts);
+    if (accountsBody) attachPriorityDrag(view, accountsBody, cachedAccounts);
   }
   paint();
 }
@@ -1664,29 +1612,18 @@ export async function render(mount, ctx, param = null) {
 function modalCliBanner(rentals, view, ctx) {
   const cli = objectOf(rentals?.modal_cli);
   if (!cli || cli.installed !== false) return null;
-  const status = h('div', { role: 'status' });
-  const installBtn = button('Accept', async () => {
-    installBtn.disabled = true;
-    status.replaceChildren(h('span', { class: 'hint' }, 'Installing the Modal CLI…'));
-    try {
-      const reply = await applyCall({ action: 'install-modal-cli' });
-      if (!reply?.installed) throw new Error(asString(reply?.message) || 'The Modal CLI installer did not report success.');
+  return modalCliPrompt({
+    className: 'gpu-signin-note-text gpu-cli-banner',
+    description: 'The Modal CLI is not installed on the conductor host. Deploying, stopping, restarting, or reading logs uses the Modal CLI. Accept to download and install it automatically into the conductor config directory.',
+    onInstalled: async () => {
       ctx.toast.success('Modal CLI installed.');
       await view.refresh();
-    } catch (err) {
-      installBtn.disabled = false;
-      status.replaceChildren(errorBlock(err));
-    }
-  }, { className: 'btn btn-primary' });
-  return h('div', { class: 'gpu-signin-note-text gpu-cli-banner', role: 'group', 'aria-label': 'Modal CLI needed' },
-    h('strong', null, 'Modal cli needed'),
-    h('span', { class: 'hint' }, 'The Modal CLI is not installed on the conductor host. Deploying, stopping, restarting, or reading logs uses the Modal CLI. Accept to download and install it automatically into the conductor config directory.'),
-    h('div', { class: 'gpu-actions' }, installBtn),
-    status);
+    },
+  });
 }
 
 async function addHfTokenFlow(view, ctx) {
-  const done = contentDialog(dialogRoot(), 'Add HF token', (body, close) => {
+  await contentDialog(dialogRoot(), 'Add HF token', (body, close) => {
     const idInput = h('input', { class: 'input mono', 'data-field': 'hf_token_id', placeholder: 'hub-main' });
     const labelInput = h('input', { class: 'input', 'data-field': 'hf_token_label', placeholder: 'Main account' });
     const secretInput = h('input', {
@@ -1729,7 +1666,6 @@ async function addHfTokenFlow(view, ctx) {
         h('div', { class: 'dialog-actions' }, cancelBtn, saveButton)));
     idInput.focus();
   });
-  await done;
   await view.refresh();
 }
 

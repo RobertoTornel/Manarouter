@@ -1,5 +1,5 @@
 import { api } from './api.js';
-import { emptyState, errorBlock, field, h } from './dom.js';
+import { emptyState, errorBlock, field, formActions, h } from './dom.js';
 
 export function profileSelect(profiles, selected, { automatic = false } = {}) {
   const options = profiles.map((profile) => h('option', { value: profile.tag }, profile.label || profile.tag));
@@ -18,6 +18,13 @@ export function proxySelect(proxies, selected, fallback = 'Inherit') {
   return select;
 }
 
+export function saveAccountAssignment(provider, accountId, body) {
+  return api.put(
+    `/api/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/assignment`,
+    body,
+  );
+}
+
 function assignmentEditor(credential, profiles, onSave) {
   const owner = profileSelect(profiles, credential.owner, { automatic: true });
   const save = h('button', { type: 'submit', class: 'btn btn-sm' }, 'Save assignment');
@@ -29,7 +36,7 @@ function assignmentEditor(credential, profiles, onSave) {
     event.preventDefault();
     save.disabled = true;
     try {
-      await api.put(`/api/providers/${encodeURIComponent(credential.provider)}/accounts/${encodeURIComponent(credential.id)}/assignment`, {
+      await saveAccountAssignment(credential.provider, credential.id, {
         owner: owner.value === ':auto' ? null : owner.value,
       });
       await onSave();
@@ -56,10 +63,9 @@ export async function renderAccounts(mount, ctx) {
   let data;
   try { data = await api.get('/api/account-profiles'); }
   catch (error) { mount.replaceChildren(errorBlock(error)); return; }
-  // `previous` is the exact server list this page loaded; the conductor rejects a save when it
-  // differs (another tab edited profiles in the meantime).
-  let previous = data.profiles.map((profile) => ({ ...profile }));
-  let profiles = data.profiles.map((profile) => ({ ...profile, aliases: [...(profile.aliases ?? [])], _dirty: false }));
+
+  const previous = data.profiles.map((profile) => ({ ...profile }));
+  const profiles = data.profiles.map((profile) => ({ ...profile, aliases: [...(profile.aliases ?? [])], _dirty: false }));
   const list = h('div', { class: 'stack' });
   const profileStatus = h('div', { role: 'status' });
 
@@ -93,7 +99,12 @@ export async function renderAccounts(mount, ctx) {
     list.replaceChildren(...profiles.map((profile) => {
       const details = h('details', { class: 'disclosure', open: profile._new || profile._open || false });
       const summary = h('summary', {}, profile.label || profile.tag || 'New profile');
-      const id = h('input', { class: 'input mono', 'aria-label': 'Profile ID', value: profile.tag, readOnly: Boolean(profile.tag && previous.some((item) => item.tag === profile.tag)) });
+      const id = h('input', {
+        class: 'input mono',
+        'aria-label': 'Profile ID',
+        value: profile.tag,
+        readOnly: Boolean(profile.tag && previous.some((item) => item.tag === profile.tag)),
+      });
       const name = h('input', { class: 'input', 'aria-label': 'Display name', value: profile.label ?? '' });
       const matches = h('textarea', { class: 'input', 'aria-label': 'Matching identities', rows: 3 });
       matches.value = (profile.aliases ?? []).join('\n');
@@ -105,19 +116,17 @@ export async function renderAccounts(mount, ctx) {
       name.addEventListener('input', () => { profile.label = name.value.trim() || null; profile._dirty = true; syncSummary(); });
       matches.addEventListener('input', () => { profile.aliases = matches.value.split('\n').map((line) => line.trim()).filter(Boolean); profile._dirty = true; });
       proxy.addEventListener('change', () => { profile.proxy = proxy.value; profile._dirty = true; });
+
       const remove = h('button', { type: 'button', class: 'btn btn-sm' }, 'Remove profile');
       remove.addEventListener('click', async () => {
         const index = profiles.indexOf(profile);
         if (index < 0) return;
         const removed = profiles.splice(index, 1)[0];
-        // Removing an existing profile is a change on its own; save immediately. A profile that
-        // was never saved just disappears from the local draft.
         if (profile._new) {
           draw();
           return;
         }
-        const ok = await save();
-        if (!ok) {
+        if (!(await save())) {
           profiles.splice(index, 0, removed);
           draw();
         }
@@ -130,16 +139,12 @@ export async function renderAccounts(mount, ctx) {
           field('Profile proxy', proxy, { hint: 'Used unless the credential has its own proxy.' }),
           h('div', { class: 'form-actions' }, remove), rowStatus));
 
-      // Auto-save when the profile collapses: the summary is the save gesture, so there is no
-      // separate Save button to forget. Opening never saves.
       details.addEventListener('toggle', () => {
         if (details.open) { profile._open = true; return; }
         profile._open = false;
         const wasNew = profile._new;
         profile._new = false;
         if (!profile._dirty) {
-          // A profile that was opened but never edited needs no save. A brand-new blank one that
-          // was never filled in is dropped rather than left to fail the next save.
           if (wasNew && !profile.tag) {
             profiles.splice(profiles.indexOf(profile), 1);
             draw();
@@ -194,7 +199,6 @@ export async function renderAccounts(mount, ctx) {
   }
   if (!data.credentials.length) credentials.append(emptyState('Add credentials from Providers.'));
   mount.replaceChildren(h('div', { class: 'stack' },
-    h('section', { class: 'card stack' }, h('h2', {}, 'Account profiles'), list,
-      h('div', { class: 'dialog-actions' }, add), profileStatus),
+    h('section', { class: 'card stack' }, h('h2', {}, 'Account profiles'), list, formActions(add), profileStatus),
     credentials));
 }

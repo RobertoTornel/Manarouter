@@ -1,16 +1,3 @@
-//! Opt-out release update checking and seamless installation.
-//!
-//! Checks the configured GitHub repository's latest release on a background interval (default
-//! every hour, enabled by default and opt-out via `config.updates.enabled`). Exposes status,
-//! manual check, toggle, and one-click install routes for the panel.
-//!
-//! Install flow:
-//! 1. Download the platform release tarball (`manarouter-linux-<arch>.tar.gz`) and its `.sha256`.
-//! 2. Verify the SHA-256 digest before extracting.
-//! 3. Back up existing binaries, `panel/`, and `docs/` outside the active path.
-//! 4. Atomically replace binaries and sync `panel/` and `docs/`.
-//! 5. Restart systemd user services when managed by systemd, or trigger a graceful restart.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -19,20 +6,19 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
 use mr_core::peer::is_newer_version;
-use mr_core::quota::http::{QuotaHttp, QuotaRequest};
+use mr_core::quota::http::QuotaRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
-use crate::api::{ApiError, ApiResult};
+use crate::api::{sha256_bytes, sync_client, ApiError, ApiResult};
 use crate::state::AppState;
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const ALLOWED_REPO: &str = "RobertoTornel/Manarouter";
-/// Set while an install runs (and after one succeeds, until the restart), so two requests cannot
-/// extract and replace the binaries at the same time.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 const MAX_RELEASE_BYTES: usize = 128 * 1024 * 1024;
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
@@ -42,7 +28,6 @@ const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com",
 ];
 
-/// Cached update state shared between the background checker and API handlers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateStatus {
     pub enabled: bool,
@@ -65,7 +50,7 @@ impl Default for UpdateStatus {
     fn default() -> Self {
         Self {
             enabled: true,
-            repo: "RobertoTornel/Manarouter".to_owned(),
+            repo: ALLOWED_REPO.to_owned(),
             check_interval_secs: 3600,
             current_version: CURRENT_VERSION.to_owned(),
             latest_version: None,
@@ -87,7 +72,6 @@ fn shared_status() -> &'static Arc<RwLock<UpdateStatus>> {
     STATUS.get_or_init(|| Arc::new(RwLock::new(UpdateStatus::default())))
 }
 
-/// Platform release asset name matching `.github/workflows/release.yml`.
 pub fn platform_asset_name() -> &'static str {
     match std::env::consts::ARCH {
         "aarch64" => "manarouter-linux-aarch64.tar.gz",
@@ -162,8 +146,7 @@ async fn put_config(
 }
 
 async fn post_check(State(state): State<AppState>) -> ApiResult<Json<UpdateStatus>> {
-    let status = check_once(&state).await;
-    Ok(Json(status))
+    Ok(Json(check_once(&state).await))
 }
 
 async fn post_install(State(state): State<AppState>) -> ApiResult<Json<Value>> {
@@ -201,7 +184,6 @@ async fn post_install(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     if INSTALLING.swap(true, Ordering::SeqCst) {
         return Err(ApiError::conflict("an update is already being installed"));
     }
-    // The spawned task owns the gate and completes even if the request future is dropped.
     tokio::spawn(async move {
         struct InstallGuard;
         impl Drop for InstallGuard {
@@ -223,7 +205,6 @@ async fn post_install(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                     st.error = None;
                 }
                 let restarted = trigger_restart(&state);
-                // Keep the gate until restart; the restart task releases it if systemd fails.
                 std::mem::forget(guard);
                 Ok(Json(json!({
                     "installed": true,
@@ -244,10 +225,8 @@ async fn post_install(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     .map_err(|e| ApiError::internal(format!("update task failed: {e}")))?
 }
 
-/// Spawn the background release checker once the conductor listener is bound.
 pub fn spawn_update_checker(state: AppState) {
     tokio::spawn(async move {
-        // Brief initial delay so startup stays crisp.
         tokio::time::sleep(Duration::from_secs(15)).await;
         loop {
             let cfg = state.current_config().await.updates.clone();
@@ -365,7 +344,6 @@ async fn check_once(state: &AppState) -> UpdateStatus {
     status
 }
 
-// A concurrent release check must not hide an install or pending restart.
 async fn publish_check_status(status: &UpdateStatus) {
     let mut current = shared_status().write().await;
     let mut next = status.clone();
@@ -385,10 +363,8 @@ async fn install_release(
 ) -> Result<PathBuf, String> {
     let sha_url = checksum_url
         .ok_or_else(|| "release is missing a required .sha256 checksum asset".to_owned())?;
-    let http = crate::quota_api::shared_http().map_err(|e| e.to_string())?;
-    let archive_bytes = fetch_following_redirects(&http, asset_url).await?;
-
-    let sha_bytes = fetch_following_redirects(&http, sha_url).await?;
+    let archive_bytes = fetch_following_redirects(asset_url).await?;
+    let sha_bytes = fetch_following_redirects(sha_url).await?;
     let expected = String::from_utf8_lossy(&sha_bytes)
         .split_whitespace()
         .next()
@@ -397,7 +373,7 @@ async fn install_release(
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("release .sha256 checksum file is malformed".to_owned());
     }
-    let actual = sha256_hex(&archive_bytes);
+    let actual = sha256_bytes(&archive_bytes);
     if !mr_core::peer::constant_time_eq(&actual, &expected) {
         return Err(format!(
             "SHA-256 mismatch for downloaded release (expected {expected}, got {actual})"
@@ -410,8 +386,6 @@ async fn install_release(
         mr_core::now_millis()
     ));
     let extract_dir = tmp_dir.join("extract");
-    // Created exclusively and owner-only: the name is guessable and lives in a shared temp dir, and
-    // the verified tarball is written here before `tar` reads it back.
     create_private_dir(&tmp_dir).map_err(|e| format!("could not create staging dir: {e}"))?;
     tokio::fs::create_dir(&extract_dir)
         .await
@@ -463,7 +437,6 @@ async fn install_release(
         .ok_or_else(|| "executable has no parent directory".to_owned())?
         .to_path_buf();
 
-    // The systemd unit has PrivateTmp enabled, so temporary storage disappears on restart.
     let backup_root = mr_core::config::state_dir().join("update-backups");
     tokio::fs::create_dir_all(&backup_root)
         .await
@@ -483,7 +456,6 @@ async fn install_release(
     Ok(backup_dir)
 }
 
-/// Validate the complete package and back up every existing destination before touching any of it.
 async fn apply_release(
     extract_dir: &Path,
     bin_dir: &Path,
@@ -543,8 +515,6 @@ async fn apply_release(
         };
         if let Err(err) = result {
             let mut failures = Vec::new();
-            // A failed directory copy may have partially populated its destination. Binary
-            // replacement only changes the destination after its final rename succeeds.
             let restore_count = index + usize::from(*directory);
             for i in (0..restore_count).rev() {
                 let (_, dst, backup, directory) = &items[i];
@@ -597,7 +567,6 @@ fn remove_path(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Create `path` as a new directory only this user can enter; fails if it already exists.
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -698,25 +667,7 @@ fn validate_download_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn fetch_following_redirects(
-    _http: &Arc<dyn QuotaHttp>,
-    start_url: &str,
-) -> Result<bytes::Bytes, String> {
-    use http_body_util::BodyExt as _;
-    let mut http_conn = hyper_util::client::legacy::connect::HttpConnector::new();
-    http_conn.enforce_http(false);
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let mut tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let https = hyper_rustls::HttpsConnector::from((http_conn, Arc::new(tls)));
-    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-        .build::<_, http_body_util::Empty<bytes::Bytes>>(https);
-
+async fn fetch_following_redirects(start_url: &str) -> Result<Bytes, String> {
     let mut url = start_url.to_owned();
     for _ in 0..6 {
         validate_download_url(&url)?;
@@ -724,9 +675,9 @@ async fn fetch_following_redirects(
             .method("GET")
             .uri(&url)
             .header("User-Agent", format!("Manarouter/{CURRENT_VERSION}"))
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .body(Full::new(Bytes::new()))
             .map_err(|e| format!("could not build download request: {e}"))?;
-        let resp = tokio::time::timeout(Duration::from_secs(120), client.request(req))
+        let resp = tokio::time::timeout(Duration::from_secs(120), sync_client().request(req))
             .await
             .map_err(|_| "release download timed out".to_owned())?
             .map_err(|e| format!("release download failed: {e}"))?;
@@ -745,7 +696,7 @@ async fn fetch_following_redirects(
         if !status.is_success() {
             return Err(format!("download returned HTTP {}", status.as_u16()));
         }
-        let body = http_body_util::Limited::new(resp.into_body(), MAX_RELEASE_BYTES)
+        let body = Limited::new(resp.into_body(), MAX_RELEASE_BYTES)
             .collect()
             .await
             .map_err(|_| "downloaded release exceeded size limit or failed".to_owned())?;
@@ -754,19 +705,7 @@ async fn fetch_following_redirects(
     Err("too many redirects while downloading release".to_owned())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let out = hasher.finalize();
-    let mut hex = String::with_capacity(out.len() * 2);
-    for b in out {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    hex
-}
-
 fn trigger_restart(state: &AppState) -> &'static str {
-    // Attempt systemd user restart in a detached task so this HTTP response returns cleanly first.
     let has_systemd = std::env::var_os("INVOCATION_ID").is_some();
     let state_clone = state.clone();
     tokio::spawn(async move {

@@ -1,33 +1,3 @@
-//! Gemini `generateContent`, both directions against the Chat Completions pivot.
-//!
-//! The request half turns a Chat Completions body into Gemini's `contents`/`parts` document and
-//! names the URL; the response half turns Gemini's candidates back into pivot JSON. Three shapes
-//! make this dialect different from every other one here, and each is a place a naive
-//! translation breaks:
-//!
-//! * **The model id is not in the body.** Gemini addresses models through the URL
-//!   (`models/{model}:generateContent`), so `path_override` carries it and the body carries no
-//!   `model` field at all. The most common integration mistake is putting the id in the body and
-//!   letting the URL fall back to a default model.
-//! * **A conversation is one array of turns with typed parts,** not alternating messages: the
-//!   system prompt is hoisted to a top-level `systemInstruction`, assistant turns become `model`
-//!   turns, and a tool result is a *user* turn holding a `functionResponse` keyed by function
-//!   name — Gemini has never heard of `tool_call_id`.
-//! * **Cloud Code wraps everything.** The Antigravity `v1internal` endpoint answers with
-//!   `{"response": {...}, "traceId": ...}` instead of the bare object the public API returns, so
-//!   responses are unwrapped before anything is read, and requests are wrapped the same way when
-//!   the upstream dialect is [`mr_core::Dialect::Antigravity`].
-//!
-//! Two rules the tests pin down: an empty `contents` array is illegal (`Content.parts must not be
-//! empty`), so a request whose messages contribute nothing still emits one empty user turn; and
-//! malformed frames on the stream are skipped, never fatal — one bad frame must not kill a
-//! response already half-delivered.
-//!
-//! Wire spelling: what we *emit* is Gemini's documented camelCase (`functionCall`,
-//! `usageMetadata`, …); what we *read* accepts camelCase first and snake_case as a fallback,
-//! because several official SDK serialisers produce the snake spelling for the same fields.
-
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 use bytes::Bytes;
@@ -36,98 +6,32 @@ use serde_json::{json, Map, Value};
 
 use crate::openai::{
     flatten_text, pivot_response_to_anthropic, pivot_wants_stream, rewrite_model, to_pivot_request,
-    AnthropicStreamState, PivotRequest,
+    PivotRequest,
 };
 use crate::sse;
 use crate::thought;
 use crate::{Result, TranslateCtx, TranslateError, TranslatedRequest};
 
-// ---------------------------------------------------------------------------------------------
-// Request: pivot -> generateContent
-// ---------------------------------------------------------------------------------------------
-
-/// Convert a Chat Completions pivot request into a Gemini `generateContent` request.
-///
-/// The model id never appears in the returned body: it is written into `path_override`
-/// (`models/{model}:generateContent`), because that — not a body field — is how Gemini selects a
-/// model. `force_stream` marks that the path was built as `streamGenerateContent`, which is the
-/// relay's only signal that the answer will be SSE: the Gemini body carries no `stream` flag
-/// (the endpoint variant decides), so a `client_streaming` request whose body never asked for a
-/// The client identity an Antigravity request carries in its envelope.
-///
-/// Cloud Code identifies the caller twice: once as a header and once as the `userAgent` field of
-/// the envelope. The CLI sends the same `codeassistclient.userAgent` string in both places, of the
-/// shape `antigravity/cli/<version> (aidev_client; os_type=..; arch=..; auth_method=consumer)`.
-///
-/// This is not cosmetic. A request carrying a product name the backend does not recognise as a
-/// cloud-code client is answered `404 NOT_FOUND` — "requested entity was not found" — which reads
-/// like a missing model and is in fact a missing client. That is why the version is resolved from
-/// the release feed rather than pinned: the identity has to look like a build that exists.
-pub fn antigravity_user_agent() -> String {
-    let (os_type, arch) = if cfg!(target_os = "macos") {
-        (
-            "darwin",
-            if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else {
-                "amd64"
-            },
-        )
-    } else if cfg!(target_os = "windows") {
-        ("windows", "amd64")
-    } else {
-        (
-            "linux",
-            if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else {
-                "amd64"
-            },
-        )
-    };
-    // `cl` is the CLI build id the 1.5.18 release presents on the wire; it is part of the
-    // identity the backend fingerprints, so it is pinned with the release, not derived.
-    format!(
-        "antigravity/cli/{} (aidev_client; os_type={os_type}; arch={arch}; cl=1030252320; auth_method=consumer)",
-        mr_core::quota::antigravity::cli_version()
-    )
-}
-
-/// stream would otherwise look identical to a plain JSON round trip.
 pub fn from_pivot_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<TranslatedRequest> {
     let mut pivot = to_pivot_request(ctx, body)?;
 
-    // Rewrite first so the id embedded in the path and the id left in the body can never
-    // disagree: whichever alias the client sent, both end up as the relay's resolved model.
     rewrite_model(&mut pivot.value, ctx.upstream_model);
     let model = pivot.model().unwrap_or(ctx.upstream_model);
     let stream = pivot_wants_stream(&pivot.value) || ctx.client_streaming;
 
     let mut gemini = build_body(&pivot);
-    // The real CLI always sends explicit generation defaults on the antigravity wire (captured
-    // 2026-11-28): maxOutputTokens 262144 plus a thinkingConfig with includeThoughts and a level
-    // derived from the model tier. Mirror them when the client did not set anything.
     if ctx.upstream_dialect == Dialect::Antigravity {
         apply_antigravity_generation_defaults(&mut gemini, model);
     }
 
     let (path, out_body) = match ctx.upstream_dialect {
-        // The Cloud Code endpoint names its methods, not its models, and carries the Gemini body
-        // in an envelope alongside the details the credential owns.
         Dialect::Antigravity => {
             let mut envelope = Map::new();
             envelope.insert("model".into(), json!(model));
             envelope.insert("request".into(), Value::Object(gemini));
-            // Real CLI capture (2026-11-28): the top-level `userAgent` is the bare product name
-            // `"antigravity"`, not the verbose `User-Agent` header value. The verbose string goes
-            // only on the wire header.
             envelope.insert("userAgent".into(), json!("antigravity"));
-            // The CLI marks every generate call as an agent request; the backend uses this tag to
-            // pick the agent execution pathway.
             envelope.insert("requestType".into(), json!("agent"));
             envelope.insert("requestId".into(), json!(mr_core::ids::new_id()));
-            // `project` comes from account-specific Cloud Code onboarding and is not client input.
-            // The relay adds this value from the encrypted OAuth token metadata before dispatch.
             let p = if stream {
                 "v1internal:streamGenerateContent?alt=sse"
             } else {
@@ -158,7 +62,6 @@ pub fn from_pivot_request(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Transla
     })
 }
 
-/// Antigravity thinking level for a model id, matching the CLI's enum spelling.
 fn antigravity_thinking_level(model: &str) -> &'static str {
     if model.contains("-high") {
         "HIGH"
@@ -171,8 +74,6 @@ fn antigravity_thinking_level(model: &str) -> &'static str {
     }
 }
 
-/// Fill the antigravity generation defaults the reference client always sends, only where the
-/// client did not already express a value.
 fn apply_antigravity_generation_defaults(gemini: &mut Map<String, Value>, model: &str) {
     let gc = gemini
         .entry("generationConfig")
@@ -194,11 +95,6 @@ fn apply_antigravity_generation_defaults(gemini: &mut Map<String, Value>, model:
         .or_insert_with(|| json!(antigravity_thinking_level(model)));
 }
 
-/// Merge consecutive content entries that share a role.
-///
-/// Gemini's `contents` alternate roles; contiguous same-role blocks are not what the CLI
-/// sends (it coalesces same-role input locally), and sending them raw trips `400
-/// INVALID_ARGUMENT`. Parts of the merged tails are concatenated in order.
 fn merge_same_role(contents: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::with_capacity(contents.len());
     for content in contents {
@@ -225,10 +121,7 @@ fn merge_same_role(contents: Vec<Value>) -> Vec<Value> {
     out
 }
 
-/// Assemble the Gemini request document from a normalised pivot request.
 fn build_body(pivot: &PivotRequest) -> Map<String, Value> {
-    // Pass 1: `tool_call_id` -> function name. The only place both halves of that pair exist is
-    // the assistant turn that opened the call, and Gemini keys `functionResponse` by name.
     let mut tool_names: HashMap<String, String> = HashMap::new();
     for m in pivot.messages() {
         if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
@@ -252,9 +145,6 @@ fn build_body(pivot: &PivotRequest) -> Map<String, Value> {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
         match role {
             "system" | "developer" => {
-                // System is not a turn in Gemini; it is hoisted to `systemInstruction`. The
-                // `developer` role folds in: it carries system-style instructions and Gemini has
-                // no third role to hold them.
                 let text = flatten_text(m.get("content").unwrap_or(&Value::Null));
                 if !text.is_empty() {
                     system_parts.push(json!({"text": text}));
@@ -276,9 +166,6 @@ fn build_body(pivot: &PivotRequest) -> Map<String, Value> {
                 if !parts.is_empty() {
                     contents.push(json!({"role": "model", "parts": parts}));
                 }
-                // An assistant turn with neither text nor calls says nothing, and a `model`
-                // content with zero parts is a 400 (`Content.parts must not be empty`), so it is
-                // dropped rather than sent as an empty shell.
             }
             "tool" => {
                 if let Some(turn) = function_response_turn(m, &tool_names) {
@@ -286,7 +173,6 @@ fn build_body(pivot: &PivotRequest) -> Map<String, Value> {
                 }
             }
             _ => {
-                // "user", plus anything a client invents that plays the user's part.
                 let parts = user_parts(m);
                 if !parts.is_empty() {
                     contents.push(json!({"role": "user", "parts": parts}));
@@ -295,16 +181,9 @@ fn build_body(pivot: &PivotRequest) -> Map<String, Value> {
         }
     }
 
-    // Consecutive turns of the same role are merged into one content entry. Gemini's contents
-    // are a role-alternating sequence: two contiguous `user` blocks are structurally not the
-    // turns the CLI sends — the CLI coalesces same-role input before the network, and an
-    // unmerged duplicate trips `400 INVALID_ARGUMENT` on real multi-turn conversations.
     contents = merge_same_role(contents);
 
     if contents.is_empty() {
-        // Gemini rejects an empty `contents` outright, so a system-only or wholly empty request
-        // still needs one turn to address. The empty text part is the smallest legal filler —
-        // `parts` must not be empty, but nothing is being invented as content.
         contents.push(json!({"role": "user", "parts": [{"text": ""}]}));
     }
 
@@ -315,7 +194,6 @@ fn build_body(pivot: &PivotRequest) -> Map<String, Value> {
     }
     if let Some(decls) = function_declarations(pivot) {
         out.insert("tools".into(), json!([{"functionDeclarations": decls}]));
-        // toolConfig only exists to shape function calling, and Gemini rejects it without tools.
         if let Some(config) = tool_config(pivot) {
             out.insert("toolConfig".into(), config);
         }
@@ -326,12 +204,10 @@ fn build_body(pivot: &PivotRequest) -> Map<String, Value> {
     out
 }
 
-/// One assistant `tool_calls` entry as a Gemini `functionCall` part.
 fn function_call_part(tc: &Value) -> Option<Value> {
     let func = tc.get("function")?;
     let name = func.get("name").and_then(Value::as_str)?;
     if name.is_empty() {
-        // A call without a name cannot be answered back; Gemini requires it.
         return None;
     }
     let mut call = Map::new();
@@ -342,20 +218,11 @@ fn function_call_part(tc: &Value) -> Option<Value> {
             Ok(v @ Value::Object(_)) => {
                 call.insert("args".into(), v);
             }
-            // Gemini's `args` is a Struct: a bare scalar or a broken fragment cannot ride
-            // as-is, and failing the whole turn over one bad fragment loses more than an empty
-            // input does — the model sees the call completed and can retry.
             _ => {
                 call.insert("args".into(), json!({}));
             }
         }
     }
-    // Arguments absent or empty: `args` is optional, and an absent one is the honest report.
-    //
-    // The signature is what makes a replayed call legal on Gemini 3 and later. It is resolved from
-    // the id we minted for it when that id comes back; when it cannot be — another process, another
-    // client's id, a client that rewrote it — the documented stand-in keeps the turn alive instead
-    // of failing it with a 400 the caller cannot act on.
     let signature = tc
         .get("id")
         .and_then(Value::as_str)
@@ -367,15 +234,11 @@ fn function_call_part(tc: &Value) -> Option<Value> {
     }))
 }
 
-/// One `role: "tool"` message as a user turn holding Gemini's `functionResponse`.
 fn function_response_turn(m: &Value, tool_names: &HashMap<String, String>) -> Option<Value> {
     let call_id = m.get("tool_call_id").and_then(Value::as_str)?;
     if call_id.is_empty() {
         return None;
     }
-    // The resolved name first, because that is Gemini's key; the raw id as a last resort, since
-    // a client echoing an id we never minted still holds a real result and dropping it strands
-    // the turn.
     let name = tool_names
         .get(call_id)
         .map(String::as_str)
@@ -387,20 +250,14 @@ fn function_response_turn(m: &Value, tool_names: &HashMap<String, String>) -> Op
     }))
 }
 
-/// Shape a tool result for `functionResponse.response`, a protobuf Struct.
 fn response_value(text: &str) -> Value {
     match serde_json::from_str::<Value>(text) {
         Ok(v @ Value::Object(_)) => v,
-        // Only a JSON object rides as-is. A tool that printed text, a bare array, an empty
-        // result — all go under the conventional `result` key rather than being rejected
-        // wholesale. This is the one wrapped shape in the translation, and it is forced by the
-        // Struct type, not chosen for convenience.
         Ok(v) => json!({"result": v}),
         Err(_) => json!({"result": text}),
     }
 }
 
-/// Text and image parts of one user-content value.
 fn user_parts(m: &Value) -> Vec<Value> {
     let mut parts = Vec::new();
     match m.get("content") {
@@ -424,8 +281,6 @@ fn user_parts(m: &Value) -> Vec<Value> {
                             parts.push(p);
                         }
                     }
-                    // Other part types (audio, input files) have no generateContent equivalent;
-                    // an unsupported part is dropped instead of being reinterpreted.
                     _ => {}
                 }
             }
@@ -440,7 +295,6 @@ fn user_parts(m: &Value) -> Vec<Value> {
     parts
 }
 
-/// An OpenAI `image_url` part as Gemini `inlineData` (data URL) or `fileData` (plain URL).
 fn image_part(item: &Value) -> Option<Value> {
     let url = match item.get("image_url") {
         Some(Value::String(s)) => s.as_str(),
@@ -451,26 +305,19 @@ fn image_part(item: &Value) -> Option<Value> {
         let (mime, data) = data_url(url)?;
         return Some(json!({"inlineData": {"mimeType": mime, "data": data}}));
     }
-    // A plain URL: Gemini takes it as fileData. The mime type is not carried in the URL, so it
-    // is inferred from the extension; unknown extensions get the neutral octet-stream rather
-    // than a guess at the pixels.
     Some(json!({"fileData": {"mimeType": mime_from_url(url), "fileUri": url}}))
 }
 
-/// Split `data:<mime>;base64,<payload>`; `None` when the URL is not that shape.
 fn data_url(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("data:")?;
     let (header, payload) = rest.split_once(',')?;
     let mime = header.split(';').next().unwrap_or("");
-    // inlineData's `data` field wants base64; a percent-encoded payload is not that, and
-    // `data:...` with no comma cannot be split at all — both are dropped rather than sent.
     if mime.is_empty() || payload.is_empty() || !header.contains("base64") {
         return None;
     }
     Some((mime, payload))
 }
 
-/// Best-effort mime type for a URL, from its path extension.
 fn mime_from_url(url: &str) -> &'static str {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let ext = match path.rsplit_once('.') {
@@ -490,13 +337,6 @@ fn mime_from_url(url: &str) -> &'static str {
     }
 }
 
-/// The schema keywords Gemini's `Schema` message understands.
-///
-/// Gemini's function parameters are a proto, not JSON Schema: an unknown key is a hard 400 for the
-/// whole request ("Invalid value at request.tools[0].function_declarations[31]…"), so a client that
-/// sends a perfectly valid OpenAI tool schema — `additionalProperties`, `$ref`, `const`, a union
-/// `type` — would lose every call in that request. Everything outside this list is dropped rather
-/// than forwarded.
 const GEMINI_SCHEMA_KEYS: &[&str] = &[
     "type",
     "format",
@@ -517,23 +357,11 @@ const GEMINI_SCHEMA_KEYS: &[&str] = &[
     "propertyOrdering",
 ];
 
-/// Rewrite one JSON Schema node into the subset Gemini accepts.
-///
-/// Two rewrites are not cosmetic:
-///
-/// * `enum` is `repeated string` in the proto. A schema listing `[8, 17, 21, 25]` — which is
-///   ordinary for a numeric option — is rejected outright, so the values are rendered as their
-///   JSON text and the type becomes `STRING`. The model then answers `"8"`; a caller that wants the
-///   number back must convert, but a request that 400s returns nothing at all.
-/// * `type` is a single enum value, not a list. A union such as `["string", "null"]` becomes
-///   `STRING` plus `nullable: true`, which is the same meaning expressed the way the proto allows.
 fn gemini_schema(schema: &Value) -> Option<Value> {
     gemini_schema_at(schema, 0)
 }
 
 fn gemini_schema_at(schema: &Value, depth: usize) -> Option<Value> {
-    // A pathological or self-referential client schema must not recurse without bound; the depth
-    // cap turns that into a dropped node, which the model reads as "any value here".
     if depth > 24 {
         return None;
     }
@@ -560,7 +388,6 @@ fn gemini_schema_at(schema: &Value, depth: usize) -> Option<Value> {
                     out.insert("enum".into(), Value::Array(rendered));
                 }
             }
-            // `const` is JSON Schema's single-value enum; the proto has no such keyword.
             "const" => {
                 out.insert("enum".into(), json!([enum_text(value)]));
             }
@@ -570,9 +397,6 @@ fn gemini_schema_at(schema: &Value, depth: usize) -> Option<Value> {
                 };
                 let mut props = Map::new();
                 for (name, child) in map {
-                    // A property is never dropped: the boolean form of JSON Schema (`"x": true`)
-                    // has no object to rewrite, and a `required` entry pointing at a property that
-                    // is not in `properties` is itself a 400.
                     let child = gemini_schema_at(child, depth + 1).unwrap_or_else(|| json!({}));
                     props.insert(name.clone(), child);
                 }
@@ -596,8 +420,6 @@ fn gemini_schema_at(schema: &Value, depth: usize) -> Option<Value> {
                 }
             }
             "required" => {
-                // Keep only names that exist in this object's `properties`; the proto resolves
-                // `required` against them, and a name with no schema is rejected.
                 let Some(names) = value.as_array() else {
                     continue;
                 };
@@ -615,16 +437,12 @@ fn gemini_schema_at(schema: &Value, depth: usize) -> Option<Value> {
                 }
             }
             other if GEMINI_SCHEMA_KEYS.contains(&other) => {
-                // Scalars the proto defines directly: `description`, bounds, `format`.
                 out.insert(other.to_owned(), value.clone());
             }
             _ => {}
         }
     }
 
-    // The proto only allows an enum on a string, so an enum decides the type *after* every key has
-    // been read: a client is free to write `type` before or after `enum`, and a type that survived
-    // the loop would otherwise win by ordering alone.
     if out.contains_key("enum") {
         out.insert("type".into(), json!("STRING"));
     }
@@ -632,12 +450,6 @@ fn gemini_schema_at(schema: &Value, depth: usize) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-/// A JSON type as `(type, nullable)`.
-///
-/// A single type is passed through exactly as written — Gemini accepts `string` and `STRING`
-/// alike, and rewriting the case of a value the client already sent would be change for its own
-/// sake. A *list* of types is legal JSON Schema and illegal here, so the first concrete type wins
-/// and a `null` in the list becomes `nullable`.
 fn gemini_type(value: &Value) -> (Option<String>, bool) {
     if let Some(raw) = value.as_str() {
         return (Some(raw.to_owned()), false);
@@ -654,7 +466,6 @@ fn gemini_type(value: &Value) -> (Option<String>, bool) {
     (None, false)
 }
 
-/// An enum value as the string the proto requires.
 fn enum_text(value: &Value) -> Value {
     match value {
         Value::String(text) => json!(text),
@@ -662,7 +473,6 @@ fn enum_text(value: &Value) -> Value {
     }
 }
 
-/// The pivot `tools` array as Gemini `functionDeclarations`.
 fn function_declarations(pivot: &PivotRequest) -> Option<Value> {
     let mut decls: Vec<Value> = Vec::new();
     for tool in pivot.tools() {
@@ -672,8 +482,6 @@ fn function_declarations(pivot: &PivotRequest) -> Option<Value> {
             .unwrap_or("function")
             != "function"
         {
-            // Hosted tools (web search, file search, …) have no generateContent counterpart;
-            // they are dropped rather than sent as a malformed function.
             continue;
         }
         let func = match tool.get("function") {
@@ -705,10 +513,6 @@ fn function_declarations(pivot: &PivotRequest) -> Option<Value> {
     }
 }
 
-/// Pivot `tool_choice` as Gemini `toolConfig.functionCallingConfig`.
-///
-/// Absent (or null) means the client expressed no preference, and Gemini's own default already
-/// is "model decides", so no toolConfig is emitted; every *present* choice maps explicitly.
 fn tool_config(pivot: &PivotRequest) -> Option<Value> {
     let choice = pivot.value.get("tool_choice")?;
     if choice.is_null() {
@@ -723,8 +527,6 @@ fn tool_config(pivot: &PivotRequest) -> Option<Value> {
             "required" => {
                 fcc.insert("mode".into(), json!("ANY"));
             }
-            // "auto" and any word this side has no mapping for: AUTO is Gemini's default and
-            // the only non-committal reading.
             _ => {
                 fcc.insert("mode".into(), json!("AUTO"));
             }
@@ -737,7 +539,6 @@ fn tool_config(pivot: &PivotRequest) -> Option<Value> {
                 fcc.insert("mode".into(), json!("ANY"));
             }
             Some("function") => {
-                // Pin to one function: Gemini expresses this as ANY plus an allow-list.
                 fcc.insert("mode".into(), json!("ANY"));
                 if let Some(name) = o
                     .get("function")
@@ -748,8 +549,6 @@ fn tool_config(pivot: &PivotRequest) -> Option<Value> {
                         fcc.insert("allowedFunctionNames".into(), json!([name]));
                     }
                 }
-                // A function-typed choice with no name: ANY over all functions. The name is
-                // gone either way, and failing the request over it helps nobody.
             }
             _ => {
                 fcc.insert("mode".into(), json!("AUTO"));
@@ -762,22 +561,15 @@ fn tool_config(pivot: &PivotRequest) -> Option<Value> {
     Some(json!({"functionCallingConfig": Value::Object(fcc)}))
 }
 
-/// The subset of Chat Completions sampling options Gemini can actually express.
-///
-/// Fields with no counterpart (`presence_penalty`, `frequency_penalty`, `logit_bias`, `n`,
-/// `logprobs`) are dropped: generateContent has no way to say them, and inventing a nearest
-/// equivalent would silently change behaviour the client asked for.
 fn generation_config(pivot: &PivotRequest) -> Option<Value> {
     let v = &pivot.value;
     let mut cfg = Map::new();
-    // Presence, not truthiness: `temperature: 0` is a real answer and must survive.
     if let Some(t) = v.get("temperature").filter(|t| t.is_number()) {
         cfg.insert("temperature".into(), t.clone());
     }
     if let Some(p) = v.get("top_p").or(v.get("topP")).filter(|p| p.is_number()) {
         cfg.insert("topP".into(), p.clone());
     }
-    // `max_tokens` plus its newer spelling; Gemini wants an integer, so only whole numbers go.
     if let Some(m) = v
         .get("max_tokens")
         .or(v.get("max_completion_tokens"))
@@ -807,15 +599,6 @@ fn generation_config(pivot: &PivotRequest) -> Option<Value> {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Response: generateContent -> pivot
-// ---------------------------------------------------------------------------------------------
-
-/// Read a field under its camelCase wire spelling, falling back to snake_case.
-///
-/// Gemini's own REST surface is camelCase and that is what we emit, but the model gRPC surface
-/// and several SDK serializers expose the same fields snake_cased; a proxy in front of either
-/// should not lose a usage report over spelling.
 fn field<'a>(v: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
     if camel == snake {
         v.get(camel)
@@ -824,23 +607,14 @@ fn field<'a>(v: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
     }
 }
 
-/// [`field`] for string values.
 fn field_str<'a>(v: &'a Value, camel: &str, snake: &str) -> Option<&'a str> {
     field(v, camel, snake).and_then(Value::as_str)
 }
 
-/// [`field`] for unsigned integer values.
 fn field_u64(v: &Value, camel: &str, snake: &str) -> Option<u64> {
     field(v, camel, snake).and_then(Value::as_u64)
 }
 
-/// Unwrap the Antigravity / Cloud Code envelope, if present.
-///
-/// Cloud Code answers `{"response": {...the real generateContent response...}, "traceId": ...}`
-/// while the public API returns the bare object. Detection keys off `response` holding
-/// `candidates` — widened to `usageMetadata` as well, because a prompt blocked before drafting
-/// has no candidates at all but still reports usage; reading `candidates` off the wrapper in
-/// that case would silently produce an empty answer instead of an error.
 fn unwrap_envelope(v: &Value) -> &Value {
     if let Some(inner) = v.get("response").filter(|i| i.is_object()) {
         if field(inner, "candidates", "candidates").is_some()
@@ -852,14 +626,6 @@ fn unwrap_envelope(v: &Value) -> &Value {
     v
 }
 
-/// Map a Gemini `finishReason` onto a Chat Completions `finish_reason`.
-///
-/// The order matters: a safety verdict outranks everything (the answer was rejected, whatever
-/// else it contained), a completed function call outranks "stopped", and `STOP` alone is a plain
-/// stop. An unrecognised reason is passed through **lower-cased rather than nulled**: on this
-/// side null is not neutral — the pivot-to-Anthropic adapter reads a missing `finish_reason` as
-/// `end_turn`, i.e. claims the answer completed, while a lower-cased unknown string maps to a
-/// null `stop_reason`, which Anthropic clients correctly read as incomplete.
 fn map_finish_reason(reason: Option<&str>, has_function_call: bool) -> Value {
     match reason {
         Some(
@@ -880,8 +646,6 @@ fn map_finish_reason(reason: Option<&str>, has_function_call: bool) -> Value {
                 json!(other.to_ascii_lowercase())
             }
         }
-        // No reason field at all, but the stream finished: the usual reason Gemini does not
-        // bother stating is a clean stop.
         None => {
             if has_function_call {
                 json!("tool_calls")
@@ -892,11 +656,6 @@ fn map_finish_reason(reason: Option<&str>, has_function_call: bool) -> Value {
     }
 }
 
-/// Convert a Gemini response into a pivot response body.
-///
-/// For an Anthropic client the completed pivot object is then handed to
-/// [`crate::openai::pivot_response_to_anthropic`] — the inverse of this mapping already exists
-/// there, and two implementations of one conversion is how they drift apart.
 pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes> {
     let v: Value = serde_json::from_slice(body).map_err(|e| TranslateError::MalformedResponse {
         dialect: "google",
@@ -906,10 +665,7 @@ pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes> {
 
     let pivot = google_response_to_pivot(ctx, v);
     let out = match ctx.client_dialect {
-        Dialect::Anthropic => {
-            let mut state = AnthropicStreamState::default();
-            pivot_response_to_anthropic(ctx, &pivot, &mut state)?
-        }
+        Dialect::Anthropic => pivot_response_to_anthropic(&pivot)?,
         _ => pivot,
     };
 
@@ -921,10 +677,6 @@ pub fn to_pivot_response(ctx: &TranslateCtx<'_>, body: &[u8]) -> Result<Bytes> {
         })
 }
 
-/// Build a Chat Completions `chat.completion` object from a Gemini response.
-///
-/// `ctx` names the model to echo; the candidates, finish reason and usage are all read off the
-/// wire, never assumed.
 fn google_response_to_pivot(ctx: &TranslateCtx<'_>, v: &Value) -> Value {
     let candidate = field(v, "candidates", "candidates")
         .and_then(Value::as_array)
@@ -942,15 +694,9 @@ fn google_response_to_pivot(ctx: &TranslateCtx<'_>, v: &Value) -> Value {
         for part in parts {
             if let Some(call) = field(part, "functionCall", "function_call") {
                 if let Some(name) = field_str(call, "name", "name").filter(|n| !n.is_empty()) {
-                    // Chat Completions keys calls by an id it then echoes on the tool result;
-                    // Gemini's functionCall has no id of its own, so one is minted here. It is
-                    // unique across the process because the same id is the handle the request
-                    // half uses to hand the model its own thought signature back.
                     let arguments = match field(call, "args", "args") {
                         Some(a) if a.is_object() || a.is_array() => a.to_string(),
                         Some(_) => "{}".to_string(),
-                        // Absent args is a valid empty call; Chat Completions wants the
-                        // string, so it becomes the empty JSON object.
                         None => "{}".to_string(),
                     };
                     let id = thought::mint_call_id();
@@ -972,15 +718,11 @@ fn google_response_to_pivot(ctx: &TranslateCtx<'_>, v: &Value) -> Value {
                 .unwrap_or(false);
             if let Some(t) = field_str(part, "text", "text").filter(|t| !t.is_empty()) {
                 if is_thought {
-                    // Reasoning never rides in `content`: an OpenAI client would render the
-                    // model's private deliberation as the answer.
                     reasoning.push_str(t);
                 } else {
                     text.push_str(t);
                 }
             }
-            // Anything else (thoughtSignature markers, inline media the model returned) carries
-            // no text for the client and is skipped rather than guessed at.
         }
     }
 
@@ -995,8 +737,6 @@ fn google_response_to_pivot(ctx: &TranslateCtx<'_>, v: &Value) -> Value {
             has_call,
         ),
         None => {
-            // No candidate: the only explanation Gemini offers is a prompt-level block reason
-            // such as `blockReason: SAFETY`.
             let blocked = field(v, "promptFeedback", "prompt_feedback")
                 .and_then(|f| field_str(f, "blockReason", "block_reason"));
             match blocked {
@@ -1012,8 +752,6 @@ fn google_response_to_pivot(ctx: &TranslateCtx<'_>, v: &Value) -> Value {
         message.insert("reasoning_content".into(), json!(reasoning));
     }
     if text.is_empty() && tool_calls.is_empty() {
-        // No text and no call (a fully blocked answer): an empty string, which the Anthropic
-        // direction renders as no text block at all.
         message.insert("content".into(), json!(""));
     } else if text.is_empty() {
         message.insert("content".into(), Value::Null);
@@ -1038,10 +776,6 @@ fn google_response_to_pivot(ctx: &TranslateCtx<'_>, v: &Value) -> Value {
     })
 }
 
-/// `usageMetadata` as a pivot `usage` object; all zeros when the field is absent.
-///
-/// Always present, never partial: Chat Completions marks `usage` required on a completed
-/// response, and the pivot-to-Anthropic adapter falls back to the same zero defaults.
 fn usage_value(v: &Value) -> Value {
     let u = match field(v, "usageMetadata", "usage_metadata") {
         Some(u) => u,
@@ -1051,13 +785,6 @@ fn usage_value(v: &Value) -> Value {
     };
     let prompt = field_u64(u, "promptTokenCount", "prompt_token_count").unwrap_or(0);
     let candidates = field_u64(u, "candidatesTokenCount", "candidates_token_count").unwrap_or(0);
-    // Gemini bills thinking separately and reports it under `thoughtsTokenCount`, which its own
-    // `totalTokenCount` already includes. OpenAI's contract is that `completion_tokens` covers
-    // everything the model generated, reasoning included, with the reasoning share broken out under
-    // `completion_tokens_details`. Copying `candidatesTokenCount` straight across left the two
-    // components summing to less than the total - 36 + 5 against a reported 88 on antigravity,
-    // 2026-11-29 - so anything that trusts `prompt + completion` undercounted the completion and
-    // anything that trusts `total` disagreed with both.
     let thoughts = field_u64(u, "thoughtsTokenCount", "thoughts_token_count").unwrap_or(0);
     let completion = candidates + thoughts;
     let total = field_u64(u, "totalTokenCount", "total_token_count").unwrap_or(prompt + completion);
@@ -1072,9 +799,6 @@ fn usage_value(v: &Value) -> Value {
         );
     }
     if let Some(cached) = field_u64(u, "cachedContentTokenCount", "cached_content_token_count") {
-        // Chat Completions puts cache hits under prompt_tokens_details.cached_tokens; there is
-        // no legacy field for it in this codebase to copy, so the documented OpenAI spelling is
-        // used rather than an invented top-level key.
         usage.insert(
             "prompt_tokens_details".into(),
             json!({"cached_tokens": cached}),
@@ -1083,110 +807,33 @@ fn usage_value(v: &Value) -> Value {
     Value::Object(usage)
 }
 
-/// Translate one Gemini SSE data payload into zero or more client frames.
-///
-/// Each payload is one `generateContentResponse`: parts arrive as deltas, `finishReason` only on
-/// the terminal frame (Gemini's SSE has no `[DONE]` sentinel — the finish reason *is* the end).
-/// Frames are converted into the same `chat.completion.chunk` JSON a Chat upstream would have
-/// produced — one role chunk, then text / reasoning / tool deltas, then a finish-and-usage chunk
-/// — and those chunks are framed for whoever is listening: `data:` frames for an OpenAI client,
-/// or pushed through [`crate::openai::sse_to_anthropic`] for an Anthropic one, which builds
-/// `message_start` / `content_block_*` from them.
-///
-/// After the terminal chunk the stream terminator goes out: `data: [DONE]` for OpenAI clients,
-/// and the adapter's own `[DONE]` handling (which yields `message_stop`) for Anthropic clients —
-/// an Anthropic SDK rejects a literal `data: [DONE]`, and an OpenAI SDK hangs without one. A
-/// frame that is not JSON, carries no known fields, or arrives after the terminal frame
-/// contributes nothing: skipped, never fatal, because one bad frame must not kill a response
-/// already half-delivered.
-pub fn sse_to_pivot(ctx: &TranslateCtx<'_>, data: &str) -> Result<Vec<String>> {
-    // The state has to persist across frames; it lives in a thread-local keyed by nothing more
-    // than "one relay task handles one stream end to end". Callers that own a per-stream state
-    // use `sse_to_pivot_for` instead, which is what the relay does.
-    GOOGLE_STREAM_STATE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let state = slot.get_or_insert_with(GoogleStreamState::default);
-        sse_to_pivot_for(ctx, data, Some(state))
-    })
-}
-
-/// [`sse_to_pivot`] against stream state the caller owns.
-///
-/// Passing `Some` is the per-stream path: no thread-local is touched, so two streams translated
-/// on one worker thread cannot reach each other's bookkeeping. `None` keeps the previous
-/// behaviour for a caller that translates one stream at a time.
 pub fn sse_to_pivot_for(
     ctx: &TranslateCtx<'_>,
     data: &str,
-    slot: Option<&mut GoogleStreamState>,
+    state: &mut GoogleStreamState,
 ) -> Result<Vec<String>> {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == crate::SSE_DONE {
-        // A `[DONE]` arriving from this direction would be a mis-routed frame; echoing an
-        // OpenAI idiom back at a Gemini-shaped stream helps no one.
         return Ok(Vec::new());
     }
     let v: Value = match serde_json::from_str(trimmed) {
         Ok(v) => v,
-        // Providers occasionally put a commentary or keep-alive line on the stream.
         Err(_) => return Ok(Vec::new()),
     };
-    match slot {
-        Some(state) => {
-            let mut out = Vec::new();
-            for item in items_of(&v) {
-                if state.done {
-                    // The terminal frame already closed the stream; anything after it is noise.
-                    break;
-                }
-                translate_stream_item(ctx, unwrap_envelope(item), state, &mut out)?;
-            }
-            Ok(out)
+    let mut out = Vec::new();
+    for item in items_of(&v) {
+        if state.done {
+            break;
         }
-        None => GOOGLE_STREAM_STATE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let state = slot.get_or_insert_with(GoogleStreamState::default);
-            let mut out = Vec::new();
-            for item in items_of(&v) {
-                if state.done {
-                    break;
-                }
-                translate_stream_item(ctx, unwrap_envelope(item), state, &mut out)?;
-            }
-            Ok(out)
-        }),
+        translate_stream_item(ctx, unwrap_envelope(item), state, &mut out)?;
     }
+    Ok(out)
 }
 
-/// Close a Gemini stream that reached end of body without a `finishReason`.
-///
-/// Gemini normally states a finish reason on its last candidate. Not every upstream does: a
-/// deprecation notice, a proxy that closes the body after the text, or a provider that simply
-/// omits the field leaves the pivot stream without its terminal chunk. A Chat Completions client
-/// then holds the answer open until the connection dies, and a strict parser reports
-/// `Stream ended without finish_reason` instead of showing the text it already received.
-///
-/// A clean end of body is the end of the answer, so this synthesizes a `STOP` terminal. It is
-/// only called when no body error was seen and no terminal frame was emitted; a transport error
-/// still ends the stream without claiming completion.
-pub fn finish_stream(ctx: &TranslateCtx<'_>) -> Result<Vec<String>> {
-    GOOGLE_STREAM_STATE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        finish_stream_for(ctx, slot.as_mut())
-    })
-}
-
-/// [`finish_stream`] against stream state the caller owns.
-///
-/// A caller that owns its state passes `Some`, so the terminal frame is synthesized from that
-/// stream's own bookkeeping rather than from whatever a worker thread last happened to hold.
 pub fn finish_stream_for(
     ctx: &TranslateCtx<'_>,
-    slot: Option<&mut GoogleStreamState>,
+    state: &mut GoogleStreamState,
 ) -> Result<Vec<String>> {
-    let Some(state) = slot else {
-        return Ok(Vec::new());
-    };
     if state.done {
         return Ok(Vec::new());
     }
@@ -1199,15 +846,12 @@ pub fn finish_stream_for(
     )?;
     Ok(out)
 }
-/// The response items a frame carries: a batched payload arrives as an array whose elements are
-/// each one response, and anything else is a single one.
 fn items_of(v: &Value) -> Vec<&Value> {
     match v {
         Value::Array(a) => a.iter().collect(),
         other => vec![other],
     }
 }
-/// Translate one Gemini stream frame: accumulate state, append frames to `out`.
 fn translate_stream_item(
     ctx: &TranslateCtx<'_>,
     v: &Value,
@@ -1219,9 +863,6 @@ fn translate_stream_item(
         state.model = ctx.upstream_model.to_string();
     }
 
-    // `usageMetadata` is cumulative and rides on every frame; the latest wins, and it is
-    // attached to the terminal chunk — mid-stream chunks carry no usage, matching how a Chat
-    // upstream reports it.
     if let Some(u) = field(v, "usageMetadata", "usage_metadata") {
         if let Some(p) = field_u64(u, "promptTokenCount", "prompt_token_count") {
             state.prompt_tokens = p;
@@ -1264,8 +905,6 @@ fn translate_stream_item(
                     state.next_tool_index += 1;
                     let arguments = match field(call, "args", "args") {
                         Some(a) if a.is_object() || a.is_array() => a.to_string(),
-                        // Gemini sends a whole call at once, so one chunk carries name and
-                        // full arguments together — no argument splicing across frames.
                         _ => "{}".to_string(),
                     };
                     let id = thought::mint_call_id();
@@ -1293,8 +932,6 @@ fn translate_stream_item(
                 .unwrap_or(false);
             if let Some(t) = field_str(part, "text", "text").filter(|t| !t.is_empty()) {
                 push_role_chunk(state, &mut chunks);
-                // Reasoning rides its own delta key: mixed into `content` it would render the
-                // model's deliberation as the answer.
                 let delta = if is_thought {
                     json!({"reasoning_content": t})
                 } else {
@@ -1302,15 +939,12 @@ fn translate_stream_item(
                 };
                 chunks.push(stream_chunk(state, delta));
             }
-            // thoughtSignature markers and any media parts carry no client-visible text.
         }
     }
 
     let reason = candidate.and_then(|c| field_str(c, "finishReason", "finish_reason"));
     let blocked = field(v, "promptFeedback", "prompt_feedback")
         .and_then(|f| field_str(f, "blockReason", "block_reason"));
-    // Terminal when a candidate states its finish reason, or when a prompt-level block explains
-    // why there is no candidate at all.
     let terminal = reason.is_some() || (candidate.is_none() && blocked.is_some());
 
     if terminal {
@@ -1344,16 +978,12 @@ fn translate_stream_item(
                 ctx,
                 &body,
             )?),
-            // Every other client on this route is a Chat Completions client.
             _ => out.push(sse::data_frame(&body)),
         }
     }
 
     if terminal {
         match ctx.client_dialect {
-            // The adapter's `[DONE]` handling closes the open content block and emits
-            // `message_stop`; feeding the literal frame through it is what keeps Anthropic
-            // stream bookkeeping in one place.
             Dialect::Anthropic => out.extend(crate::openai::translate_chunk_for(
                 state.anthropic.get_or_insert_with(|| {
                     crate::openai::AnthropicStreamState::new(ctx.upstream_model)
@@ -1367,7 +997,6 @@ fn translate_stream_item(
     Ok(())
 }
 
-/// The stream's id/model envelope around one delta.
 fn stream_chunk(state: &GoogleStreamState, delta: Value) -> Value {
     json!({
         "id": state.id,
@@ -1378,8 +1007,6 @@ fn stream_chunk(state: &GoogleStreamState, delta: Value) -> Value {
     })
 }
 
-/// Emit the role-only opener once, before the first content or terminal chunk: Chat clients
-/// initialise the message from it.
 fn push_role_chunk(state: &mut GoogleStreamState, chunks: &mut Vec<Value>) {
     if state.role_sent {
         return;
@@ -1391,13 +1018,9 @@ fn push_role_chunk(state: &mut GoogleStreamState, chunks: &mut Vec<Value>) {
     ));
 }
 
-/// Accumulated `usageMetadata` as a pivot `usage` object for the terminal chunk.
 fn stream_usage(state: &GoogleStreamState) -> Value {
     let mut usage = Map::new();
     usage.insert("prompt_tokens".into(), json!(state.prompt_tokens));
-    // Same reconciliation as the non-streaming path: `candidatesTokenCount` excludes thinking,
-    // while `totalTokenCount` includes it, so the components only add up once the thinking share
-    // is folded back in.
     let completion = state.completion_tokens + state.thoughts_tokens;
     usage.insert("completion_tokens".into(), json!(completion));
     let total = if state.total_tokens == 0 {
@@ -1421,64 +1044,19 @@ fn stream_usage(state: &GoogleStreamState) -> Value {
     Value::Object(usage)
 }
 
-/// Stream bookkeeping for `streamGenerateContent`.
-///
-/// Gemini's stream has no ids, no role fields and no finish chunk of its own — those are all
-/// pivot vocabulary — so the first client frame's identity and the counters that span frames
-/// live here. The thread-local wrapper above keeps one per relay task, on the same rationale as
-/// [`crate::openai`]'s: one task handles one stream end to end.
 #[derive(Debug, Default)]
 pub struct GoogleStreamState {
-    /// The id echoed on every chunk so a client correlating them sees one response.
     pub id: String,
-    /// The model name to echo, filled from the context on first use.
     pub model: String,
-    /// Whether the opening role chunk has been emitted yet.
     pub role_sent: bool,
-    /// Tool-call index counter: Chat Completions numbers tool calls across the stream.
     pub next_tool_index: u64,
-    /// Whether any frame carried a functionCall, for the terminal finish reason.
     pub saw_tool_call: bool,
-    /// Whether any frame carried `usageMetadata`, gating the usage attachment.
     pub usage_seen: bool,
-    /// Prompt tokens from the latest frame carrying `usageMetadata`.
     pub prompt_tokens: u64,
-    /// Completion tokens from the latest frame carrying them.
     pub completion_tokens: u64,
-    /// Total tokens from the latest frame carrying them.
     pub total_tokens: u64,
-    /// Cached-prompt tokens, when the report includes them.
     pub cached_tokens: Option<u64>,
-    /// Thinking tokens from the latest frame carrying them. Gemini reports these separately from
-    /// `candidatesTokenCount` but already counts them in `totalTokenCount`, so they have to be
-    /// folded into `completion_tokens` for the components to reconcile with the total.
     pub thoughts_tokens: u64,
-    /// Whether the terminal chunk has been emitted, so a stray later frame cannot emit twice.
     pub done: bool,
-    /// The Anthropic framing state for an Anthropic client, owned by this stream.
-    ///
-    /// The pivot chunks this dialect builds are framed for an Anthropic client by
-    /// [`crate::openai`]'s inverse translator, which keeps its own accumulation (open content
-    /// block, tool-block indices, `message_start` bookkeeping). That accumulation is per stream,
-    /// so it lives *here* rather than in the module's per-thread cell: a thread is not a stream,
-    /// and two concurrent answers on one worker would otherwise splice their blocks and tool
-    /// calls together — the same defect [`commandcode::Translator`] documents. Seeded lazily so
-    /// the model name (`ctx.upstream_model`) is available at first use.
     pub anthropic: Option<crate::openai::AnthropicStreamState>,
-}
-
-thread_local! {
-    static GOOGLE_STREAM_STATE: RefCell<Option<GoogleStreamState>> =
-        const { RefCell::new(None) };
-}
-
-/// Forget stream state left behind by a previous stream on this thread.
-///
-/// Also clears the pivot adapter's Anthropic stream state: the Anthropic half of a Gemini
-/// stream lives there (Gemini frames are converted to pivot chunks and pushed through
-/// [`crate::openai::sse_to_anthropic`]), and this reset is the one the relay calls at stream
-/// end for this dialect.
-pub fn reset_stream_state() {
-    GOOGLE_STREAM_STATE.with(|cell| *cell.borrow_mut() = None);
-    crate::openai::reset_stream_state();
 }

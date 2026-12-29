@@ -1,9 +1,3 @@
-//! OpenAI Codex (ChatGPT subscription): loopback authorization code + PKCE.
-//!
-//! Ground truth: `.research/oauth.md` §1 (Codex CLI 0.152.1, primary-confirmed). The client id
-//! is a public installed-application constant from [`crate::published`]; there is no client
-//! secret. Endpoints live in [`crate::published::openai`].
-
 use async_trait::async_trait;
 use http::{HeaderName, HeaderValue};
 use serde_json::{Map, Value};
@@ -18,30 +12,16 @@ use super::{
 use crate::error::Result;
 use crate::published::{openai, CODEX_CLIENT_ID};
 
-/// The space-joined scope string, sent as **one** `scope` parameter — the CLI serialises one
-/// string with `+`-separated values, never one parameter per scope.
-///
-/// UNCERTAIN: `.research/oauth.md` §1.5 flags this literal as version-dependent — older
-/// Codex builds shipped `openid profile email offline_access` only. If OpenAI's authorize
-/// endpoint starts rejecting `api.connectors.read`/`api.connectors.invoke` with
-/// `invalid_scope`, drop those two and login works again; the connectors feature is what
-/// they enable.
 const SCOPE: &str = "openid profile email offline_access api.connectors.read api.connectors.invoke";
 
-/// The JWT claim namespace where Codex keeps the ChatGPT account facts (§1.8).
 const AUTH_NAMESPACE: &str = "https://api.openai.com/auth";
 
-/// The Codex platform.
 pub struct Codex;
 
 impl Codex {
-    /// Registry id, matching `oauth_platform` in `catalog/providers.toml`.
     pub const ID: &'static str = "openai-codex";
 }
 
-/// One value from inside the `https://api.openai.com/auth` claim object, accepting both key
-/// spellings the dossier shows: the JWT claims use `account_id`/`plan` (§1.8) while the
-/// persisted `auth.json` fields are `chatgpt_account_id`/`chatgpt_plan_type` (§1.7).
 fn auth_claim(claims: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     let namespace = claims.get(AUTH_NAMESPACE)?.as_object()?;
     for key in keys {
@@ -52,9 +32,6 @@ fn auth_claim(claims: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     None
 }
 
-/// The `chatgpt-account-id` value, from the id_token when present and the access token
-/// otherwise — both are JWTs carrying the same namespace (§1.8), and a refresh response may
-/// omit the id_token entirely.
 fn chatgpt_account_id(access_token: &str, id_token: Option<&str>) -> Option<String> {
     for candidate in [id_token, Some(access_token)] {
         let Some(token) = candidate else { continue };
@@ -67,16 +44,6 @@ fn chatgpt_account_id(access_token: &str, id_token: Option<&str>) -> Option<Stri
     None
 }
 
-/// Build a [`TokenSet`] from a Codex token response (exchange *and* refresh — §1.7 shows
-/// them answering the same JSON shape).
-///
-/// * `expires_in` is **seconds**; the absolute `expires_at` is computed here so no caller
-///   can mistake it for milliseconds (a seconds/millis mix-up puts expiry 50 000 years out
-///   and the token is used long after it died).
-/// * The response carries no `scope` and no `token_type` (§1.7), so both are filled in
-///   locally: the scope we requested, `Bearer`.
-/// * `refresh_token` is absent when the provider does not rotate — then the previous one is
-///   carried forward. Dropping it would turn every refresh into a dead end.
 fn token_set_from(body: &str, previous_refresh: Option<&str>) -> Result<TokenSet> {
     let value: Value = serde_json::from_str(body)
         .map_err(|e| oauth_error(format!("Codex token response is not JSON: {e}")))?;
@@ -130,7 +97,6 @@ impl OAuthPlatform for Codex {
         true
     }
 
-    /// Codex offers both: the loopback redirect by default, the device code on request.
     fn supports_device_flow(&self) -> bool {
         true
     }
@@ -149,16 +115,10 @@ impl OAuthPlatform for Codex {
     }
 
     fn validates_redirect_port(&self) -> bool {
-        // Fixed registered ports (1455, with 1457 as the documented fallback): the flow must
-        // refuse to publish a redirect for a port outside that set.
         true
     }
 
-    /// The authorize URL in the CLI's exact parameter order (§1.5): `response_type`,
-    /// `client_id`, `redirect_uri`, `code_challenge`, `code_challenge_method`, `state`, then
-    /// the single joined `scope`, then the extras.
     fn authorization_url(&self, state: &str, pkce: Option<&Pkce>, port: u16) -> Result<String> {
-        // No verifier, no challenge — and an authorize request without one is not this flow.
         let pkce = pkce.ok_or_else(|| oauth_error("Codex login requires a PKCE verifier"))?;
         let redirect = self.redirect_ports().redirect_uri(port);
         let mut url = format!("{}?", openai::AUTHORIZE);
@@ -171,21 +131,14 @@ impl OAuthPlatform for Codex {
         url.push_str(&format!("&code_challenge={}", pkce.challenge()));
         url.push_str("&code_challenge_method=S256");
         url.push_str(&format!("&state={}", super::flow::url_encode(state)));
-        // One parameter, values space-joined (encoded spaces render as %20; the CLI's
-        // form-encoding renders them as `+` — both decode to the same scope string).
         url.push_str(&format!("&scope={}", super::flow::url_encode(SCOPE)));
         url.push_str("&id_token_add_organizations=true");
         url.push_str("&codex_cli_simplified_flow=true");
         url.push_str("&originator=codex_cli_rs");
-        // Force the account picker. Without it OpenAI silently reuses whichever ChatGPT session the
-        // browser already has, and refreshing that token later can invalidate the other account's
-        // refresh-token family — which matters here, where several accounts of one provider are
-        // the normal case rather than the exception.
         url.push_str("&prompt=login");
         Ok(url)
     }
 
-    /// Exchange the loopback code for tokens: **form-encoded** on the token URL (§1.6).
     async fn exchange_code(&self, code: &str, pkce: Option<&Pkce>, port: u16) -> Result<TokenSet> {
         let pkce = pkce.ok_or_else(|| oauth_error("Codex exchange requires a PKCE verifier"))?;
         let redirect = self.redirect_ports().redirect_uri(port);
@@ -209,9 +162,6 @@ impl OAuthPlatform for Codex {
         token_set_from(&reply.body, None)
     }
 
-    /// Refresh: the **same URL** as the exchange but a **JSON** body (§1.6) — the server
-    /// dispatches on `Content-Type`, and reusing `post_form` here earns an HTTP 415 that
-    /// reads like a server bug rather than our encoding mistake.
     async fn refresh(&self, refresh_token: &str) -> Result<TokenSet> {
         let http = Http::shared()?;
         let body = serde_json::json!({
@@ -226,14 +176,10 @@ impl OAuthPlatform for Codex {
         if let Some(failure) = endpoint_failure(reply.status, &reply.body) {
             return Err(oauth_failure(failure.0, Self::ID, failure.1));
         }
-        // Pass the presented refresh token along: a non-rotating response omits the field
-        // and the old credential must survive (§1.7).
         token_set_from(&reply.body, Some(refresh_token))
     }
 
     async fn account_identity(&self, tokens: &TokenSet) -> Result<AccountIdentity> {
-        // Prefer the stored id_token (§1.7 persists it verbatim); fall back to the access
-        // token — same JWT, same namespace (§1.8). No network call: identity is claims.
         let source = tokens
             .extra_str("id_token")
             .map(str::to_owned)
@@ -263,15 +209,9 @@ impl OAuthPlatform for Codex {
 
     fn apply_credential(&self, tokens: &TokenSet) -> Vec<(HeaderName, HeaderValue)> {
         let mut headers = Vec::with_capacity(2);
-        // `header` refuses values that are not valid HTTP text (a corrupt token with control
-        // bytes): dropping the pair yields a clean upstream 401 that the refresher repairs,
-        // whereas an unwrap here would abort the process (`panic = "abort"`).
         if let Some(pair) = header("Authorization", &format!("Bearer {}", tokens.access_token)) {
             headers.push(pair);
         }
-        // The account id scopes the request to *this* ChatGPT subscription (§1.9). Absent
-        // only when the JWT could not be parsed; the header is then omitted rather than
-        // sent empty — an empty value is a hard 400 upstream.
         if let Some(account_id) = tokens.extra_str("chatgpt_account_id") {
             if let Some(pair) = header("chatgpt-account-id", account_id) {
                 headers.push(pair);
@@ -281,10 +221,6 @@ impl OAuthPlatform for Codex {
     }
 
     fn fingerprint_headers(&self) -> &'static [(&'static str, &'static str)] {
-        // UNCERTAIN: `.research/oauth.md` §1.9 could not confirm whether `OpenAI-Beta:
-        // responses=experimental` is still required on `/v1/responses` — if upstream starts
-        // rejecting it, drop this pair; if it starts rejecting requests *without* it, move it
-        // from the fingerprint (cached) into `apply_credential` (per-request).
         &[
             ("originator", "codex_cli_rs"),
             ("OpenAI-Beta", "responses=experimental"),
@@ -292,24 +228,9 @@ impl OAuthPlatform for Codex {
     }
 
     fn refresh_lead(&self) -> Duration {
-        // Codex manager refreshes 5 minutes before expiry (§1.10).
         Duration::from_secs(300)
     }
 
-    /// Codex's **device** flow: the user types a short code at `auth.openai.com/codex/device`.
-    ///
-    /// This exists alongside the loopback redirect because the redirect is unusable in exactly the
-    /// cases that matter most: a headless server, a container, or a machine whose browser runs
-    /// somewhere else. A loopback flow requires the browser to reach a listener on *this* host, so
-    /// those deployments can only be logged in by moving an authorization code by hand. A device
-    /// code needs no inbound connection at all — the user reads five characters off the panel and
-    /// types them wherever they like.
-    ///
-    /// Not RFC 8628: see [`openai::DEVICE_USERCODE`] for the three-step wire contract, which was
-    /// confirmed against the live endpoint while writing this. Two differences matter. PKCE is
-    /// generated **server-side** and returned with the authorization code, so this flow neither
-    /// sends nor stores a verifier. And a poll must present the user code as well as the device id —
-    /// omitting it is answered `400 ... user_code: Field required`, not a pending status.
     async fn device_start(&self) -> Result<DeviceAuthorization> {
         let http = Http::shared()?;
         let body = serde_json::json!({ "client_id": CODEX_CLIENT_ID }).to_string();
@@ -321,8 +242,6 @@ impl OAuthPlatform for Codex {
             )
             .await?;
 
-        // Device login can be switched off for an account or workspace by an administrator. That
-        // is a configuration outcome, not a failure, and the operator can act on it.
         if reply.status == 404 {
             return Err(oauth_error(
                 "device-code login is disabled for this ChatGPT account or workspace; \
@@ -343,14 +262,12 @@ impl OAuthPlatform for Codex {
             .and_then(Value::as_str)
             .ok_or_else(|| oauth_error("device authorization returned no device_auth_id"))?
             .to_owned();
-        // The field is spelling-dependent across Codex CLI versions; accept either.
         let user_code = value
             .get("user_code")
             .or_else(|| value.get("usercode"))
             .and_then(Value::as_str)
             .ok_or_else(|| oauth_error("device authorization returned no user code"))?
             .to_owned();
-        // Live endpoint returns `"interval": "5"` (a string); the CLI types it as a number.
         let interval = value
             .get("interval")
             .and_then(|v| {
@@ -365,21 +282,11 @@ impl OAuthPlatform for Codex {
             user_code,
             verification_uri: openai::DEVICE_VERIFY.to_owned(),
             verification_uri_complete: None,
-            // OpenAI expires the code in 15 minutes; the CLI uses the same bound.
             expires_in: Duration::from_secs(15 * 60),
             interval: Duration::from_secs(interval),
         })
     }
 
-    /// One poll, and — on approval — the token exchange that follows it.
-    ///
-    /// The flow's steps 2 and 3 collapse into one call here, because step 2 *is* the poll. Verified
-    /// against the live endpoint: a correct code that has not been approved yet answers
-    /// `403 deviceauth_authorization_pending`, a wrong code answers
-    /// `400 deviceauth_user_code_mismatch`, and omitting the code is a 400 as well. A transport
-    /// error is treated as pending (the code is valid for minutes and a blip is not a refusal), but
-    /// any other 4xx/5xx is reported, so a genuinely broken flow surfaces instead of looking like a
-    /// slow user.
     async fn device_poll(&self, authorization: &DeviceAuthorization) -> Result<DevicePoll> {
         let http = Http::shared()?;
         let body = serde_json::json!({
@@ -419,7 +326,6 @@ impl OAuthPlatform for Codex {
             });
         };
 
-        // The exchange: form-encoded, unlike the JSON refresh grant posted to this same URL.
         let reply = http
             .post_form(
                 openai::TOKEN,
@@ -456,17 +362,12 @@ impl OAuthPlatform for Codex {
             .get("id_token")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        // The relay must send `chatgpt-account-id`; without it every request is a hard 400. The
-        // device response may omit the id_token, so fall back to the access token — also a JWT, and
-        // carrying the same claim namespace.
         let Some(account_id) = chatgpt_account_id(access_token, id_token.as_deref()) else {
             return Ok(DevicePoll::Failed {
                 message: "the device code exchange returned no ChatGPT account id".into(),
             });
         };
         extra.insert("chatgpt_account_id".into(), Value::String(account_id));
-        // The browser path (`token_set_from`) persists the id_token too; `migrate` reads the
-        // stored credential back expecting that shape.
         if let Some(id_token) = id_token {
             extra.insert("id_token".into(), Value::String(id_token));
         }
@@ -477,9 +378,6 @@ impl OAuthPlatform for Codex {
             .unwrap_or(3600)
             .clamp(0, MAX_EXPIRES_IN_SECS);
 
-        // Built the same way `exchange_code` builds one, so the device flow produces a token set
-        // the rest of the system cannot tell apart from a browser login's — which is the point:
-        // `extra` carries `id_token` and `chatgpt_account_id`, and the relay reads the latter.
         let mut tokens = TokenSet::new(access_token.to_owned());
         tokens.refresh_token = refresh_token;
         tokens.expires_at = expires_at_from_secs(expires_in);

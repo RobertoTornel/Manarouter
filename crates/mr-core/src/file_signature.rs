@@ -1,6 +1,5 @@
 use std::{fs::Metadata, path::Path, time::SystemTime};
 
-/// Identity and change timestamps for files shared between processes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileSignature {
     modified: SystemTime,

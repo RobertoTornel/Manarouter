@@ -38,15 +38,10 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# Dependencies that make the target need the unit, i.e. `WantedBy=X` means X depends on the unit.
-# Modelled as an edge X -> unit, because X cannot be reached until the unit starts.
 REVERSE_DEPS = ("WantedBy", "RequiredBy")
-# Dependencies that make the unit need the target: an edge unit -> target.
 FORWARD_DEPS = ("Wants", "Requires", "BindsTo", "Requisite")
-# Ordering: `After=X` means the unit waits for X (edge unit -> X); `Before=X` is the reverse.
 AFTER = ("After",)
 BEFORE = ("Before",)
-
 
 def parse_unit(path: Path) -> dict[str, list[str]]:
     """Collect the directives this checker cares about from one unit file.
@@ -55,9 +50,6 @@ def parse_unit(path: Path) -> dict[str, list[str]]:
     means a stray `After=` in a comment or a description cannot be mistaken for a dependency.
     """
     found: dict[str, list[str]] = {}
-    # systemd joins a line ending in a backslash with the following line before
-    # parsing, so "After=a.service \" + "b.service" is one directive. Without the
-    # join a split dependency list was dropped, reporting a real cycle as OK.
     logical: list[str] = []
     pending = ""
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -81,7 +73,6 @@ def parse_unit(path: Path) -> dict[str, list[str]]:
             found.setdefault(key, []).extend(value.split())
     return found
 
-
 def build_graph(units: dict[str, dict[str, list[str]]]) -> dict[str, set[str]]:
     """Edges point from a unit to something it cannot start before: `u -> v` means u waits on v."""
     graph: dict[str, set[str]] = {}
@@ -97,7 +88,6 @@ def build_graph(units: dict[str, dict[str, list[str]]]) -> dict[str, set[str]]:
                 edge(name, target)
         for key in BEFORE:
             for target in directives.get(key, []):
-                # `Before=X` means X waits for this unit.
                 edge(target, name)
         for key in FORWARD_DEPS:
             for target in directives.get(key, []):
@@ -106,7 +96,6 @@ def build_graph(units: dict[str, dict[str, list[str]]]) -> dict[str, set[str]]:
             for target in directives.get(key, []):
                 edge(target, name)
     return graph
-
 
 def find_cycle(graph: dict[str, set[str]]) -> list[str] | None:
     """Return one cycle as a node path (`a -> b -> a`), or None when the graph is acyclic.
@@ -120,7 +109,6 @@ def find_cycle(graph: dict[str, set[str]]) -> list[str] | None:
     for root in sorted(graph):
         if colour[root] != WHITE:
             continue
-        # Each stack frame is (node, iterator over its neighbours) so the path can be rebuilt.
         stack: list[tuple[str, list[str]]] = [(root, sorted(graph[root]))]
         path: list[str] = [root]
         colour[root] = GREY
@@ -134,14 +122,12 @@ def find_cycle(graph: dict[str, set[str]]) -> list[str] | None:
             nxt = neighbours.pop(0)
             state = colour.get(nxt, WHITE)
             if state == GREY:
-                # `nxt` is on the current path, so everything from it onward is a cycle.
                 return path[path.index(nxt):] + [nxt]
             if state == WHITE:
                 colour[nxt] = GREY
                 stack.append((nxt, sorted(graph.get(nxt, ()))))
                 path.append(nxt)
     return None
-
 
 def load(dir_arg: str) -> dict[str, dict[str, list[str]]]:
     directory = Path(dir_arg)
@@ -152,9 +138,6 @@ def load(dir_arg: str) -> dict[str, dict[str, list[str]]]:
     for path in sorted(directory.iterdir()):
         if path.suffix not in (".service", ".target", ".socket", ".timer", ".path"):
             continue
-        # A directory or dangling symlink can carry a unit-like name. Reading it used
-        # to raise IsADirectoryError/FileNotFoundError, which escaped as a traceback
-        # with exit 1 -- indistinguishable from "cycle found" (also exit 1).
         if not path.is_file():
             print(
                 f"check-systemd-cycle: not a regular file: {path}",
@@ -168,11 +151,8 @@ def load(dir_arg: str) -> dict[str, dict[str, list[str]]]:
             raise SystemExit(2)
     return units
 
-
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
-        # Not taken from __doc__: under -OO the docstring is stripped, so indexing it
-        # raised AttributeError instead of printing usage and exiting 2.
         print("usage: check-systemd-cycle.py <unit-dir> [<unit-dir> ...]", file=sys.stderr)
         return 2
 
@@ -202,7 +182,6 @@ def main(argv: list[str]) -> int:
         file=sys.stderr,
     )
     return 1
-
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv))

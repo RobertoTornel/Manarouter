@@ -79,14 +79,12 @@ COST_DECIMALS = 6
 
 DEFAULT_OUT = Path(__file__).resolve().parent.parent / "catalog" / "pricing.json"
 
-# Upstream cost field -> Manarouter output key.
 COST_FIELDS = (
     ("input_cost_per_token", "input"),
     ("output_cost_per_token", "output"),
     ("cache_read_input_token_cost", "cache_read"),
     ("cache_creation_input_token_cost", "cache_write"),
 )
-# Output key order, fixed for a stable per-line diff.
 VALUE_ORDER = (
     "input",
     "output",
@@ -99,7 +97,6 @@ VALUE_ORDER = (
 )
 
 FETCH_TIMEOUT_SECONDS = 30
-
 
 def as_number(raw: object) -> float | None:
     """Coerce an upstream numeric value (or numeric string) to float, else None."""
@@ -114,10 +111,7 @@ def as_number(raw: object) -> float | None:
             return None
     else:
         return None
-    # Upstream is untrusted: inf/nan serialise as invalid JSON ("Infinity"/"NaN")
-    # and int() raises OverflowError/ValueError downstream, so reject them here.
     return number if math.isfinite(number) else None
-
 
 def as_int(raw: object) -> int | None:
     number = as_number(raw)
@@ -125,24 +119,19 @@ def as_int(raw: object) -> int | None:
         return None
     return int(number)
 
-
 def per_million(raw: object) -> float | None:
     number = as_number(raw)
     if number is None:
         return None
     cost = number * TOKENS_PER_UNIT
-    # A huge finite upstream value overflows to inf when scaled, and inf is not
-    # valid JSON, so drop the cost instead of emitting an unusable table.
     if not math.isfinite(cost):
         return None
     return round(cost, COST_DECIMALS)
-
 
 def fetch_source(url: str) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": "manarouter-gen-pricing/1"})
     with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_SECONDS) as response:
         return response.read().decode("utf-8")
-
 
 def build_entry(row: dict) -> dict | None:
     value: dict[str, object] = {}
@@ -169,7 +158,6 @@ def build_entry(row: dict) -> dict | None:
 
     return {key: value[key] for key in VALUE_ORDER if key in value}
 
-
 def build_models(upstream: dict) -> tuple[dict, dict]:
     stats = {"rows": 0, "skipped_no_cost": 0, "skipped_bad_row": 0, "collisions": 0}
     models: dict[str, dict] = {}
@@ -178,7 +166,6 @@ def build_models(upstream: dict) -> tuple[dict, dict]:
     for key, row in upstream.items():
         if isinstance(key, str) and isinstance(row, dict):
             rows.append((key, row))
-    # Sorted so a post-lowercasing collision resolves identically on every run.
     rows.sort(key=lambda item: item[0].lower())
 
     for key, row in rows:
@@ -198,7 +185,6 @@ def build_models(upstream: dict) -> tuple[dict, dict]:
 
     return {key: models[key] for key in sorted(models)}, stats
 
-
 def render(document: dict) -> str:
     compact = lambda obj: json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
     lines = [
@@ -217,7 +203,6 @@ def render(document: dict) -> str:
     lines.append("  }")
     lines.append("}")
     return "\n".join(lines) + "\n"
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -268,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     text = render(document)
 
-    if json.loads(text) != document:  # pragma: no cover - defensive
+    if json.loads(text) != document:
         print("error: rendered output does not round-trip through json.loads", file=sys.stderr)
         return 1
 
@@ -289,7 +274,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"models written:            {len(models)}")
     print(f"wrote:       {out_path} ({size_kib:.1f} KiB)")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

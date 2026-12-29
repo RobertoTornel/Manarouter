@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Install a verified Manarouter release archive.
 set -Eeuo pipefail
 
 RELEASE_URL="${MANAROUTER_RELEASE_URL:-https://github.com/RobertoTornel/Manarouter/releases/latest/download}"
@@ -59,7 +58,6 @@ log() { printf 'Manarouter installer: %s\n' "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
 
 if [[ "$INSTALL_USER_SERVICES" == "1" ]]; then
-  # These paths are interpolated into unit directives.
   for directory in "$CONFIG_DIR" "$STATE_DIR"; do
     [[ "$directory" =~ ^/[[:alnum:]_./+@-]+$ ]] ||
       die "systemd config and state directories must be absolute paths without whitespace or unit syntax"
@@ -121,7 +119,6 @@ esac
 log "Quick help: $BIN_DIR/mr --help"
 
 if [[ "$INSTALL_TAILNET" == "1" ]]; then
-  # Checked before the config is rewritten: a missing tailscale must not leave binds on 0.0.0.0.
   command -v tailscale >/dev/null 2>&1 || die "tailscale is required with --tailnet. Install and run tailscale up first, then rerun installer.sh."
   if [[ -z "$RELAY_HOST" ]]; then RELAY_HOST="0.0.0.0"; fi
   if [[ -z "$CONTROL_HOST" ]]; then CONTROL_HOST="0.0.0.0"; fi
@@ -165,9 +162,6 @@ PY
   if [[ -z "$TS_DNS" ]]; then TS_DNS="$TS_NAME"; fi
   TS_FQDN="$TS_DNS"
 
-  # Port forms that exist on current tailscaled: `--http=<port>` publishes an HTTP route on the
-  # tailnet DNS name; bare `--bg 443` publishes the relay over HTTPS at the apex.
-  # A failed route is reported, not announced as configured.
   serve_ok=1
   tailscale serve --bg --http=20900 http://127.0.0.1:20900 >/dev/null 2>&1 || serve_ok=0
   tailscale serve --bg --http=20901 http://127.0.0.1:20901 >/dev/null 2>&1 || serve_ok=0
@@ -189,7 +183,6 @@ if [[ "$INSTALL_USER_SERVICES" == "1" ]]; then
   UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   mkdir -p "$UNIT_DIR" "$CONFIG_DIR" "$STATE_DIR"
   chmod 0700 "$CONFIG_DIR" "$STATE_DIR"
-  # Both units order against the network and can start independently.
   cat >"$UNIT_DIR/manarouter-conductor.service" <<EOF
 [Unit]
 Description=Manarouter control plane and web panel
@@ -246,7 +239,6 @@ EOF
   chmod 0644 "$UNIT_DIR/manarouter-conductor.service" "$UNIT_DIR/manarouter-relay.service"
   systemctl --user daemon-reload
   if [[ "$START_USER_SERVICES" == "1" ]]; then
-    # Stop any instance still running so the fresh bind cannot collide with a stale process.
     systemctl --user stop manarouter-conductor.service manarouter-relay.service 2>/dev/null || true
     systemctl --user enable manarouter-conductor.service manarouter-relay.service
     systemctl --user restart manarouter-conductor.service manarouter-relay.service || systemctl --user start manarouter-conductor.service manarouter-relay.service

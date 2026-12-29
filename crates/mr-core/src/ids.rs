@@ -1,34 +1,12 @@
-//! Typed identifiers.
-//!
-//! Every identifier is a UUIDv7 rendered as a string. Two properties matter and both are
-//! requirements of the v2 cross-instance sync groundwork described in `docs/22-sync-design.md`:
-//!
-//! 1. **Globally unique and time-ordered.** UUIDv7 embeds a millisecond timestamp, so ids sort by
-//!    creation time while remaining collision-free across machines. An autoincrement integer would
-//!    collide the moment two instances merged.
-//! 2. **Stable across export and import.** The store never regenerates an id, so a record that is
-//!    copied to another machine keeps its identity and a merge can tell "the same record changed"
-//!    from "a new record appeared".
-//!
-//! The newtypes exist so that a provider id can never be passed where an account id is expected.
-
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Generate a new time-ordered identifier.
-///
-/// UUIDv7 is used rather than v4 specifically so that ids created in sequence sort in creation
-/// order, which makes the oplog and any future merge deterministic to reason about.
 pub fn new_id() -> String {
     Uuid::now_v7().to_string()
 }
 
-/// Monotonic per-record revision counter.
-///
-/// Incremented on every write. A future sync layer compares revisions to decide which side of a
-/// conflict wins, and the oplog records them so nothing is silently discarded.
 pub type Revision = u64;
 
 macro_rules! typed_id {
@@ -39,26 +17,18 @@ macro_rules! typed_id {
         pub struct $name(String);
 
         impl $name {
-            /// Wrap an existing identifier string.
-            ///
-            /// Used when loading from storage or a migration rather than when creating a record,
-            /// so it deliberately does not validate the format: a migrated id from another system
-            /// may legitimately not be a UUID, and rejecting it would lose data.
             pub fn from_raw(s: impl Into<String>) -> Self {
                 Self(s.into())
             }
 
-            /// Mint a fresh identifier.
             pub fn generate() -> Self {
                 Self(new_id())
             }
 
-            /// Borrow the underlying string.
             pub fn as_str(&self) -> &str {
                 &self.0
             }
 
-            /// Consume into the underlying string.
             pub fn into_string(self) -> String {
                 self.0
             }
@@ -91,85 +61,54 @@ macro_rules! typed_id {
 }
 
 typed_id!(
-    /// Identifies a provider entry, for example `openadapter` or `command-code`.
-    ///
-    /// This is the human-facing slug and is used in model names (`openadapter/DeepSeek-V4.1-Flash`),
-    /// so unlike every other identifier it is chosen by the operator and is not a UUID.
     ProviderId
 );
 
 typed_id!(
-    /// Identifies one credential within a provider: one API key, or one OAuth account.
     AccountId
 );
 
 typed_id!(
-    /// Identifies a combo.
     ComboId
 );
 
-typed_id!(
-    /// Identifies a client-facing API key that callers use to authenticate to the relay.
-    ClientKeyId
-);
+typed_id!(ClientKeyId);
 
-typed_id!(
-    /// Identifies a provider connection in the panel that does not correspond to a real provider,
-    /// used for user-defined OpenAI-compatible endpoints.
-    NodeId
-);
+typed_id!(OAuthCredentialId);
 
-typed_id!(
-    /// Identifies a stored OAuth credential set.
-    OAuthCredentialId
-);
-
-/// A wall-clock instant, stored as milliseconds since the Unix epoch.
-///
-/// Milliseconds rather than seconds because quota windows are frequently only minutes long, and
-/// because latency reporting needs sub-second resolution. A signed integer is used so that a clock
-/// skew into the past is representable rather than wrapping to a huge future timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Millis(pub i64);
 
 impl Millis {
-    /// The current instant.
     pub fn now() -> Self {
         Self(now_millis())
     }
 
-    /// Construct from a raw millisecond count.
     pub const fn from_millis(v: i64) -> Self {
         Self(v)
     }
 
-    /// The raw millisecond count.
     pub const fn as_millis(self) -> i64 {
         self.0
     }
 
-    /// Whether this instant is strictly before `other`.
     pub const fn is_before(self, other: Self) -> bool {
         self.0 < other.0
     }
 
-    /// This instant moved forward by `secs` seconds.
     pub const fn plus_secs(self, secs: i64) -> Self {
         Self(self.0.saturating_add(secs.saturating_mul(1000)))
     }
 
-    /// This instant moved forward by `ms` milliseconds.
     pub const fn plus_millis(self, ms: i64) -> Self {
         Self(self.0.saturating_add(ms))
     }
 
-    /// How many milliseconds until `self`, or zero if it is already in the past.
     pub fn remaining_ms_until(self, now: Millis) -> i64 {
         self.0.saturating_sub(now.0).max(0)
     }
 
-    /// Render as an RFC 3339 timestamp for the panel and logs.
     pub fn to_rfc3339(self) -> String {
         use time::format_description::well_known::Rfc3339;
         time::OffsetDateTime::from_unix_timestamp_nanos((self.0 as i128).saturating_mul(1_000_000))
@@ -185,7 +124,6 @@ impl fmt::Display for Millis {
     }
 }
 
-/// Milliseconds since the Unix epoch, or zero if the clock is before the epoch.
 pub fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -193,21 +131,97 @@ pub fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// A 64-bit content hash used for model-name lookup in the routing snapshot and for deriving
-/// session-affinity keys.
-///
-/// FNV-1a is chosen over SipHash because it is evaluated on the hot path on a handful of bytes and
-/// is not exposed to adversarial input: the model name comes from the operator's own configuration
-/// and the session key is never used for a security decision. It is also trivially reproducible in
-/// tests, so a snapshot compiled on one machine hashes identically on another.
-#[inline]
-pub fn fnv1a64(bytes: &[u8]) -> u64 {
+#[derive(Debug, Clone, Copy)]
+pub struct Fnv1a64(u64);
+
+impl Default for Fnv1a64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Fnv1a64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = OFFSET;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(PRIME);
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self(Self::OFFSET)
     }
-    h
+
+    #[inline]
+    pub fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    #[inline]
+    pub fn write_lower_ascii(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b.to_ascii_lowercase() as u64;
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    #[inline]
+    pub fn write_u8(&mut self, v: u8) {
+        self.write(&[v]);
+    }
+
+    #[inline]
+    pub fn write_u64(&mut self, v: u64) {
+        self.write(&v.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn write_str(&mut self, s: &str) {
+        self.write(&(s.len() as u64).to_le_bytes());
+        self.write(s.as_bytes());
+    }
+
+    #[inline]
+    pub const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+#[inline]
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write(bytes);
+    h.finish()
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(bytes);
+    hex_encode(&digest)
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use subtle::ConstantTimeEq as _;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+pub fn generate_client_key() -> String {
+    use rand::RngCore as _;
+    let mut bytes = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    format!("mr-{}", hex_encode(&bytes))
+}
+
+pub fn key_prefix(raw: &str) -> String {
+    raw.chars().take(10).collect()
 }

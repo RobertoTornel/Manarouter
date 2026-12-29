@@ -203,7 +203,6 @@ async fn colab_cancel_interrupts_completion_and_releases_the_callback_port() {
                 None
             ),
             async {
-                // A harmless request proves /complete is now driving the listener.
                 let mut connection = TcpStream::connect(address).await.unwrap();
                 connection
                     .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")

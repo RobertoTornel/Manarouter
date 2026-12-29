@@ -1,19 +1,3 @@
-//! Cursor Pro plan usage.
-//!
-//! Ported from OmniRoute's `open-sse/services/usage/cursor.ts` (MIT, © 2026 diegosouzapw).
-//!
-//! # Endpoint order
-//!
-//! PKCE tokens get the Bearer chain first: `POST /aiserver.v1.DashboardService/GetCurrentPeriodUsage`,
-//! then `GET /api/usage/summary`, then `GET /auth/usage`, all on `https://api2.cursor.sh`. The
-//! first payload shape we can interpret wins, just as it does in OmniRoute. This order matters:
-//! the first endpoint gives plan spend in cents, while the older two report usage as their own
-//! units and should only be consulted if the current endpoint did not return a usable plan.
-//!
-//! If those APIs do not yield a recognized plan, OmniRoute derives the WorkOS subject from the
-//! access token's JWT and retries the dashboard's cookie-authenticated endpoint. This fallback is
-//! ported last, so the provider's documented preference order stays intact.
-
 use async_trait::async_trait;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -25,26 +9,19 @@ use crate::quota::http::{number_keys, QuotaRequest, QuotaResponse};
 use crate::quota::registry::{QuotaAccount, QuotaFetchContext, QuotaFetcher};
 use crate::quota::types::UsageQuota;
 
-/// Cursor's first-choice gRPC-Web JSON endpoint.
 pub const PERIOD_USAGE_URL: &str =
     "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
-/// Cursor's newer usage-summary endpoint.
 pub const USAGE_SUMMARY_URL: &str = "https://api2.cursor.sh/api/usage/summary";
-/// Cursor's legacy auth usage endpoint.
 pub const AUTH_USAGE_URL: &str = "https://api2.cursor.sh/auth/usage";
 
-/// Fetcher id, also used as the normalized quota source.
 pub const SOURCE: &str = Cursor::ID;
 
-/// Cursor Pro plan usage reader.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Cursor;
 
 impl Cursor {
-    /// The fetcher id and the provider id this reader claims.
     pub const ID: &'static str = "cursor";
 
-    /// A stateless fetcher; the registry shares it behind an `Arc`.
     pub fn new() -> Self {
         Self
     }
@@ -75,8 +52,6 @@ impl QuotaFetcher for Cursor {
             ]
         };
 
-        // Keep the upstream's preference order: current period first, with the older summary and
-        // auth endpoints as fallbacks for accounts whose response shape does not carry plan usage.
         let mut period = QuotaRequest::post_json(PERIOD_USAGE_URL, "{}")
             .header("Authorization", format!("Bearer {token}"))
             .header("Accept", "application/json")
@@ -115,9 +90,6 @@ impl QuotaFetcher for Cursor {
             }
         }
 
-        // Cursor IDE imports often need the dashboard's WorkOS cookie route rather than a Bearer
-        // quota API. Match OmniRoute: use an explicitly supplied userId first, otherwise decode the
-        // JWT sub. The access token is sent only as the cookie's session credential.
         let user_id = ctx
             .account
             .extra
@@ -162,7 +134,6 @@ impl QuotaFetcher for Cursor {
     }
 }
 
-/// Decode the JWT subject Cursor uses as the user id for its WorkOS session cookie.
 fn decode_jwt_sub(token: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let decoded = URL_SAFE_NO_PAD
@@ -177,7 +148,6 @@ fn decode_jwt_sub(token: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Return a JSON object only for a successful HTTP response with a non-empty object body.
 fn usable_json(response: &QuotaResponse) -> Option<Value> {
     if !(200..300).contains(&response.status) {
         return None;
@@ -187,7 +157,6 @@ fn usable_json(response: &QuotaResponse) -> Option<Value> {
     Some(value)
 }
 
-/// Translate the current-period response's `planUsage` cents and billing cycle end.
 pub fn parse_period_usage(body: &Value) -> Option<UsageQuota> {
     let plan_usage = body.get("planUsage")?.as_object()?;
     if plan_usage.is_empty() {
@@ -232,7 +201,6 @@ pub fn parse_period_usage(body: &Value) -> Option<UsageQuota> {
     Some(quota)
 }
 
-/// Translate Cursor's alternate `individualUsage.plan` response.
 pub fn parse_usage_summary(body: &Value) -> Option<UsageQuota> {
     let plan = body.get("individualUsage")?.get("plan")?.as_object()?;
     if plan.is_empty() {
@@ -246,8 +214,6 @@ pub fn parse_usage_summary(body: &Value) -> Option<UsageQuota> {
     let reset_at = body
         .get("billingCycleEnd")
         .and_then(crate::quota::types::parse_reset_time);
-    // `buildPlanUsageQuotas` treats this legacy summary's `used`/`limit` as cents, just like
-    // the current-period endpoint, even though the summary percentages are already in 0..100.
     let mut quota = percent_quota(percent, limit, reset_at, true);
     quota.used = used.unwrap_or(percent.round()) / 100.0;
     quota.total = limit / 100.0;
@@ -256,7 +222,6 @@ pub fn parse_usage_summary(body: &Value) -> Option<UsageQuota> {
     Some(quota)
 }
 
-/// Translate the legacy per-model request buckets, preferring `gpt-4` when present.
 pub fn parse_auth_usage(body: &Value) -> Option<UsageQuota> {
     let bucket = body.get("gpt-4").and_then(Value::as_object);
     let mut used = bucket.and_then(|map| number_keys(map, &["numRequests", "used"]));
@@ -316,7 +281,6 @@ fn clamp_percent(percent: f64) -> f64 {
     }
 }
 
-/// Match OmniRoute's next-month reset derived from the first day of the active month.
 fn next_month_same_day(start_ms: i64) -> Option<i64> {
     let date =
         time::OffsetDateTime::from_unix_timestamp_nanos((start_ms as i128) * 1_000_000).ok()?;

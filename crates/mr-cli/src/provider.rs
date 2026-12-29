@@ -1,16 +1,5 @@
-//! `mr provider` — add, inspect, test, enable and remove upstream providers.
-//!
-//! Adding a provider resolves three sources in a documented order: the catalogue (a template with
-//! a real base URL, auth kind and headers), a dialect spelling, and the operator's own flags.
-//! What reaches disk is always validated first ([`Ctx::save`]).
-//!
-//! `provider test` is the one command here that speaks to the network: a single minimal
-//! authenticated request, built with the relay's exact TLS stack (webpki roots, ALPN h2/http1.1),
-//! reporting the upstream's real status and a **redacted** body — never a credential.
-
 use bytes::Bytes;
 use clap::Subcommand;
-
 use http::Method;
 use mr_core::catalog::{catalog, load_error};
 use mr_core::dialect::{AuthKind, Capability, Dialect, KeyStrategy};
@@ -19,140 +8,128 @@ use mr_core::model::{CooldownScope, Provider};
 use mr_core::secret::provider_secret_id;
 
 use crate::output::{
-    all_labels, paint, parse_choice, redact_text, require_provider, say, serde_label, CliError,
-    Table,
+    all_labels, paint, parse_choice, redact_text, require_provider, require_provider_mut, say,
+    serde_label, CliError, Table,
 };
 use crate::Ctx;
 
-// The variants differ a lot in size because clap arguments carry their own documentation
-// and defaults inline. This enum is constructed once, at parse time, from `std::env::args`
-// and dropped immediately, so the unused bytes in the small variants are never held; the
-// alternative is boxing every payload, which for a `Subcommand` derive means extracting
-// each inline struct variant into a named type purely to satisfy the lint.
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 pub enum ProviderCmd {
-    /// Add a provider: a catalogue id, or a dialect + base URL for a custom endpoint.
+    #[command(about = "Add a provider: a catalogue id, or a dialect + base URL for a custom endpoint.")]
     Add(AddArgs),
-    /// List configured providers.
+    #[command(about = "List configured providers.")]
     List,
-    /// Show one provider in full.
+    #[command(about = "Show one provider in full.")]
     Show {
-        /// Provider id.
+        #[arg(help = "Provider id.")]
         id: String,
     },
-    /// Remove a provider. Refuses while credentials or combos still reference it, unless --force.
+    #[command(about = "Remove a provider. Refuses while credentials or combos still reference it, unless --force.")]
     Remove {
-        /// Provider id.
+        #[arg(help = "Provider id.")]
         id: String,
-        /// Also drop the provider's vault entries and combo steps.
-        #[arg(long)]
+        #[arg(long, help = "Also drop the provider's vault entries and combo steps.")]
         force: bool,
     },
-    /// Re-enable a disabled provider.
+    #[command(about = "Re-enable a disabled provider.")]
     Enable {
-        /// Provider id.
+        #[arg(help = "Provider id.")]
         id: String,
     },
-    /// Disable a provider without deleting it.
+    #[command(about = "Disable a provider without deleting it.")]
     Disable {
-        /// Provider id.
+        #[arg(help = "Provider id.")]
         id: String,
     },
-    /// Define or replace a named model plan for this provider: the set of models a tier serves.
-    /// Accounts name the plan with `mr account add --plan` or the panel's plan field; an account
-    /// on a plan serves only that plan's models.
+    #[command(about = "Define or replace a named model plan for this provider.")]
     Plan {
-        /// Provider id.
+        #[arg(help = "Provider id.")]
         id: String,
-        /// Plan name, e.g. "free", "pro", "edu". Custom names are the point.
+        #[arg(help = "Plan name, e.g. free, pro, edu.")]
         plan: String,
-        /// Model ids and single-trailing-`*` patterns the plan allows; repeat for more than one.
-        /// An empty list (with --clear) means the plan serves nothing.
-        #[arg(long = "allow", value_name = "MODEL")]
+        #[arg(
+            long = "allow",
+            value_name = "MODEL",
+            help = "Model ids and single-trailing-* patterns the plan allows; repeat for more than one."
+        )]
         models: Vec<String>,
-        /// Remove the plan entirely (every account on it becomes un-gated).
-        #[arg(long)]
+        #[arg(long, help = "Remove the plan entirely (every account on it becomes un-gated).")]
         clear: bool,
-        /// Human label for the panel.
-        #[arg(long)]
+        #[arg(long, help = "Human label for the panel.")]
         label: Option<String>,
     },
-    /// List a provider's model plans.
+    #[command(about = "List a provider's model plans.")]
     Plans {
-        /// Provider id.
+        #[arg(help = "Provider id.")]
         id: String,
     },
-    /// Make one real, minimal authenticated request and report the upstream's actual response.
+    #[command(about = "Make one real, minimal authenticated request and report the upstream's actual response.")]
     Test {
-        /// Provider id.
+        #[arg(help = "Provider id.")]
         id: String,
-        /// Model to exercise (default: the provider's first model, or a catalogue probe).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Model to exercise (default: the provider's first model, or a catalogue probe)."
+        )]
         model: Option<String>,
     },
 }
 
 #[derive(clap::Args, Debug)]
 pub struct AddArgs {
-    /// Catalogue id (`openai`), a dialect spelling (`openai-compatible`), or the new provider id
-    /// when --dialect and --base-url describe a custom endpoint.
+    #[arg(help = "Catalogue id (openai), dialect spelling, or new provider id for a custom endpoint.")]
     pub target: String,
-    /// Name for the new provider (defaults to the catalogue id, or to `target`).
-    #[arg(long)]
+    #[arg(long, help = "Name for the new provider (defaults to the catalogue id, or to target).")]
     pub id: Option<String>,
-    /// Wire dialect for a custom endpoint (`open-ai`, `anthropic`, `google`, ...).
-    #[arg(long, value_name = "DIALECT")]
+    #[arg(long, value_name = "DIALECT", help = "Wire dialect for a custom endpoint (open-ai, anthropic, google, ...).")]
     pub dialect: Option<String>,
-    /// Base URL of a custom endpoint.
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", help = "Base URL of a custom endpoint.")]
     pub base_url: Option<String>,
-    /// Human label shown in tables and the panel.
-    #[arg(long)]
+    #[arg(long, help = "Human label shown in tables and the panel.")]
     pub label: Option<String>,
-    /// Seed from this catalogue template instead of the positional.
-    #[arg(long = "from-catalog", value_name = "ID")]
+    #[arg(long = "from-catalog", value_name = "ID", help = "Seed from this catalogue template instead of the positional.")]
     pub from_catalog: Option<String>,
-    /// How the credential is attached: bearer, api-key, header:NAME[:PREFIX], query[:PARAM],
-    /// oauth:PLATFORM.
-    #[arg(long, value_name = "KIND")]
+    #[arg(
+        long,
+        value_name = "KIND",
+        help = "How the credential is attached: bearer, api-key, header:NAME[:PREFIX], query[:PARAM], oauth:PLATFORM."
+    )]
     pub auth: Option<String>,
-    /// Add a capability (`--capability chat`, `--capability audio-transcription`, ...).
-    #[arg(long = "capability", value_name = "CAPABILITY")]
+    #[arg(
+        long = "capability",
+        value_name = "CAPABILITY",
+        help = "Add a capability (--capability chat, --capability audio-transcription, ...)."
+    )]
     pub capability: Vec<String>,
-    /// Add a static header (`--header "anthropic-version: 2023-06-01"`).
-    #[arg(long = "header", value_name = "NAME: VALUE")]
+    #[arg(
+        long = "header",
+        value_name = "NAME: VALUE",
+        help = "Add a static header (--header \"anthropic-version: 2023-06-01\")."
+    )]
     pub header: Vec<String>,
-    /// Account selection strategy for this provider.
-    #[arg(long = "key-strategy", value_name = "STRATEGY")]
+    #[arg(long = "key-strategy", value_name = "STRATEGY", help = "Account selection strategy for this provider.")]
     pub key_strategy: Option<String>,
-    /// What a refusal takes out of rotation: `account` (default), `model`, or `provider`.
-    #[arg(long = "cooldown-scope", value_name = "SCOPE")]
+    #[arg(
+        long = "cooldown-scope",
+        value_name = "SCOPE",
+        help = "What a refusal takes out of rotation: account (default), model, or provider."
+    )]
     pub cooldown_scope: Option<String>,
-    /// TCP connect timeout in milliseconds.
-    #[arg(long = "connect-timeout-ms", value_name = "MS")]
+    #[arg(long = "connect-timeout-ms", value_name = "MS", help = "TCP connect timeout in milliseconds.")]
     pub connect_timeout_ms: Option<u64>,
-    /// Time-to-first-byte timeout in milliseconds.
-    #[arg(long = "ttfb-timeout-ms", value_name = "MS")]
+    #[arg(long = "ttfb-timeout-ms", value_name = "MS", help = "Time-to-first-byte timeout in milliseconds.")]
     pub ttfb_timeout_ms: Option<u64>,
-    /// Idle-connection timeout in milliseconds.
-    #[arg(long = "idle-timeout-ms", value_name = "MS")]
+    #[arg(long = "idle-timeout-ms", value_name = "MS", help = "Idle-connection timeout in milliseconds.")]
     pub idle_timeout_ms: Option<u64>,
-    /// Whole-request timeout in milliseconds (0 = unlimited).
-    #[arg(long = "total-timeout-ms", value_name = "MS")]
+    #[arg(long = "total-timeout-ms", value_name = "MS", help = "Whole-request timeout in milliseconds (0 = unlimited).")]
     pub total_timeout_ms: Option<u64>,
 }
 
-/// Capability spellings offered in "expected one of" errors and shell completion, in enum order.
-///
-/// Built from [`Capability::ALL`] and the serde label rather than written out by hand: a capability
-/// appended to the enum cannot then be missing from the CLI's help, even though
-/// [`Capability::parse`] would already have accepted it.
 pub(crate) fn capability_choices() -> Vec<String> {
     Capability::ALL.iter().map(serde_label).collect()
 }
 
-/// Run a provider subcommand.
 pub async fn run(cmd: ProviderCmd, ctx: &Ctx) -> Result<(), CliError> {
     match cmd {
         ProviderCmd::Add(a) => add(ctx, a),
@@ -173,11 +150,6 @@ pub async fn run(cmd: ProviderCmd, ctx: &Ctx) -> Result<(), CliError> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// provider add — resolution rules
-// ---------------------------------------------------------------------------
-
-/// Provider ids are config keys: URL-safe, boring, and never path-shaped.
 fn check_id(id: &str) -> Result<(), CliError> {
     if id.is_empty() {
         return Err(CliError::usage("a provider id cannot be empty"));
@@ -198,8 +170,6 @@ fn check_id(id: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Parse `--auth`'s grammar. The serde spelling (`bearer`, `api-key-header`, `query-param`, ...)
-/// is accepted first; the parameterised forms are what the flag grammar adds.
 pub(crate) fn parse_auth(raw: &str) -> Result<AuthKind, CliError> {
     let trimmed = raw.trim();
     let lowered = trimmed.to_ascii_lowercase();
@@ -208,7 +178,7 @@ pub(crate) fn parse_auth(raw: &str) -> Result<AuthKind, CliError> {
     }
     let (head, rest) = match trimmed.split_once(':') {
         Some((h, r)) => (h.trim().to_ascii_lowercase(), Some(r.trim().to_owned())),
-        None => (lowered.clone(), None),
+        None => (lowered, None),
     };
     match head.as_str() {
         "bearer" => Ok(AuthKind::Bearer),
@@ -250,13 +220,12 @@ pub(crate) fn parse_auth(raw: &str) -> Result<AuthKind, CliError> {
     }
 }
 
-/// Parse `--header "Name: value"`.
-fn parse_header(spec: &str) -> Result<(String, String), CliError> {
+pub(crate) fn parse_header(spec: &str, require_value: bool) -> Result<(String, String), CliError> {
     let (name, value) = spec
         .split_once(':')
         .ok_or_else(|| CliError::usage(format!("--header expects `Name: value`, got `{spec}`")))?;
     let (name, value) = (name.trim(), value.trim());
-    if name.is_empty() || value.is_empty() {
+    if name.is_empty() || (require_value && value.is_empty()) {
         return Err(CliError::usage(format!(
             "--header needs both a name and a value, got `{spec}`"
         )));
@@ -264,14 +233,16 @@ fn parse_header(spec: &str) -> Result<(String, String), CliError> {
     Ok((name.to_owned(), value.to_owned()))
 }
 
-/// Resolve `provider add` flags into the provider that would be written.
-///
-/// Precedence, tested in the module's tests:
-/// 1. id: `--id` > catalogue template id > positional (which must then *not* be a dialect spelling
-///    unless `--id` says what to call it);
-/// 2. dialect: `--dialect` > template > `Dialect::parse(positional)` > open-ai for a hand-added
-///    endpoint;
-/// 3. base URL: `--base-url` > template > refusal (a provider without one cannot serve).
+pub(crate) fn apply_query_credential(url: &mut String, p: &Provider, secret: &str) {
+    if let AuthKind::QueryParam { param } = &p.auth {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        url.push(sep);
+        url.push_str(param);
+        url.push('=');
+        url.push_str(&net::url_encode(secret));
+    }
+}
+
 pub(crate) fn resolve_add(a: &AddArgs) -> Result<Provider, CliError> {
     let template = match &a.from_catalog {
         Some(t) => Some(catalog().get(t).ok_or_else(|| {
@@ -362,7 +333,7 @@ pub(crate) fn resolve_add(a: &AddArgs) -> Result<Provider, CliError> {
         }
     }
     for h in &a.header {
-        let (name, value) = parse_header(h)?;
+        let (name, value) = parse_header(h, true)?;
         p.headers.insert(name, value);
     }
     if let Some(strategy) = &a.key_strategy {
@@ -425,18 +396,10 @@ fn add(ctx: &Ctx, a: AddArgs) -> Result<(), CliError> {
     ctx.finish(&out, human, doc)
 }
 
-// ---------------------------------------------------------------------------
-// list / show / enable / disable
-// ---------------------------------------------------------------------------
-
-/// One-word status for tables: what an operator needs to know at a glance.
 fn status(p: &Provider) -> &'static str {
     if !p.enabled {
         return "disabled";
     }
-    // An OAuth account has no `secret_ref` at all — its credential is an `oauth_ref` into the
-    // vault's OAuth record — so checking only the secret said "no credential" for every provider
-    // the operator had actually signed in to.
     let has_secret = p
         .accounts
         .iter()
@@ -466,7 +429,7 @@ fn list(ctx: &Ctx) -> Result<(), CliError> {
         let rows: Vec<serde_json::Value> = cfg
             .providers
             .iter()
-            .map(|p| serde_json::to_value(p).unwrap_or_else(|_| serde_json::Value::Null))
+            .map(|p| serde_json::to_value(p).unwrap_or(serde_json::Value::Null))
             .collect();
         return crate::output::print_json(&rows);
     }
@@ -489,12 +452,6 @@ fn list(ctx: &Ctx) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Define or replace one named model plan on a provider.
-///
-/// A plan is a named model set: the operator writes `mr provider plan <p> pro --allow 'claude-*'`
-/// once and then tags every Pro account with `mr account add <p> --plan pro`. The plan's set
-/// and the account's own allow/deny lists are independent gates: a model must pass both. A
-/// missing provider or a `--clear` of a plan accounts still name is reported, never guessed at.
 fn set_plan(
     ctx: &Ctx,
     id: &str,
@@ -508,26 +465,18 @@ fn set_plan(
         return Err(CliError::validation("a plan name cannot be empty"));
     }
     let mut cfg = ctx.load()?;
-    // The index rather than a borrow: the command both reads the provider and edits it, and
-    // holding the `&Provider` across the edit borrows the whole config immutably.
-    let index = cfg
-        .providers
-        .iter()
-        .position(|p| p.id.as_str() == id)
-        .ok_or_else(|| CliError::not_found(format!("no provider with id `{id}`")))?;
-    let provider_id = cfg.providers[index].id.clone();
+    let p = require_provider_mut(&mut cfg, id)?;
+    let provider_id = p.id.clone();
     let model_set = crate::account::parse_model_patterns(&models);
     if clear {
-        let before = cfg.providers[index].model_plans.len();
-        cfg.providers[index]
-            .model_plans
-            .retain(|plan| plan.id != plan_id);
-        if cfg.providers[index].model_plans.len() == before {
+        let before = p.model_plans.len();
+        p.model_plans.retain(|plan| plan.id != plan_id);
+        if p.model_plans.len() == before {
             return Err(CliError::validation(format!(
                 "provider `{provider_id}` has no plan `{plan_id}` to remove"
             )));
         }
-        let orphans: Vec<String> = cfg.providers[index]
+        let orphans: Vec<String> = p
             .accounts
             .iter()
             .filter(|a| a.model_plan.as_deref() == Some(plan_id))
@@ -537,7 +486,7 @@ fn set_plan(
             format!("plan `{plan_id}` removed from provider `{provider_id}`")
         } else {
             format!(
-                "plan `{plan_id}` removed from provider `{provider_id}`; {} account(s) 
+                "plan `{plan_id}` removed from provider `{provider_id}`; {} account(s) \
                  that named it are now un-gated: {}",
                 orphans.len(),
                 orphans.join(", ")
@@ -556,16 +505,12 @@ fn set_plan(
         label,
         models: model_set,
     };
-    if let Some(existing) = cfg.providers[index]
-        .model_plans
-        .iter_mut()
-        .find(|plan| plan.id == plan_id)
-    {
+    if let Some(existing) = p.model_plans.iter_mut().find(|plan| plan.id == plan_id) {
         *existing = entry.clone();
     } else {
-        cfg.providers[index].model_plans.push(entry.clone());
+        p.model_plans.push(entry.clone());
     }
-    let on_it: Vec<String> = cfg.providers[index]
+    let on_it: Vec<String> = p
         .accounts
         .iter()
         .filter(|a| a.model_plan.as_deref() == Some(plan_id))
@@ -578,7 +523,7 @@ fn set_plan(
     };
     let human = if on_it.is_empty() {
         format!(
-            "plan `{plan_id}` on provider `{provider_id}` now allows: {models_line} 
+            "plan `{plan_id}` on provider `{provider_id}` now allows: {models_line} \
              (no account names it yet; `mr account add {provider_id} --plan {plan_id}` does)"
         )
     } else {
@@ -595,7 +540,6 @@ fn set_plan(
     ctx.finish(&out, vec![human], doc)
 }
 
-/// List a provider's model plans, and which accounts sit on each.
 fn plans(ctx: &Ctx, id: &str) -> Result<(), CliError> {
     let cfg = ctx.load()?;
     let p = require_provider(&cfg, id)?;
@@ -706,52 +650,37 @@ fn show(ctx: &Ctx, id: &str) -> Result<(), CliError> {
 
 fn set_enabled(ctx: &Ctx, id: &str, enabled: bool) -> Result<(), CliError> {
     let mut cfg = ctx.load()?;
-    let p = cfg
-        .providers
-        .iter_mut()
-        .find(|p| p.id.as_str() == id)
-        .ok_or_else(|| CliError::not_found(format!("no provider with id `{id}`")))?;
-    p.enabled = enabled;
+    require_provider_mut(&mut cfg, id)?.enabled = enabled;
     let verb = if enabled { "enabled" } else { "disabled" };
     let doc = serde_json::json!({ "id": id, "enabled": enabled });
     let out = ctx.save(&cfg)?;
     ctx.finish(&out, vec![format!("provider `{id}` {verb}")], doc)
 }
 
-// ---------------------------------------------------------------------------
-// remove
-// ---------------------------------------------------------------------------
-
 fn remove(ctx: &Ctx, id: &str, force: bool) -> Result<(), CliError> {
     let mut cfg = ctx.load()?;
-    {
-        let p = require_provider(&cfg, id)?;
-        let mut refs: Vec<String> = Vec::new();
-        for c in &cfg.combos {
-            for (i, s) in c.steps.iter().enumerate() {
-                if s.provider.as_str() == id {
-                    refs.push(format!("combo `{}` step {i}", c.name));
-                }
+    let _ = require_provider(&cfg, id)?;
+    let mut refs: Vec<String> = Vec::new();
+    for c in &cfg.combos {
+        for (i, s) in c.steps.iter().enumerate() {
+            if s.provider.as_str() == id {
+                refs.push(format!("combo `{}` step {i}", c.name));
             }
         }
-        for a in &cfg.aliases {
-            if a.to.starts_with(&format!("{id}/")) {
-                refs.push(format!("alias `{}` -> `{}`", a.from, a.to));
-            }
+    }
+    for a in &cfg.aliases {
+        if a.to.starts_with(&format!("{id}/")) {
+            refs.push(format!("alias `{}` -> `{}`", a.from, a.to));
         }
-        if !refs.is_empty() && !force {
-            return Err(CliError::validation(format!(
-                "provider `{id}` is still referenced; nothing was written"
-            ))
-            .with_details(refs)
-            .with_detail("re-run with --force to remove it anyway (its vault entries go too)"));
-        }
-        // A provider with credentials is exactly the orphan-the-credential case --force exists for,
-        // but say what is about to happen when it is not forced either.
-        let _ = p;
+    }
+    if !refs.is_empty() && !force {
+        return Err(CliError::validation(format!(
+            "provider `{id}` is still referenced; nothing was written"
+        ))
+        .with_details(refs)
+        .with_detail("re-run with --force to remove it anyway (its vault entries go too)"));
     }
 
-    // Drop steps and aliases that would dangle, then the provider itself.
     let mut dropped_steps = 0usize;
     for c in &mut cfg.combos {
         let before = c.steps.len();
@@ -775,8 +704,6 @@ fn remove(ctx: &Ctx, id: &str, force: bool) -> Result<(), CliError> {
 
     let out = ctx.save(&cfg)?;
 
-    // Vault cleanup happens only after the config write succeeded: deleting a credential for a
-    // provider that is still configured would leave it broken, which is the worse failure.
     let mut removed_secrets = 0usize;
     let mut vault = ctx.vault()?;
     for secret_id in vault.ids() {
@@ -806,19 +733,8 @@ fn remove(ctx: &Ctx, id: &str, force: bool) -> Result<(), CliError> {
     ctx.finish(&out, human, doc)
 }
 
-// ---------------------------------------------------------------------------
-// provider test
-// ---------------------------------------------------------------------------
-
 pub(crate) mod net {
-    //! Everything the outbound probe needs: how to attach the credential and where to send it.
-    //!
-    //! One TLS client for every outbound probe, built exactly like manarouter-relay's upstream
-    //! client — same root set, same ALPN order — so `provider test` reports what the router
-    //! would see. (No reqwest exists in this workspace; this is the stack the relay already
-    //! builds.)
-
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
 
     use bytes::Bytes;
@@ -831,47 +747,36 @@ pub(crate) mod net {
 
     pub type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-    /// Response bodies are capped: a probe that needs more than 16 KiB is the wrong probe, and an
-    /// unbounded body read is how a hostile upstream runs you out of memory.
-    ///
-    /// The cap is a *probe* cap. A model catalogue is not a probe — it is the data the command
-    /// exists to fetch — and reusing this limit there truncated infron's 513-model reply mid-string,
-    /// which `parse_models` then reported as "the /models response is not JSON". See
-    /// [`CATALOGUE_MAX_BODY`].
     const MAX_BODY: usize = 16 * 1024;
-
-    /// The cap for a model catalogue: large enough for a vendor's whole list, still bounded.
     pub const CATALOGUE_MAX_BODY: usize = 8 * 1024 * 1024;
 
-    /// A reply a probe can print honestly: status, bounded body, wall time.
     pub struct Reply {
         pub status: http::StatusCode,
         pub body: String,
         pub elapsed: Duration,
     }
 
-    /// Build the client. Roots load per process lifetime here (one probe run is one process).
-    pub fn client() -> HttpClient {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        let mut tls = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        // Server picks the first protocol it also supports: h2-capable upstreams get h2,
-        // everyone else falls back to HTTP/1.1.
-        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let mut http = HttpConnector::new();
-        http.set_nodelay(true);
-        // Lets one connector handle plaintext `http://` loopback providers (Ollama, vLLM, ...).
-        http.enforce_http(false);
-        let https = hyper_rustls::HttpsConnector::from((http, Arc::new(tls)));
-        Client::builder(TokioExecutor::new())
-            .http2_only(false)
-            .build(https)
+    pub fn client() -> &'static HttpClient {
+        static CLIENT: OnceLock<HttpClient> = OnceLock::new();
+        CLIENT.get_or_init(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let roots = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let mut tls = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            let mut http = HttpConnector::new();
+            http.set_nodelay(true);
+            http.enforce_http(false);
+            let https = hyper_rustls::HttpsConnector::from((http, Arc::new(tls)));
+            Client::builder(TokioExecutor::new())
+                .http2_only(false)
+                .build(https)
+        })
     }
 
-    /// Percent-encode for a query parameter (secrets ride in `?key=` on Google-style endpoints).
     pub fn url_encode(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         for b in s.bytes() {
@@ -890,8 +795,6 @@ pub(crate) mod net {
         out
     }
 
-    /// What a URL may be shown as: a query string can carry a credential, so it is cut before
-    /// the URL reaches a message, a table or a log.
     pub(crate) fn shown(url: &str) -> &str {
         match url.find(['?', '#']) {
             Some(cut) => &url[..cut],
@@ -899,28 +802,20 @@ pub(crate) mod net {
         }
     }
 
-    /// The Content-Type to stamp on a bodied request, or `None` to leave it alone.
-    ///
-    /// A bodied request defaults to JSON because nearly every endpoint here is JSON. An explicit
-    /// caller header always wins: a multipart upload (Sail's `POST /v1/files`) or a plain-text body
-    /// must keep its own type, and stamping `application/json` over it makes the upstream reject a
-    /// request the caller then cannot diagnose. Header comparison is case-insensitive, per HTTP.
     pub(crate) fn default_content_type(
         headers: &[(String, String)],
         has_body: bool,
     ) -> Option<&'static str> {
-        if !has_body {
-            return None;
-        }
-        if headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        if !has_body
+            || headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         {
             return None;
         }
         Some("application/json")
     }
-    /// One bounded request. Errors are `CliError`s with the exit code the failure deserves.
+
     pub async fn request(
         client: &HttpClient,
         method: http::Method,
@@ -932,10 +827,6 @@ pub(crate) mod net {
         request_bounded(client, method, url, headers, body, timeout, MAX_BODY).await
     }
 
-    /// The same request with a caller-chosen body cap.
-    ///
-    /// Exists because one cap cannot serve both callers: a probe prints its reply and wants to stay
-    /// small, while a catalogue fetch has to read the whole list whatever its size.
     pub async fn request_bounded(
         client: &HttpClient,
         method: http::Method,
@@ -951,8 +842,6 @@ pub(crate) mod net {
             .parse()
             .map_err(|e| CliError::validation(format!("not a usable URL: {} ({e})", shown(url))))?;
         let mut req = Request::builder().method(method).uri(uri);
-        // Default a bodied request to JSON; see default_content_type() for why an
-        // explicit caller header always wins.
         if let Some(value) = default_content_type(headers, body.is_some()) {
             req = req.header(header::CONTENT_TYPE, value);
         }
@@ -972,7 +861,6 @@ pub(crate) mod net {
             .map_err(|e| CliError::failure(format!("cannot build the request: {e}")))?;
 
         let started = Instant::now();
-        // Query-param credentials ride in the URL, so no message may carry the whole thing.
         let target = shown(url);
         let resp = tokio::time::timeout(timeout, client.request(req))
             .await
@@ -987,8 +875,6 @@ pub(crate) mod net {
         let mut body = resp.into_body();
 
         let mut collected: Vec<u8> = Vec::with_capacity(1024);
-        // The deadline covers the whole read, not each frame: a hostile upstream that drips one
-        // byte per timeout window must not hold the probe open.
         while collected.len() < max_body {
             let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() {
@@ -1019,13 +905,6 @@ pub(crate) mod net {
     }
 }
 
-/// Credential for a provider: the first enabled account that actually has one, else a
-/// provider-wide one.
-///
-/// Accounts are walked rather than read positionally for the same reason the relay walks them: an
-/// account with no secret attached yet — the state `mr provider add` leaves behind — is a property
-/// of that account, and a later account holding a key is enough for the provider to work. Stopping
-/// at the first empty slot reported "no usable credential" for a provider that had one.
 pub(crate) fn credential(ctx: &Ctx, p: &Provider) -> Result<String, CliError> {
     let vault = ctx.vault()?;
     if p.accounts.is_empty() {
@@ -1077,8 +956,6 @@ pub(crate) fn credential(ctx: &Ctx, p: &Provider) -> Result<String, CliError> {
     )
 }
 
-/// Attach the credential according to the provider's `auth`. Query-param credentials ride in the
-/// URL instead and are handled by the caller.
 pub(crate) fn auth_headers(p: &Provider, secret: &str) -> Result<Vec<(String, String)>, CliError> {
     Ok(match &p.auth {
         AuthKind::Bearer | AuthKind::OAuth { .. } => {
@@ -1103,7 +980,6 @@ pub(crate) fn auth_headers(p: &Provider, secret: &str) -> Result<Vec<(String, St
     })
 }
 
-/// How a `--model` probe talks to each dialect.
 enum ProbeKind {
     Chat,
     Messages,
@@ -1153,16 +1029,13 @@ fn probe_path(kind: &ProbeKind, model: &str) -> String {
     }
 }
 
-/// One real request; the report says what the upstream actually answered.
 async fn test(ctx: &Ctx, id: &str, model: Option<&str>) -> Result<(), CliError> {
     let cfg = ctx.load()?;
     let p = require_provider(&cfg, id)?.clone();
     let secret = credential(ctx, &p)?;
     let headers = auth_headers(&p, &secret)?;
 
-    // Default probe: GET the model list. It authenticates without choosing a model, so it cannot
-    // fail for the wrong reason. `--model` escalates to a real one-token conversation.
-    let (method, url, body) = match (model, probe_kind(p.dialect)) {
+    let (method, mut url, body) = match (model, probe_kind(p.dialect)) {
         (None, _) => (Method::GET, join(&p.base_url, "/models"), None),
         (Some(m), kind) => (
             Method::POST,
@@ -1170,17 +1043,7 @@ async fn test(ctx: &Ctx, id: &str, model: Option<&str>) -> Result<(), CliError> 
             Some(probe_body(&kind, m)),
         ),
     };
-    // A query-param credential has to ride on every probe, the model listing included: without it
-    // the upstream answers 401 and this command blames a key that is perfectly good.
-    let mut url = url;
-    if let AuthKind::QueryParam { param } = &p.auth {
-        let sep = if url.contains('?') { '&' } else { '?' };
-        url.push(sep);
-        url.push_str(param);
-        url.push('=');
-        url.push_str(&net::url_encode(&secret));
-    }
-    // ...and it must never reach the report, which is printed and often pasted into a ticket.
+    apply_query_credential(&mut url, &p, &secret);
     let shown_url = if secret.len() >= 6 {
         url.replace(&net::url_encode(&secret), "REDACTED")
             .replace(secret.as_str(), "REDACTED")
@@ -1188,9 +1051,8 @@ async fn test(ctx: &Ctx, id: &str, model: Option<&str>) -> Result<(), CliError> 
         url.clone()
     };
 
-    let client = net::client();
     let reply = net::request(
-        &client,
+        net::client(),
         method.clone(),
         &url,
         &headers,
@@ -1205,15 +1067,13 @@ async fn test(ctx: &Ctx, id: &str, model: Option<&str>) -> Result<(), CliError> 
     let listed_models = if !ok || model.is_some() {
         None
     } else {
-        // Count what a model-listing endpoint returned, tolerating both `{"data":[...]}` and
-        // `{"models":[...]}` shapes.
         serde_json::from_str::<serde_json::Value>(&reply.body)
             .ok()
             .and_then(|v| {
                 v.get("data")
                     .or_else(|| v.get("models"))
                     .and_then(|arr| arr.as_array())
-                    .map(|a| a.len())
+                    .map(Vec::len)
             })
     };
 
@@ -1270,7 +1130,7 @@ async fn test(ctx: &Ctx, id: &str, model: Option<&str>) -> Result<(), CliError> 
         };
         t.row(vec!["outcome".to_owned(), painted]);
         if !truncated.trim().is_empty() {
-            t.row(vec!["body".to_owned(), truncated.clone()]);
+            t.row(vec!["body".to_owned(), truncated]);
         }
         t.print();
     }

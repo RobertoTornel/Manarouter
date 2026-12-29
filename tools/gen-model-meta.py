@@ -150,16 +150,11 @@ import json
 import sys
 from pathlib import Path
 
-# Canonical vocabulary, in the order consumers expect (Manarouter's ReasoningLevel enum
-# is None < Low < Medium < High < XHigh < Ultra < Max; `minimal` is new and slots in
-# between `none` and `low`).
 CANONICAL_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"]
 CANONICAL_MODALITIES = ["text", "image", "audio", "video", "pdf", "file"]
 
-# OmniRoute's generic thinking-but-no-tiers fill-in (CANONICAL_EFFORT_VALUES).
 THINKING_FALLBACK_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"]
 
-# Spelling -> canonical level. Keys are lowercased with "-", "_" and spaces removed.
 LEVEL_ALIASES = {
     "none": "none",
     "off": "none",
@@ -179,16 +174,11 @@ LEVEL_ALIASES = {
     "top": "max",
 }
 
-# Provider alias / short prefix -> one canonical family name. Identity mappings need no
-# entry: canonical_family() falls back to the name itself. See the module docstring for
-# where each pair comes from; every pair below is exercised by the dump.
 PROVIDER_ALIASES = {
-    # explicit request
     "github": "github-copilot",
     "gh": "github-copilot",
     "cmd": "command-code",
     "command_code": "command-code",
-    # registry `alias:` fields / models.dev table / observed id prefixes
     "agy": "antigravity",
     "aug": "auggie",
     "af": "api-airforce",
@@ -219,7 +209,6 @@ PROVIDER_ALIASES = {
     "zc": "zcode",
 }
 
-# Modifiers that are part of a model id's meaning, not a provider prefix. Never stripped.
 NON_PROVIDER_LEADING_SEGMENTS = {"no-think"}
 
 DEFAULT_OUT = Path(__file__).resolve().parent.parent / "catalog" / "model_meta.json"
@@ -237,7 +226,6 @@ VALUE_KEY_ORDER = (
     "providers",
 )
 
-
 def normalise_level(raw: object) -> str | None:
     """Map one upstream tier spelling onto the canonical vocabulary (or None)."""
     if not isinstance(raw, str):
@@ -245,18 +233,15 @@ def normalise_level(raw: object) -> str | None:
     key = "".join(ch for ch in raw.strip().lower() if ch not in "-_ ")
     return LEVEL_ALIASES.get(key)
 
-
 def normalise_modality(raw: object) -> str | None:
     if not isinstance(raw, str):
         return None
     value = raw.strip().lower()
     return value if value in CANONICAL_MODALITIES else None
 
-
 def canonical_family(name: str) -> str:
     """Map a raw ``owned_by`` / id-prefix spelling onto one canonical family name."""
     return PROVIDER_ALIASES.get(name, name)
-
 
 def strip_provider_prefix(model_id: str, family: str) -> tuple[str, int]:
     """Drop redundant leading ``<provider>/`` segments, returning (id, stripped count).
@@ -275,10 +260,8 @@ def strip_provider_prefix(model_id: str, family: str) -> tuple[str, int]:
         model_id = rest
         stripped += 1
 
-
 def canonical_order(values: set[str], vocabulary: list[str]) -> list[str]:
     return sorted(values, key=lambda v: vocabulary.index(v))
-
 
 class Accumulator:
     """Union of levels/modalities/providers/ceilings for one merge key."""
@@ -320,7 +303,6 @@ class Accumulator:
             value["providers"] = sorted(self.providers)
         return {key: value[key] for key in VALUE_KEY_ORDER if key in value}
 
-
 def capability_map(entry: dict) -> dict:
     """``capabilities`` when it is a JSON object, else an empty mapping.
 
@@ -330,7 +312,6 @@ def capability_map(entry: dict) -> dict:
     capabilities = entry.get("capabilities")
     return capabilities if isinstance(capabilities, dict) else {}
 
-
 def declared_tiers(entry: dict) -> list[str]:
     """Union of the top-level and ``capabilities.effort_tiers`` lists, normalised."""
     tiers: list[str] = []
@@ -339,7 +320,6 @@ def declared_tiers(entry: dict) -> list[str]:
             tiers.extend(t for t in raw if isinstance(t, str))
     levels = {lvl for lvl in (normalise_level(t) for t in tiers) if lvl is not None}
     return canonical_order(levels, CANONICAL_LEVELS)
-
 
 def entry_levels(entry: dict) -> list[str]:
     """Rule: union of declared tier lists, else the generic thinking fallback, else nothing."""
@@ -354,14 +334,12 @@ def entry_levels(entry: dict) -> list[str]:
         return list(THINKING_FALLBACK_LEVELS)
     return []
 
-
 def entry_modalities(entry: dict) -> list[str]:
     raw = entry.get("input_modalities")
     if not isinstance(raw, list):
         return []
     found = {mod for mod in (normalise_modality(m) for m in raw) if mod is not None}
     return canonical_order(found, CANONICAL_MODALITIES)
-
 
 def build_document(models: list[dict]) -> tuple[dict, dict]:
     by_model: dict[str, Accumulator] = {}
@@ -466,7 +444,6 @@ def build_document(models: list[dict]) -> tuple[dict, dict]:
     }
     return document, stats
 
-
 def render(document: dict) -> str:
     """One JSON value per line, fixed key order, single trailing newline."""
     compact = lambda obj: json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
@@ -487,7 +464,6 @@ def render(document: dict) -> str:
         lines.append("  }," if section == "by_model" else "  }")
     lines.append("}")
     return "\n".join(lines) + "\n"
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -518,8 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     document, stats = build_document(models)
     text = render(document)
 
-    # Fail loudly rather than ship a broken include_str! payload.
-    if json.loads(text) != document:  # pragma: no cover - defensive
+    if json.loads(text) != document:
         print("error: rendered output does not round-trip through json.loads", file=sys.stderr)
         return 1
 
@@ -546,7 +521,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"providers w/o a family key: {sorted(provider_values - families)}")
     print(f"wrote:                      {out_path} ({size_kib:.1f} KiB)")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

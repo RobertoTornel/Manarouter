@@ -1,12 +1,12 @@
-// view-login.js — full-screen login, shown when /api/session says password_required && !authenticated.
-// Server error messages (including the backend's details list) are rendered via textContent only.
-
 import { api } from './api.js';
 import { h, field, errorBlock, clearFieldErrors } from './dom.js';
 
 export function renderLogin(root, { onSuccess }) {
   const form = h('form', { class: 'card login-card', novalidate: true });
-  const pwd = h('input', { class: 'input', type: 'password', autocomplete: 'current-password', required: true, 'aria-label': 'Panel password' });
+  const pwd = h('input', {
+    class: 'input', type: 'password', autocomplete: 'current-password',
+    required: true, 'aria-label': 'Panel password',
+  });
   const submit = h('button', { class: 'btn btn-primary login-submit', type: 'submit' }, 'Sign in');
 
   form.append(
@@ -27,9 +27,7 @@ export function renderLogin(root, { onSuccess }) {
     submit.disabled = true;
     submit.textContent = 'Signing in…';
     try {
-      // skipAuthRedirect: a wrong password is a normal error to display, not a session event
-      // that should trigger the global 401 → login transition.
-      await api.request('POST', '/api/login', { body: { password: pwd.value }, skipAuthRedirect: true });
+      await api.post('/api/login', { password: pwd.value }, { skipAuthRedirect: true });
       pwd.value = '';
       onSuccess();
     } catch (err) {

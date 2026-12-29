@@ -1,45 +1,28 @@
-// app.js — panel entry point: session gate, hash router, health polling, the persistent
-// restart-pending banner, and the shared context (ctx) handed to every view.
-//
-// Structure: views live in ./view-*.js, each exporting `render(mount, ctx, param)`. ctx carries
-// shared services (toast, confirm dialogs, cached data loaders, the restart flow) so views stay
-// free of cross-imports.
-
 import { api, ApiError, onUnauthorized } from './api.js';
 import { h, clear, errorBlock, spinner } from './dom.js';
 import { createPoller } from './poll.js';
 import { createToasts } from './toast.js';
 import { confirmDialog, promptDialog, secretKeyDialog } from './dialog.js';
-import {
-  extractList, portsDirty, describePortChange, truncateMiddle, formatUptime,
-} from './format.js';
+import { extractList, portsDirty, describePortChange, formatUptime } from './format.js';
 
 import { renderLogin } from './view-login.js';
 import { renderOverview } from './view-overview.js';
 import { startComboLive } from './combo-live.js';
 
-// ---------------------------------------------------------------------------
-// Shared state & services
-// ---------------------------------------------------------------------------
-
 const state = {
-  session: null,      // { authenticated, password_required }
-  health: null,       // GET /api/health payload
-  ports: null,        // GET /api/ports payload
-  providers: null,    // cached GET /api/providers (models view, combo pickers, quota view)
+  session: null,
+  health: null,
+  ports: null,
+  providers: null,
   restarting: false,
 };
 
 const toast = createToasts(document.getElementById('toasts'));
 
-// Load-once provider cache with in-flight de-duplication: several views want the same list and
-// providers are the heaviest collection the control plane serves.
 let providersSeq = 0;
 async function loadProviders(force = false) {
   if (!force && state.providers) return state.providers;
   if (state.providersPromise && !force) return state.providersPromise;
-  // A forced read supersedes any read still in flight: only the newest may fill the cache, or an
-  // older response that lands late would put back the list the forced read was meant to replace.
   const seq = ++providersSeq;
   state.providersPromise = api.get('/api/providers')
     .then((data) => {
@@ -51,35 +34,25 @@ async function loadProviders(force = false) {
   return state.providersPromise;
 }
 
-// Live-update subscriptions. renderRoute() clears them before each view change, so a view's
-// subscription dies with the view — no manual unsubscription bookkeeping, no leaks.
 const healthSubs = new Set();
 function emitHealth() {
   for (const cb of healthSubs) {
-    // One view's failing callback must not starve the other subscribers or abort the poll tick.
     try { cb(state.health); } catch (err) { console.error('health subscriber failed', err); }
   }
 }
 
 let healthSeq = 0;
 async function refreshHealth() {
-  // Refreshes can overlap (the poll tick, a settings save, a restart): only the newest one may
-  // write, or a slow earlier answer would overwrite the state a later one already put on screen.
   const seq = ++healthSeq;
   const previous = state.health?.snapshot?.digest ?? null;
   let health = null;
   try {
     health = await api.get('/api/health');
   } catch {
-    health = null; // rendered as "control plane unreachable", never as fake data
+    health = null;
   }
   if (seq !== healthSeq) return;
   state.health = health;
-  // The control plane rebuilds its routing snapshot on every configuration write, so a new digest
-  // means the provider list cached at page load no longer describes this router. Dropping it here
-  // is what makes a provider added outside the panel (mr provider add, another tab) reach every
-  // later read — the models view, the combo pickers, the quota view — instead of only the next
-  // page load.
   if ((state.health?.snapshot?.digest ?? null) !== previous) state.providers = null;
   updateHealthPill();
   updateSidebarMeta();
@@ -97,24 +70,15 @@ async function refreshPorts() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/**
- * Shared restart flow (Settings view + the persistent banner button).
- *
- * WHY network errors are swallowed around POST /api/restart: restarting the control plane can
- * drop the very connection that carried the response — that is expected, not a failure. The
- * panel then polls /api/health until the process answers again (bounded to 30 s) and reports
- * honestly if it never comes back.
- */
 async function restartFlow() {
-  if (state.restarting) return; // a restart is already in flight — no double submit
+  if (state.restarting) return;
   const ok = await confirmDialog(dialogRoot, {
     title: 'Restart the panel?',
     message: 'The panel service will restart and reconnect automatically.',
     confirmLabel: 'Restart',
-    danger: false, // disruptive, not destructive — so the confirm button is pink, not red
+    danger: false,
   });
-  if (!ok) return;
-  if (state.restarting) return; // a second dialog was confirmed while this one was open
+  if (!ok || state.restarting) return;
 
   state.restarting = true;
   updateHealthPill();
@@ -129,20 +93,18 @@ async function restartFlow() {
       toast.error('Restart failed', err);
       return;
     }
-    // Connection dropped or 5xx mid-restart: expected, keep waiting below.
   }
 
   let back = null;
   for (let i = 0; i < 30 && !back; i++) {
     await sleep(1000);
-    try { back = await api.get('/api/health'); } catch { /* still coming up */ }
+    try { back = await api.get('/api/health'); } catch {}
   }
 
   state.restarting = false;
   if (back) {
     state.health = back;
     toast.success('Restart complete.');
-    // A refresh can still fail just after the port reopens; the panel must re-render anyway.
     await Promise.allSettled([refreshPorts(), loadProviders(true), refreshHealth()]);
     renderRoute();
   } else {
@@ -152,27 +114,30 @@ async function restartFlow() {
   }
 }
 
+async function confirmLeaveGuard() {
+  const guard = ctx.leaveGuard;
+  if (!guard) return true;
+  let leave = false;
+  try { leave = Boolean(await guard()); } catch { leave = false; }
+  if (!leave) return false;
+  if (ctx.leaveGuard === guard) ctx.leaveGuard = null;
+  return true;
+}
+
 const ctx = {
   state,
-  leaveGuard: null, // a view with unsaved work sets this to an async () => boolean
+  leaveGuard: null,
   toast,
   confirm: (opts) => confirmDialog(dialogRoot, opts),
   prompt: (opts) => promptDialog(dialogRoot, opts),
   secretKey: (opts) => secretKeyDialog(dialogRoot, opts),
-  // Programmatic navigation must ask the same unsaved-work guard the hash router asks, but before
-  // the URL changes. Letting hashchange prompt after the fact meant a refused navigation had
-  // already pushed a history entry, so Stay had to rewrite the URL and Back behaved oddly.
   navigate: async (hash) => {
     if (!hash || hash === location.hash) return;
-    const guard = ctx.leaveGuard;
-    if (!guard) { location.hash = hash; return; }
+    if (!ctx.leaveGuard) { location.hash = hash; return; }
     if (navigationInFlight) return;
     navigationInFlight = true;
     try {
-      let leave = false;
-      try { leave = Boolean(await guard()); } catch { leave = false; }
-      if (!leave) return;
-      if (ctx.leaveGuard === guard) ctx.leaveGuard = null;
+      if (!(await confirmLeaveGuard())) return;
       location.hash = hash;
     } finally {
       navigationInFlight = false;
@@ -184,14 +149,10 @@ const ctx = {
   restartFlow,
   onHealth: (cb) => {
     healthSubs.add(cb);
-    if (state.health) cb(state.health); // immediate replay so late subscribers render once
+    if (state.health) cb(state.health);
     return () => healthSubs.delete(cb);
   },
 };
-
-// ---------------------------------------------------------------------------
-// Login gate
-// ---------------------------------------------------------------------------
 
 const shell = document.getElementById('shell');
 const loginRoot = document.getElementById('login-root');
@@ -200,8 +161,6 @@ const dialogRoot = document.getElementById('dialog-root');
 const drawerRoot = document.getElementById('drawer-root');
 const bannerSlot = document.getElementById('banner-slot');
 
-// The sidebar's live combo block. Constructed once and started in enterApp(), so it exists for
-// exactly as long as the shell is on screen — the login screen does not poll the relay.
 const comboLive = startComboLive({ api });
 
 function showLogin(notice = null) {
@@ -231,8 +190,6 @@ async function enterApp() {
   loginRoot.hidden = true;
   clear(loginRoot);
   shell.hidden = false;
-  // Normalise the first URL without firing a second navigation. The guard is async and belongs to
-  // the hashchange path; boot and explicit retries render directly.
   if (!location.hash) history.replaceState(null, '', '#/overview');
   renderRoute();
   await Promise.all([refreshHealth(), refreshPorts(), refreshUpdateButton()]);
@@ -258,10 +215,6 @@ async function refreshUpdateButton() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Router
-// ---------------------------------------------------------------------------
-
 const ROUTES = [
   { id: 'overview', re: /^#\/overview$/, title: 'Overview', render: renderOverview },
   { id: 'providers', re: /^#\/providers$/, title: 'Providers', load: () => import('./view-providers.js').then((view) => view.renderProviders) },
@@ -275,17 +228,10 @@ const ROUTES = [
   { id: 'peers', re: /^#\/peers$/, title: 'Peers', load: () => import('./view-peers.js').then((view) => view.renderPeers) },
   { id: 'proxies', re: /^#\/proxies$/, title: 'Proxies', load: () => import('./view-proxies.js').then((view) => view.renderProxies) },
   { id: 'docs', re: /^#\/docs(?:\/(.+))?$/, title: 'Documentation', load: () => import('./view-docs.js').then((view) => view.renderDocs) },
-  // The setup flow lives on a sub-path of the same route (`#/gpu-rentals/new/<step>`), so the
-  // regex captures the step — the same shape the combos and docs routes use.
-  // The GPU lane workbench (Kaggle fine-tune runs, Colab runtimes and jobs, Modal deployment
-  // records) lives on this one route; the setup wizard follows it under #/gpu-rentals/new/<step>.
-  { id: 'gpu-rentals', re: /^#\/gpu-rentals(?:\/(.+))?$/, title: 'GPU rentals', load: () => import('./view-gpu-rentals.js').then((view) => view.render) }
+  { id: 'gpu-rentals', re: /^#\/gpu-rentals(?:\/(.+))?$/, title: 'GPU rentals', load: () => import('./view-gpu-rentals.js').then((view) => view.render) },
 ];
 
-// Bumped on every route render: a stale view's late rejection must not touch the current route.
 let routeSeq = 0;
-// The hash whose view is actually on screen. A guard may hold a requested hash back until the
-// operator answers, so location.hash alone is not a reliable description of the DOM.
 let renderedHash = null;
 let navigationInFlight = false;
 let navigationRequestedAgain = false;
@@ -296,17 +242,15 @@ function currentHash() {
 
 function renderRoute() {
   const gate = !state.session?.authenticated && state.session?.password_required;
-  if (gate) { showLogin(); return;}
+  if (gate) { showLogin(); return; }
 
-  const seq = ++routeSeq; // this render owns <main> until the next navigation
-  healthSubs.clear(); // previous view's live subscriptions die here
-  clear(drawerRoot);  // drawers are per-view UI state
+  const seq = ++routeSeq;
+  healthSubs.clear();
+  clear(drawerRoot);
 
   let hash = currentHash();
   let route = ROUTES.find((r) => r.re.test(hash));
   if (!route) {
-    // An unknown hash (stale bookmark, typo) renders the overview. Rewrite the URL to match what
-    // is on screen so the sidebar highlights Overview and a reload does not fall back silently again.
     hash = '#/overview';
     history.replaceState(null, '', hash);
     route = ROUTES[0];
@@ -315,8 +259,6 @@ function renderRoute() {
   const m = hash.match(route.re);
   let param = null;
   if (m && m[1]) {
-    // The hash is attacker-controllable (a shared link). A malformed %-escape must fall back to
-    // the raw segment; throwing here escapes the router and leaves "Loading..." up forever.
     try { param = decodeURIComponent(m[1]); } catch { param = m[1]; }
   }
 
@@ -326,11 +268,6 @@ function renderRoute() {
     else a.removeAttribute('aria-current');
   }
 
-  // Each route owns a fresh wrapper, not <main> itself. A view that paints after an await (quota
-  // refreshes its cards, for example) then replaces children on its own detached wrapper instead
-  // of erasing the page the operator has since navigated to. `seq` below still guards errors.
-  // The page header is a sibling of the view, not a child: every view starts by clearing its own
-  // wrapper, so a header inside it would be erased the moment the view painted.
   const head = h('header', { class: 'page-head' },
     h('h1', { class: 'page-title' }, route.title));
   const view = h('div', { class: 'route-view' },
@@ -339,7 +276,7 @@ function renderRoute() {
   Promise.resolve(route.load?.() ?? route.render).then((render) => {
     if (seq === routeSeq && !shell.hidden) return render(view, ctx, param);
   }).catch((err) => {
-    if (seq !== routeSeq || shell.hidden) return; // a newer route owns <main>; its error screen is not ours to show
+    if (seq !== routeSeq || shell.hidden) return;
     clear(view);
     const box = errorBlock(err);
     const retry = h('button', { class: 'btn', type: 'button' }, 'Retry');
@@ -349,18 +286,10 @@ function renderRoute() {
   });
 }
 
-/**
- * Apply a hash change, asking the current view before discarding unsaved work.
- *
- * The browser changes location.hash before it fires hashchange, so this cannot veto the URL
- * synchronously. It asks asynchronously and, on refusal, puts the rendered hash back with
- * replaceState (which does not fire another hashchange). On acceptance the guard is cleared before
- * rendering so the next page cannot inherit a prompt for a view that is already gone.
- */
 async function handleHashChange() {
-  if (shell.hidden) return; // login owns the screen
+  if (shell.hidden) return;
   if (navigationInFlight) {
-    navigationRequestedAgain = true; // coalesce rapid clicks/back into one final route
+    navigationRequestedAgain = true;
     return;
   }
   navigationInFlight = true;
@@ -368,35 +297,18 @@ async function handleHashChange() {
     do {
       navigationRequestedAgain = false;
       if (currentHash() === renderedHash) continue;
-      // #/gpu-jobs was retired into #/gpu-rentals: rewrite the hash before the guard or the
-      // fallback run, so a bookmark or a stale link lands on the merged page, not on Overview.
       if (currentHash() === '#/gpu-jobs' || currentHash().startsWith('#/gpu-jobs/')) {
         if (renderedHash) history.replaceState(null, '', renderedHash);
         location.hash = '#/gpu-rentals';
         continue;
       }
 
-      const guard = ctx.leaveGuard;
-      if (guard) {
-        // A dialog is already asking something (the combo editor's own close confirmation, for
-        // example). Opening the page guard on top would stack two modals and leave a ghost when the
-        // first is dismissed. Treat this transition as refused and put the URL back; the operator
-        // finishes the question in front of them first.
-        if (dialogRoot.childElementCount > 0) {
+      if (ctx.leaveGuard) {
+        if (dialogRoot.childElementCount > 0 || !(await confirmLeaveGuard())) {
           if (renderedHash) history.replaceState(null, '', renderedHash);
           navigationRequestedAgain = false;
           continue;
         }
-        let leave = false;
-        try { leave = Boolean(await guard()); } catch { leave = false; }
-        if (!leave) {
-          // Stay on the rendered view: restore the URL the DOM actually represents. Any second
-          // navigation attempted while the dialog was open is discarded too.
-          if (renderedHash) history.replaceState(null, '', renderedHash);
-          navigationRequestedAgain = false;
-          continue;
-        }
-        if (ctx.leaveGuard === guard) ctx.leaveGuard = null;
       }
       renderRoute();
     } while (navigationRequestedAgain || currentHash() !== renderedHash);
@@ -404,10 +316,6 @@ async function handleHashChange() {
     navigationInFlight = false;
   }
 }
-
-// ---------------------------------------------------------------------------
-// Global chrome: health pill, sidebar meta, restart-pending banner
-// ---------------------------------------------------------------------------
 
 function updateHealthPill() {
   const pill = document.getElementById('topbar-health');
@@ -432,8 +340,6 @@ function updateHealthPill() {
     return;
   }
   dot.className = 'dot dot-green';
-  // The version lives once, on the Overview; the top bar only answers "is the control plane up,
-  // and for how long". Repeating the version in three places was noise, not reassurance.
   text.textContent = `healthy · up ${formatUptime(state.health.uptime_secs)}`;
   pill.setAttribute('aria-label', `Control plane healthy, version ${state.health.version ?? 'unknown'} — open overview`);
 }
@@ -447,12 +353,6 @@ function updateSidebarMeta() {
   );
 }
 
-/**
- * The restart-pending banner. Amber by design: the saved port change is a warning that the
- * configuration is not live yet, not an error. It is rendered above <main> (outside the view)
- * so it persists across every view until the restart actually happens — there is no dismiss
- * button on purpose.
- */
 function updateBanner() {
   clear(bannerSlot);
   const dirty = portsDirty(state.ports);
@@ -479,32 +379,18 @@ function updateBanner() {
   bannerSlot.append(box);
 }
 
-// ---------------------------------------------------------------------------
-// Boot
-// ---------------------------------------------------------------------------
-
 const poller = createPoller({ tick: refreshHealth, intervalMs: 5000 });
 
-// A 401 from any authenticated call lands here exactly once, centrally (see api.js).
 onUnauthorized(() => {
   state.session = { authenticated: false, password_required: state.session?.password_required ?? true };
-  // Concurrent 401s (a view fires several requests at once) must not rebuild the sign-in form
-  // the user is already typing into.
   if (!loginRoot.hidden) return;
   showLogin('Your session has expired — please sign in again.');
 });
-
-// There is no log-out button in the shell any more (see index.html): the panel is a local
-// single-operator console. The session still ends server-side, and a 401 from any call lands in
-// the handler above and returns to the sign-in screen — that path is unchanged.
 
 document.getElementById('topbar-health').addEventListener('click', () => {
   location.hash = '#/overview';
 });
 
-// The skip link focuses <main> in place and leaves the hash alone: a plain `#main` link would
-// change the route, and the router would fall back to Overview. Inline scripts cannot do this
-// job, because the panel's CSP (script-src 'self') blocks them, so it lives here.
 document.querySelector('a.skip-link')?.addEventListener('click', (e) => {
   e.preventDefault();
   const main = document.getElementById('main');
@@ -556,9 +442,6 @@ navToggle.parentElement.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') closeMenu(navToggle);
 });
 
-// Sidebar and in-page links are plain anchors: the browser would move the URL before any guard
-// could run. Intercept them only when a view has unsaved work, and route them through navigate()
-// so the prompt happens first and a refusal leaves no stray history entry.
 document.addEventListener('click', (e) => {
   if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   if (!ctx.leaveGuard || !shell.contains(e.target)) return;
@@ -570,8 +453,6 @@ document.addEventListener('click', (e) => {
 
 window.addEventListener('hashchange', () => { void handleHashChange(); });
 
-// One global unload guard, governed by the same flag the router uses. Keeping it here (instead of
-// in each view) means a view that is removed, saved, or reverted cannot leave a stale prompt behind.
 window.addEventListener('beforeunload', (e) => {
   if (!ctx.leaveGuard) return;
   e.preventDefault();
@@ -579,8 +460,6 @@ window.addEventListener('beforeunload', (e) => {
 });
 
 function showBootError(err) {
-  // Never leave both roots hidden: even an unexpected error during login/app startup must
-  // produce a visible, actionable screen rather than a blank dark page.
   poller.stop();
   ctx.leaveGuard = null;
   shell.hidden = false;
@@ -599,7 +478,6 @@ function showBootError(err) {
     if (state.session.password_required && !state.session.authenticated) showLogin();
     else await enterApp();
   } catch (err) {
-    // Covers both a failed session request and errors later in login/app startup.
     showBootError(err);
   }
 })();

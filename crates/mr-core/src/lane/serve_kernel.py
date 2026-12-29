@@ -4,28 +4,15 @@ MODEL_URL = os.environ["MR_MODEL_URL"]
 DRAFT_URL = os.environ.get("MR_DRAFT_URL", "")
 SERVE_DIR = pathlib.Path(os.environ.get("MR_SERVE_DIR", "/kaggle/working/serve"))
 CTX = os.environ.get("MR_CTX", "8192")
-# Which cards to expose. Unset means *every* card the machine has: Kaggle's NvidiaTeslaT4 is two
-# 16 GB cards, and pinning to one silently halves the memory a job can use. A 14 GB model then
-# cannot fit however small the context is, and llama.cpp reports it as a plain CUDA OOM - so the
-# failure looked like an oversized model rather than the one-card limit this line imposed.
-# MR_GPUS is set only when the job asked for a specific card.
 GPUS = os.environ.get("MR_GPUS", "")
 SPEC = os.environ.get("MR_SPEC", "draft-mtp")
 NDRAFT = os.environ.get("MR_NDRAFT", "3")
 LLAMA_TAG = os.environ.get("MR_LLAMA_TAG", "b13665")
 PORT = int(os.environ.get("MR_PORT", "8000"))
-# How long the session may sit with no request before it shuts itself down. Kaggle bills the
-# session, not the request, so a server nobody is calling is pure waste; 0 disables the rule.
 IDLE_SECS = int(os.environ.get("MR_IDLE_SECS", "300"))
-# Request slots, or 0 for "let llama.cpp decide". 0 is the default because --fit measures the
-# device and beats any arithmetic done here; a set value means the caller wants that exact number.
 PARALLEL = int(os.environ.get("MR_PARALLEL", "0"))
-# The server-wide KV pool, i.e. slots * per-slot context. Only set when PARALLEL is.
 CTX_TOTAL = int(os.environ.get("MR_CTX_TOTAL", "0"))
-# KV cache type for the slots; empty leaves llama.cpp's f16 default alone.
 KV_TYPE = os.environ.get("MR_KV_TYPE", "")
-# Source build override: a model architecture that upstream llama.cpp has not released yet is
-# served from a fork. Empty means the pinned release download.
 LLAMA_REPO = os.environ.get("MR_LLAMA_REPO", "")
 LLAMA_REF = os.environ.get("MR_LLAMA_REF", "")
 ASSETS = [
@@ -34,10 +21,8 @@ ASSETS = [
 ]
 CLOUDFLARED = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
 
-
 def say(msg):
     print("[serve] " + str(msg), flush=True)
-
 
 def download(url, dest):
     dest = pathlib.Path(dest)
@@ -51,11 +36,8 @@ def download(url, dest):
     say("got " + dest.name)
     return dest
 
-
 SERVE_DIR.mkdir(parents=True, exist_ok=True)
 if LLAMA_REPO:
-    # Build a fork that carries the model architecture this release does not have. Pinned to the
-    # exact ref the job names, so two identical jobs compile the same tree.
     say("building llama.cpp from " + LLAMA_REPO + " ref " + LLAMA_REF)
     src_dir = SERVE_DIR / "llama-src"
     build_dir = src_dir / "build"
@@ -68,8 +50,6 @@ if LLAMA_REPO:
         subprocess.run(["git", "-C", str(src_dir), "checkout", "--detach", "FETCH_HEAD"], check=True)
         if subprocess.run(["which", "cmake"], capture_output=True).returncode != 0:
             subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "cmake"], check=True)
-        # Kaggle's serving lane schedules NVIDIA_TESLA_T4 (sm_75); building just that arch keeps
-        # the compile short instead of producing code for every GPU generation.
         configure = ["cmake", "-S", str(src_dir), "-B", str(build_dir),
                      "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON",
                      "-DCMAKE_CUDA_ARCHITECTURES=75", "-DGGML_NATIVE=OFF",
@@ -109,22 +89,14 @@ env = dict(os.environ)
 libs = {bin_dir} | {str(p) for p in SERVE_DIR.rglob("*.so*")}
 libs |= {str(p.parent) for p in SERVE_DIR.rglob("libcudart.so*")}
 if LLAMA_REPO:
-    # Source builds link the installed toolkit, not the prebuilt release's CUDA runtime.
     libs |= {"/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"}
 env["LD_LIBRARY_PATH"] = ":".join(sorted(libs)) + ":" + env.get("LD_LIBRARY_PATH", "")
-# T4 cannot use programmatic dependent launch. Avoid probing newer PTX on older drivers.
 env.setdefault("GGML_CUDA_PDL", "0")
 if GPUS:
     env["CUDA_VISIBLE_DEVICES"] = GPUS
 
-# The pool is sized before it is shared out. When PARALLEL is unset, llama.cpp sizes everything
-# itself: --fit off means "do not shrink what I was told", and what we told it was one context.
 ctx_flags = ["--ctx-size", str(CTX_TOTAL or CTX)]
 if PARALLEL > 0:
-    # -np N slots over a pool of N * ctx, with --kv-unified-per-slot stating the per-slot
-    # ceiling explicitly. Measured on b12969: -c 32768 -np 4 without the flag reports
-    # n_ctx_slot = 8192, so the pool is divided rather than allocated per slot. Passing both
-    # sizes the pool for the slots and states each slot's limit instead of inferring it.
     ctx_flags += ["--parallel", str(PARALLEL), "--kv-unified-per-slot", str(CTX)]
 if KV_TYPE:
     ctx_flags += ["--cache-type-k", KV_TYPE, "--cache-type-v", KV_TYPE]
@@ -136,9 +108,6 @@ if draft_path is not None:
     argv += ["--model-draft", str(draft_path)]
 if SPEC and SPEC != "none":
     argv += ["--spec-type", SPEC, "--spec-draft-n-max", str(NDRAFT)]
-    # These sampler values are load-bearing for MTP, not stylistic. With greedy/low-temperature
-    # sampling the draft head and the trunk agree too easily and the pair degenerates into loops;
-    # the published recipe is temp 1.0, top-k 20, top-p 0.95, min-p 0.0, presence-penalty 1.5.
     argv += ["--temp", "1.0", "--top-k", "20", "--top-p", "0.95",
              "--min-p", "0.0", "--presence-penalty", "1.5"]
 for extra in filter(None, os.environ.get("MR_EXTRA_ARGS", "").split("\x1f")):
@@ -174,22 +143,15 @@ for line in log_path.read_text(errors="replace").splitlines():
     if "offloaded" in line or "spec" in line.lower():
         say("LOG " + line.strip())
 
-# The tunnel is the only part of this that depends on somebody else's capacity, and a quick
-# tunnel is refused outright when Cloudflare is rate-limiting (a shared cloud IP gets 429 with
-# "Tunnelstore request failed"). That is a retryable condition, not a broken run: llama-server is
-# already healthy and holding ~12 GB of weights, so throwing the session away over it wastes the
-# whole download. Retry with backoff for several minutes before giving up.
 cf_log_path = SERVE_DIR / "cloudflared.log"
 tun = None
 url = None
-
 
 def start_tunnel():
     handle = open(cf_log_path, "a")
     proc = subprocess.Popen([str(cf), "tunnel", "--url", "http://127.0.0.1:" + str(PORT),
                              "--no-autoupdate"], stdout=handle, stderr=subprocess.STDOUT)
     return proc, handle
-
 
 for attempt in range(12):
     tun, cf_handle = start_tunnel()
@@ -233,7 +195,6 @@ endpoint = {"base_url": url + "/v1", "endpoint": url, "health": url + "/health",
 (pathlib.Path("/kaggle/working") / "endpoint.json").write_text(json.dumps(endpoint, indent=1))
 say("ENDPOINT " + json.dumps(endpoint))
 
-
 def activity():
     """(tokens moved, requests in flight) - or None when the metrics cannot be read.
 
@@ -272,7 +233,6 @@ def activity():
                 pass
     return (tokens, in_flight) if seen else None
 
-
 last_work = activity()
 last_seen = time.time()
 if IDLE_SECS > 0:
@@ -293,8 +253,6 @@ while True:
         continue
     now = activity()
     if now is None:
-        # The endpoint is enabled by us, so this means the server is wedged rather than merely
-        # quiet. Hold the session: shutting down on a failed read would kill a busy server.
         continue
     busy = now[1] > 0
     if busy or last_work is None or now != last_work:

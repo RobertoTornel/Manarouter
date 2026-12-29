@@ -1,13 +1,14 @@
-// view-settings.js — relay ports, pool, authentication and quota display settings,
-// panel password, and the raw configuration editor with validate + save.
-
-import { parseConfig, readConfig, renderValidation } from './config-editor.js';
+import { parseConfig, patchConfig, renderValidation } from './config-editor.js';
 import { api } from './api.js';
-import { h, chip, field, toggle, errorBlock, applyFieldErrors, clearFieldErrors } from './dom.js';
+import { h, chip, field, formActions, toggle, errorBlock, applyFieldErrors, clearFieldErrors } from './dom.js';
 import {
   describePortChange, moveStep, probePathListProblem, probePathProblem,
   QUOTA_PROBE_CHAT_PATH, QUOTA_PROBE_DEFAULT_PATHS,
 } from './format.js';
+
+function plainObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
 
 export async function renderSettings(mount, ctx) {
   const portsCard = h('div', { class: 'card wide' }, h('h2', {}, 'Listen ports'));
@@ -28,7 +29,6 @@ export async function renderSettings(mount, ctx) {
     { id: 'settings-system', label: 'System', cards: [updatesCard, rawCard] },
   ];
 
-  // Use native buttons instead of fragment links so the hash router stays on #/settings.
   const nav = h('nav', { class: 'settings-nav', 'aria-label': 'Settings sections' },
     ...sections.map(({ id, label }) => h('button', {
       class: 'btn',
@@ -48,8 +48,12 @@ export async function renderSettings(mount, ctx) {
   const configCard = (card, title, render) => initialConfig.then(render, (err) => {
     card.replaceChildren(h('h2', {}, title), errorBlock(err));
   });
+
   await Promise.all([
-    renderPorts(), renderPassword(), renderLatency(rawConfig, initialConfig), renderPricing(),
+    renderPorts(),
+    renderPassword(),
+    renderLatency(rawConfig, initialConfig),
+    renderPricing(),
     renderUpdates(),
     configCard(accessCard, 'Client-key access', renderAccess),
     configCard(diagnosticsCard, 'Relay diagnostics', renderDiagnostics),
@@ -58,14 +62,12 @@ export async function renderSettings(mount, ctx) {
   ]);
   renderRaw();
 
-  // ------------------------------------------------------------------ ports
-
   async function renderPorts() {
     portsCard.append('loading…');
     let ports;
     try {
       ports = await api.get('/api/ports');
-      ctx.state.ports = ports; // keep the global banner in sync with what this view shows
+      ctx.state.ports = ports;
     } catch (err) {
       portsCard.replaceChildren(h('h2', {}, 'Listen ports'), errorBlock(err));
       return;
@@ -73,7 +75,6 @@ export async function renderSettings(mount, ctx) {
 
     const relay = ports.relay ?? {};
     const control = ports.control ?? {};
-
     const relayHost = h('input', { class: 'input mono', type: 'text', value: relay.host ?? '', 'data-field': 'relay_host', 'aria-label': 'Relay host' });
     const relayPort = h('input', { class: 'input mono', type: 'number', value: relay.port ?? '', 'data-field': 'relay_port', 'aria-label': 'Relay port' });
     const ctrlHost = h('input', { class: 'input mono', type: 'text', value: control.host ?? '', 'data-field': 'control_host', 'aria-label': 'Control host' });
@@ -95,25 +96,21 @@ export async function renderSettings(mount, ctx) {
       const isDirty = dirty();
       const changes = isDirty
         ? describePortChange({
-          relay: { host: relayHost.value, port: Number(relayPort.value), running_port: relay.running_port },
-          control: { host: ctrlHost.value, port: Number(ctrlPort.value), running_port: control.running_port },
-        })
+            relay: { host: relayHost.value, port: Number(relayPort.value), running_port: relay.running_port },
+            control: { host: ctrlHost.value, port: Number(ctrlPort.value), running_port: control.running_port },
+          })
         : describePortChange(ports);
       preview.replaceChildren();
       if (changes.length) {
-        preview.append(h('ul', { class: 'hint settings-list' },
-          ...changes.map((c) => h('li', {}, c))));
+        preview.append(h('ul', { class: 'hint settings-list' }, ...changes.map((c) => h('li', {}, c))));
       } else if (ports.restart_pending) {
         preview.append(h('p', { class: 'hint' }, 'No unsaved edits; a previously saved change is still waiting for the restart.'));
       }
-      const showPending = isDirty || ports.restart_pending;
-      pendingChip.style.display = showPending ? '' : 'none';
+      pendingChip.style.display = isDirty || ports.restart_pending ? '' : 'none';
       saveBtn.disabled = !isDirty;
     }
 
-    for (const el of [relayHost, relayPort, ctrlHost, ctrlPort]) {
-      el.addEventListener('input', renderPreview);
-    }
+    for (const el of [relayHost, relayPort, ctrlHost, ctrlPort]) el.addEventListener('input', renderPreview);
 
     saveBtn.addEventListener('click', async () => {
       saveBtn.disabled = true;
@@ -122,9 +119,6 @@ export async function renderSettings(mount, ctx) {
           relay: { host: relayHost.value.trim(), port: Number(relayPort.value) },
           control: { host: ctrlHost.value.trim(), port: Number(ctrlPort.value) },
         });
-        // PUT /api/ports replies applies_on: "next_restart" — the amber banner (and this chip)
-        // is the warning that the change is saved but NOT live. Amber, not red: nothing is
-        // wrong; the operator just has not restarted yet.
         ctx.toast.warning('Port change saved. It applies on the next restart — the relay is still listening on the old port.', null);
         await ctx.refreshPorts();
         await renderPorts();
@@ -139,8 +133,7 @@ export async function renderSettings(mount, ctx) {
 
     portsCard.replaceChildren(
       h('h2', {}, 'Listen ports'),
-      h('p', { class: 'hint settings-lede' },
-        'Port and host edits apply when the affected service restarts.'),
+      h('p', { class: 'hint settings-lede' }, 'Port and host edits apply when the affected service restarts.'),
       h('div', { class: 'grid-2' },
         h('fieldset', { class: 'plain' },
           h('legend', {}, 'Relay (data plane)'),
@@ -152,19 +145,17 @@ export async function renderSettings(mount, ctx) {
           field('Port', ctrlPort, { hint: `currently running on ${control.running_port ?? '—'} — this panel moves with it` }))),
       pendingChip,
       preview,
-      h('div', { class: 'dialog-actions' }, restartBtn, saveBtn),
+      formActions(restartBtn, saveBtn),
     );
     renderPreview();
   }
-
-  // ------------------------------------------------------------------ password
 
   async function renderPassword() {
     let passwordSet = true;
     try {
       const health = ctx.state.health ?? await api.get('/api/health');
       passwordSet = Boolean(health.password_set);
-    } catch { /* assume set: asking for the current password is the safe default */ }
+    } catch {}
 
     const current = h('input', { class: 'input', type: 'password', autocomplete: 'current-password', 'data-field': 'current' });
     const next = h('input', { class: 'input', type: 'password', autocomplete: 'new-password', 'data-field': 'new' });
@@ -180,7 +171,7 @@ export async function renderSettings(mount, ctx) {
       h('div', { class: 'grid-fields' },
         field('New password', next),
         field('Repeat new password', confirmIn)),
-      h('div', { class: 'dialog-actions' }, save));
+      formActions(save));
 
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -195,10 +186,8 @@ export async function renderSettings(mount, ctx) {
         await api.post('/api/password', body);
         ctx.toast.success('Password updated.');
         current.value = next.value = confirmIn.value = '';
-        ctx.state.session && (ctx.state.session.password_required = true);
+        if (ctx.state.session) ctx.state.session.password_required = true;
         if (!passwordSet) {
-          // A password exists now, so the form must switch to change mode: the next submit has
-          // to send the current password, which this form does not ask for yet.
           if (ctx.state.health) ctx.state.health.password_set = true;
           await renderPassword();
           return;
@@ -213,12 +202,10 @@ export async function renderSettings(mount, ctx) {
     passwordCard.replaceChildren(h('h2', {}, 'Panel password'), form);
   }
 
-  // --------------------------------------------------------- global connection pool
-
-  async function renderLatency(rawConfig, initialConfig) {
+  async function renderLatency(rawConfigPromise, initialConfigPromise) {
     latencyCard.append('loading…');
     try {
-      await rawConfig;
+      await rawConfigPromise;
     } catch (err) {
       latencyCard.replaceChildren(h('h2', {}, 'Relay connection pool'), errorBlock(err));
       return;
@@ -226,7 +213,7 @@ export async function renderSettings(mount, ctx) {
 
     let config;
     try {
-      config = await initialConfig;
+      config = await initialConfigPromise;
     } catch (err) {
       latencyCard.replaceChildren(
         h('h2', {}, 'Relay connection pool'),
@@ -236,8 +223,7 @@ export async function renderSettings(mount, ctx) {
       return;
     }
 
-    const latency = config.latency && typeof config.latency === 'object' && !Array.isArray(config.latency)
-      ? config.latency : {};
+    const latency = plainObject(config.latency);
     const defaults = { pool_idle_secs: 90, pool_max_idle_per_host: 4 };
     const effective = {
       pool_idle_secs: Number.isInteger(latency.pool_idle_secs) && latency.pool_idle_secs >= 0
@@ -258,17 +244,12 @@ export async function renderSettings(mount, ctx) {
     const save = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save pool settings');
     const restart = h('p', { class: 'hint' }, 'Relay restart required: saving updates conductor configuration, but the running relay does not hot-reload these pool settings.');
 
-    function updateProfileFromValues() {
+    const updateProfileFromValues = () => {
       profile.checked = Number(idleSecs.value) === 30 && Number(maxIdle.value) === 2;
-    }
+    };
     profile.addEventListener('change', () => {
-      if (profile.checked) {
-        idleSecs.value = '30';
-        maxIdle.value = '2';
-      } else {
-        idleSecs.value = String(defaults.pool_idle_secs);
-        maxIdle.value = String(defaults.pool_max_idle_per_host);
-      }
+      idleSecs.value = String(profile.checked ? 30 : defaults.pool_idle_secs);
+      maxIdle.value = String(profile.checked ? 2 : defaults.pool_max_idle_per_host);
     });
     idleSecs.addEventListener('input', updateProfileFromValues);
     maxIdle.addEventListener('input', updateProfileFromValues);
@@ -289,13 +270,10 @@ export async function renderSettings(mount, ctx) {
       }
       save.disabled = true;
       try {
-        // Re-read before patching so other settings changed since page load are not replaced.
-        const latest = await readConfig();
-        const latestLatency = latest.latency && typeof latest.latency === 'object' && !Array.isArray(latest.latency)
-          ? latest.latency : {};
-        latest.latency = { ...latestLatency, pool_idle_secs: idleValue, pool_max_idle_per_host: maxValue };
-        await api.putRaw('/api/config/raw', JSON.stringify(latest, null, 2));
-        status.replaceChildren(chip('Saved · relay restart required', 'warn'), restart);
+        await patchConfig((latest) => {
+          latest.latency = { ...plainObject(latest.latency), pool_idle_secs: idleValue, pool_max_idle_per_host: maxValue };
+        });
+        status.replaceChildren(chip('Saved · relay restart required', 'chip-amber'), restart);
         ctx.toast.warning('Pool settings saved. Restart the relay for them to take effect.', null);
       } catch (err) {
         applyFieldErrors(latencyCard, err);
@@ -320,10 +298,7 @@ export async function renderSettings(mount, ctx) {
     );
   }
 
-  // --------------------------------------------------------------- client-key access
-
   function renderAccess(config) {
-
     const noKey = toggle('Allow requests without a client key', {
       checked: config.no_key_required === true,
       help: 'When enabled, callers may use this relay without a client key. This can spend your upstream provider quota.',
@@ -336,46 +311,40 @@ export async function renderSettings(mount, ctx) {
     const status = h('div');
     const save = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save access settings');
     save.addEventListener('click', async () => {
-      const latest = await readConfig().catch((err) => {
-        status.replaceChildren(errorBlock(err));
-        return null;
-      });
-      if (!latest) return;
-      const previous = { noKey: latest.no_key_required, remote: latest.allow_remote_without_key };
-      latest.no_key_required = noKey.input.checked;
-      latest.allow_remote_without_key = allowRemote.input.checked;
+      let previous = null;
+      save.disabled = true;
       try {
-        await api.putRaw('/api/config/raw', JSON.stringify(latest, null, 2));
+        await patchConfig((latest) => {
+          previous = { noKey: latest.no_key_required, remote: latest.allow_remote_without_key };
+          latest.no_key_required = noKey.input.checked;
+          latest.allow_remote_without_key = allowRemote.input.checked;
+        });
         await renderValidation(status);
         ctx.toast.success('Client-key access settings saved.');
       } catch (err) {
-        noKey.input.checked = previous.noKey === true;
-        allowRemote.input.checked = previous.remote === true;
+        if (previous) {
+          noKey.input.checked = previous.noKey === true;
+          allowRemote.input.checked = previous.remote === true;
+        }
         status.replaceChildren(errorBlock(err));
+      } finally {
+        save.disabled = false;
       }
     });
     accessCard.replaceChildren(
       h('h2', {}, 'Client-key access'),
       h('p', { class: 'hint' }, 'Control whether the relay accepts requests with no client key. These are relay authentication settings, not upstream provider credentials.'),
       noKey.row, allowRemote.row, warning,
-      h('div', { class: 'dialog-actions' }, save), status,
+      formActions(save), status,
     );
   }
 
-  // ------------------------------------------------------------- relay diagnostics
-
   function renderDiagnostics(config) {
-
     const debugLog = toggle('Log all messages for debugging (debugLogMessages)', {
-      // The API serializes the camelCase serde name (`debugLogMessages`); the snake_case
-      // spelling is only an input alias, so reading it here always read `undefined` and the
-      // toggle rendered off even when debug logging was on — and the save path below then
-      // wrote that stale state back, silently disabling an enabled debug log.
       checked: config.debugLogMessages === true,
       help: 'Off by default: when enabled, every admitted request payload is written to the relay journal with a timestamp, truncated to 4 KiB. Request bodies may contain private user content — enable only while debugging.',
     });
-    const rlr = config.rateLimitRetry && typeof config.rateLimitRetry === 'object' && !Array.isArray(config.rateLimitRetry)
-      ? config.rateLimitRetry : {};
+    const rlr = plainObject(config.rateLimitRetry);
     const holdMs = h('input', {
       class: 'input mono', type: 'number', min: '0', max: '86400000', step: '1000',
       value: String(Number.isInteger(rlr.max_total_hold_ms) && rlr.max_total_hold_ms >= 0 ? rlr.max_total_hold_ms : 120000),
@@ -387,20 +356,18 @@ export async function renderSettings(mount, ctx) {
     save.addEventListener('click', async () => {
       clearFieldErrors(diagnosticsCard);
       status.replaceChildren();
-      let holdValue = Number(holdMs.value);
+      const holdValue = Number(holdMs.value);
       if (!Number.isInteger(holdValue) || holdValue < 0 || holdValue > 86400000) {
         applyFieldErrors(diagnosticsCard, { message: 'Hold ceiling must be an integer from 0 to 86400000 milliseconds.', details: [] });
         return;
       }
       save.disabled = true;
       try {
-        const latest = await readConfig();
-        const latestRlr = latest.rateLimitRetry && typeof latest.rateLimitRetry === 'object' && !Array.isArray(latest.rateLimitRetry)
-          ? latest.rateLimitRetry : {};
-        latest.debugLogMessages = debugLog.input.checked;
-        latest.rateLimitRetry = { ...latestRlr, max_total_hold_ms: holdValue };
-        await api.putRaw('/api/config/raw', JSON.stringify(latest, null, 2));
-        status.replaceChildren(chip('Saved', 'ok'));
+        await patchConfig((latest) => {
+          latest.debugLogMessages = debugLog.input.checked;
+          latest.rateLimitRetry = { ...plainObject(latest.rateLimitRetry), max_total_hold_ms: holdValue };
+        });
+        status.replaceChildren(chip('Saved', 'chip-green'));
         ctx.toast.success('Relay diagnostics settings saved.');
       } catch (err) {
         applyFieldErrors(diagnosticsCard, err);
@@ -417,19 +384,20 @@ export async function renderSettings(mount, ctx) {
       field('Silent rate-limit hold ceiling (ms)', holdMs, {
         hint: '0–86400000. A throttled request waits out its stated holdoff (Retry-After or reset) and retries until served, or until this ceiling is reached and it fails over or returns the refusal.',
       }),
-      h('div', { class: 'dialog-actions' }, save), status,
+      formActions(save), status,
     );
   }
 
-  // --------------------------------------------------------------- quota display
-
   function renderQuotaDisplay(config) {
-
-    const display = config.quota?.display && typeof config.quota.display === 'object' ? config.quota.display : {};
+    const display = plainObject(config.quota?.display);
     const mode = h('select', { class: 'input', 'aria-label': 'Quota display mode' },
       h('option', { value: 'chunks', selected: (display.mode ?? 'chunks') === 'chunks' }, 'Chunks'),
       h('option', { value: 'percentage', selected: display.mode === 'percentage' }, 'Percentage'));
-    const chunks = h('input', { class: 'input mono', type: 'number', min: '1', max: '200', step: '1', value: String(Number.isInteger(display.chunks) ? display.chunks : 20), 'aria-label': 'Global quota chunk count' });
+    const chunks = h('input', {
+      class: 'input mono', type: 'number', min: '1', max: '200', step: '1',
+      value: String(Number.isInteger(display.chunks) ? display.chunks : 20),
+      'aria-label': 'Global quota chunk count',
+    });
     const refreshOnLoad = toggle('Refresh quota when opening the Quota view', {
       checked: display.reset_on_load === true,
       help: 'When enabled, opening the Quota view refreshes every account from provider endpoints. This can make provider requests and hit rate limits; it does not run inference.',
@@ -442,21 +410,19 @@ export async function renderSettings(mount, ctx) {
         status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' }, 'Global chunk count must be an integer from 1 to 200.'));
         return;
       }
-      const latest = await readConfig().catch((err) => {
-        status.replaceChildren(errorBlock(err));
-        return null;
-      });
-      if (!latest) return;
-      const quota = latest.quota && typeof latest.quota === 'object' && !Array.isArray(latest.quota) ? latest.quota : {};
-      const oldDisplay = quota.display && typeof quota.display === 'object' && !Array.isArray(quota.display) ? quota.display : {};
-      quota.display = { ...oldDisplay, mode: mode.value, chunks: count, reset_on_load: refreshOnLoad.input.checked };
-      latest.quota = quota;
+      save.disabled = true;
       try {
-        await api.putRaw('/api/config/raw', JSON.stringify(latest, null, 2));
+        await patchConfig((latest) => {
+          const quota = plainObject(latest.quota);
+          quota.display = { ...plainObject(quota.display), mode: mode.value, chunks: count, reset_on_load: refreshOnLoad.input.checked };
+          latest.quota = quota;
+        });
         await renderValidation(status);
         ctx.toast.success('Quota display settings saved.');
       } catch (err) {
         status.replaceChildren(errorBlock(err));
+      } finally {
+        save.disabled = false;
       }
     });
     quotaDisplayCard.replaceChildren(
@@ -465,20 +431,12 @@ export async function renderSettings(mount, ctx) {
       field('Display mode', mode, { help: 'Chunks display approximate blocks of remaining allowance; percentage displays a percentage where the provider supplies enough information.' }),
       field('Global chunk count', chunks, { hint: '1–200 chunks per full allowance.' }),
       refreshOnLoad.row,
-      h('div', { class: 'dialog-actions' }, save), status,
+      formActions(save), status,
     );
   }
 
-  // ---------------------------------------------------------------- quota probing
-
   function renderQuotaProbe(config) {
-
-    const section = config.quotaProbe && typeof config.quotaProbe === 'object' && !Array.isArray(config.quotaProbe)
-      ? config.quotaProbe
-      : {};
-    // A section that names no list at all walks the router's built-in candidates, so the editor
-    // opens on those. An explicit list is taken exactly as written — an empty one included, because
-    // deleting every candidate is how an operator says "probe nothing here".
+    const section = plainObject(config.quotaProbe);
     const inherited = !Array.isArray(section.paths);
     const paths = (inherited ? QUOTA_PROBE_DEFAULT_PATHS : section.paths).map((path) => String(path));
 
@@ -490,8 +448,6 @@ export async function renderSettings(mount, ctx) {
       checked: section.chat_completion_probe !== false && section.chatCompletionProbe !== false,
       help: 'Tried only after every path above has answered nothing. It sends one short request and reads the rate-limit headers from the reply. That consumes a little of the account\'s allowance and is billed even when the reply carries no recognizable headers.',
     });
-    // No `aria-label` here: the `field()` below gives this input a real `<label for>`, and a second
-    // name would be the one screen readers announced.
     const model = h('input', {
       class: 'input mono', type: 'text', placeholder: 'the model this account uses',
       value: typeof section.model === 'string' ? section.model : '',
@@ -500,8 +456,6 @@ export async function renderSettings(mount, ctx) {
     const status = h('div');
     let inputs = [];
 
-    // The list is the operator's order and is never sorted: moving a candidate is one splice, and
-    // the number beside each row is the order requests are made in.
     function syncPaths() {
       inputs.forEach((input, index) => { if (index < paths.length) paths[index] = input.value; });
     }
@@ -509,7 +463,14 @@ export async function renderSettings(mount, ctx) {
     function checkInput(input, problem) {
       const bad = probePathProblem(input.value);
       problem.textContent = bad ? `This candidate ${bad}.` : '';
-      if (bad) input.setAttribute('aria-invalid', 'true'); else input.removeAttribute('aria-invalid');
+      if (bad) input.setAttribute('aria-invalid', 'true');
+      else input.removeAttribute('aria-invalid');
+    }
+
+    function reorder(from, to) {
+      const next = moveStep(paths, from, to);
+      paths.splice(0, paths.length, ...next);
+      drawPaths();
     }
 
     function drawPaths() {
@@ -524,8 +485,7 @@ export async function renderSettings(mount, ctx) {
           class: 'input mono', type: 'text', value: path, placeholder: '/v1/balance',
           'aria-label': `Candidate ${index + 1} path`,
         });
-        const problem = h('p', { class: 'hint' });
-        problem.id = `probe-path-problem-${index}`;
+        const problem = h('p', { class: 'hint', id: `probe-path-problem-${index}` });
         input.setAttribute('aria-describedby', problem.id);
         input.addEventListener('input', () => checkInput(input, problem));
         checkInput(input, problem);
@@ -533,15 +493,18 @@ export async function renderSettings(mount, ctx) {
         const up = h('button', {
           class: 'btn btn-sm', type: 'button', title: 'Move earlier', disabled: index === 0,
           'aria-label': `Move candidate ${index + 1} earlier`,
+          onclick: () => { syncPaths(); reorder(index, index - 1); },
         }, '\u2191');
         const down = h('button', {
           class: 'btn btn-sm', type: 'button', title: 'Move later', disabled: index === paths.length - 1,
           'aria-label': `Move candidate ${index + 1} later`,
+          onclick: () => { syncPaths(); reorder(index, index + 1); },
         }, '\u2193');
-        up.addEventListener('click', () => { syncPaths(); reorder(index, index - 1); });
-        down.addEventListener('click', () => { syncPaths(); reorder(index, index + 1); });
-        const remove = h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': `Remove candidate ${index + 1}` }, 'Remove');
-        remove.addEventListener('click', () => { syncPaths(); paths.splice(index, 1); drawPaths(); });
+        const remove = h('button', {
+          class: 'btn btn-sm', type: 'button',
+          'aria-label': `Remove candidate ${index + 1}`,
+          onclick: () => { syncPaths(); paths.splice(index, 1); drawPaths(); },
+        }, 'Remove');
 
         inputs.push(input);
         list.append(h('div', { class: 'settings-path' },
@@ -551,30 +514,20 @@ export async function renderSettings(mount, ctx) {
           problem));
       });
     }
-
-    function reorder(from, to) {
-      const next = moveStep(paths, from, to);
-      paths.length = 0;
-      paths.push(...next);
-      drawPaths();
-    }
     drawPaths();
 
-    const addPath = h('button', { class: 'btn', type: 'button' }, 'Add candidate');
-    addPath.addEventListener('click', () => { syncPaths(); paths.push(''); drawPaths(); });
-    const resetPaths = h('button', { class: 'btn', type: 'button' }, 'Reset to the built-in list');
-    resetPaths.addEventListener('click', () => {
-      syncPaths();
-      paths.length = 0;
-      paths.push(...QUOTA_PROBE_DEFAULT_PATHS);
-      drawPaths();
-    });
+    const addPath = h('button', {
+      class: 'btn', type: 'button',
+      onclick: () => { syncPaths(); paths.push(''); drawPaths(); },
+    }, 'Add candidate');
+    const resetPaths = h('button', {
+      class: 'btn', type: 'button',
+      onclick: () => { syncPaths(); paths.splice(0, paths.length, ...QUOTA_PROBE_DEFAULT_PATHS); drawPaths(); },
+    }, 'Reset to the built-in list');
 
     const save = h('button', { class: 'btn btn-primary', type: 'button' }, 'Save quota probing');
     save.addEventListener('click', async () => {
       syncPaths();
-      // Caught here rather than at the first refresh: the router refuses the same entries, but it
-      // cannot name them when the list came from an account rather than from this file.
       const problem = probePathListProblem(paths);
       if (problem) {
         status.replaceChildren(h('div', { class: 'form-errors', role: 'alert' },
@@ -582,31 +535,26 @@ export async function renderSettings(mount, ctx) {
           h('p', {}, `it ${problem.problem}.`)));
         return;
       }
-      const latest = await readConfig().catch((err) => {
-        status.replaceChildren(errorBlock(err));
-        return null;
-      });
-      if (!latest) return;
-      const existing = latest.quotaProbe && typeof latest.quotaProbe === 'object' && !Array.isArray(latest.quotaProbe)
-        ? latest.quotaProbe
-        : {};
-      // A key this card does not edit (an account-wide override of something else) survives the
-      // save; the three this card owns are written from the controls, always.
-      const next = {
-        ...existing,
-        enabled: walk.input.checked,
-        paths: [...paths],
-        chat_completion_probe: chatProbe.input.checked,
-      };
-      const named = model.value.trim();
-      if (named) next.model = named; else delete next.model;
-      latest.quotaProbe = next;
+      save.disabled = true;
       try {
-        await api.putRaw('/api/config/raw', JSON.stringify(latest, null, 2));
+        await patchConfig((latest) => {
+          const next = {
+            ...plainObject(latest.quotaProbe),
+            enabled: walk.input.checked,
+            paths: [...paths],
+            chat_completion_probe: chatProbe.input.checked,
+          };
+          const named = model.value.trim();
+          if (named) next.model = named;
+          else delete next.model;
+          latest.quotaProbe = next;
+        });
         await renderValidation(status);
         ctx.toast.success('Quota probing saved. Refresh an account on the Quota view to try the new list.');
       } catch (err) {
         status.replaceChildren(errorBlock(err));
+      } finally {
+        save.disabled = false;
       }
     });
 
@@ -620,15 +568,13 @@ export async function renderSettings(mount, ctx) {
       h('p', { class: 'hint' }, inherited
         ? 'This deployment names no candidate list, so the router is walking the built-in candidates shown here. Saving writes this list into the configuration file explicitly.'
         : 'Each candidate is a path on the provider\'s own base URL: an account\'s credential is never sent to another host, so a full URL is refused rather than fetched.'),
-      h('div', { class: 'dialog-actions' }, addPath, resetPaths),
+      formActions(addPath, resetPaths),
       chatProbe.row,
       field('Model the one-token probe names', model, { hint: 'The router does not guess a model id. Leave this empty to skip the POST candidate even while it is enabled above.' }),
-      h('div', { class: 'dialog-actions' }, save),
+      formActions(save),
       status,
     );
   }
-
-  // --------------------------------------------------------------------- pricing
 
   async function renderPricing() {
     const status = h('p', { class: 'hint', role: 'status' });
@@ -655,11 +601,7 @@ export async function renderSettings(mount, ctx) {
     );
   }
 
-  // --------------------------------------------------------------- config helpers
-
-  // ------------------------------------------------------------------ raw config
-
-  async function renderRaw() {
+  function renderRaw() {
     const ta = h('textarea', {
       class: 'input settings-raw', rows: '18', spellcheck: 'false',
       'aria-label': 'Raw configuration file contents',
@@ -684,29 +626,15 @@ export async function renderSettings(mount, ctx) {
       validateBtn.disabled = true;
       result.replaceChildren(h('p', { class: 'hint' }, 'Validating…'));
       try {
-        const v = await api.get('/api/config/validate');
-        result.replaceChildren();
-        const problems = Array.isArray(v.problems) ? v.problems : [];
-        if (!problems.length) {
-          // Green because it is genuinely good news: the config validates clean.
-          result.append(h('div', { class: 'form-ok', role: 'status' },
-            h('strong', {}, 'No problems found.'),
-            v.writable === false ? h('p', {}, 'Note: the configuration file is not writable — saving will fail.') : null));
-        } else {
-          // The backend reports every problem at once; the list must keep them all.
-          result.append(h('div', { class: 'form-errors', role: 'alert' },
-            h('strong', {}, `${problems.length} problem${problems.length === 1 ? '' : 's'} found:`),
-            h('ul', {}, ...problems.map((p) => h('li', {}, typeof p === 'string' ? p : (p?.message ?? JSON.stringify(p)))))));
-        }
+        await renderValidation(result, { showReadOnly: true });
       } catch (err) {
         result.replaceChildren(errorBlock(err));
+      } finally {
+        validateBtn.disabled = false;
       }
-      validateBtn.disabled = false;
     });
 
     saveBtn.addEventListener('click', async () => {
-      // Destination of this confirm: PUT /api/config/raw overwrites the whole configuration
-      // file with the editor's contents. Not a delete, but certainly worth a beat.
       const ok = await ctx.confirm({
         title: 'Overwrite the configuration file?',
         message: 'The file is the single source of truth — this save writes exactly what is in the editor, and the routing snapshot is recompiled.',
@@ -719,12 +647,13 @@ export async function renderSettings(mount, ctx) {
         await api.putRaw('/api/config/raw', ta.value);
         ctx.toast.success('Configuration saved.');
         result.replaceChildren();
-        await Promise.all([ctx.refreshPorts(), ctx.loadProviders(true), ctx.refreshHealth()]).catch(() => { /* refresh is cosmetic; the save already succeeded */ });
+        await Promise.all([ctx.refreshPorts(), ctx.loadProviders(true), ctx.refreshHealth()]).catch(() => {});
       } catch (err) {
         result.replaceChildren(errorBlock(err));
         ctx.toast.error('Save failed', err);
+      } finally {
+        saveBtn.disabled = false;
       }
-      saveBtn.disabled = false;
     });
 
     let loaded = false;
@@ -733,7 +662,7 @@ export async function renderSettings(mount, ctx) {
       h('p', { class: 'hint settings-lede' },
         'The whole config file, exactly as on disk (secrets omitted by the API). Structured views elsewhere in the panel edit the same file.'),
       ta,
-      h('div', { class: 'dialog-actions' }, loadBtn, validateBtn, saveBtn),
+      formActions(loadBtn, validateBtn, saveBtn),
       result,
     );
     disclosure.addEventListener('toggle', () => {
@@ -752,7 +681,7 @@ export async function renderSettings(mount, ctx) {
   }
 
   async function renderUpdates() {
-    let st = null;
+    let st;
     try {
       st = await api.get('/api/updates/status');
     } catch (err) {
@@ -795,7 +724,7 @@ export async function renderSettings(mount, ctx) {
       h('h2', {}, 'Updates'),
       toggleCtl.row,
       h('div', { class: 'settings-updates-row' },
-        h('p', { class: 'hint', style: 'margin:0;' }, summary),
+        h('p', { class: 'hint settings-updates-summary' }, summary),
         checkBtn),
     );
   }

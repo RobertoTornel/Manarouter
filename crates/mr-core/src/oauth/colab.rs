@@ -1,28 +1,3 @@
-//! # colab.rs — the Google consumer Colab OAuth platform
-//!
-//! Consumer Colab (`colaboratory.googleapis.com`) is reached with one OAuth grant for a personal
-//! Google account. This platform performs exactly that sign-in — Google's published
-//! installed-app flow — and hands the resulting token set to the conductor, which writes the
-//! grant document the lane reads (see `colab_api::ColabGrantDocument`). It is a *lane*
-//! platform: it never becomes a chat provider, and the conductor's Colab completion path stores
-//! the grant at the lane's vault id instead of creating a provider account.
-//!
-//! ## The client identity
-//!
-//! Google's own `colab-cli` publishes its installed-app client in
-//! `googlecolab/google-colab-cli` (`src/colab_cli/oauth_config.json`, Apache-2.0): a client id
-//! in the `764086051850` signed-in-services project, an installed-app secret (public by
-//! design, the same class as the Antigravity and gemini-cli secrets), and the redirect
-//! `http://localhost` — any loopback port, which is why the listener binds ephemeral.
-//!
-//! ## Scopes
-//!
-//! The CLI requests `openid`, userinfo email/profile, `cloud-platform`, `colaboratory` and
-//! `drive.file`. The lane's own surface needs only the `colaboratory` pair, but the runtime
-//! endpoints answer with the same identity the CLI presents, and `colaboratory` read-only is
-//! part of the same grant — so the request carries the CLI's set, and the lane pre-flights its
-//! writes against the scopes actually returned.
-
 use async_trait::async_trait;
 use http::{HeaderName, HeaderValue};
 use std::time::Duration;
@@ -35,16 +10,12 @@ use super::{
 };
 use crate::error::Result;
 
-/// Stable machine id. The lane and the panel both name it.
 pub const COLAB_PLATFORM_ID: &str = "colab";
 
-/// Google's token endpoint — the same one every Google platform here uses.
 const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 
-/// The authorize URL is shared with the other Google platforms.
 const GOOGLE_AUTHORIZE_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 
-/// The scopes Google's colab-cli requests (see the module docs).
 const COLAB_SCOPES: &[&str] = &[
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
@@ -54,18 +25,8 @@ const COLAB_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/drive.file",
 ];
 
-/// The `User-Agent` Google's token endpoint requires (see Antigravity's note on the same
-/// requirement). It names the family the client belongs to, not a template.
 const TOKEN_USER_AGENT: &str = "colab-cli/manarouter";
 
-/// The client identity one token call presents: Google's published colab-cli client, or the
-/// client named by the grant itself.
-///
-/// A refresh has to present the same client that minted the refresh token. The published
-/// colab-cli client is the one this router's login uses, so it is the default; an operator who
-/// minted a grant in their own Cloud project stores that project's client with the grant instead,
-/// and refreshing with the published one would be answered `invalid_client` — a permanent
-/// failure that reads like a dead refresh token when it is only a mismatched client.
 pub struct ColabClient {
     client_id: String,
     client_secret: String,
@@ -73,8 +34,6 @@ pub struct ColabClient {
 
 impl std::fmt::Debug for ColabClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The secret half is never printed: this type is built from a stored grant, and a
-        // derived Debug would put it in whatever log a `{:?}` reaches.
         f.debug_struct("ColabClient")
             .field("client_id", &self.client_id)
             .finish_non_exhaustive()
@@ -82,7 +41,6 @@ impl std::fmt::Debug for ColabClient {
 }
 
 impl ColabClient {
-    /// Google's published colab-cli installed-app client.
     pub fn published() -> Self {
         Self {
             client_id: crate::published::COLAB_CLI_CLIENT_ID.to_owned(),
@@ -90,11 +48,6 @@ impl ColabClient {
         }
     }
 
-    /// A client identity carried by the grant.
-    ///
-    /// A half-filled pair is refused rather than completed from the published client: the two
-    /// halves have to belong to one client, and mixing them produces the `invalid_client`
-    /// failure this constructor exists to avoid.
     pub fn new(client_id: &str, client_secret: &str) -> Result<Self> {
         let (client_id, client_secret) = (client_id.trim(), client_secret.trim());
         if client_id.is_empty() || client_secret.is_empty() {
@@ -108,7 +61,6 @@ impl ColabClient {
         })
     }
 
-    /// The client id, for the operator-facing messages that have to name which client refused.
     pub fn client_id(&self) -> &str {
         &self.client_id
     }
@@ -118,13 +70,6 @@ impl ColabClient {
     }
 }
 
-/// A token set as a grant document describes it, or as a token call just produced it.
-///
-/// Two callers need the same conversion in opposite directions: the conductor reads a stored
-/// grant (which records a Google expiry as an absolute instant) into a [`TokenSet`] before
-/// handing it to the refresh, and writes the refreshed [`TokenSet`] back as a document. Keeping
-/// the field names in one place is what stops "the document spells it expires_at" from being
-/// knowledge only one module holds.
 pub fn token_set_from_grant(
     access_token: &str,
     refresh_token: Option<&str>,
@@ -133,14 +78,11 @@ pub fn token_set_from_grant(
 ) -> TokenSet {
     let mut tokens = TokenSet::new(access_token);
     tokens.refresh_token = refresh_token.map(str::to_owned);
-    // A document with no recorded expiry is treated as already expired: refreshing a live token
-    // costs one call, and trusting an unknown one sends a dead bearer upstream.
     tokens.expires_at = crate::ids::Millis(expires_at_ms.unwrap_or(0));
     tokens.scopes = scopes;
     tokens
 }
 
-/// The consumer Colab OAuth platform.
 pub struct Colab;
 
 impl Default for Colab {
@@ -156,17 +98,10 @@ impl Colab {
         Self
     }
 
-    /// The published client id of Google's colab-cli installed-app client.
     fn client_id(&self) -> &'static str {
         crate::published::COLAB_CLI_CLIENT_ID
     }
 
-    /// Redeem a refresh token against the Google token endpoint.
-    ///
-    /// The transport and the client identity are parameters because the conductor owns the
-    /// stored grant: it knows which client minted it, and it needs a seam a test can drive
-    /// without a network. Every caller inside this crate that has no stored context — the
-    /// generic refresh path — goes through `refresh` and therefore the published client.
     pub async fn refresh_with(
         &self,
         http: &dyn OAuthHttp,
@@ -192,7 +127,6 @@ impl Colab {
         token_set_from(&reply.body, Some(refresh_token))
     }
 
-    /// Redeem an authorization code, with the transport injected for tests.
     pub async fn exchange_code_with(
         &self,
         http: &dyn OAuthHttp,
@@ -226,12 +160,6 @@ impl Colab {
         token_set_from(&reply.body, None)
     }
 
-    /// The redirect for a bound ephemeral port: `http://localhost:<port>/callback`.
-    ///
-    /// colab-cli's published redirect is `http://localhost` — Google's installed-app class,
-    /// which matches any port — so the listener binds port 0 and the redirect names the port it
-    /// actually got. `/callback` is this router's own capture path, the same one every loopback
-    /// platform uses.
     fn loopback_redirect(port: u16) -> String {
         format!("http://localhost:{port}/callback")
     }
@@ -241,8 +169,6 @@ fn scopes_default() -> Vec<String> {
     COLAB_SCOPES.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// Parse one Google token response into a token set, keeping the previous refresh token when the
-/// response omits one (Google only returns it on consent grants).
 fn token_set_from(body: &str, previous_refresh: Option<&str>) -> Result<TokenSet> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|_| oauth_error("Google token response is not JSON"))?;
@@ -271,8 +197,6 @@ fn token_set_from(body: &str, previous_refresh: Option<&str>) -> Result<TokenSet
         .and_then(serde_json::Value::as_str)
         .unwrap_or("Bearer")
         .to_owned();
-    // The ID token, when the grant carries one (it does with `openid` requested): the lane
-    // never reads it, but keeping it costs nothing and mirrors the other platforms.
     if let Some(id_token) = value.get("id_token").and_then(serde_json::Value::as_str) {
         tokens.extra.insert(
             "colab_id_token".to_owned(),
@@ -301,8 +225,6 @@ impl OAuthPlatform for Colab {
     }
 
     fn redirect_ports(&self) -> RedirectPorts {
-        // colab-cli's redirect is `http://localhost` with Google matching any port, so bind
-        // ephemeral and derive the redirect from the port actually bound.
         RedirectPorts {
             host: "localhost",
             primary: 0,
@@ -312,13 +234,10 @@ impl OAuthPlatform for Colab {
     }
 
     fn requires_pkce(&self) -> bool {
-        // Installed-app clients bind the code to the session with PKCE; colab-cli's own flow
-        // does the same through google_auth_oauthlib.
         true
     }
 
     fn validates_redirect_port(&self) -> bool {
-        // There is no fixed port to validate: the redirect is derived from the bound port.
         false
     }
 
@@ -336,9 +255,6 @@ impl OAuthPlatform for Colab {
             url_encode(pkce.challenge()),
             url_encode(state),
         );
-        // Google returns a refresh token only on the first grant for a client+account, so an
-        // explicit consent prompt is what makes a re-login renewable (same reason Antigravity
-        // sends it).
         url.push_str("&prompt=consent");
         Ok(url)
     }
@@ -356,13 +272,8 @@ impl OAuthPlatform for Colab {
     async fn refresh_with_context(
         &self,
         refresh_token: &str,
-        // The trait passes the stored set so a platform can carry state across a rotation.
-        // Google repeats the refresh token when it issues a new one, and the module passes the
-        // old one through when it does not, so nothing here reads `previous`.
         _previous: &TokenSet,
     ) -> Result<TokenSet> {
-        // The generic path has no stored grant to read a client identity from, so it presents
-        // the published one — which is the client every login through this router uses.
         self.refresh_with(Http::shared()?, &ColabClient::published(), refresh_token)
             .await
     }
@@ -414,14 +325,10 @@ impl OAuthPlatform for Colab {
     }
 
     fn fingerprint_headers(&self) -> &'static [(&'static str, &'static str)] {
-        // The lane's own calls add nothing beyond the bearer; there is no catalogue provider for
-        // this platform, so there is nothing to mirror.
         &[]
     }
 
     fn refresh_lead(&self) -> Duration {
-        // Google access tokens live one hour; refresh five minutes out (the same lead the
-        // Antigravity and Codex platforms use).
         Duration::from_secs(300)
     }
 }

@@ -1,5 +1,3 @@
-//! Build portable Jupyter notebooks without allocating a runtime.
-
 #[path = "notebook_llama.rs"]
 mod llama;
 pub use llama::{valid_basalt_file, valid_gguf_file, LlamaNotebook};

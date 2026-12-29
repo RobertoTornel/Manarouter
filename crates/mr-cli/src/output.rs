@@ -1,43 +1,27 @@
-//! Presentation shared by every `mr` subcommand: exit codes, error reporting, tables, colour,
-//! and the credential rule that governs all of them.
-//!
-//! **The credential rule.** No command prints a stored credential in full, ever. The only
-//! deliberate exception is `key create`, which generates a brand-new credential and must print it
-//! exactly once so the operator can copy it before it is hashed into `config.json`; nothing that
-//! was ever stored can be printed back. Everything else shows a *fingerprint* — `mask()` below,
-//! which for a secret of eight characters or fewer reveals nothing at all — and response bodies
-//! fetched from the network go through [`redact_text`] before they reach a terminal.
-
 use std::io::IsTerminal;
 
+use mr_core::config::Config;
+use mr_core::model::{Combo, Provider};
 use mr_core::secret::looks_like_a_credential;
 use serde::Serialize;
 
-/// Process exit codes, documented in `mr --help`.
+pub const DEFAULT_RELAY_URL: &str = "http://127.0.0.1:20900";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
-    /// Everything the command was asked to do happened.
     Success = 0,
-    /// A general failure: I/O, network, vault, or a child process that died.
     Failure = 1,
-    /// The command line could not be understood: unknown command, missing required argument,
-    /// invalid enum value, out-of-range index.
     Usage = 2,
-    /// The command understood everything and refused anyway because saving the result would put an
-    /// invalid configuration on disk (or the configuration on disk is already invalid).
     Validation = 3,
-    /// The named provider, combo, account, key or alias does not exist.
     NotFound = 4,
 }
 
 impl Exit {
-    /// The numeric code, for [`std::process::ExitCode`].
     pub const fn code(self) -> u8 {
         self as u8
     }
 }
 
-/// A command failure carrying the exit code it must produce.
 #[derive(Debug, Clone)]
 pub struct CliError {
     pub exit: Exit,
@@ -88,7 +72,6 @@ impl CliError {
         self
     }
 
-    /// Render the error the way `main` prints it: one `error:` line, then indented details.
     pub fn render(&self) -> String {
         let mut out = format!("error: {}", self.message);
         for detail in &self.details {
@@ -122,23 +105,14 @@ impl From<mr_core::Error> for CliError {
     }
 }
 
-/// Strip a known `Display` prefix so the message the operator reads is the message itself.
 fn bare(full: String, prefix: &str) -> String {
     full.strip_prefix(prefix).map(str::to_owned).unwrap_or(full)
 }
 
-// ---------------------------------------------------------------------------
-// Colour
-// ---------------------------------------------------------------------------
-
-/// Whether ANSI colour is appropriate for stdout right now.
-///
-/// Tests run piped, so colour is off in every assertion below unless a test opts in explicitly.
 pub fn use_color() -> bool {
     std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
 }
 
-/// Wrap `text` in an ANSI colour when `enabled`.
 pub fn paint(enabled: bool, code: &str, text: &str) -> String {
     if enabled {
         format!("\x1b[{code}m{text}\x1b[0m")
@@ -147,46 +121,20 @@ pub fn paint(enabled: bool, code: &str, text: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Credential masking
-// ---------------------------------------------------------------------------
-
-/// Fingerprint a secret for display: never the secret itself.
-///
-/// A secret of eight characters or fewer is shown as `••••` in full — there is no safe prefix and
-/// no safe suffix at that length, and short secrets are common (someone's test token). Longer
-/// secrets keep three leading characters and the trailing four, which is enough for an operator to
-/// tell two keys apart and not enough to use one.
 pub fn mask(secret: &str) -> String {
     const MASKED: &str = "••••";
-    if secret.is_empty() {
-        return MASKED.to_owned();
-    }
-    if !secret.is_ascii() || secret.len() <= 8 {
-        // Non-ASCII input may split inside a character at any boundary; mask the whole thing.
+    if secret.is_empty() || !secret.is_ascii() || secret.len() <= 8 {
         return MASKED.to_owned();
     }
     format!("{}…{}", &secret[..3], &secret[secret.len() - 4..])
 }
 
-/// Print `stored: <fingerprint>` for a freshly stored credential and return the line, so callers
-/// can both show it and (in tests) capture it.
 pub fn confirm_secret(secret: &str, _label: &str) -> String {
     format!("stored: {}", mask(secret))
 }
 
-/// Replace every credential-shaped token in `text` with its fingerprint.
-///
-/// Used for anything that came back off the network (`provider test` error bodies, upstream error
-/// payloads): an upstream that echoes your Authorization header back at you must not be able to
-/// print it through us. Best effort by construction — the split points are whitespace, quotes and
-/// the punctuation that separates a key from its JSON envelope — so this is a redaction, not a
-/// guarantee, and is documented as such.
 pub fn redact_text(text: &str) -> String {
     const DELIMS: [char; 9] = [' ', '\t', '\n', '\r', '"', '\'', '=', ',', ';'];
-    // Untrusted bodies reach a terminal through here: strip ANSI/C0/C1 control characters first,
-    // so an upstream cannot emit escape sequences (cursor moves, OSC 52 clipboard writes) or hide
-    // a credential behind one. Tabs, newlines and carriage returns are layout and are kept.
     let text: std::borrow::Cow<'_, str> = if text
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
@@ -201,7 +149,6 @@ pub fn redact_text(text: &str) -> String {
     };
     let mut out = String::with_capacity(text.len());
     for chunk in text.split_inclusive(|c: char| DELIMS.contains(&c)) {
-        // Separate trailing delimiters from the token core so `"sk-…"` yields `sk-…`.
         let cut = chunk
             .char_indices()
             .rev()
@@ -219,15 +166,6 @@ pub fn redact_text(text: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Tables
-// ---------------------------------------------------------------------------
-
-/// A box-drawing table with a header row.
-///
-/// Widths are counted in `char`s, which is right for the ids and labels this CLI shows (ASCII);
-/// a wide CJK label would shift the right edge, and the fix for that is a real unicode-width
-/// dependency, which this crate deliberately does not carry.
 #[derive(Debug, Default)]
 pub struct Table {
     headers: Vec<String>,
@@ -251,10 +189,7 @@ impl Table {
         self.rows.is_empty()
     }
 
-    /// Render with box-drawing characters, header underlined by `├─┼─┤`.
     pub fn render(&self) -> String {
-        // Extra cells in a row must widen the table rather than vanish: a silently dropped
-        // column is data loss the operator cannot see.
         let cols = self
             .headers
             .len()
@@ -318,15 +253,6 @@ impl Table {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Enum argument parsing
-// ---------------------------------------------------------------------------
-
-/// Parse an enum-ish command line value.
-///
-/// Order: normalise (`lower`, `_`/space → `-`), try serde's spelling first — that is the spelling
-/// written into `config.json`, so `--strategy round-robin` and the config file can never disagree —
-/// then the enum's own permissive `parse()`, then fail with the full list of accepted values.
 pub fn parse_choice<T, F>(
     what: &str,
     raw: &str,
@@ -338,9 +264,6 @@ where
     F: FnOnce(&str) -> Option<T>,
 {
     let norm = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
-    // Serialise the value through serde instead of interpolating it into quotes: the old
-    // `format!("\"{norm}\"")` interpreted backslash escapes, so `--strategy 'round\u002drobin'`
-    // was accepted as a spelling and values containing `"` silently fell through.
     if let Ok(quoted) = serde_json::to_string(&norm) {
         if let Ok(v) = serde_json::from_str::<T>(&quoted) {
             return Ok(v);
@@ -355,7 +278,6 @@ where
     )))
 }
 
-/// The config-file spelling of a serialisable enum value, for "expected one of" lists.
 pub fn serde_label<T: Serialize>(v: &T) -> String {
     serde_json::to_value(v)
         .ok()
@@ -363,37 +285,37 @@ pub fn serde_label<T: Serialize>(v: &T) -> String {
         .unwrap_or_else(|| "<unknown>".to_owned())
 }
 
-/// Every serialisable spelling in a `const ALL` array.
 pub fn all_labels<T: Serialize>(all: &[T]) -> Vec<String> {
     all.iter().map(serde_label).collect()
 }
 
-// ---------------------------------------------------------------------------
-// Lookups every command repeats
-// ---------------------------------------------------------------------------
-
-/// Find a provider or exit 4 with a hint that lists what does exist.
-pub fn require_provider<'a>(
-    cfg: &'a mr_core::config::Config,
-    id: &str,
-) -> Result<&'a mr_core::model::Provider, CliError> {
-    cfg.provider(id).ok_or_else(|| {
-        let mut e = CliError::not_found(format!("no provider with id `{id}`"));
-        if !cfg.providers.is_empty() {
-            let ids: Vec<&str> = cfg.providers.iter().map(|p| p.id.as_str()).collect();
-            e = e.with_detail(format!("known providers: {}", ids.join(", ")));
-        } else {
-            e = e.with_detail("no providers are configured yet; try `mr provider list`");
-        }
-        e
-    })
+fn missing_provider_error(cfg: &Config, id: &str) -> CliError {
+    let mut e = CliError::not_found(format!("no provider with id `{id}`"));
+    if !cfg.providers.is_empty() {
+        let ids: Vec<&str> = cfg.providers.iter().map(|p| p.id.as_str()).collect();
+        e = e.with_detail(format!("known providers: {}", ids.join(", ")));
+    } else {
+        e = e.with_detail("no providers are configured yet; try `mr provider list`");
+    }
+    e
 }
 
-/// Find a combo by id or name, or exit 4.
-pub fn require_combo<'a>(
-    cfg: &'a mr_core::config::Config,
-    id_or_name: &str,
-) -> Result<&'a mr_core::model::Combo, CliError> {
+pub fn require_provider<'a>(cfg: &'a Config, id: &str) -> Result<&'a Provider, CliError> {
+    cfg.provider(id)
+        .ok_or_else(|| missing_provider_error(cfg, id))
+}
+
+pub fn require_provider_mut<'a>(
+    cfg: &'a mut Config,
+    id: &str,
+) -> Result<&'a mut Provider, CliError> {
+    let Some(position) = cfg.providers.iter().position(|p| p.id.as_str() == id) else {
+        return Err(missing_provider_error(cfg, id));
+    };
+    Ok(&mut cfg.providers[position])
+}
+
+pub fn require_combo<'a>(cfg: &'a Config, id_or_name: &str) -> Result<&'a Combo, CliError> {
     cfg.combo(id_or_name).ok_or_else(|| {
         let mut e = CliError::not_found(format!("no combo `{id_or_name}`"));
         if !cfg.combos.is_empty() {
@@ -408,7 +330,24 @@ pub fn require_combo<'a>(
     })
 }
 
-/// Print a JSON document for `--json` readers; falls back to pretty form for humans.
+pub fn configured_relay_url(cfg: &Config) -> Option<String> {
+    let host = cfg.relay.host.trim();
+    if host.is_empty() || cfg.relay.port == 0 {
+        return None;
+    }
+    Some(format!("http://{host}:{}", cfg.relay.port))
+}
+
+pub fn resolve_relay_url(flag: Option<&str>, env: Option<String>, cfg: &Config) -> String {
+    if let Some(flag) = flag.map(str::trim).filter(|s| !s.is_empty()) {
+        return flag.trim_end_matches('/').to_owned();
+    }
+    if let Some(env) = env.map(|v| v.trim().to_owned()).filter(|s| !s.is_empty()) {
+        return env.trim_end_matches('/').to_owned();
+    }
+    configured_relay_url(cfg).unwrap_or_else(|| DEFAULT_RELAY_URL.to_owned())
+}
+
 pub fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
     let text = serde_json::to_string_pretty(value)
         .map_err(|e| CliError::failure(format!("cannot serialise output: {e}")))?;
@@ -416,12 +355,10 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Line-print an informational success message (stdout, so pipelines can see it).
 pub fn say(line: impl AsRef<str>) {
     println!("{}", line.as_ref());
 }
 
-/// Print a warning to stderr so `--json` stdout stays machine-parseable.
 pub fn warn(line: impl AsRef<str>) {
     eprintln!("warning: {}", line.as_ref());
 }
