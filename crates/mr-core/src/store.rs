@@ -1915,6 +1915,69 @@ impl Store {
         Ok(removed > 0)
     }
 
+    pub fn delete_provider_state(
+        &self,
+        provider_id: &str,
+        oauth_ids: &[OAuthCredentialId],
+    ) -> Result<()> {
+        let mut guard = self.guard()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM provider_quota_state WHERE provider_id = ?1",
+            params![provider_id],
+        )?;
+        for id in oauth_ids {
+            tx.execute(
+                "DELETE FROM oauth_credential WHERE id = ?1",
+                params![id.as_str()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn rename_provider(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        oauth_vault_renames: &[(String, String)],
+    ) -> Result<()> {
+        let mut guard = self.guard()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE provider_quota_state SET provider_id = ?2 WHERE provider_id = ?1",
+            params![old_id, new_id],
+        )?;
+        tx.execute(
+            "UPDATE gpu_usage SET provider_id = ?2 WHERE provider_id = ?1",
+            params![old_id, new_id],
+        )?;
+        tx.execute(
+            "UPDATE account_spend SET provider_id = ?2 WHERE provider_id = ?1",
+            params![old_id, new_id],
+        )?;
+        tx.execute(
+            "UPDATE peer_sync_state SET entity_id = ?2 WHERE entity_type = 'provider' AND entity_id = ?1",
+            params![old_id, new_id],
+        )?;
+        tx.execute(
+            "UPDATE peer_conflict SET entity_id = ?2 WHERE entity_type = 'provider' AND entity_id = ?1",
+            params![old_id, new_id],
+        )?;
+        tx.execute(
+            "UPDATE oplog SET id = ?2 WHERE entity = 'provider' AND id = ?1",
+            params![old_id, new_id],
+        )?;
+        for (old_ref, new_ref) in oauth_vault_renames {
+            tx.execute(
+                "UPDATE oauth_credential SET vault_ref = ?2 WHERE vault_ref = ?1",
+                params![old_ref, new_ref],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn put_peer_sync_state(
         &self,
         entity_type: &str,

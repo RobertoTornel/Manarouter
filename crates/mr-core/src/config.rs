@@ -6,8 +6,9 @@ use serde_json::{Map, Value};
 
 use crate::rental::{HuggingFaceToken, RentalAccount};
 
-use crate::dialect::{InputModality, ReasoningLevel};
+use crate::dialect::{InputModality, ReasoningLevel, WinnerFailMode};
 use crate::error::{Error, Result};
+use crate::ids::{OAuthCredentialId, ProviderId};
 use crate::model::{Alias, ClientKey, Combo, KeyLimit, Provider};
 use crate::quota::probe::{validate_probe_paths, QuotaProbeConfig};
 use crate::{
@@ -1051,7 +1052,293 @@ impl Config {
         let json = self.to_json()?;
         write_config_atomically(path, &json)
     }
+}
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RemoveProviderReport {
+    pub dropped_steps: usize,
+    pub dropped_combos: Vec<String>,
+    pub dropped_aliases: usize,
+    pub cleared_defaults: usize,
+    #[serde(skip)]
+    pub oauth_refs: Vec<OAuthCredentialId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RenameProviderReport {
+    pub old_id: String,
+    pub new_id: String,
+    pub updated_steps: usize,
+    pub updated_aliases: usize,
+    pub updated_defaults: usize,
+    pub updated_keys: usize,
+    #[serde(skip)]
+    pub vault_renames: Vec<(String, String)>,
+}
+
+fn rewrite_provider_ref(value: &str, old_id: &str, new_id: &str) -> Option<String> {
+    if value == old_id {
+        return Some(new_id.to_owned());
+    }
+    let rest = value.strip_prefix(old_id)?.strip_prefix('/')?;
+    Some(format!("{new_id}/{rest}"))
+}
+
+fn rewrite_provider_vault_ref(vault_ref: &str, old_id: &str, new_id: &str) -> Option<String> {
+    let old_exact = crate::secret::provider_secret_id(old_id);
+    if vault_ref == old_exact {
+        return Some(crate::secret::provider_secret_id(new_id));
+    }
+    let old_prefix = format!("provider/{old_id}/");
+    let rest = vault_ref.strip_prefix(&old_prefix)?;
+    Some(format!("provider/{new_id}/{rest}"))
+}
+
+fn prune_combo_steps(
+    combo: &mut Combo,
+    mut remove_step: impl FnMut(&crate::model::ComboStep) -> bool,
+) -> usize {
+    let mut index_map: Vec<Option<u16>> = Vec::with_capacity(combo.steps.len());
+    let mut next_steps = Vec::with_capacity(combo.steps.len());
+    let mut dropped = 0usize;
+    for step in combo.steps.drain(..) {
+        if remove_step(&step) {
+            index_map.push(None);
+            dropped += 1;
+        } else {
+            index_map.push(u16::try_from(next_steps.len()).ok());
+            next_steps.push(step);
+        }
+    }
+    combo.steps = next_steps;
+    if dropped == 0 {
+        return 0;
+    }
+
+    if !combo.steps.is_empty() && !combo.steps.iter().any(|s| s.enabled) {
+        combo.steps[0].enabled = true;
+    }
+
+    if !combo.hedge.participants.is_empty() {
+        let mut remapped = Vec::with_capacity(combo.hedge.participants.len());
+        for old_idx in &combo.hedge.participants {
+            if let Some(Some(new_idx)) = index_map.get(*old_idx as usize) {
+                if !remapped.contains(new_idx) {
+                    remapped.push(*new_idx);
+                }
+            }
+        }
+        combo.hedge.participants = remapped;
+    }
+
+    if let WinnerFailMode::StableFallback { step } = combo.hedge.on_winner_fail {
+        match index_map.get(step as usize).copied().flatten() {
+            Some(new_idx) if combo.steps.get(new_idx as usize).is_some_and(|s| s.enabled) => {
+                combo.hedge.on_winner_fail = WinnerFailMode::StableFallback { step: new_idx };
+            }
+            _ => {
+                combo.hedge.on_winner_fail = WinnerFailMode::default();
+            }
+        }
+    }
+
+    if combo.hedge.enabled {
+        let participants = combo.hedge.resolved_participants(combo.steps.len());
+        let all_enabled = participants
+            .iter()
+            .all(|idx| combo.steps.get(*idx as usize).is_some_and(|s| s.enabled));
+        if participants.len() < 2 || !all_enabled {
+            combo.hedge.enabled = false;
+        }
+    }
+
+    dropped
+}
+
+impl Config {
+    pub fn remove_provider(&mut self, id: &str) -> Option<RemoveProviderReport> {
+        let pos = self.providers.iter().position(|p| p.id.as_str() == id)?;
+        let removed = self.providers.remove(pos);
+
+        let mut report = RemoveProviderReport {
+            oauth_refs: removed
+                .accounts
+                .iter()
+                .filter_map(|a| a.oauth_ref.clone())
+                .collect(),
+            ..Default::default()
+        };
+
+        for combo in &mut self.combos {
+            report.dropped_steps +=
+                prune_combo_steps(combo, |s| s.combo.is_none() && s.provider.as_str() == id);
+        }
+
+        let mut dropped_combo_keys: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        loop {
+            let mut newly_dropped: Vec<(String, String)> = Vec::new();
+            self.combos.retain(|combo| {
+                if combo.steps.is_empty() {
+                    newly_dropped.push((combo.id.as_str().to_owned(), combo.name.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            if newly_dropped.is_empty() {
+                break;
+            }
+            for (cid, cname) in newly_dropped {
+                report.dropped_combos.push(cname.clone());
+                dropped_combo_keys.insert(cid);
+                dropped_combo_keys.insert(cname);
+            }
+            for combo in &mut self.combos {
+                report.dropped_steps += prune_combo_steps(combo, |s| {
+                    s.combo
+                        .as_deref()
+                        .is_some_and(|target| dropped_combo_keys.contains(target))
+                });
+            }
+        }
+
+        let prefix = format!("{id}/");
+        let before_aliases = self.aliases.len();
+        self.aliases.retain(|a| {
+            a.to != id
+                && !a.to.starts_with(&prefix)
+                && !dropped_combo_keys.contains(a.to.as_str())
+        });
+        report.dropped_aliases = before_aliases - self.aliases.len();
+
+        for slot in [
+            &mut self.routing.defaults.image,
+            &mut self.routing.defaults.audio,
+            &mut self.routing.defaults.video,
+            &mut self.routing.defaults.pdf,
+            &mut self.routing.defaults.file,
+        ] {
+            if slot.as_deref().is_some_and(|target| {
+                target == id
+                    || target.starts_with(&prefix)
+                    || dropped_combo_keys.contains(target)
+            }) {
+                *slot = None;
+                report.cleared_defaults += 1;
+            }
+        }
+
+        for key in &mut self.client_keys {
+            key.allow_models
+                .retain(|m| m != id && !m.starts_with(&prefix));
+            if !dropped_combo_keys.is_empty() {
+                key.allow_combos
+                    .retain(|c| !dropped_combo_keys.contains(c.as_str()));
+            }
+        }
+
+        Some(report)
+    }
+
+    pub fn rename_provider(
+        &mut self,
+        old_id: &str,
+        new_id: &str,
+    ) -> Result<RenameProviderReport> {
+        let new_id = new_id.trim();
+        if new_id.is_empty() {
+            return Err(Error::Config("provider id must not be empty".into()));
+        }
+        if new_id.contains('/') || new_id.contains(char::is_whitespace) {
+            return Err(Error::Config(format!(
+                "provider id {new_id:?} must not contain '/' or whitespace"
+            )));
+        }
+        let pos = self
+            .providers
+            .iter()
+            .position(|p| p.id.as_str() == old_id)
+            .ok_or_else(|| Error::NotFound(format!("no provider with id {old_id}")))?;
+        if old_id == new_id {
+            return Ok(RenameProviderReport {
+                old_id: old_id.to_owned(),
+                new_id: new_id.to_owned(),
+                ..Default::default()
+            });
+        }
+        if self.providers.iter().any(|p| p.id.as_str() == new_id) {
+            return Err(Error::Config(format!(
+                "provider id {new_id:?} already exists"
+            )));
+        }
+
+        let mut report = RenameProviderReport {
+            old_id: old_id.to_owned(),
+            new_id: new_id.to_owned(),
+            ..Default::default()
+        };
+
+        let provider = &mut self.providers[pos];
+        provider.id = ProviderId::from(new_id.to_owned());
+        for account in &mut provider.accounts {
+            if let Some(old_ref) = account.secret_ref.clone() {
+                if let Some(new_ref) = rewrite_provider_vault_ref(&old_ref, old_id, new_id) {
+                    account.secret_ref = Some(new_ref.clone());
+                    report.vault_renames.push((old_ref, new_ref));
+                }
+            }
+        }
+
+        for combo in &mut self.combos {
+            for step in &mut combo.steps {
+                if step.combo.is_none() && step.provider.as_str() == old_id {
+                    step.provider = ProviderId::from(new_id.to_owned());
+                    report.updated_steps += 1;
+                }
+            }
+        }
+
+        for alias in &mut self.aliases {
+            if let Some(updated) = rewrite_provider_ref(&alias.to, old_id, new_id) {
+                alias.to = updated;
+                report.updated_aliases += 1;
+            }
+        }
+
+        for slot in [
+            &mut self.routing.defaults.image,
+            &mut self.routing.defaults.audio,
+            &mut self.routing.defaults.video,
+            &mut self.routing.defaults.pdf,
+            &mut self.routing.defaults.file,
+        ] {
+            if let Some(current) = slot.as_deref() {
+                if let Some(updated) = rewrite_provider_ref(current, old_id, new_id) {
+                    *slot = Some(updated);
+                    report.updated_defaults += 1;
+                }
+            }
+        }
+
+        for key in &mut self.client_keys {
+            let mut touched = false;
+            for entry in &mut key.allow_models {
+                if let Some(updated) = rewrite_provider_ref(entry, old_id, new_id) {
+                    *entry = updated;
+                    touched = true;
+                }
+            }
+            if touched {
+                report.updated_keys += 1;
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+impl Config {
     pub fn validate_fatal(&self) -> Vec<String> {
         self.validate()
             .into_iter()

@@ -25,12 +25,19 @@ pub enum ProviderCmd {
         #[arg(help = "Provider id.")]
         id: String,
     },
-    #[command(about = "Remove a provider. Refuses while credentials or combos still reference it, unless --force.")]
+    #[command(about = "Remove a provider and clean up combo steps, aliases, routing defaults, and vault entries.")]
     Remove {
         #[arg(help = "Provider id.")]
         id: String,
-        #[arg(long, help = "Also drop the provider's vault entries and combo steps.")]
+        #[arg(long, help = "Accepted for compatibility; references are cleaned up automatically.")]
         force: bool,
+    },
+    #[command(about = "Rename a provider id and update all combos, aliases, routing defaults, keys, and credentials.")]
+    Rename {
+        #[arg(help = "Current provider id.")]
+        old_id: String,
+        #[arg(help = "New provider id.")]
+        new_id: String,
     },
     #[command(about = "Re-enable a disabled provider.")]
     Enable {
@@ -144,6 +151,7 @@ pub async fn run(cmd: ProviderCmd, ctx: &Ctx) -> Result<(), CliError> {
         ProviderCmd::List => list(ctx),
         ProviderCmd::Show { id } => show(ctx, &id),
         ProviderCmd::Remove { id, force } => remove(ctx, &id, force),
+        ProviderCmd::Rename { old_id, new_id } => rename(ctx, &old_id, &new_id),
         ProviderCmd::Enable { id } => set_enabled(ctx, &id, true),
         ProviderCmd::Disable { id } => set_enabled(ctx, &id, false),
         ProviderCmd::Test { id, model } => test(ctx, &id, model.as_deref()).await,
@@ -657,52 +665,39 @@ fn set_enabled(ctx: &Ctx, id: &str, enabled: bool) -> Result<(), CliError> {
     ctx.finish(&out, vec![format!("provider `{id}` {verb}")], doc)
 }
 
-fn remove(ctx: &Ctx, id: &str, force: bool) -> Result<(), CliError> {
+fn remove(ctx: &Ctx, id: &str, _force: bool) -> Result<(), CliError> {
     let mut cfg = ctx.load()?;
-    let _ = require_provider(&cfg, id)?;
-    let mut refs: Vec<String> = Vec::new();
-    for c in &cfg.combos {
-        for (i, s) in c.steps.iter().enumerate() {
-            if s.provider.as_str() == id {
-                refs.push(format!("combo `{}` step {i}", c.name));
-            }
-        }
-    }
-    for a in &cfg.aliases {
-        if a.to.starts_with(&format!("{id}/")) {
-            refs.push(format!("alias `{}` -> `{}`", a.from, a.to));
-        }
-    }
-    if !refs.is_empty() && !force {
-        return Err(CliError::validation(format!(
-            "provider `{id}` is still referenced; nothing was written"
-        ))
-        .with_details(refs)
-        .with_detail("re-run with --force to remove it anyway (its vault entries go too)"));
-    }
-
-    let mut dropped_steps = 0usize;
-    for c in &mut cfg.combos {
-        let before = c.steps.len();
-        c.steps.retain(|s| s.provider.as_str() != id);
-        dropped_steps += before - c.steps.len();
-    }
-    let alias_prefix = format!("{id}/");
-    let before = cfg.aliases.len();
-    cfg.aliases.retain(|a| !a.to.starts_with(&alias_prefix));
-    let dropped_aliases = before - cfg.aliases.len();
-
-    cfg.providers.retain(|p| p.id.as_str() != id);
+    let Some(report) = cfg.remove_provider(id) else {
+        let _ = require_provider(&cfg, id)?;
+        unreachable!()
+    };
 
     let mut human = vec![format!("provider `{id}` removed")];
-    if dropped_steps > 0 {
-        human.push(format!("{dropped_steps} combo step(s) dropped with it"));
+    if report.dropped_steps > 0 {
+        human.push(format!("{} combo step(s) dropped with it", report.dropped_steps));
     }
-    if dropped_aliases > 0 {
-        human.push(format!("{dropped_aliases} alias(es) dropped with it"));
+    if !report.dropped_combos.is_empty() {
+        human.push(format!(
+            "{} empty combo(s) dropped ({})",
+            report.dropped_combos.len(),
+            report.dropped_combos.join(", ")
+        ));
+    }
+    if report.dropped_aliases > 0 {
+        human.push(format!("{} alias(es) dropped with it", report.dropped_aliases));
+    }
+    if report.cleared_defaults > 0 {
+        human.push(format!(
+            "{} routing default(s) cleared",
+            report.cleared_defaults
+        ));
     }
 
     let out = ctx.save(&cfg)?;
+
+    if let Ok(store) = mr_core::store::Store::open(&mr_core::config::database_path()) {
+        let _ = store.delete_provider_state(id, &report.oauth_refs);
+    }
 
     let mut removed_secrets = 0usize;
     let mut vault = ctx.vault()?;
@@ -726,10 +721,100 @@ fn remove(ctx: &Ctx, id: &str, force: bool) -> Result<(), CliError> {
     let doc = serde_json::json!({
         "id": id,
         "removed": true,
-        "steps_dropped": dropped_steps,
-        "aliases_dropped": dropped_aliases,
+        "steps_dropped": report.dropped_steps,
+        "combos_dropped": report.dropped_combos,
+        "aliases_dropped": report.dropped_aliases,
+        "defaults_cleared": report.cleared_defaults,
         "vault_entries_deleted": removed_secrets,
     });
+    ctx.finish(&out, human, doc)
+}
+
+fn rename(ctx: &Ctx, old_id: &str, new_id: &str) -> Result<(), CliError> {
+    check_id(new_id)?;
+    let mut cfg = ctx.load()?;
+    let report = cfg
+        .rename_provider(old_id, new_id)
+        .map_err(|e| CliError::validation(e.to_string()))?;
+
+    let mut oauth_vault_renames: Vec<(String, String)> = Vec::new();
+    let store = mr_core::store::Store::open(&mr_core::config::database_path()).ok();
+    if let (Some(store), Some(provider)) = (
+        store.as_ref(),
+        cfg.providers.iter().find(|p| p.id.as_str() == new_id),
+    ) {
+        let old_prefix = format!("provider/{old_id}/");
+        for account in &provider.accounts {
+            if let Some(oauth_id) = &account.oauth_ref {
+                if let Ok(Some(record)) = store.get_oauth_credential(oauth_id) {
+                    if let Some(rest) = record.vault_ref.strip_prefix(&old_prefix) {
+                        let new_ref = format!("provider/{new_id}/{rest}");
+                        oauth_vault_renames.push((record.vault_ref, new_ref));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut vault = ctx.vault()?;
+    let mut migrated_old_refs: Vec<String> = Vec::new();
+    for (old_ref, new_ref) in report
+        .vault_renames
+        .iter()
+        .chain(oauth_vault_renames.iter())
+    {
+        if let Some(secret) = vault
+            .get(old_ref)
+            .map_err(|e| CliError::failure(format!("could not read vault secret {old_ref}: {e}")))?
+        {
+            vault.put(new_ref, &secret).map_err(|e| {
+                CliError::failure(format!("could not write vault secret {new_ref}: {e}"))
+            })?;
+            migrated_old_refs.push(old_ref.clone());
+        }
+    }
+    if !migrated_old_refs.is_empty() {
+        vault.flush().map_err(|e| {
+            CliError::failure(format!("could not write migrated vault secrets: {e}"))
+        })?;
+    }
+
+    let out = ctx.save(&cfg)?;
+
+    if let Some(store) = store.as_ref() {
+        let _ = store.rename_provider(old_id, new_id, &oauth_vault_renames);
+    }
+    if !migrated_old_refs.is_empty() {
+        for old_ref in &migrated_old_refs {
+            vault.delete(old_ref);
+        }
+        let _ = vault.flush();
+    }
+
+    let mut human = vec![format!("provider `{old_id}` renamed to `{new_id}`")];
+    if report.updated_steps > 0 {
+        human.push(format!("{} combo step(s) updated", report.updated_steps));
+    }
+    if report.updated_aliases > 0 {
+        human.push(format!("{} alias(es) updated", report.updated_aliases));
+    }
+    if report.updated_defaults > 0 {
+        human.push(format!(
+            "{} routing default(s) updated",
+            report.updated_defaults
+        ));
+    }
+    if report.updated_keys > 0 {
+        human.push(format!("{} client key(s) updated", report.updated_keys));
+    }
+    if !migrated_old_refs.is_empty() {
+        human.push(format!(
+            "{} vault entr(y/ies) migrated",
+            migrated_old_refs.len()
+        ));
+    }
+    let doc = serde_json::to_value(&report)
+        .map_err(|e| CliError::failure(format!("cannot serialise rename report: {e}")))?;
     ctx.finish(&out, human, doc)
 }
 

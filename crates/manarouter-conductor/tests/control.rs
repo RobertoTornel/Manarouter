@@ -376,3 +376,116 @@ async fn quota_display_update_preserves_the_latest_config() {
     assert_eq!(stored.quota.display.chunks, 17);
     assert_eq!(stored.relay.port, 21900);
 }
+
+#[tokio::test]
+async fn provider_rename_and_delete_cascade_across_combos_vault_and_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(&dir, None);
+
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/providers",
+        json!({
+            "id": "old-prov",
+            "dialect": "open-ai",
+            "base_url": "https://a.example/v1",
+            "models": [{"id": "m1"}],
+            "accounts": [{"id": "acc1", "secret": "secret-val-1"}]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/providers",
+        json!({
+            "id": "keep-prov",
+            "dialect": "open-ai",
+            "base_url": "https://b.example/v1",
+            "models": [{"id": "m2"}],
+            "accounts": [{"id": "acc2", "secret": "secret-val-2"}]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/combos",
+        json!({
+            "name": "combo-both",
+            "steps": [
+                {"provider": "old-prov", "model": "m1"},
+                {"provider": "keep-prov", "model": "m2"}
+            ]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/combos",
+        json!({
+            "name": "combo-only-old",
+            "steps": [{"provider": "old-prov", "model": "m1"}]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, renamed, _) = send(
+        &app,
+        "PUT",
+        "/api/providers/old-prov",
+        json!({"id": "new-prov", "label": "Renamed Provider"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["id"], "new-prov");
+
+    let (status, cfg, _) = send(&app, "GET", "/api/config", Value::Null, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let combos = cfg["combos"].as_array().unwrap();
+    let both = combos.iter().find(|c| c["name"] == "combo-both").unwrap();
+    assert_eq!(both["steps"][0]["provider"], "new-prov");
+    let only = combos
+        .iter()
+        .find(|c| c["name"] == "combo-only-old")
+        .unwrap();
+    assert_eq!(only["steps"][0]["provider"], "new-prov");
+
+    let vault = mr_core::secret::Vault::open(dir.path()).unwrap();
+    assert_eq!(
+        vault
+            .get("provider/new-prov/account/acc1")
+            .unwrap()
+            .as_deref(),
+        Some("secret-val-1")
+    );
+    assert!(vault.get("provider/old-prov/account/acc1").unwrap().is_none());
+
+    let (status, deleted, _) = send(&app, "DELETE", "/api/providers/new-prov", Value::Null, None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["deleted"], "new-prov");
+    assert_eq!(deleted["removed"]["dropped_steps"], 2);
+    assert_eq!(deleted["removed"]["dropped_combos"], json!(["combo-only-old"]));
+
+    let (status, cfg_after, _) = send(&app, "GET", "/api/config", Value::Null, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let combos_after = cfg_after["combos"].as_array().unwrap();
+    assert_eq!(combos_after.len(), 1);
+    assert_eq!(combos_after[0]["name"], "combo-both");
+    assert_eq!(combos_after[0]["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(combos_after[0]["steps"][0]["provider"], "keep-prov");
+}

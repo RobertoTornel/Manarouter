@@ -1113,7 +1113,7 @@ export async function renderProviders(mount, ctx) {
       if (!deleteProviderWarningDisabled()) {
         const ok = await ctx.confirm({
           title: `Delete provider “${p.id}”?`,
-          message: 'Combos and aliases referencing its models will stop resolving.',
+          message: 'Combo steps, aliases, and routing defaults referencing this provider will be removed automatically.',
           warnLines: warns,
           confirmLabel: 'Delete provider',
           danger: true,
@@ -1121,8 +1121,17 @@ export async function renderProviders(mount, ctx) {
         if (!ok) return;
       }
       try {
-        await api.del(`/api/providers/${encodeURIComponent(p.id)}`);
-        ctx.toast.success(`Provider ${p.id} deleted.`);
+        const res = await api.del(`/api/providers/${encodeURIComponent(p.id)}`);
+        const r = res?.removed;
+        const notes = [];
+        if (r?.dropped_steps) notes.push(`${r.dropped_steps} combo step${r.dropped_steps === 1 ? '' : 's'}`);
+        if (r?.dropped_combos?.length) notes.push(`${r.dropped_combos.length} empty combo${r.dropped_combos.length === 1 ? '' : 's'}`);
+        if (r?.dropped_aliases) notes.push(`${r.dropped_aliases} alias${r.dropped_aliases === 1 ? '' : 'es'}`);
+        ctx.toast.success(
+          notes.length
+            ? `Provider ${p.id} deleted (removed ${notes.join(', ')}).`
+            : `Provider ${p.id} deleted.`,
+        );
         closeDrawer();
         await reload(true);
       } catch (err) {
@@ -2812,7 +2821,7 @@ export async function renderProviders(mount, ctx) {
 
     const planDraft = planFields(p, markDirty);
     const isEdit = Boolean(p);
-    const idIn = h('input', { class: 'input mono', type: 'text', 'data-field': 'id', value: p?.id ?? '', disabled: isEdit });
+    const idIn = h('input', { class: 'input mono', type: 'text', 'data-field': 'id', value: p?.id ?? '' });
     const labelIn = h('input', { class: 'input', type: 'text', 'data-field': 'label', value: p?.label ?? '' });
     const dialectIn = h('select', { class: 'input', 'data-field': 'dialect' },
       ...DIALECTS.map((d) => h('option', { value: d, selected: (p?.dialect ?? 'open-ai') === d }, d)));
@@ -3020,7 +3029,7 @@ export async function renderProviders(mount, ctx) {
 
     const form = h('form', { novalidate: true },
       h('div', { class: 'grid-fields' },
-        field('Provider ID', idIn, { hint: 'Used in combos as the provider reference; immutable once created.' }),
+        field('Provider ID', idIn, { hint: 'Used in combos, aliases, and routing rules; changing it updates all references automatically.' }),
         field('Provider Name', labelIn)),
       h('div', { class: 'grid-fields' },
         field('Dialect', dialectIn),
@@ -3107,7 +3116,26 @@ export async function renderProviders(mount, ctx) {
       try {
         if (isEdit) {
           await api.put(`/api/providers/${encodeURIComponent(p.id)}`, payload);
-          ctx.toast.success(`Provider ${payload.id} saved.`);
+          if (payload.id !== p.id) {
+            if (pinned.delete(p.id)) {
+              pinned.add(payload.id);
+              storeIdList(PROVIDER_PINS_KEY, [...pinned]);
+            }
+            const orderIdx = manualOrder.indexOf(p.id);
+            if (orderIdx !== -1) {
+              manualOrder[orderIdx] = payload.id;
+              storeIdList(PROVIDER_ORDER_KEY, manualOrder);
+            }
+            const quotaOrder = storedIdList('manarouter.quota.provider-order');
+            const qIdx = quotaOrder.indexOf(p.id);
+            if (qIdx !== -1) {
+              quotaOrder[qIdx] = payload.id;
+              storeIdList('manarouter.quota.provider-order', quotaOrder);
+            }
+            ctx.toast.success(`Provider renamed from ${p.id} to ${payload.id}.`);
+          } else {
+            ctx.toast.success(`Provider ${payload.id} saved.`);
+          }
         } else {
           await api.post('/api/providers', payload);
           ctx.toast.success(`Provider ${payload.id} created.`);

@@ -886,3 +886,171 @@ fn key_limits_rate_fields_roundtrip_and_affect_routing_digest() {
     cfg_c.client_keys[0].limits.per_ip = false;
     assert_ne!(digest_a, cfg_c.routing_digest());
 }
+
+#[test]
+fn removing_a_provider_cleans_combos_hedges_aliases_defaults_and_keys() {
+    use mr_core::dialect::{Dialect, WinnerFailMode};
+    use mr_core::model::{Account, Alias, ClientKey, Combo, ComboStep, ModelEntry, Provider};
+
+    let mut cfg = Config::default();
+    let mut freecode = Provider::new("freecode", Dialect::OpenAi, "https://a.example/v1");
+    freecode
+        .models
+        .push(serde_json::from_value::<ModelEntry>(json!({"id": "fc-1"})).unwrap());
+    freecode.accounts.push(Account::new("a1"));
+    let mut backup = Provider::new("backup", Dialect::OpenAi, "https://b.example/v1");
+    backup
+        .models
+        .push(serde_json::from_value::<ModelEntry>(json!({"id": "bk-1"})).unwrap());
+    backup.accounts.push(Account::new("a2"));
+    let mut third = Provider::new("third", Dialect::OpenAi, "https://c.example/v1");
+    third
+        .models
+        .push(serde_json::from_value::<ModelEntry>(json!({"id": "th-1"})).unwrap());
+    third.accounts.push(Account::new("a3"));
+    cfg.providers.extend([freecode, backup, third]);
+
+    let mut mixed = Combo::new("mixed", ComboStep::new("freecode", "fc-1"));
+    mixed.steps.push(ComboStep::new("backup", "bk-1"));
+    mixed.steps.push(ComboStep::new("third", "th-1"));
+    mixed.hedge.enabled = true;
+    mixed.hedge.participants = vec![0, 1, 2];
+    mixed.hedge.on_winner_fail = WinnerFailMode::StableFallback { step: 2 };
+
+    let only_fc = Combo::new("only-fc", ComboStep::new("freecode", "fc-1"));
+    let parent_of_only_fc = Combo::new("parent-fc", ComboStep::from_combo("only-fc"));
+    cfg.combos.extend([mixed, only_fc, parent_of_only_fc]);
+
+    cfg.aliases.extend([
+        Alias {
+            from: "a-fc".into(),
+            to: "freecode/fc-1".into(),
+            generated: false,
+        },
+        Alias {
+            from: "a-only".into(),
+            to: "only-fc".into(),
+            generated: false,
+        },
+        Alias {
+            from: "a-bk".into(),
+            to: "backup/bk-1".into(),
+            generated: false,
+        },
+    ]);
+    cfg.routing.defaults.image = Some("freecode/fc-1".into());
+    cfg.routing.defaults.audio = Some("only-fc".into());
+    cfg.routing.defaults.pdf = Some("backup/bk-1".into());
+    cfg.client_keys.push(ClientKey {
+        id: mr_core::ids::ClientKeyId::from_raw("k1"),
+        label: "k1".into(),
+        owner: None,
+        key_hash: "a".repeat(64),
+        prefix: None,
+        enabled: true,
+        allow_models: vec!["freecode/fc-1".into(), "backup/bk-1".into()],
+        allow_routes: vec![],
+        allow_combos: vec!["only-fc".into(), "mixed".into()],
+        limit_requests: 0,
+        limits: Default::default(),
+        note: None,
+    });
+
+    let report = cfg.remove_provider("freecode").unwrap();
+    assert_eq!(report.dropped_steps, 3);
+    assert_eq!(report.dropped_combos, vec!["only-fc", "parent-fc"]);
+    assert_eq!(report.dropped_aliases, 2);
+    assert_eq!(report.cleared_defaults, 2);
+
+    assert_eq!(cfg.combos.len(), 1);
+    assert_eq!(cfg.combos[0].name, "mixed");
+    assert_eq!(cfg.combos[0].steps.len(), 2);
+    assert_eq!(cfg.combos[0].steps[0].provider.as_str(), "backup");
+    assert_eq!(cfg.combos[0].steps[1].provider.as_str(), "third");
+    assert_eq!(cfg.combos[0].hedge.participants, vec![0, 1]);
+    assert_eq!(
+        cfg.combos[0].hedge.on_winner_fail,
+        WinnerFailMode::StableFallback { step: 1 }
+    );
+    assert!(cfg.combos[0].hedge.enabled);
+
+    assert_eq!(cfg.aliases.len(), 1);
+    assert_eq!(cfg.aliases[0].from, "a-bk");
+    assert_eq!(cfg.routing.defaults.image, None);
+    assert_eq!(cfg.routing.defaults.audio, None);
+    assert_eq!(cfg.routing.defaults.pdf.as_deref(), Some("backup/bk-1"));
+    assert_eq!(cfg.client_keys[0].allow_models, vec!["backup/bk-1"]);
+    assert_eq!(cfg.client_keys[0].allow_combos, vec!["mixed"]);
+    assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+}
+
+#[test]
+fn renaming_a_provider_updates_all_config_references_and_rejects_collisions() {
+    use mr_core::dialect::Dialect;
+    use mr_core::model::{Account, Alias, ClientKey, Combo, ComboStep, ModelEntry, Provider};
+
+    let mut cfg = Config::default();
+    let mut old_p = Provider::new("alpha", Dialect::OpenAi, "https://a.example/v1");
+    old_p
+        .models
+        .push(serde_json::from_value::<ModelEntry>(json!({"id": "m1"})).unwrap());
+    let mut acc = Account::new("acct-1");
+    acc.secret_ref = Some("provider/alpha/account/acct-1".into());
+    old_p.accounts.push(acc);
+    let mut other_p = Provider::new("beta", Dialect::OpenAi, "https://b.example/v1");
+    other_p.accounts.push(Account::new("acct-2"));
+    cfg.providers.extend([old_p, other_p]);
+
+    cfg.combos
+        .push(Combo::new("main", ComboStep::new("alpha", "m1")));
+    cfg.aliases.push(Alias {
+        from: "short".into(),
+        to: "alpha/m1".into(),
+        generated: false,
+    });
+    cfg.routing.defaults.image = Some("alpha/m1".into());
+    cfg.client_keys.push(ClientKey {
+        id: mr_core::ids::ClientKeyId::from_raw("k1"),
+        label: "k1".into(),
+        owner: None,
+        key_hash: "a".repeat(64),
+        prefix: None,
+        enabled: true,
+        allow_models: vec!["alpha/m1".into(), "alpha/*".into(), "beta/*".into()],
+        allow_routes: vec![],
+        allow_combos: vec![],
+        limit_requests: 0,
+        limits: Default::default(),
+        note: None,
+    });
+
+    assert!(cfg.rename_provider("alpha", "beta").is_err());
+    assert!(cfg.rename_provider("alpha", "bad/id").is_err());
+    assert!(cfg.rename_provider("alpha", "").is_err());
+
+    let report = cfg.rename_provider("alpha", "gamma").unwrap();
+    assert_eq!(report.updated_steps, 1);
+    assert_eq!(report.updated_aliases, 1);
+    assert_eq!(report.updated_defaults, 1);
+    assert_eq!(report.updated_keys, 1);
+    assert_eq!(
+        report.vault_renames,
+        vec![(
+            "provider/alpha/account/acct-1".to_owned(),
+            "provider/gamma/account/acct-1".to_owned()
+        )]
+    );
+    assert_eq!(cfg.providers[0].id.as_str(), "gamma");
+    assert_eq!(
+        cfg.providers[0].accounts[0].secret_ref.as_deref(),
+        Some("provider/gamma/account/acct-1")
+    );
+    assert_eq!(cfg.combos[0].steps[0].provider.as_str(), "gamma");
+    assert_eq!(cfg.aliases[0].to, "gamma/m1");
+    assert_eq!(cfg.routing.defaults.image.as_deref(), Some("gamma/m1"));
+    assert_eq!(
+        cfg.client_keys[0].allow_models,
+        vec!["gamma/m1", "gamma/*", "beta/*"]
+    );
+    assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+}

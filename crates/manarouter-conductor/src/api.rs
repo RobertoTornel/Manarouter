@@ -2094,6 +2094,12 @@ async fn update_provider(
 ) -> ApiResult<Json<Value>> {
     let _mutation = state.mutation_lock.lock().await;
     let mut provider_body = object_body(body, "provider")?;
+    let requested_id = provider_body
+        .get("id")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| id.clone());
     provider_body.insert("id".to_owned(), Value::String(id.clone()));
 
     let current = state.current_config().await;
@@ -2131,12 +2137,75 @@ async fn update_provider(
     let new_account_ids: Vec<String> = prepared.accounts.iter().map(|a| a.id.to_string()).collect();
 
     let mut next = current;
-    next.providers[position] = prepared.clone();
+    next.providers[position] = prepared;
+
+    let mut old_vault_refs_to_delete: Vec<String> = Vec::new();
+    let mut oauth_vault_renames: Vec<(String, String)> = Vec::new();
+    let renamed = requested_id != id;
+
+    if renamed {
+        let report = match next.rename_provider(&id, &requested_id) {
+            Ok(report) => report,
+            Err(err) => {
+                state.tx_rollback(tx).await;
+                return Err(ApiError::bad("invalid_provider_id", err.to_string()));
+            }
+        };
+
+        let old_prefix = format!("provider/{id}/");
+        for account in &next.providers[position].accounts {
+            if let Some(oauth_id) = &account.oauth_ref {
+                if let Ok(Some(record)) = state.store.get_oauth_credential(oauth_id) {
+                    if let Some(rest) = record.vault_ref.strip_prefix(&old_prefix) {
+                        let new_ref = format!("provider/{requested_id}/{rest}");
+                        oauth_vault_renames.push((record.vault_ref, new_ref));
+                    }
+                }
+            }
+        }
+
+        for (old_ref, new_ref) in report
+            .vault_renames
+            .iter()
+            .chain(oauth_vault_renames.iter())
+        {
+            match state.tx_copy_secret(&mut tx, old_ref, new_ref).await {
+                Ok(true) => old_vault_refs_to_delete.push(old_ref.clone()),
+                Ok(false) => {}
+                Err(err) => {
+                    state.tx_rollback(tx).await;
+                    return Err(ApiError::internal(format!(
+                        "could not migrate provider credential in vault: {err}"
+                    )));
+                }
+            }
+        }
+    }
+
+    let final_provider = next.providers[position].clone();
 
     if let Err(err) = state.commit_locked(next).await {
         state.tx_rollback(tx).await;
         return Err(err.into());
     }
+
+    if renamed {
+        if let Err(err) = state
+            .store
+            .rename_provider(&id, &requested_id, &oauth_vault_renames)
+        {
+            tracing::warn!(
+                old_id = %id,
+                new_id = %requested_id,
+                error = %err,
+                "could not migrate provider history in metadata store"
+            );
+        }
+        for old_ref in old_vault_refs_to_delete {
+            state.delete_secret(&old_ref).await;
+        }
+    }
+
     for account in old_accounts {
         let account_id = account.id.to_string();
         if !new_account_ids
@@ -2149,7 +2218,10 @@ async fn update_provider(
         }
     }
 
-    Ok(Json(provider_view(&prepared, default_reasoning_level)?))
+    Ok(Json(provider_view(
+        &final_provider,
+        default_reasoning_level,
+    )?))
 }
 
 async fn delete_provider(
@@ -2158,19 +2230,29 @@ async fn delete_provider(
 ) -> ApiResult<Json<Value>> {
     let _mutation = state.mutation_lock.lock().await;
     let mut config = state.current_config().await;
-    let position = config
-        .providers
-        .iter()
-        .position(|p| p.id.as_str() == id)
-        .ok_or_else(|| ApiError::not_found(format!("no provider with id {id}")))?;
-    config.providers.remove(position);
+    let Some(report) = config.remove_provider(&id) else {
+        return Err(ApiError::not_found(format!("no provider with id {id}")));
+    };
     state.commit_locked(config).await?;
 
+    if let Err(err) = state.store.delete_provider_state(&id, &report.oauth_refs) {
+        tracing::warn!(provider = %id, error = %err, "could not clean provider metadata store rows");
+    }
+    state
+        .delete_secret(&mr_core::secret::provider_secret_id(&id))
+        .await;
     let removed = state
         .delete_secrets_with_prefix(&format!("provider/{id}/"))
         .await;
-    tracing::debug!(provider = %id, secrets = removed, "provider deleted; vault cleaned");
-    Ok(Json(json!({"deleted": id})))
+    tracing::debug!(
+        provider = %id,
+        secrets = removed,
+        dropped_steps = report.dropped_steps,
+        dropped_combos = report.dropped_combos.len(),
+        dropped_aliases = report.dropped_aliases,
+        "provider deleted; references and vault cleaned"
+    );
+    Ok(Json(json!({"deleted": id, "removed": report})))
 }
 
 async fn account_profiles(State(state): State<AppState>) -> Json<Value> {

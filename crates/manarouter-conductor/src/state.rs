@@ -427,6 +427,23 @@ impl AppState {
         Ok(())
     }
 
+    pub async fn tx_copy_secret(
+        &self,
+        tx: &mut VaultTx,
+        old_id: &str,
+        new_id: &str,
+    ) -> Result<bool, String> {
+        let existing = {
+            let vault = self.vault.lock().await;
+            vault.get(old_id).map_err(|e| e.to_string())?
+        };
+        let Some(secret) = existing else {
+            return Ok(false);
+        };
+        self.tx_put(tx, new_id, &secret).await?;
+        Ok(true)
+    }
+
     pub async fn tx_rollback(&self, tx: VaultTx) {
         if tx.writes.is_empty() {
             return;
