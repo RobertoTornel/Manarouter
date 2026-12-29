@@ -1359,17 +1359,8 @@ pub fn inference_headers(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| Uuid::parse_str(v).is_ok_and(|id| id.get_version_num() == 4))
-        .map(str::to_owned)
-        .or_else(|| {
-            // The desktop proxy mints one turn slot per primary request (`Ce.acquire` in the
-            // tui server: `let m=crypto.randomUUID()`), so an inference request without a
-            // caller-supplied turn still carries a fresh UUIDv4 slot rather than dropping the
-            // header. The slot's `/account-turn` lifecycle endpoints are desktop-loopback only
-            // and are never relayed, so a minted slot is simply never renewed or released.
-            Some(Uuid::new_v4().to_string())
-        })
     {
-        if let Ok(value) = HeaderValue::from_str(&turn) {
+        if let Ok(value) = HeaderValue::from_str(turn) {
             out.push((HeaderName::from_static(ACCOUNT_TURN_HEADER), value));
         }
     }
@@ -1387,16 +1378,25 @@ pub fn inference_headers(
         HeaderValue::from_static("1"),
     ));
 
-    // Chromium's network stack (the desktop app's native transport) adds three fetch-metadata
-    // headers to every request it sends. They are part of the desktop wire fingerprint the
-    // upstream sees on genuine desktop traffic, so the relay reproduces them verbatim.
+    // Chromium's network stack (the desktop app's native transport) adds fetch-metadata and
+    // accept-language headers on every request it sends. Match the captured desktop wire values
+    // verbatim (`sec-fetch-site: none`, `sec-fetch-mode: no-cors`, `sec-fetch-dest: empty`,
+    // `accept-language: en-US`).
     out.push((
-        HeaderName::from_static("accept-language"),
-        HeaderValue::from_static("*"),
+        HeaderName::from_static("sec-fetch-site"),
+        HeaderValue::from_static("none"),
     ));
     out.push((
         HeaderName::from_static("sec-fetch-mode"),
-        HeaderValue::from_static("cors"),
+        HeaderValue::from_static("no-cors"),
+    ));
+    out.push((
+        HeaderName::from_static("sec-fetch-dest"),
+        HeaderValue::from_static("empty"),
+    ));
+    out.push((
+        HeaderName::from_static("accept-language"),
+        HeaderValue::from_static("en-US"),
     ));
 
     let is_utility = client_headers
@@ -3041,14 +3041,23 @@ mod tests {
         assert_eq!(sanitized.get(EMBER_FALLBACK_HEADER).unwrap(), "1");
         assert!(!sanitized.contains_key(EMBER_TURN_HEADER));
 
-        // Chromium's transport headers are part of the desktop fingerprint on every request.
+        // Chromium's transport headers match the captured desktop app wire verbatim.
         for headers in [&base, &ember, &sanitized] {
-            assert_eq!(headers.get("accept-language").unwrap(), "*");
-            assert_eq!(headers.get("sec-fetch-mode").unwrap(), "cors");
+            assert_eq!(headers.get("sec-fetch-site").unwrap(), "none");
+            assert_eq!(headers.get("sec-fetch-mode").unwrap(), "no-cors");
+            assert_eq!(headers.get("sec-fetch-dest").unwrap(), "empty");
+            assert_eq!(headers.get("accept-language").unwrap(), "en-US");
             assert_eq!(headers.get(INFERENCE_PROGRESS_HEADER).unwrap(), "1");
             assert_eq!(headers.get(RESUMABLE_HEADER).unwrap(), "1");
-            assert!(Uuid::parse_str(headers.get(ACCOUNT_TURN_HEADER).unwrap()).is_ok());
+            assert!(!headers.contains_key(ACCOUNT_TURN_HEADER));
         }
+
+        // Caller-supplied UUIDv4 account turn slots are forwarded; nothing is fabricated.
+        let mut with_turn = http::HeaderMap::new();
+        let turn_id = "681f3ece-fb04-4432-b69c-9e6405a9271f";
+        with_turn.insert(ACCOUNT_TURN_HEADER, HeaderValue::from_static(turn_id));
+        let forwarded = checklist(&inference_headers("free", &with_turn));
+        assert_eq!(forwarded.get(ACCOUNT_TURN_HEADER).unwrap(), turn_id);
     }
 
     fn checklist(headers: &[(HeaderName, HeaderValue)]) -> HashMap<String, String> {
