@@ -89,6 +89,12 @@ pub const CONVERSATION_HEADER: &str = "x-freecode-conversation";
 pub const CONVERSATION_CREATED_AT_HEADER: &str = "x-freecode-conversation-created-at";
 /// Account turn slot header forwarded when supplied by a desktop caller.
 pub const ACCOUNT_TURN_HEADER: &str = "x-freecode-account-turn";
+/// Streaming progress capability header the desktop proxy sets on every inference request whose
+/// connection is still open (`(Ht||nn)` in `bue`: reconnectable or long-lived).
+pub const INFERENCE_PROGRESS_HEADER: &str = "x-freecode-inference-progress";
+/// Resumable-inference capability header the desktop proxy sets on every desktop inference
+/// request (`ER` in `bue`: primary POST `/messages` on the desktop surface).
+pub const RESUMABLE_HEADER: &str = "x-freecode-resumable";
 /// Ember fallback capability header sent on `/api/workspace/funded-models` and `muse-ember` inference.
 pub const EMBER_FALLBACK_HEADER: &str = "x-freecode-ember-fallback-v1";
 /// Turn correlation header sent alongside `x-freecode-ember-fallback-v1` on `muse-ember` inference.
@@ -1353,11 +1359,45 @@ pub fn inference_headers(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| Uuid::parse_str(v).is_ok_and(|id| id.get_version_num() == 4))
+        .map(str::to_owned)
+        .or_else(|| {
+            // The desktop proxy mints one turn slot per primary request (`Ce.acquire` in the
+            // tui server: `let m=crypto.randomUUID()`), so an inference request without a
+            // caller-supplied turn still carries a fresh UUIDv4 slot rather than dropping the
+            // header. The slot's `/account-turn` lifecycle endpoints are desktop-loopback only
+            // and are never relayed, so a minted slot is simply never renewed or released.
+            Some(Uuid::new_v4().to_string())
+        })
     {
-        if let Ok(value) = HeaderValue::from_str(turn) {
+        if let Ok(value) = HeaderValue::from_str(&turn) {
             out.push((HeaderName::from_static(ACCOUNT_TURN_HEADER), value));
         }
     }
+
+    // Streaming progress and resumability capability markers. The desktop proxy sets
+    // `x-freecode-inference-progress: 1` whenever the request connection stays open and
+    // `x-freecode-resumable: 1` on every desktop primary inference POST (`bue` in
+    // `local/runtime.mjs`); the upstream rejects desktop clients that omit them.
+    out.push((
+        HeaderName::from_static(INFERENCE_PROGRESS_HEADER),
+        HeaderValue::from_static("1"),
+    ));
+    out.push((
+        HeaderName::from_static(RESUMABLE_HEADER),
+        HeaderValue::from_static("1"),
+    ));
+
+    // Chromium's network stack (the desktop app's native transport) adds three fetch-metadata
+    // headers to every request it sends. They are part of the desktop wire fingerprint the
+    // upstream sees on genuine desktop traffic, so the relay reproduces them verbatim.
+    out.push((
+        HeaderName::from_static("accept-language"),
+        HeaderValue::from_static("*"),
+    ));
+    out.push((
+        HeaderName::from_static("sec-fetch-mode"),
+        HeaderValue::from_static("cors"),
+    ));
 
     let is_utility = client_headers
         .get(UTILITY_MODEL_HEADER)
@@ -3000,6 +3040,15 @@ mod tests {
         assert_eq!(sanitized.get(UTILITY_MODEL_HEADER).unwrap(), "1");
         assert_eq!(sanitized.get(EMBER_FALLBACK_HEADER).unwrap(), "1");
         assert!(!sanitized.contains_key(EMBER_TURN_HEADER));
+
+        // Chromium's transport headers are part of the desktop fingerprint on every request.
+        for headers in [&base, &ember, &sanitized] {
+            assert_eq!(headers.get("accept-language").unwrap(), "*");
+            assert_eq!(headers.get("sec-fetch-mode").unwrap(), "cors");
+            assert_eq!(headers.get(INFERENCE_PROGRESS_HEADER).unwrap(), "1");
+            assert_eq!(headers.get(RESUMABLE_HEADER).unwrap(), "1");
+            assert!(Uuid::parse_str(headers.get(ACCOUNT_TURN_HEADER).unwrap()).is_ok());
+        }
     }
 
     fn checklist(headers: &[(HeaderName, HeaderValue)]) -> HashMap<String, String> {

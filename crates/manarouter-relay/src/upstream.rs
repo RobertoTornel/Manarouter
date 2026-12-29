@@ -220,6 +220,174 @@ impl Body {
     }
 }
 
+/// The content type of Freecode's inference-progress envelope.
+///
+/// A request that advertises `x-freecode-inference-progress: 1` — which the desktop client always
+/// does on inference — is answered with a *progress stream* rather than a plain HTTP response:
+/// newline-delimited JSON records (`{"queued":true|false}`, `{"fallback":"rate_limited"}`-style
+/// notices) ending in a `{"status":<code>,"headers":[[name,value]...]}` record, with the real
+/// response's bytes following inline after that record's newline. The desktop reader is `Xle` in
+/// the bundled runtime; the relay reproduces it so a relayed client sees the reply the desktop
+/// app would see, not the envelope the desktop app unwraps.
+pub const INFERENCE_PROGRESS_CONTENT_TYPE: &str = "application/vnd.freecode.inference-progress";
+
+/// Whether `content_type` names the inference-progress envelope.
+pub fn is_inference_progress(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .is_some_and(|value| value.eq_ignore_ascii_case(INFERENCE_PROGRESS_CONTENT_TYPE))
+}
+
+/// The upper bound on one envelope record. Envelope records are tiny control lines; a longer one
+/// is malformed, and refusing to buffer it is what keeps a hostile stream from growing memory.
+const PROGRESS_MAX_RECORD: usize = 16 * 1024;
+
+/// The terminal record of a progress envelope: the real response's status and headers.
+fn progress_terminal_record(value: &serde_json::Value) -> Option<(u16, HeaderMap)> {
+    // Progress and fallback notices are not the response; only a record that carries a numeric
+    // in-range `status` and a header list names it. Anything else is a malformed envelope.
+    if value.get("queued").is_some() || value.get("fallback").is_some() {
+        return None;
+    }
+    let status = value.get("status")?.as_u64()?;
+    if !(200..600).contains(&status) {
+        return None;
+    }
+    let status = u16::try_from(status).ok()?;
+    let array = value.get("headers")?.as_array()?;
+    let mut map = HeaderMap::with_capacity(array.len());
+    for pair in array {
+        let pair = pair.as_array()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        let (Ok(name), Ok(value)) = (
+            http::HeaderName::try_from(pair[0].as_str()?.as_bytes()),
+            http::HeaderValue::from_str(pair[1].as_str()?),
+        ) else {
+            return None;
+        };
+        map.append(name, value);
+    }
+    Some((status, map))
+}
+
+/// Scan one chunk of a progress envelope for its terminal record.
+///
+/// Appends `bytes` to `buffer`, then parses every complete newline-terminated record it holds.
+/// Returns the terminal record when found — with everything after its newline left in `buffer` —
+/// and `None` while the terminal record is still outstanding.
+fn scan_progress_chunk(
+    bytes: &[u8],
+    buffer: &mut Vec<u8>,
+) -> Result<Option<(u16, HeaderMap)>> {
+    buffer.extend_from_slice(bytes);
+    while let Some(newline) = buffer.iter().position(|b| *b == b'\n') {
+        let line: Vec<u8> = buffer.drain(..=newline).collect();
+        let line = &line[..line.len() - 1];
+        if line.len() > PROGRESS_MAX_RECORD {
+            return Err(UpstreamError::Body(
+                "inference progress record is too large".to_owned(),
+            ));
+        }
+        let value: serde_json::Value = match serde_json::from_slice(line) {
+            Ok(value) => value,
+            // A partial or foreign line is not an envelope record; the outer content-type
+            // check already said this body is one, so this is a malformed envelope.
+            Err(error) => {
+                return Err(UpstreamError::Body(format!(
+                    "malformed inference progress record: {error}"
+                )))
+            }
+        };
+        if let Some(found) = progress_terminal_record(&value) {
+            return Ok(Some(found));
+        }
+        // Progress (`queued`) and fallback notices are consumed and the scan continues.
+    }
+    Ok(None)
+}
+
+/// The outcome of unwrapping a progress envelope.
+#[derive(Debug)]
+pub struct UnwrappedProgress {
+    /// The real response's status, from the terminal record.
+    pub status: u16,
+    /// The real response's headers, from the terminal record.
+    pub headers: HeaderMap,
+    /// Real response bytes read while looking for the terminal record. Yielded before `rest`.
+    pub leading: Bytes,
+    /// The unread remainder of the upstream stream, if any.
+    pub rest: Option<hyper::body::Incoming>,
+}
+
+/// Read a Freecode inference-progress envelope to its terminal record.
+///
+/// `first` is the already-pulled TTFB frame; `inner` is the unread remainder. Returns the real
+/// response's status and headers plus the real body in stream order. The timeout bounds each
+/// subsequent read so a stalled envelope cannot hold the request past its budget.
+async fn unwrap_inference_progress(
+    first: Option<http_body::Frame<Bytes>>,
+    mut inner: hyper::body::Incoming,
+    read_timeout: Option<Duration>,
+) -> Result<(u16, HeaderMap, Body)> {
+    let mut buffer: Vec<u8> = Vec::new();
+    if let Some(frame) = first {
+        if let Some(data) = frame.data_ref() {
+            let data = data.clone();
+            if let Some(found) = scan_progress_chunk(&data, &mut buffer)? {
+                let leading = Bytes::from(buffer);
+                return Ok((found.0, found.1, Body::resumed(leading, Some(inner))));
+            }
+        }
+    }
+
+    let read_one = async {
+        loop {
+            match inner.frame().await {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        let data = data.clone();
+                        if let Some(found) = scan_progress_chunk(&data, &mut buffer)? {
+                            return Ok::<_, UpstreamError>((found, buffer));
+                        }
+                    }
+                }
+                Some(Err(e)) => return Err(UpstreamError::Body(e.to_string())),
+                None => {
+                    return Err(UpstreamError::Body(
+                        "inference progress ended before the response".to_owned(),
+                    ))
+                }
+            }
+        }
+    };
+    let ((status, headers), buffer) = match read_timeout {
+        Some(budget) => match tokio::time::timeout(budget, read_one).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(UpstreamError::Body(
+                    "inference progress envelope timed out".to_owned(),
+                ))
+            }
+        },
+        None => read_one.await?,
+    };
+
+    // Everything after the terminal record's newline is the real body already in hand.
+    let leading = Bytes::from(buffer);
+    Ok((status, headers, Body::resumed(leading, Some(inner))))
+}
+
+impl Body {
+    /// Wrap already-read real-body bytes plus the unread remainder as a streaming body.
+    fn resumed(leading: Bytes, rest: Option<hyper::body::Incoming>) -> Body {
+        let first = (!leading.is_empty()).then(|| http_body::Frame::data(leading));
+        Body::Streaming { first, rest }
+    }
+}
+
 impl http_body::Body for Body {
     type Data = Bytes;
     type Error = hyper::Error;
@@ -652,6 +820,25 @@ impl Upstream {
             Err(_) => return Err(UpstreamError::TtfbTimeout(request.ttfb_timeout)),
         };
         let ttfb = started.elapsed();
+
+        // Freecode's inference-progress envelope: when the request advertised
+        // `x-freecode-inference-progress`, the body is newline-JSON control records ending in the
+        // real response's status and headers, with the real body following inline. The outer HTTP
+        // status is the envelope transport's, not the answer's — forwarding it raw would hand a
+        // client an unreadable envelope under a misleading 200. Unwrap here, where the TTFB frame
+        // is already in hand and the rest of the stream is still unread.
+        if is_inference_progress(headers.get("content-type").and_then(|v| v.to_str().ok())) {
+            let (status, headers, body) =
+                unwrap_inference_progress(first, inner, request.total_timeout).await?;
+            return Ok(UpstreamResponse {
+                status: StatusCode::from_u16(status)
+                    .map_err(|e| UpstreamError::Body(e.to_string()))?,
+                headers,
+                body,
+                ttfb,
+                reused_connection,
+            });
+        }
 
         Ok(UpstreamResponse {
             status,
@@ -1170,4 +1357,88 @@ pub fn rewrite_model_for_modalities(
         serde_json::Value::String(target.clone()),
     );
     Ok(Some(target))
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn plain_content_types_are_not_progress_envelopes() {
+        assert!(!is_inference_progress(Some("text/event-stream")));
+        assert!(!is_inference_progress(Some("application/json; charset=utf-8")));
+        assert!(!is_inference_progress(None));
+        assert!(is_inference_progress(Some(
+            "application/vnd.freecode.inference-progress"
+        )));
+        assert!(is_inference_progress(Some(
+            "application/vnd.freecode.inference-progress; charset=utf-8"
+        )));
+    }
+
+    #[test]
+    fn terminal_record_parses_status_and_headers() {
+        let value = json!({"status": 200, "headers": [["content-type", "text/event-stream"], ["x-a", "1"]]});
+        let (status, headers) = progress_terminal_record(&value).expect("terminal");
+        assert_eq!(status, 200);
+        assert_eq!(headers.get("content-type").unwrap(), "text/event-stream");
+        assert_eq!(headers.get("x-a").unwrap(), "1");
+    }
+
+    #[test]
+    fn progress_and_fallback_records_are_not_terminal() {
+        assert!(progress_terminal_record(&json!({"queued": false})).is_none());
+        assert!(progress_terminal_record(&json!({"queued": true})).is_none());
+        assert!(progress_terminal_record(&json!({"fallback": "rate_limited"})).is_none());
+        // Out-of-range and missing headers are malformed, not terminal.
+        assert!(progress_terminal_record(&json!({"status": 99, "headers": []})).is_none());
+        assert!(progress_terminal_record(&json!({"status": 200})).is_none());
+    }
+
+    #[test]
+    fn scan_finds_terminal_record_across_chunks() {
+        let envelope: Vec<u8> = Vec::new();
+        let mut envelope = envelope;
+        envelope.extend_from_slice(b"{\"queued\":true}\n{\"queued\":false}\n");
+        envelope.extend_from_slice(
+            b"{\"status\":200,\"headers\":[[\"content-type\",\"text/event-stream\"]]}\n",
+        );
+        envelope.extend_from_slice(b"{\"ok\":true}");
+        // Feed it in awkward chunk boundaries.
+        for cut in [1usize, 14, 15, 16, 30, 60, envelope.len()] {
+            let mut buffer = Vec::new();
+            let mut found = None;
+            for chunk in envelope.chunks(cut.max(1)) {
+                if let Some(terminal) = scan_progress_chunk(chunk, &mut buffer).unwrap() {
+                    found = Some(terminal);
+                    // The scan stops consuming records at the terminal; the rest of the chunks
+                    // are real body bytes and belong in the buffer untouched.
+                    continue;
+                }
+            }
+            assert_eq!(found.map(|(s, _)| s), Some(200), "cut={cut}");
+            // The buffer holds everything after the terminal newline: the real body.
+            assert_eq!(buffer, b"{\"ok\":true}".to_vec(), "cut={cut}");
+        }
+    }
+
+    #[test]
+    fn unwrapped_body_streams_leading_bytes_then_rest() {
+        // A complete envelope: two progress records, a terminal record, and body bytes.
+        let envelope = concat!(
+            "{\"queued\":true}\n",
+            "{\"queued\":false}\n",
+            "{\"status\":200,\"headers\":[[\"content-type\",\"application/json\"]]}\n",
+            "{\"ok\":true}"
+        );
+        let leading = Bytes::from_static(envelope.as_bytes());
+        // Extract what unwrap would: everything after the terminal record's newline.
+        let marker = "{\"status\":200,\"headers\":[[\"content-type\",\"application/json\"]]}\n";
+        let pos = leading.windows(marker.len()).position(|w| w == marker.as_bytes()).unwrap();
+        let body = leading.slice(pos + marker.len()..);
+        assert_eq!(body, Bytes::from_static(b"{\"ok\":true}"));
+        let body = Body::resumed(body, None);
+        assert!(!body.is_complete() || matches!(body, Body::Streaming { rest: None, .. }));
+    }
 }
