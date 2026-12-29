@@ -779,6 +779,10 @@ fn host_network() -> (Vec<String>, u64) {
         if !path.is_dir() {
             continue;
         }
+        let operstate = fs::read_to_string(path.join("operstate")).unwrap_or_default();
+        if operstate.trim().eq_ignore_ascii_case("down") {
+            continue;
+        }
         interface_count = interface_count.saturating_add(1);
         let name = entry.file_name().to_string_lossy().into_owned();
         let flags = fs::read_to_string(path.join("flags"))
